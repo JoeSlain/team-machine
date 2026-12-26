@@ -6792,6 +6792,10 @@ pub fn is_record_live(record: &SessionRecord) -> bool {
     control_socket_is_live(&record.socket_path, CONTROL_SOCKET_LIVENESS_CACHE_TTL)
 }
 
+pub(crate) fn is_record_live_uncached(record: &SessionRecord) -> bool {
+    control_socket_is_live(&record.socket_path, Duration::ZERO)
+}
+
 /// liveness for a projection the 30s repair pass reconciles on its own clock. a live answer stays good for that interval so a 2s loop does not probe every control socket (and wake every wrapper) each tick; a dead answer expires as fast as any other.
 pub fn is_record_live_settled(record: &SessionRecord) -> bool {
     control_socket_is_live(&record.socket_path, SETTLED_LIVE_ANSWER_MAX_AGE)

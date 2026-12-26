@@ -1170,11 +1170,11 @@ impl StdioTransport {
             .args(args)
             .current_dir(cwd)
             .envs(&prepared.account_env)
-            .envs(prepared.defaults.iter().map(|(key, value)| (key, value)))
-            .envs(env.iter().map(|(key, value)| (key, value)));
+            .envs(prepared.defaults.iter().map(|(key, value)| (key, value)));
         prepared.scrub(|key| {
             command.env_remove(key);
         });
+        command.envs(env.iter().map(|(key, value)| (key, value)));
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

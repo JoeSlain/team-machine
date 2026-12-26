@@ -656,6 +656,7 @@ fn native_files_at(
             source,
             target_cwd: None,
             rewrite_paths: None,
+            fork_before: None,
         },
     )?;
     Ok(conv
@@ -663,6 +664,39 @@ fn native_files_at(
         .into_iter()
         .map(|f| PathBuf::from(f.path))
         .collect())
+}
+
+pub(crate) fn fork_native_conversation(
+    record: &SessionRecord,
+    target_native_id: &str,
+    text: &str,
+    ts_ms: u64,
+) -> Result<()> {
+    let launched = native_home(record)?;
+    let native = record.harness_session_id.as_deref().unwrap_or("");
+    let conv = crate::scripts::harness_conversation(
+        record.harness.as_str(),
+        &crate::scripts::HarnessConversationRequest {
+            session_id: &record.id,
+            id: native,
+            home: launched.as_deref(),
+            cwd: Path::new(&record.cwd),
+            source: false,
+            target_cwd: None,
+            rewrite_paths: None,
+            fork_before: Some(crate::scripts::HarnessConversationForkBefore {
+                target_id: target_native_id,
+                text,
+                ts_ms,
+            }),
+        },
+    )?
+    .context("only a Claude chat can go back to an earlier message")?;
+    anyhow::ensure!(
+        conv.forked,
+        "only a Claude chat can go back to an earlier message"
+    );
+    Ok(())
 }
 
 /// copy native thread into target_env's home and rekey cwd-scoped paths without modifying originals.
@@ -739,6 +773,7 @@ pub(crate) fn plan_native_thread_carry(
             source: true,
             target_cwd: Some(target_cwd),
             rewrite_paths: None,
+            fork_before: None,
         },
     )?;
     let target_conv = provider_conversation(
@@ -751,6 +786,7 @@ pub(crate) fn plan_native_thread_carry(
             source: false,
             target_cwd: None,
             rewrite_paths: None,
+            fork_before: None,
         },
     )?;
     let source = PathBuf::from(&source_conv.home);
@@ -832,6 +868,7 @@ pub(crate) fn ensure_native_account_switch(record: &SessionRecord) -> Result<()>
             source: false,
             target_cwd: None,
             rewrite_paths: Some(&[]),
+            fork_before: None,
         },
     )
     .is_ok_and(|conv| conv.can_switch_account);
@@ -1071,8 +1108,8 @@ pub fn import(
         .iter()
         .map(|file| file.path.clone())
         .collect();
-    let rewritten_paths = if source_cwd != target_cwd {
-        provider_conversation(
+    let rewritten_paths = if source_cwd != target_cwd && !raw_paths.is_empty() {
+        let rewritten = provider_conversation(
             manifest.record.harness,
             &crate::scripts::HarnessConversationRequest {
                 session_id,
@@ -1082,12 +1119,18 @@ pub fn import(
                 source: false,
                 target_cwd: Some(Path::new(&target_cwd)),
                 rewrite_paths: Some(&raw_paths),
+                fork_before: None,
             },
-        )
-        .ok()
-        .filter(|conv| conv.rewritten_paths.len() == raw_paths.len())
-        .map(|conv| conv.rewritten_paths)
-        .unwrap_or(raw_paths)
+        )?
+        .rewritten_paths;
+        anyhow::ensure!(
+            rewritten.len() == raw_paths.len(),
+            "{} moved {} of {} conversation files to the new folder",
+            manifest.record.harness.as_str(),
+            rewritten.len(),
+            raw_paths.len()
+        );
+        rewritten
     } else {
         raw_paths
     };

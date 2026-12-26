@@ -139,3 +139,81 @@ test('provider conversation scripts locate and rekey saved conversations across 
     rmSync(root, { recursive: true, force: true })
   }
 })
+
+test('claude conversation forkBefore slices transcript at the closest matching human message and rewrites sessionId', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'tm-claude-fork-'))
+  try {
+    const ctx: ScriptContext = {
+      loginHome: root,
+      home: root,
+      ownerHome: root,
+      stateDir: join(root, '.tm'),
+      cwd: '/Users/alex/soot',
+      platform: 'darwin',
+      arch: 'arm64',
+      useKeychain: false,
+    }
+    const home = join(root, 'claude-work')
+    const projectDir = join(home, 'projects', '-Users-alex-soot')
+    mkdirSync(projectDir, { recursive: true })
+    const rows = [
+      { type: 'user', sessionId: 'orig-1', timestamp: '2026-12-26T10:00:00.000Z', message: { content: 'retry' } },
+      { type: 'assistant', sessionId: 'orig-1', timestamp: '2026-12-26T10:00:05.000Z', message: { content: 'first answer' } },
+      { type: 'user', sessionId: 'orig-1', isMeta: true, timestamp: '2026-12-26T10:00:10.000Z', message: { content: 'retry' } },
+      { type: 'user', sessionId: 'orig-1', toolUseResult: {}, timestamp: '2026-12-26T10:00:15.000Z', message: { content: 'retry' } },
+      { type: 'user', sessionId: 'orig-1', timestamp: '2026-12-26T10:00:20.000Z', message: { content: '<system-reminder>retry</system-reminder>' } },
+      { type: 'user', sessionId: 'orig-1', isSidechain: true, timestamp: '2026-12-26T10:00:59.000Z', message: { content: 'retry' } },
+      { type: 'user', sessionId: 'orig-1', timestamp: '2026-12-26T10:01:00.000Z', message: { content: [{ type: 'text', text: '  retry  ' }] } },
+      { type: 'assistant', sessionId: 'orig-1', timestamp: '2026-12-26T10:01:05.000Z', message: { content: 'second answer' } },
+      { type: 'attachment', sessionId: 'orig-1', timestamp: '2026-12-26T10:02:00.000Z', attachment: { type: 'queued_command', prompt: 'queued follow-up' } },
+    ]
+    writeFileSync(join(projectDir, 'orig-1.jsonl'), `${rows.map((r) => JSON.stringify(r)).join('\n')}\n`)
+
+    // Forking before the first message fails because no assistant answer precedes it
+    expect(() =>
+      claude.conversation!({
+        ctx,
+        sessionId: 'c1',
+        id: 'orig-1',
+        home,
+        cwd: '/Users/alex/soot',
+        source: true,
+        forkBefore: { targetId: 'fork-empty', text: 'retry', tsMs: Date.parse('2026-12-26T10:00:00.500Z') },
+      }),
+    ).toThrow('nothing comes before that message; start a new chat instead')
+
+    // Forking before the second 'retry' (disambiguated by tsMs, skipping isMeta/toolUseResult/system-reminder/subagent rows)
+    const res = await claude.conversation!({
+      ctx,
+      sessionId: 'c1',
+      id: 'orig-1',
+      home,
+      cwd: '/Users/alex/soot',
+      source: true,
+      forkBefore: { targetId: 'fork-2', text: 'retry', tsMs: Date.parse('2026-12-26T10:00:59.000Z') },
+    })
+    expect(res.forked).toBe(true)
+    const sliced = readFileSync(join(projectDir, 'fork-2.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((line) => JSON.parse(line))
+    expect(sliced).toHaveLength(6)
+    expect(sliced.every((r) => r.sessionId === 'fork-2')).toBe(true)
+
+    // Forking before a queued_command attachment
+    const queuedFork = await claude.conversation!({
+      ctx,
+      sessionId: 'c1',
+      id: 'orig-1',
+      home,
+      cwd: '/Users/alex/soot',
+      source: true,
+      forkBefore: { targetId: 'fork-3', text: 'queued follow-up', tsMs: Date.parse('2026-12-26T10:02:00.000Z') },
+    })
+    expect(queuedFork.forked).toBe(true)
+    const queuedSliced = readFileSync(join(projectDir, 'fork-3.jsonl'), 'utf8').trim().split('\n')
+    expect(queuedSliced).toHaveLength(8)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})

@@ -895,7 +895,6 @@ mod agy_hook;
 mod agy_native;
 mod agy_transport;
 mod claude_native;
-pub(crate) use claude_native::user_message as claude_user_message;
 mod claude_transport;
 #[cfg(test)]
 mod codex_native;

@@ -107,7 +107,7 @@ pub(crate) fn prepare(harness: Harness, cwd: &Path, headless: bool) -> Result<Pr
 }
 
 impl PreparedLaunch {
-    /// call after every env overlay so wrapper markers and parent agent identity never reach the child.
+    /// call before this launch's own env goes on: it drops inherited wrapper markers and parent agent identity, and an agy launch then sets its own shell hook.
     pub fn scrub(&self, mut remove: impl FnMut(&str)) {
         self.remove.iter().for_each(|key| remove(key));
     }

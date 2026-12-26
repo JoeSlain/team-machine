@@ -2136,6 +2136,7 @@ export interface components {
             answers?: null | components["schemas"]["CapabilityFact"];
             commands?: null | components["schemas"]["CapabilityFact"];
             terminal_input?: null | components["schemas"]["CapabilityFact"];
+            settings?: null | components["schemas"]["CapabilityFact"];
         };
         CapabilityMode: {
             id: string;

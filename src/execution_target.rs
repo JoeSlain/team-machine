@@ -724,6 +724,7 @@ fn invoke_output(
     Ok(output)
 }
 
+/// a tree outlives the deployed generation it was made with, so its binding names the deploy's own path.
 fn current_binding(binding: &Binding, cwd: &std::path::Path) -> Binding {
     let adapter = crate::config_engine::runtime_snapshot(cwd)
         .ok()
@@ -734,10 +735,9 @@ fn current_binding(binding: &Binding, cwd: &std::path::Path) -> Binding {
                 .value
                 .execution_targets
                 .get(&binding.id)?;
-            std::fs::canonicalize(crate::config_engine::WindowsSettings::resolve_dispatcher(
-                &target.adapter,
-            ))
-            .ok()
+            let adapter =
+                crate::config_engine::WindowsSettings::resolve_dispatcher(&target.adapter);
+            adapter.is_file().then_some(adapter)
         })
         .unwrap_or_else(|| binding.adapter.clone());
     let mut updated = binding.clone();
@@ -748,10 +748,9 @@ fn current_binding(binding: &Binding, cwd: &std::path::Path) -> Binding {
 fn configured_binding(id: &str, cwd: &Path) -> Option<Binding> {
     let snapshot = crate::config_engine::runtime_snapshot(cwd).ok()?;
     let target = snapshot.engine.as_ref()?.value.execution_targets.get(id)?;
-    let adapter = crate::config_engine::WindowsSettings::resolve_dispatcher(&target.adapter);
     Some(Binding {
         id: id.to_string(),
-        adapter: std::fs::canonicalize(&adapter).unwrap_or(adapter),
+        adapter: crate::config_engine::WindowsSettings::resolve_dispatcher(&target.adapter),
         config: target.config.clone(),
         state: serde_json::Value::Null,
     })

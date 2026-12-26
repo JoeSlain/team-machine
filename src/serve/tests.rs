@@ -6531,6 +6531,7 @@ async fn stop_unknown_target_never_reports_a_confirmed_stop() {
         &bulk_tx,
         &cmd_tx,
         &limits,
+        crate::federation::FEDERATION_PROTOCOL_CURRENT,
         FedServerMsg::AuthorizedLifecycle {
             actor: agent,
             session_id: known.id,
@@ -7000,6 +7001,7 @@ async fn daemon_send_requires_current_delivery_and_human_input_safety() {
                 &bulk_tx,
                 &cmd_tx,
                 &limits,
+                crate::federation::FEDERATION_PROTOCOL_CURRENT,
                 FedServerMsg::InboxAnswer {
                     item_id: item_id.clone(),
                     answer: "synthetic answer".into(),

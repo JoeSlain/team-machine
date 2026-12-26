@@ -15,7 +15,8 @@ export function trustKey(cwd: string): string {
   }
 }
 
-export async function withConfigLock<T>(path: string, fn: () => T): Promise<T> {
+/** `replaceFile`: a plain file at the lock's path is a leftover, not a lock someone holds. */
+export async function withConfigLock<T>(path: string, fn: () => T, replaceFile = false): Promise<T> {
   let target = path
   try {
     target = realpathSync(path)
@@ -36,8 +37,7 @@ export async function withConfigLock<T>(path: string, fn: () => T): Promise<T> {
       }
       try {
         const meta = lstatSync(lockDir)
-        if (!meta.isDirectory()) {
-          // clear legacy flock lock files left by the old Rust codex_trust helper
+        if (replaceFile && !meta.isDirectory()) {
           try {
             unlinkSync(lockDir)
           } catch {

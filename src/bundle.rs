@@ -3,6 +3,7 @@
 //! into each harness's conventions (AGENTS.md → CLAUDE.md `@import`, skills → `.claude/skills/` or
 //! `.agents/skills/`), non-destructively, removing only what Team Machine created.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::Result;
@@ -64,8 +65,17 @@ pub struct Materialization {
 
 #[derive(Default, Serialize, Deserialize)]
 struct Created {
-    files: Vec<PathBuf>,
+    /// each file with its `mark` as made. a person's own file at that path no longer matches it.
+    files: BTreeMap<PathBuf, String>,
     dirs: Vec<PathBuf>,
+}
+
+/// a link by its target, a file by its content.
+fn mark(path: &Path) -> std::io::Result<String> {
+    if path.is_symlink() {
+        return Ok(format!("link {}", std::fs::read_link(path)?.display()));
+    }
+    Ok(crate::federation::sha256_hex(&std::fs::read(path)?))
 }
 
 impl Materialization {
@@ -99,8 +109,6 @@ impl Materialization {
                 created.link_skills_from(cwd, &agent_dir.join("skills"), destination);
             }
         }
-        created.files.sort();
-        created.files.dedup();
         created.dirs.sort();
         created.dirs.dedup();
         crate::paths::atomic_write_private(&ledger, &serde_json::to_vec(&created)?)?;
@@ -137,8 +145,10 @@ fn remove_unused(ledger: &Path) -> Result<()> {
         return Ok(());
     }
     let created = read_created(ledger);
-    for path in &created.files {
-        let _ = std::fs::remove_file(path);
+    for (path, made) in &created.files {
+        if mark(path).is_ok_and(|now| now == *made) {
+            let _ = std::fs::remove_file(path);
+        }
     }
     // deepest first, and `remove_dir` only deletes empty directories.
     let mut dirs = created.dirs;
@@ -162,6 +172,12 @@ fn skills_destination(harness: Harness) -> Option<&'static str> {
 }
 
 impl Created {
+    fn record(&mut self, path: PathBuf) {
+        if let Ok(made) = mark(&path) {
+            self.files.insert(path, made);
+        }
+    }
+
     fn import_agents_md(&mut self, cwd: &Path, prompt_file: &str) {
         let target = cwd.join(prompt_file);
         if target.exists() {
@@ -169,7 +185,7 @@ impl Created {
         }
         let body = format!("@{}/AGENTS.md\n", BUNDLE_DIR);
         if std::fs::write(&target, body).is_ok() {
-            self.files.push(target);
+            self.record(target);
         }
     }
 
@@ -213,7 +229,7 @@ impl Created {
                 linked.push(name.to_string_lossy().into_owned());
                 let target_skill_md = dest.join("SKILL.md");
                 if std::fs::write(&target_skill_md, transformed).is_ok() {
-                    self.files.push(target_skill_md);
+                    self.record(target_skill_md);
                 }
                 if let Ok(skill_entries) = std::fs::read_dir(entry.path()) {
                     for child in skill_entries.flatten() {
@@ -223,14 +239,14 @@ impl Created {
                         let child_dest = dest.join(child.file_name());
                         #[cfg(unix)]
                         if std::os::unix::fs::symlink(child.path(), &child_dest).is_ok() {
-                            self.files.push(child_dest);
+                            self.record(child_dest);
                         }
                     }
                 }
             } else {
                 #[cfg(unix)]
                 if std::os::unix::fs::symlink(entry.path(), &dest).is_ok() {
-                    self.files.push(dest);
+                    self.record(dest);
                     linked.push(name.to_string_lossy().into_owned());
                 }
             }
@@ -328,6 +344,15 @@ mod tests {
             );
             drop(m);
             assert!(dir.path().join("CLAUDE.md").is_file());
+
+            std::fs::remove_file(dir.path().join("CLAUDE.md")).unwrap();
+            let m = Materialization::apply(Harness::Claude, dir.path()).unwrap();
+            std::fs::write(dir.path().join("CLAUDE.md"), "WRITTEN LATER").unwrap();
+            drop(m);
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("CLAUDE.md")).unwrap(),
+                "WRITTEN LATER"
+            );
         }
 
         {

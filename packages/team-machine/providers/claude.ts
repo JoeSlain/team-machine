@@ -27,6 +27,7 @@ import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:pa
 import {
   defineHarness,
   type HarnessAccountIdentity,
+  type HarnessConversationForkBefore,
   type HarnessConversationInput,
   type HarnessConversationResult,
   type HarnessCredentialsInput,
@@ -847,6 +848,7 @@ export default defineHarness({
     source,
     targetCwd,
     rewritePaths,
+    forkBefore,
   }: HarnessConversationInput): HarnessConversationResult {
     const projectKey = (dir: string) => dir.replace(/[^A-Za-z0-9]/g, '-')
     const fromKey = projectKey(cwd)
@@ -860,9 +862,29 @@ export default defineHarness({
         rewrittenPaths: rewritePaths.map((p) => p.replace(`/projects/${fromKey}/`, `/projects/${toKey}/`)),
       }
     }
-    const id = validateConversationId(rawId)
     const home = normalizeHome(rawHome) ?? join(ctx.loginHome, '.claude')
     const projectDir = join(home, 'projects', fromKey)
+    if (forkBefore) {
+      if (!rawId.trim()) {
+        throw new Error("Claude's saved conversation is missing")
+      }
+      const id = validateConversationId(rawId)
+      const targetId = validateConversationId(forkBefore.targetId)
+      const sourceTranscript = join(projectDir, `${id}.jsonl`)
+      if (!existsSync(sourceTranscript)) {
+        throw new Error("Claude's saved conversation is missing")
+      }
+      const targetTranscript = join(projectDir, `${targetId}.jsonl`)
+      forkClaudeTranscript(sourceTranscript, targetTranscript, { ...forkBefore, targetId })
+      return {
+        home,
+        canSwitchAccount: true,
+        cwdScoped: true,
+        forked: true,
+        files: [{ path: targetTranscript, relativePath: `projects/${fromKey}/${targetId}.jsonl` }],
+      }
+    }
+    const id = validateConversationId(rawId)
     const fromPrefix = `projects/${fromKey}/`
     const toPrefix = `projects/${toKey}/`
     const files = collectConversationFiles({
@@ -878,3 +900,109 @@ export default defineHarness({
   },
   usage: claudeUsage,
 })
+
+const CLAUDE_SYSTEM_WRAPPERS = [
+  '<command-',
+  '<local-command-',
+  '<local-command-caveat>',
+  '<task-notification',
+  '<system-reminder',
+  '[Request interrupted',
+]
+
+function isClaudeSystemWrapper(text: string): boolean {
+  return CLAUDE_SYSTEM_WRAPPERS.some((prefix) => text.startsWith(prefix))
+}
+
+function claudeUserMessageText(message: unknown): string | null {
+  if (!isObject(message)) return null
+  const content = message.content
+  if (typeof content === 'string') return content.trim()
+  if (!Array.isArray(content)) return null
+  if (content.some((block) => isObject(block) && block.type === 'tool_result')) {
+    return null
+  }
+  return content
+    .filter((block): block is Record<string, unknown> => isObject(block) && block.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text as string)
+    .join('\n')
+    .trim()
+}
+
+export function extractClaudeUserMessage(row: unknown): string | null {
+  if (!isObject(row)) return null
+  // a subagent's rows are not the person's messages
+  if (row.isSidechain === true || row.agentId != null) return null
+  if (row.type === 'user') {
+    if (Object.prototype.hasOwnProperty.call(row, 'toolUseResult')) return null
+    if (row.isMeta === true) return null
+    const text = claudeUserMessageText(row.message)
+    if (!text || isClaudeSystemWrapper(text)) return null
+    return text
+  }
+  if (row.type === 'attachment') {
+    const attachment = isObject(row.attachment) ? row.attachment : null
+    if (!attachment || attachment.type !== 'queued_command') return null
+    const text = typeof attachment.prompt === 'string' ? attachment.prompt.trim() : ''
+    if (!text || isClaudeSystemWrapper(text)) return null
+    return text
+  }
+  return null
+}
+
+function forkClaudeTranscript(
+  sourcePath: string,
+  targetPath: string,
+  fork: HarnessConversationForkBefore,
+): void {
+  const raw = readFileSync(sourcePath, 'utf8')
+  const lines = raw.split(/\r?\n/)
+  if (lines.length > 0 && lines[lines.length - 1] === '') {
+    lines.pop()
+  }
+  let bestDistance = Infinity
+  let bestIndex: number | null = null
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index]!
+    if (!line.includes('"user"') && !line.includes('"attachment"')) continue
+    let row: unknown
+    try {
+      row = JSON.parse(line)
+    } catch {
+      throw new Error("read Claude's saved conversation")
+    }
+    if (extractClaudeUserMessage(row) !== fork.text) continue
+    const tsRaw = isObject(row) && typeof row.timestamp === 'string' ? Date.parse(row.timestamp) : NaN
+    const at = Number.isFinite(tsRaw) ? Math.max(0, Math.trunc(tsRaw)) : 0
+    const distance = Math.abs(at - fork.tsMs)
+    if (distance < bestDistance) {
+      bestDistance = distance
+      bestIndex = index
+    }
+  }
+  if (bestIndex === null) {
+    throw new Error('Claude no longer has that message in its saved conversation')
+  }
+  const outLines: string[] = []
+  let answered = false
+  for (let index = 0; index < bestIndex; index++) {
+    let row: unknown
+    try {
+      row = JSON.parse(lines[index]!)
+    } catch {
+      throw new Error("read Claude's saved conversation")
+    }
+    if (!isObject(row)) {
+      throw new Error("read Claude's saved conversation")
+    }
+    if (row.type === 'assistant') answered = true
+    if (Object.prototype.hasOwnProperty.call(row, 'sessionId')) {
+      row.sessionId = fork.targetId
+    }
+    outLines.push(JSON.stringify(row))
+  }
+  if (!answered) {
+    throw new Error('nothing comes before that message; start a new chat instead')
+  }
+  writeAtomicPrivate(targetPath, Buffer.from(`${outLines.join('\n')}\n`, 'utf8'))
+}

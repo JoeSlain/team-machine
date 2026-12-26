@@ -4852,7 +4852,7 @@ fn wait_for_session_teardown(session_id: &str) -> Result<()> {
     let started = std::time::Instant::now();
     loop {
         let owned = crate::process_env::session_has_live_process(session_id);
-        let (leader_live, wrapper_live) = crate::session::load_record(session_id)
+        let (leader_live, wrapper_live, socket_live) = crate::session::load_record(session_id)
             .ok()
             .map(|record| {
                 let wrapper = crate::process_env::proven_session_wrapper(&record);
@@ -4861,10 +4861,11 @@ fn wait_for_session_teardown(session_id: &str) -> Result<()> {
                         record.pid, session_id, wrapper,
                     );
                 let wrapper_live = wrapper.is_some_and(crate::session::pid_is_live);
-                (leader, wrapper_live)
+                let socket_live = crate::session::is_record_live_uncached(&record);
+                (leader, wrapper_live, socket_live)
             })
-            .unwrap_or((false, false));
-        if !owned && !leader_live && !wrapper_live {
+            .unwrap_or((false, false, false));
+        if !owned && !leader_live && !wrapper_live && !socket_live {
             return Ok(());
         }
         if started.elapsed() > timeout {

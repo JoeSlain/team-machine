@@ -83,7 +83,9 @@ test('ensureCodexTrustedWithHome trusts target cwd, prunes confirmed-missing aut
     writeFileSync(
       join(codexHome, 'config.toml'),
       [
+        '# mine',
         'model = "gpt-5.5"',
+        'updated = 2026-12-26',
         `[projects.${JSON.stringify(existingKey)}]`,
         'trust_level = "trusted"',
         `[projects.${JSON.stringify(dead)}]`,
@@ -99,7 +101,9 @@ test('ensureCodexTrustedWithHome trusts target cwd, prunes confirmed-missing aut
     )
 
     await ensureCodexTrustedWithHome(target, codexHome)
-    const doc = Bun.TOML.parse(readFileSync(join(codexHome, 'config.toml'), 'utf8')) as Record<string, any>
+    const written = readFileSync(join(codexHome, 'config.toml'), 'utf8')
+    expect(written).toStartWith('# mine\nmodel = "gpt-5.5"\nupdated = 2026-12-26\n')
+    const doc = Bun.TOML.parse(written) as Record<string, any>
     expect(doc.model).toBe('gpt-5.5')
     expect(doc.notice?.hide_rate_limit_model_nudge).toBe(true)
     expect(doc.projects?.[existingKey]?.trust_level).toBe('trusted')

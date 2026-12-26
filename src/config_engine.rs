@@ -2722,6 +2722,8 @@ pub struct CapabilityInput {
     pub commands: Option<CapabilityFact>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_input: Option<CapabilityFact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<CapabilityFact>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -4718,6 +4720,16 @@ fn harness_descriptor(harness: crate::harness::Harness) -> HarnessCapabilityDesc
         answers: Some(fact(primary, "question", None)),
         commands: Some(fact(primary, "control", None)),
         terminal_input: Some(fact(primary, "pty", None)),
+        // codex moves a running turn to a new model, effort or mode; the others finish the turn first.
+        settings: Some(fact(
+            primary,
+            if harness == crate::harness::Harness::Codex {
+                "turn"
+            } else {
+                "turn_boundary"
+            },
+            None,
+        )),
     };
     let history = CapabilityHistory {
         resume: Some(fact(
@@ -4739,15 +4751,35 @@ fn harness_descriptor(harness: crate::harness::Harness) -> HarnessCapabilityDesc
             None,
         )),
         fork: Some(fact(
-            if known {
+            if matches!(harness, crate::harness::Harness::Claude) {
                 CapabilitySupport::Emulated
+            } else if matches!(harness, crate::harness::Harness::Codex) {
+                CapabilitySupport::Native
             } else {
-                CapabilitySupport::Unknown
+                CapabilitySupport::Unsupported
             },
-            "new_session",
+            if matches!(harness, crate::harness::Harness::Claude) {
+                "message"
+            } else if matches!(harness, crate::harness::Harness::Codex) {
+                "harness_session_id"
+            } else {
+                ""
+            },
             None,
         )),
-        rewind: Some(fact(CapabilitySupport::Unsupported, "", None)),
+        rewind: Some(fact(
+            if matches!(harness, crate::harness::Harness::Claude) {
+                CapabilitySupport::Emulated
+            } else {
+                CapabilitySupport::Unsupported
+            },
+            if matches!(harness, crate::harness::Harness::Claude) {
+                "message"
+            } else {
+                ""
+            },
+            None,
+        )),
         checkpoints: Some(fact(CapabilitySupport::Unsupported, "", None)),
     };
     let transcript = CapabilityTranscript {

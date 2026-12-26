@@ -280,6 +280,14 @@ pub(crate) struct HarnessPrepareHomeResult {
     pub keychain_checked: bool,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HarnessConversationForkBefore<'a> {
+    pub target_id: &'a str,
+    pub text: &'a str,
+    pub ts_ms: u64,
+}
+
 #[derive(Debug)]
 pub(crate) struct HarnessConversationRequest<'a> {
     pub session_id: &'a str,
@@ -289,6 +297,7 @@ pub(crate) struct HarnessConversationRequest<'a> {
     pub source: bool,
     pub target_cwd: Option<&'a Path>,
     pub rewrite_paths: Option<&'a [String]>,
+    pub fork_before: Option<HarnessConversationForkBefore<'a>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -305,6 +314,8 @@ pub(crate) struct HarnessConversationResult {
     pub can_switch_account: bool,
     #[serde(default)]
     pub cwd_scoped: bool,
+    #[serde(default)]
+    pub forked: bool,
     #[serde(default)]
     pub files: Vec<HarnessConversationFile>,
     #[serde(default)]
@@ -927,6 +938,7 @@ pub(crate) fn harness_conversation(
             "source": req.source,
             "targetCwd": req.target_cwd.map(|p| p.to_string_lossy().into_owned()),
             "rewritePaths": req.rewrite_paths,
+            "forkBefore": req.fork_before,
         }),
         &run_cwd,
         HARNESS_SCRIPT_TIMEOUT,

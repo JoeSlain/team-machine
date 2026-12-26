@@ -717,8 +717,13 @@ pub fn process_is_session_wrapper(pid: u32) -> bool {
 }
 
 fn is_session_executable(path: &std::path::Path) -> bool {
-    path.file_name()
-        .is_some_and(|name| name == crate::paths::BINARY_NAME || name == "tm-agent")
+    path.file_name().is_some_and(|name| {
+        name == crate::paths::BINARY_NAME
+            || name == "tm-agent"
+            || std::env::current_exe()
+                .ok()
+                .is_some_and(|exe| exe.file_name() == Some(name))
+    })
 }
 
 fn arguments_are_session_wrapper(arguments: &[Vec<u8>]) -> bool {

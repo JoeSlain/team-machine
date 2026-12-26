@@ -165,60 +165,27 @@ function codexAuthPath(home: string | null, ctx: ScriptContext): string {
   return join(codexHomeDir(home, ctx), 'auth.json')
 }
 
-const bareTomlKey = /^[A-Za-z0-9_-]+$/
-const formatTomlKey = (key: string) => (bareTomlKey.test(key) ? key : JSON.stringify(key))
-
-function formatTomlValue(value: unknown): string {
-  if (typeof value === 'string') return JSON.stringify(value)
-  if (typeof value === 'boolean') return value ? 'true' : 'false'
-  if (typeof value === 'number') {
-    if (Number.isNaN(value)) return 'nan'
-    if (value === Infinity) return 'inf'
-    if (value === -Infinity) return '-inf'
-    return String(value)
-  }
-  if (value instanceof Date) return value.toISOString()
-  if (Array.isArray(value)) return `[${value.map(formatTomlValue).join(', ')}]`
-  if (isObject(value)) {
-    const inner = Object.entries(value)
-      .filter(([, v]) => v !== undefined)
-      .map(([k, v]) => `${formatTomlKey(k)} = ${formatTomlValue(v)}`)
-      .join(', ')
-    return `{ ${inner} }`
-  }
-  throw new Error(`unsupported TOML value: ${typeof value}`)
-}
-
-const isTableArray = (value: unknown): value is Record<string, unknown>[] =>
-  Array.isArray(value) && value.length > 0 && value.every(isObject)
-
-export function stringifyToml(table: Record<string, unknown>, path: string[] = []): string {
-  const scalars: string[] = []
-  const subtables: string[] = []
-  for (const [key, value] of Object.entries(table)) {
-    if (value === undefined) continue
-    if (isTableArray(value)) {
-      const header = [...path, formatTomlKey(key)].join('.')
-      for (const item of value) {
-        const body = stringifyToml(item, [...path, formatTomlKey(key)])
-        subtables.push(body ? `[[${header}]]\n${body}` : `[[${header}]]\n`)
+/** A TOML file's tables as the lines they were written in, so an edit keeps comments, dates and number forms. */
+function tomlTables(raw: string): { path: string; lines: string[] }[] {
+  const tables = [{ path: '[]', lines: [] as string[] }]
+  for (const line of raw ? raw.split('\n') : []) {
+    if (/^\s*\[/.test(line)) {
+      try {
+        const path: string[] = []
+        let at: unknown = Bun.TOML.parse(line.trimEnd())
+        while (isObject(at) && Object.keys(at).length === 1) {
+          const key = Object.keys(at)[0]!
+          path.push(key)
+          at = at[key]
+        }
+        tables.push({ path: JSON.stringify(path), lines: [] })
+      } catch {
+        // part of a multi-line array or string
       }
-    } else if (isObject(value) && !(value instanceof Date)) {
-      const next = [...path, formatTomlKey(key)]
-      const entries = Object.entries(value).filter(([, v]) => v !== undefined)
-      const hasDirect = entries.some(([, v]) => !isObject(v) || v instanceof Date || (Array.isArray(v) && !isTableArray(v)))
-      const body = stringifyToml(value, next)
-      if (hasDirect || entries.length === 0) {
-        subtables.push(body ? `[${next.join('.')}]\n${body}` : `[${next.join('.')}]\n`)
-      } else if (body) {
-        subtables.push(body)
-      }
-    } else {
-      scalars.push(`${formatTomlKey(key)} = ${formatTomlValue(value)}`)
     }
+    tables.at(-1)!.lines.push(line)
   }
-  const head = scalars.length > 0 ? `${scalars.join('\n')}\n` : ''
-  return [head, ...subtables].filter(Boolean).join(head && subtables.length > 0 ? '\n' : '')
+  return tables
 }
 
 function isConfirmedMissingPath(target: string): boolean {
@@ -236,47 +203,51 @@ export async function ensureCodexTrustedWithHome(cwd: string, codexHome: string)
   const configPath = join(codexHome, 'config.toml')
   mkdirSync(codexHome, { recursive: true })
   await withConfigLock(configPath, () => {
-    let doc: Record<string, unknown> = {}
-    if (existsSync(configPath)) {
-      const raw = readFileSync(configPath, 'utf8')
-      if (raw.trim().length > 0) {
-        const parsed = Bun.TOML.parse(raw)
-        if (!isObject(parsed)) return
-        doc = parsed as Record<string, unknown>
+    const raw = existsSync(configPath) ? readFileSync(configPath, 'utf8') : ''
+    const doc = Bun.TOML.parse(raw) as Record<string, unknown>
+    const tables = tomlTables(raw)
+    const set = (path: string[], name: string, value: string) => {
+      const line = `${name} = ${value}`
+      const table = tables.find((entry) => entry.path === JSON.stringify(path))
+      if (table) {
+        const rest = table.lines.slice(1).filter((old) => old.split('=')[0]!.trim() !== name)
+        table.lines = [table.lines[0]!, line, ...rest]
+      } else {
+        const header = path.map((part) => (/^[\w-]+$/.test(part) ? part : JSON.stringify(part))).join('.')
+        tables.push({ path: JSON.stringify(path), lines: [`[${header}]`, line, ''] })
       }
     }
-    let trusted = false
-    if (doc.projects === undefined) doc.projects = {}
+    let changed = false
+    doc.projects ??= {}
     if (isObject(doc.projects)) {
       const projects = doc.projects
-      if (projects[key] === undefined) projects[key] = {}
-      const entry = projects[key]
+      const entry = (projects[key] ??= {})
       if (isObject(entry) && entry.trust_level !== 'trusted') {
         entry.trust_level = 'trusted'
-        trusted = true
+        set(['projects', key], 'trust_level', '"trusted"')
+        changed = true
       }
-    }
-    let pruned = false
-    if (isObject(doc.projects)) {
-      const projects = doc.projects
       for (const [projectPath, value] of Object.entries(projects)) {
         if (projectPath === key || !isConfirmedMissingPath(projectPath)) continue
-        if (isObject(value) && Object.keys(value).length === 1 && value.trust_level === 'trusted') {
-          delete projects[projectPath]
-          pruned = true
-        }
+        if (!isObject(value) || Object.keys(value).length !== 1 || value.trust_level !== 'trusted') continue
+        const index = tables.findIndex((entry) => entry.path === JSON.stringify(['projects', projectPath]))
+        if (index < 0) continue
+        tables.splice(index, 1)
+        delete projects[projectPath]
+        changed = true
       }
     }
-    let nudged = false
-    if (doc.notice === undefined) doc.notice = {}
+    doc.notice ??= {}
     if (isObject(doc.notice) && !Object.hasOwn(doc.notice, 'hide_rate_limit_model_nudge')) {
       doc.notice.hide_rate_limit_model_nudge = true
-      nudged = true
+      set(['notice'], 'hide_rate_limit_model_nudge', 'true')
+      changed = true
     }
-    if (trusted || pruned || nudged) {
-      writeAtomicPrivate(configPath, Buffer.from(stringifyToml(doc), 'utf8'))
-    }
-  })
+    if (!changed) return
+    const next = tables.flatMap((table) => table.lines).join('\n')
+    if (!Bun.deepEquals(Bun.TOML.parse(next), doc)) throw new Error(`could not add ${key} to ${configPath}; its layout is not one this can edit`)
+    writeAtomicPrivate(configPath, Buffer.from(next, 'utf8'))
+  }, true)
 }
 
 const WEEK_MS = 7 * 24 * 3_600_000

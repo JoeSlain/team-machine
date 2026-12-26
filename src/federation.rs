@@ -38,7 +38,9 @@ pub const FEDERATION_PROTOCOL_TASK_SLOT_PREVIEW: u32 = 9;
 pub const FEDERATION_PROTOCOL_FLEET_ACCOUNTS: u32 = 10;
 pub const FEDERATION_PROTOCOL_INSTALL_RELEASE: u32 = 11;
 pub const FEDERATION_PROTOCOL_GZIP_SNAPSHOTS: u32 = 12;
-pub const FEDERATION_PROTOCOL_CURRENT: u32 = FEDERATION_PROTOCOL_GZIP_SNAPSHOTS;
+/// participants request only relevant cursors and can gzip session lists back to the coordinator.
+pub const FEDERATION_PROTOCOL_COMPACT_SESSIONS: u32 = 13;
+pub const FEDERATION_PROTOCOL_CURRENT: u32 = FEDERATION_PROTOCOL_COMPACT_SESSIONS;
 pub const FEDERATION_PROTOCOL_MIN_SUPPORTED: u32 = FEDERATION_PROTOCOL_LEGACY;
 
 fn legacy_federation_protocol() -> u32 {
@@ -523,6 +525,20 @@ fn peer_cursor_journal_path(machine_id: &str) -> Result<std::path::PathBuf> {
 }
 
 impl PeerCursors {
+    pub(crate) fn for_reconnect(
+        &self,
+        version: u32,
+        requested: HashMap<String, u64>,
+    ) -> HashMap<String, u64> {
+        if version < FEDERATION_PROTOCOL_COMPACT_SESSIONS {
+            return self.sessions.clone();
+        }
+        requested
+            .into_keys()
+            .filter_map(|id| self.sessions.get(&id).map(|&seq| (id, seq)))
+            .collect()
+    }
+
     pub fn load(machine_id: &str) -> Result<PeerCursors> {
         let path = paths::peer_cursor_path(machine_id)?;
         let mut cursors: PeerCursors = match fs::read(&path) {
@@ -805,9 +821,9 @@ fn hello_verdict(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum FedClientMsg {
-    /// `resume_from` is the participant's view of per-session last-seq; the coordinator may
-    /// override it. `signature` is the base64 ed25519 signature of [`hello_signing_payload`],
-    /// verified against the stored pubkey before the bearer is trusted.
+    /// since v13 the keys of `resume_from` name live and offline-queued sessions. only the
+    /// coordinator supplies sequence numbers. `signature` is the base64 ed25519 signature of
+    /// [`hello_signing_payload`], verified against the stored pubkey before the bearer is trusted.
     Hello {
         machine: Box<MachineSummary>,
         token: String,

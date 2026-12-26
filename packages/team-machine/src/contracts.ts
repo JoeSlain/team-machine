@@ -241,6 +241,15 @@ export interface HarnessMaintenance {
   version(input: HarnessVersionInput): MaybePromise<HarnessVersionResult>
 }
 
+export interface HarnessConversationForkBefore {
+  /** New native conversation id to write the sliced transcript under. */
+  targetId: string
+  /** Trimmed user message text to cut immediately before. */
+  text: string
+  /** Recorded timestamp (ms since epoch) of that user message, to disambiguate duplicate texts. */
+  tsMs: number
+}
+
 export interface HarnessConversationInput {
   ctx: ScriptContext
   /** Session id for error messages. */
@@ -257,6 +266,8 @@ export interface HarnessConversationInput {
   targetCwd?: string
   /** Optional manifest paths to rewrite from cwd to targetCwd during cross-machine import. */
   rewritePaths?: string[]
+  /** When set, write a forked copy of the saved conversation sliced before this user message. */
+  forkBefore?: HarnessConversationForkBefore
 }
 
 export interface HarnessConversationFile {
@@ -273,6 +284,8 @@ export interface HarnessConversationResult {
   canSwitchAccount: boolean
   /** Whether conversation file paths depend on the session working directory. */
   cwdScoped?: boolean
+  /** True when the provider executed a requested `forkBefore` cut. */
+  forked?: boolean
   /** Discovered conversation files on disk. */
   files: HarnessConversationFile[]
   /** Manifest paths rewritten for `targetCwd` when `rewritePaths` was supplied. */

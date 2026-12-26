@@ -400,13 +400,13 @@ pub fn run(
     for (key, value) in &prepared.defaults {
         command.env(key, value);
     }
+    prepared.scrub(|key| command.env_remove(key));
     for (key, value) in launch.env {
         command.env(&key, value);
     }
     for (key, value) in authorization_env {
         command.env(key, value);
     }
-    prepared.scrub(|key| command.env_remove(key));
     if split_output {
         command.env(
             crate::child_startup::OUTPUT_DIRECTORY_ENV,

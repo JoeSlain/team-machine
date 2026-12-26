@@ -740,9 +740,11 @@ async fn federation_connection(state: AppState, socket: WebSocket) {
         machine.label
     );
 
-    // coordinator's stored resume cursors win over the peer's advisory resume_from
-    let coord_cursors = peer.cursors.lock().await.sessions.clone();
-    let _ = peer_resume;
+    let coord_cursors = peer
+        .cursors
+        .lock()
+        .await
+        .for_reconnect(protocol_version, peer_resume);
     let network_id = federation::sha256_hex(state.machine.id().as_bytes());
     if let Err(error) = send_server_frame(
         &mut ws_tx,
@@ -905,6 +907,12 @@ async fn federation_connection(state: AppState, socket: WebSocket) {
             _ = handler_failed_rx.recv() => break "mirror write failed".into(),
             incoming = ws_rx.next() => match incoming {
                 Some(Ok(Message::Text(t))) => t,
+                Some(Ok(Message::Binary(bytes))) if protocol_version >= federation::FEDERATION_PROTOCOL_COMPACT_SESSIONS => {
+                    match decode_snapshot(&bytes) {
+                        Ok(text) => text.into(),
+                        Err(err) => break format!("invalid compressed snapshot: {err}"),
+                    }
+                }
                 Some(Ok(Message::Close(_))) | None => break "peer closed the socket".into(),
                 Some(Ok(_)) => continue,
                 Some(Err(e)) => {
@@ -2720,6 +2728,25 @@ pub(super) fn apply_event_to_session_record(record: &mut SessionRecord, event: &
     }
 }
 
+pub(super) fn decode_snapshot(bytes: &[u8]) -> Result<String> {
+    use std::io::Read;
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(bytes)
+        .take(FEDERATION_WS_MAX_BYTES as u64 + 1)
+        .read_to_string(&mut text)?;
+    anyhow::ensure!(
+        text.len() <= FEDERATION_WS_MAX_BYTES,
+        "oversized federation snapshot"
+    );
+    Ok(text)
+}
+
+pub(super) fn gzip_snapshot(text: &str) -> std::io::Result<Vec<u8>> {
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gzip.write_all(text.as_bytes())?;
+    gzip.finish()
+}
+
 // large snapshots share the writer with launches, which can only preempt between frames.
 pub(super) fn server_frame(version: u32, msg: &FedServerMsg) -> Result<Message> {
     let text = serde_json::to_string(msg)?;
@@ -2731,9 +2758,7 @@ pub(super) fn server_frame(version: u32, msg: &FedServerMsg) -> Result<Message> 
                 | FedServerMsg::ContextDeploy { .. }
         )
     {
-        let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
-        gzip.write_all(text.as_bytes())?;
-        return Ok(Message::Binary(gzip.finish()?.into()));
+        return Ok(Message::Binary(gzip_snapshot(&text)?.into()));
     }
     Ok(Message::Text(text.into()))
 }
