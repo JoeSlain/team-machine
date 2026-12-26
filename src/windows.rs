@@ -592,14 +592,6 @@ impl WindowEntry {
     }
 }
 
-pub fn reserved_heavy_cores_beside(
-    state: &WindowState,
-    lent: &std::collections::HashSet<String>,
-    now_ms: u64,
-) -> u32 {
-    reserved_heavy_cores(state, now_ms, Some(lent))
-}
-
 /// one job-cpu census for every held heavy grant; a failed scan samples nothing, which lends nothing.
 pub fn sample_heavy_jobs(
     state: &WindowState,
@@ -719,15 +711,31 @@ pub(crate) fn heavy_limit_blocker(
 fn reserved_heavy_cores(
     state: &WindowState,
     now_ms: u64,
-    lent: Option<&std::collections::HashSet<String>>,
+    settings: &crate::config_engine::WindowsSettings,
+    cpu_idle_percent: Option<f64>,
 ) -> u32 {
-    let counted = || {
-        counted_heavy(&state.grants).filter(|grant| lent.is_none_or(|ids| !ids.contains(&grant.id)))
+    let lent = state.lent_to_heavy(
+        now_ms,
+        settings.idle_heavy_lend_ms,
+        settings.idle_heavy_sample_ms.saturating_mul(2),
+    );
+    let counted = || counted_heavy(&state.grants).filter(|grant| !lent.contains(&grant.id));
+    // mirror chargedHeavyCores in rules/window.ts for placement, including the saturated-host floor.
+    let max_fraction = if cpu_idle_percent.is_some_and(|idle| idle >= 20.0) {
+        0.5
+    } else {
+        0.25
     };
     counted()
         // in-process maintenance joins the gate for quiet ordering; its cpu is the daemon's, which measured idle still gates, so counting it would refuse the promotion that replaces it.
         .filter(|grant| !(grant.id.starts_with("maintenance-") && grant.pgid.is_none()))
-        .map(|grant| charged_heavy_cores(state, grant, now_ms))
+        .map(|grant| {
+            measured_heavy_cores(state, grant, now_ms)
+                .filter(|&cores| cores <= f64::from(grant.cores) * max_fraction)
+                .map_or(grant.cores, |cores| {
+                    grant.cores.div_ceil(4).max(cores.ceil() as u32)
+                })
+        })
         .chain(
             state
                 .cpu_repayments
@@ -749,15 +757,6 @@ fn measured_heavy_cores(state: &WindowState, grant: &WindowEntry, now_ms: u64) -
         .average
         .filter(|avg| avg.observed_ms >= HEAVY_CPU_AVERAGE_MS && now_ms <= avg.fresh_until_ms)
         .map(|avg| avg.cores)
-}
-
-fn charged_heavy_cores(state: &WindowState, grant: &WindowEntry, now_ms: u64) -> u32 {
-    let reserved = f64::from(grant.cores);
-    // only discount grants that have stayed mostly idle over the average window;
-    // active bursty or contention-throttled compilers (30-50%) keep their full cores.
-    measured_heavy_cores(state, grant, now_ms)
-        .filter(|&cores| cores <= reserved / 4.0)
-        .map_or(grant.cores, |_| (reserved / 4.0).ceil() as u32)
 }
 
 /// a wide grant takes a slot, `per_slot` narrow grants share one; services use the core budget instead.
@@ -2771,8 +2770,9 @@ pub fn summarize(
     state: &WindowState,
     policy: &MachinePolicy,
     emulator_heavy: u32,
-    per_slot: u32,
+    settings: &crate::config_engine::WindowsSettings,
     governor_paused_jobs: u32,
+    cpu_idle_percent: Option<f64>,
 ) -> WindowSummary {
     let count = |list: &[WindowEntry], kind| list.iter().filter(|e| e.kind == kind).count() as u32;
     let now_ms = crate::events::now_ms();
@@ -2782,9 +2782,12 @@ pub fn summarize(
         .find(|grant| grant.kind == WindowKind::Quiet);
     WindowSummary {
         governor_paused_jobs,
-        heavy_held: heavy_slots_used(counted_heavy(&state.grants), per_slot) as u32
+        heavy_held: heavy_slots_used(
+            counted_heavy(&state.grants),
+            settings.narrow_grants_per_slot,
+        ) as u32
             + emulator_heavy,
-        heavy_reserved_cores: reserved_heavy_cores(state, now_ms, None),
+        heavy_reserved_cores: reserved_heavy_cores(state, now_ms, settings, cpu_idle_percent),
         heavy_waiting: state.heavy_queue().count() as u32,
         // work a scope keeps out cannot start here yet, so admission lets others pass it and placement must not reserve for it.
         heavy_waiting_cores: state
@@ -3049,7 +3052,12 @@ mod tests {
             }
             assert_eq!(decide(&state, &build, &policy, &measured), Decision::Grant);
             assert_eq!(
-                reserved_heavy_cores_beside(&state, &Default::default(), measured.now_ms),
+                reserved_heavy_cores(
+                    &state,
+                    measured.now_ms,
+                    &Default::default(),
+                    measured.cpu_idle_percent
+                ),
                 4
             );
             let mut fresh = build.clone();
@@ -3282,7 +3290,7 @@ mod tests {
                 decide(&yield_state, &movable_heavy, &policy, &now_measured),
                 Decision::Wait(_)
             ));
-            let summary = summarize(&yield_state, &policy, 0, 0, 1);
+            let summary = summarize(&yield_state, &policy, 0, &Default::default(), 1, None);
             assert_eq!(summary.quiet_blocks_heavy, Some(true));
             assert_eq!(
                 summary.oldest_waiting_since_ms,
@@ -3295,7 +3303,8 @@ mod tests {
             unstarted.since_ms = running.since_ms - 1;
             yield_state.grants = vec![unstarted, running.clone()];
             assert_eq!(
-                summarize(&yield_state, &policy, 0, 0, 0).oldest_active_since_ms,
+                summarize(&yield_state, &policy, 0, &Default::default(), 0, None)
+                    .oldest_active_since_ms,
                 Some(running.since_ms),
             );
             yield_state.grants.clear();
@@ -3690,8 +3699,7 @@ mod tests {
             }
         }
 
-        // replay beast2 20:01Z: bursty/contention-throttled compilers (36% avg) keep their
-        // reservation, and even quiet-averaging grants cannot overcommit past 112.5% nominal.
+        // a compiler averaging 36% keeps its reservation on a saturated host.
         {
             let engine: crate::config_engine::EngineFile =
                 serde_yaml::from_str("schema: 1\n").unwrap();
@@ -3734,9 +3742,7 @@ mod tests {
                     ..IdleSample::default()
                 },
             );
-            assert_eq!(charged_heavy_cores(&state, &active, now_ms), 16);
-
-            for i in 0..7 {
+            for i in 0..10 {
                 let mut quiet = entry(&format!("quiet-{i}"), WindowKind::Heavy);
                 quiet.cores = 16;
                 state.idle_samples.insert(
@@ -3753,8 +3759,11 @@ mod tests {
                 );
                 state.grants.push(quiet);
             }
-            // 128 nominal cores (44 charged): a 16-core request fits inside 112.5% (144),
-            // while a 24-core request cannot overcommit to 152 nominal cores.
+            let reserved = |idle| reserved_heavy_cores(&state, now_ms, &engine.windows, idle);
+            assert_eq!(reserved(measured.cpu_idle_percent), 46);
+            assert_eq!(reserved(Some(19.9)), 56);
+            // 176 nominal cores (46 charged at 60% idle): a 16-core request fits inside 150% (192),
+            // while a 24-core request cannot overcommit to 200 nominal cores.
             let mut fits_16 = entry("req-16", WindowKind::Heavy);
             fits_16.cores = 16;
             fits_16.since_ms = now_ms;
@@ -3769,10 +3778,10 @@ mod tests {
             over_24.since_ms = now_ms;
             state.pending = vec![over_24.clone()];
             let Decision::Wait(reason) = decide(&state, &over_24, &policy, &measured) else {
-                panic!("24-core request must not push 128-core host to 152 nominal cores");
+                panic!("24-core request must not push 128-core host to 200 nominal cores");
             };
             assert!(
-                reason.contains("128 cores reserved of 128 cores"),
+                reason.contains("176 cores reserved of 128 cores"),
                 "{reason}"
             );
         }
@@ -3887,7 +3896,14 @@ mod tests {
             Decision::Grant,
             "a debouncing/cooling-down quiet request must not block heavy work"
         );
-        let summary = super::summarize(&state, &policy, 0, 1, 0);
+        let summary = super::summarize(
+            &state,
+            &policy,
+            0,
+            &Default::default(),
+            0,
+            measured.cpu_idle_percent,
+        );
         assert_eq!(summary.quiet_blocks_heavy, Some(false));
 
         let mut waiting_measured = measured.clone();

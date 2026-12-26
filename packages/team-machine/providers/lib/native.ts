@@ -6,6 +6,7 @@ import {
 import { basename, delimiter, dirname, join, resolve } from 'node:path'
 import {
   defineHarness,
+  type HarnessMaintenance,
   type HarnessScript,
   type HarnessUpdateResult,
   type ScriptContext,
@@ -156,22 +157,29 @@ export function publishNativeVersion(dir: string, staged: string, version: strin
   pointLink(link, target)
 }
 
+type NativeHarnessBaseOptions = {
+  install(ctx: ScriptContext, path: string): void
+  update(ctx: ScriptContext, path: string): HarnessUpdateResult | void
+  versionEnv?: NodeJS.ProcessEnv
+}
+
+type NativeAccountHarnessOptions = NativeHarnessBaseOptions & {
+  loginHint?: string
+  login: HarnessScript['login']
+  credentials: HarnessScript['credentials']
+  signedIn: HarnessScript['signedIn']
+  prepareHome: HarnessScript['prepareHome']
+  conversation?: HarnessScript['conversation']
+  usage?: HarnessScript['usage']
+}
+
+export function nativeHarness(name: string, relative: string, options: NativeAccountHarnessOptions): HarnessScript
+export function nativeHarness(name: string, relative: string, options: NativeHarnessBaseOptions): HarnessMaintenance
 export function nativeHarness(
   name: string,
   relative: string,
-  options: {
-    install(ctx: ScriptContext, path: string): void
-    update(ctx: ScriptContext, path: string): HarnessUpdateResult | void
-    versionEnv?: NodeJS.ProcessEnv
-    loginHint?: string
-    login?: HarnessScript['login']
-    credentials?: HarnessScript['credentials']
-    signedIn?: HarnessScript['signedIn']
-    prepareHome?: HarnessScript['prepareHome']
-    conversation?: HarnessScript['conversation']
-    usage?: HarnessScript['usage']
-  },
-) {
+  options: NativeHarnessBaseOptions & Partial<NativeAccountHarnessOptions>,
+): HarnessScript | HarnessMaintenance {
   function version({ ctx }: { ctx: ScriptContext }) {
     const path = findBinary(ctx, name, join(ctx.loginHome, relative))
     return {

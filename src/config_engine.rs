@@ -5225,6 +5225,14 @@ pub(crate) fn check_context(
     if let Some(warning) = crate::window_policy::legacy_window_rule_warning() {
         warnings.push(warning);
     }
+    let tree = crate::tree::load_tree(&crate::paths::config_dir()?, None)?;
+    warnings.extend(tree.shadowed.iter().map(|file| {
+        ConfigError::new(
+            file,
+            "",
+            "not used: this name is already defined by your settings or another trusted repository",
+        )
+    }));
     warnings
         .sort_by(|a, b| (&a.path, &a.pointer, &a.message).cmp(&(&b.path, &b.pointer, &b.message)));
     warnings.dedup();
@@ -6657,7 +6665,7 @@ impl Loader {
         }
         self.insert_values::<PermissionSetDefinition>(&document.permissions, &fleet, scope);
         for (file, message) in &document.notices {
-            let notice = ConfigError::new(file, "/", message.clone());
+            let notice = ConfigError::new(file, "", message.clone());
             self.push_agent_warning(scope, None, notice);
         }
         for (id, agent) in &document.agents {

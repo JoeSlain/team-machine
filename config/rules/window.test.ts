@@ -68,19 +68,23 @@ function entry(id: string, overrides: Partial<AdmitHeavyEntry> = {}): AdmitHeavy
 }
 
 describe('decideAdmitHeavy', () => {
-  test('caps measured-core overcommit at 112.5% and keeps 30-50% active compilers at full charge (beast2 20:01Z replay)', () => {
+  test('caps measured-core overcommit at 150%, charges contention-throttled compilers full under saturation, and admits over-reserved JOBS=8 builds when host is idle', () => {
     const now = 1_000_000
     const active = entry('expo-16', { cores: 16 })
-    const quietGrants = Array.from({ length: 7 }, (_, i) => entry(`quiet-${i}`, { cores: 16 }))
+    const quietGrants = Array.from({ length: 10 }, (_, i) => entry(`quiet-${i}`, { cores: 16 }))
     const sample = (cores: number) => ({
       at_ms: now,
       average: { cores, observed_ms: 120_000, fresh_until_ms: now + 120_000 },
     })
     const idleSamples: NonNullable<AdmitHeavyState['idle_samples']> = { [active.id]: sample(5.7) }
     for (const g of quietGrants) idleSamples[g.id] = sample(2)
-    expect(chargedHeavyCores(idleSamples, active, now)).toBe(16)
-    expect(chargedHeavyCores(idleSamples, quietGrants[0]!, now)).toBe(4)
+    // under saturation (<20% idle), active 5.7c compiler stays at full 16c; quiet 2c stays at 4c floor
+    expect(chargedHeavyCores(idleSamples, active, now, 10)).toBe(16)
+    expect(chargedHeavyCores(idleSamples, quietGrants[0]!, now, 10)).toBe(4)
+    // with >=20% idle, 5.7c reflects actual demand (6c)
+    expect(chargedHeavyCores(idleSamples, active, now, 60)).toBe(6)
 
+    // 176 nominal cores on 128-core host (cap 192): +16 fits, +24 blocked by 150% nominal cap
     const measured = baseMeasured({ cores: 128, cpu_idle_percent: 60, now_ms: now })
     const grants = [active, ...quietGrants]
     const admit = (job: AdmitHeavyEntry, ...ahead: AdmitHeavyEntry[]) =>
@@ -91,15 +95,42 @@ describe('decideAdmitHeavy', () => {
     const req16 = entry('req-16', { cores: 16 })
     const res16 = admit(req16)
     expect(res16.decision).toBe('allow')
-    expect(res16.charged_cores).toBe(44)
+    expect(res16.charged_cores).toBe(46)
 
     const req24 = entry('req-24', { cores: 24 })
     const res24 = admit(req24)
     expect(res24.decision).toBe('wait')
-    expect(res24.reason).toContain('128 cores reserved of 128 cores')
+    expect(res24.reason).toContain('176 cores reserved of 128 cores')
     const waiting = { ...req24, since_ms: 0 }
     expect(admit(req16, waiting).decision).toBe('wait')
     expect(admit(entry('req-8', { cores: 8 }), waiting).decision).toBe('allow')
+
+    // beast 21:29Z replay: 96 cores at 55% idle with 3x24c JOBS=8 builds + 16c check (88 nominal, 32 charged) admits 4th 24c build
+    const beastGrants = [
+      entry('ck-1', { cores: 24 }),
+      entry('ck-2', { cores: 24 }),
+      entry('ck-3', { cores: 24 }),
+      entry('gate-1', { cores: 16 }),
+    ]
+    const beastSamples: NonNullable<AdmitHeavyState['idle_samples']> = {
+      'ck-1': sample(8),
+      'ck-2': sample(8),
+      'ck-3': sample(8),
+      'gate-1': sample(8),
+    }
+    const ck4 = entry('ck-4', { cores: 24 })
+    const beastRes = decideAdmitHeavy(
+      {
+        grants: beastGrants,
+        pending: [ck4],
+        idle_samples: beastSamples,
+        measured: baseMeasured({ cores: 96, cpu_idle_percent: 55, now_ms: now }),
+        policy: basePolicy(),
+      },
+      { operation: 'admit_heavy', entry: ck4 },
+    )
+    expect(beastRes.decision).toBe('allow')
+    expect(beastRes.charged_cores).toBe(32)
   })
 
   test('priority aging lets waiting wide jobs overtake fresh narrow priority 15 loops', () => {

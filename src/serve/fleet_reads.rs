@@ -931,7 +931,7 @@ pub(crate) async fn current_machine_load(state: &AppState) -> Option<crate::mach
     // refresh only the cheap window summary so pooled placement sees a release at once.
     let stamp = crate::windows::current_state_stamp();
     if stamp != sampled_stamp {
-        let fresh = current_local_windows(state, stamp).await;
+        let fresh = current_local_windows(state, stamp, load.cpu_idle_percent).await;
         if fresh != load.windows {
             load.windows = fresh;
             load.sampled_at_ms = Some(events::now_ms());
@@ -986,6 +986,7 @@ fn sample_local_windows(
     windows: crate::windows::WindowState,
     policy: &crate::config_engine::MachinePolicy,
     windows_config: &crate::config_engine::WindowsSettings,
+    cpu_idle_percent: Option<f64>,
 ) -> Option<crate::machine::WindowSummary> {
     let heavy_live_agents = policy
         .heavy_limits
@@ -995,18 +996,11 @@ fn sample_local_windows(
         &windows,
         policy,
         crate::emulators::heavy_occupants(policy),
-        windows_config.narrow_grants_per_slot,
+        windows_config,
         paused_jobs,
+        cpu_idle_percent,
     );
-    let now_ms = events::now_ms();
-    summary.quiet_loan_until_ms = crate::windows::quiet_loan_until_ms(machine_id, now_ms);
-    let lent = windows.lent_to_heavy(
-        now_ms,
-        windows_config.idle_heavy_lend_ms,
-        windows_config.idle_heavy_sample_ms.saturating_mul(2),
-    );
-    summary.heavy_reserved_cores =
-        crate::windows::reserved_heavy_cores_beside(&windows, &lent, now_ms);
+    summary.quiet_loan_until_ms = crate::windows::quiet_loan_until_ms(machine_id, events::now_ms());
     summary.heavy_admission_counts =
         heavy_live_agents.map(|agents| crate::windows::heavy_admission_counts(&windows, agents));
     summary.heavy_memory_full = crate::windows::heavy_memory_full(&windows, policy);
@@ -1017,16 +1011,23 @@ fn sample_local_windows(
 pub(super) async fn current_local_windows(
     state: &AppState,
     stamp: Option<crate::windows::StateStamp>,
+    cpu_idle_percent: Option<f64>,
 ) -> Option<crate::machine::WindowSummary> {
     let machine = state.machine.clone();
     state
         .local_window_samples
-        .get(stamp, || {
+        .get((stamp, cpu_idle_percent), || {
             let read = tokio::task::spawn_blocking(move || {
                 let engine = crate::config_engine::runtime_global_engine().ok()?;
                 let policy = engine.machine_policy(machine.id(), &machine.current_label());
                 let windows = crate::windows::snapshot().ok()?;
-                sample_local_windows(machine.id(), windows, &policy, &engine.windows)
+                sample_local_windows(
+                    machine.id(),
+                    windows,
+                    &policy,
+                    &engine.windows,
+                    cpu_idle_percent,
+                )
             });
             async move { read.await.ok().flatten() }
         })
@@ -1118,15 +1119,23 @@ pub(super) fn sample_machine_load_for(
     load.sampled_at_ms = Some(events::now_ms());
     load.heavy_command_refusals = refusal_count;
     load.routes = Some(crate::routes::sample());
-    load.windows = crate::windows::load_snapshot(&policy, &engine.windows)
-        .ok()
-        .and_then(|windows| sample_local_windows(machine.id(), windows, &policy, &engine.windows));
     // debug builds only, so no production path can fake load; the endpoint writer also requires an isolated daemon.
     #[cfg(debug_assertions)]
     if let Some(mock_idle) = _mock_cpu_idle {
         load.cpu_idle_percent = Some(mock_idle);
         load.cpu_idle_5m_percent = Some(mock_idle);
     }
+    load.windows = crate::windows::load_snapshot(&policy, &engine.windows)
+        .ok()
+        .and_then(|windows| {
+            sample_local_windows(
+                machine.id(),
+                windows,
+                &policy,
+                &engine.windows,
+                load.cpu_idle_percent,
+            )
+        });
     crate::hooks::observe_pressure(machine.id(), &load, &policy);
     Some(load)
 }

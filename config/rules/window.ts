@@ -445,12 +445,19 @@ export function chargedHeavyCores(
   idleSamples: Record<string, AdmitHeavyIdleSample>,
   grant: AdmitHeavyEntry,
   nowMs: number,
+  cpuIdlePercent?: number | null,
 ): number {
   const reserved = grant.cores
   const avg = measuredHeavyCores(idleSamples, grant, nowMs)
-  // only discount grants that stayed mostly idle over the average window;
-  // active bursty or contention-throttled compilers (30-50%) keep their full cores.
-  return avg !== undefined && avg <= reserved / 4 ? Math.ceil(reserved / 4) : reserved
+  if (avg === undefined) return reserved
+  const floor = Math.ceil(reserved / 4)
+  // when the host has >=20% real CPU idle, grants averaging <=50% of reserved reflect actual demand
+  // (e.g. JOBS=8 in a 24c grant) without discounting hot jobs that dipped briefly (>50%);
+  // under saturation (<20% idle), only discount grants that stayed genuinely quiet (<=25% of reserved).
+  if (cpuIdlePercent != null && cpuIdlePercent >= 20) {
+    return avg <= reserved / 2 ? Math.min(reserved, Math.max(floor, Math.ceil(avg))) : reserved
+  }
+  return avg <= reserved / 4 ? floor : reserved
 }
 
 function reservedHeavyCoresMode(
@@ -459,12 +466,13 @@ function reservedHeavyCoresMode(
   cpuRepayments: readonly AdmitHeavyCpuRepayment[],
   nowMs: number,
   useMeasured: boolean,
+  cpuIdlePercent?: number | null,
 ): number {
   const heavy = countedHeavy(grants)
   let total = 0
   for (const grant of heavy) {
     if (grant.id.startsWith('maintenance-') && grant.pgid == null) continue
-    total += useMeasured ? chargedHeavyCores(idleSamples, grant, nowMs) : grant.cores
+    total += useMeasured ? chargedHeavyCores(idleSamples, grant, nowMs, cpuIdlePercent) : grant.cores
   }
   for (const debt of cpuRepayments) {
     if (debt.until_ms > nowMs && heavy.every((grant) => grant.id !== debt.id)) {
@@ -480,7 +488,7 @@ function nominalOvercommitBlocker(
   totalCores: number,
 ): string | undefined {
   if (totalCores === 0) return undefined
-  const cap = totalCores + Math.max(1, Math.floor(totalCores / 8))
+  const cap = totalCores + Math.max(1, Math.floor(totalCores / 2))
   if (nominal + requested > cap) {
     return `${nominal} cores reserved of ${totalCores} cores, under the ${requested} requested`
   }
@@ -813,7 +821,7 @@ function evaluateHeavyCore(
   policy: AdmitHeavyPolicy,
 ): CoreVerdict {
   const nowMs = measured.now_ms
-  const heldCores = reservedHeavyCoresMode(viewGrants, idleSamples, cpuRepayments, nowMs, true)
+  const heldCores = reservedHeavyCoresMode(viewGrants, idleSamples, cpuRepayments, nowMs, true, measured.cpu_idle_percent)
   const nominalHeld = reservedHeavyCoresMode(viewGrants, idleSamples, cpuRepayments, nowMs, false)
   const light = lightHeavy(me)
 
@@ -984,10 +992,10 @@ function evaluateHeavyCore(
     }
     if (patient && quietAllows && smallerFits && viewHeavy.length > 0) {
       let largestGrant = viewHeavy[0]!
-      let largestCharge = chargedHeavyCores(idleSamples, largestGrant, nowMs)
+      let largestCharge = chargedHeavyCores(idleSamples, largestGrant, nowMs, measured.cpu_idle_percent)
       for (let i = 1; i < viewHeavy.length; i++) {
         const g = viewHeavy[i]!
-        const c = chargedHeavyCores(idleSamples, g, nowMs)
+        const c = chargedHeavyCores(idleSamples, g, nowMs, measured.cpu_idle_percent)
         if (c >= largestCharge) {
           largestGrant = g
           largestCharge = c

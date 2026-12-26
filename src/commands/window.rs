@@ -3468,11 +3468,17 @@ fn rank_windows<'a>(
                 let Some(idle) = idle else {
                     return wait("CPU idle sample is missing".into());
                 };
+                let base = crate::placement::machine_floors(policy, "heavy-work");
                 let floors = crate::admission::Floors {
                     idle_percent: decision.idle_floor(need.narrow),
                     free_disk_gib: minimum_free_disk_gib,
                     home_free_disk_gib: minimum_home_free_disk_gib,
-                    ..crate::placement::machine_floors(policy, "heavy-work")
+                    available_memory_mib: if base.available_memory_mib == 0 {
+                        0
+                    } else {
+                        base.available_memory_mib.saturating_add(need.memory_mib)
+                    },
+                    ..base
                 };
                 let capacity = crate::admission::Capacity {
                     total_cores: load.cores,
@@ -4314,6 +4320,43 @@ mod tests {
                 );
                 assert_eq!(rank(0.0, narrow).disposition, Disposition::Admit);
             }
+        }
+
+        {
+            let mut host = machine("air-16", 90.0, 0, 0, false, false);
+            host.load.as_mut().unwrap().memory_available_bytes = Some(4_855 << 20);
+            let machines = vec![host];
+            let decisions = std::collections::BTreeMap::from([(
+                machines[0].machine_id.clone(),
+                serde_json::from_value(serde_json::json!({
+                    "decision": "allow", "reason": "healthy",
+                    "heavy_idle_percent": 0.0, "narrow_idle_percent": 0.0
+                }))
+                .unwrap(),
+            )]);
+            let mut mem_policy = policy.clone();
+            mem_policy.minimum_available_memory_mib = 2_048;
+            let verdict = rank_windows(
+                &machines,
+                WindowKind::Heavy,
+                "mc-other",
+                &PlaceNeed {
+                    named: true,
+                    cores: 2.0,
+                    memory_mib: 4_096,
+                    ..Default::default()
+                },
+                |machine| (&mem_policy, &decisions[&machine.machine_id]),
+                2_000,
+                0,
+            )
+            .remove(0);
+            assert_eq!(verdict.disposition, Disposition::Wait);
+            assert!(
+                verdict.reason.contains("6144 MiB"),
+                "unexpected reason: {}",
+                verdict.reason
+            );
         }
     }
 

@@ -45,7 +45,6 @@ test('profile sign-in tracks file credentials and rejects keychain-migrated prof
       platform: 'darwin',
       arch: 'arm64',
       useKeychain: false,
-      machine: { id: 'mc-test', label: 'test' },
     }
     const work = join(root, 'work')
     expect(await muse.signedIn!({ ctx, home: work })).toMatchObject({ signedIn: false })

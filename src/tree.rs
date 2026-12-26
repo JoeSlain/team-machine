@@ -46,6 +46,9 @@ pub(crate) struct Document {
     /// repository definitions left out, by file.
     #[serde(default)]
     pub notices: Vec<(PathBuf, String)>,
+    /// repository files whose name the fleet or another repository already defines.
+    #[serde(skip)]
+    pub shadowed: Vec<PathBuf>,
     pub plugins: Vec<Plugin>,
     pub hooks: Vec<Value>,
     pub rules: BTreeMap<String, PathBuf>,
@@ -78,15 +81,13 @@ impl Document {
     /// already defines stays as it is, so a definition can move into a repository
     /// without running twice or stopping in between.
     fn adopt(&mut self, checkout: &Path, repository: &Document) {
-        const TAKEN: &str =
-            "not used: this name is already defined by your settings or another trusted repository";
         for (id, agent) in &repository.agents {
             if !agent.runs_once() {
                 continue;
             }
             let file = repository.original(&agent.file);
             if self.agents.contains_key(id) {
-                self.notices.push((file, TAKEN.into()));
+                self.shadowed.push(file);
                 continue;
             }
             let mut agent = Agent {
@@ -111,7 +112,7 @@ impl Document {
             let Some(hook) = hook else { continue };
             if self.schedules.contains_key(name) {
                 let file = checkout.join(format!(".team-machine/schedules/{name}.ts"));
-                self.notices.push((file, TAKEN.into()));
+                self.shadowed.push(file);
                 continue;
             }
             let mut hook = hook.clone();
@@ -1140,6 +1141,13 @@ mod tests {
         let anywhere: &Path = &home;
         for cwd in [anywhere, checkout.as_path()] {
             let snapshot = snapshot(cwd);
+            assert!(
+                !snapshot.warnings.iter().any(|warning| {
+                    warning.path.ends_with("agents/taken.ts")
+                        || warning.path.ends_with("schedules/kept.ts")
+                }),
+                "a deliberate override warns only in `tm context check`"
+            );
             let brain = snapshot.resolve_agent("brain").unwrap();
             assert_eq!(brain.qualified_id, "global:brain");
             assert_eq!(

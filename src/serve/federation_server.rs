@@ -2720,13 +2720,15 @@ pub(super) fn apply_event_to_session_record(record: &mut SessionRecord, event: &
     }
 }
 
-// only compress replicated metadata. commands and terminal traffic stay on the text path.
+// large snapshots share the writer with launches, which can only preempt between frames.
 pub(super) fn server_frame(version: u32, msg: &FedServerMsg) -> Result<Message> {
     let text = serde_json::to_string(msg)?;
     if version >= federation::FEDERATION_PROTOCOL_GZIP_SNAPSHOTS
         && matches!(
             msg,
-            FedServerMsg::ShareSnapshot { .. } | FedServerMsg::HelloAck { .. }
+            FedServerMsg::ShareSnapshot { .. }
+                | FedServerMsg::HelloAck { .. }
+                | FedServerMsg::ContextDeploy { .. }
         )
     {
         let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
