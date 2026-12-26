@@ -1447,37 +1447,64 @@ fn run_in_window_terms(
                 configured.idle_heavy_light_cores,
                 configured.idle_heavy_sample_ms,
             );
-            // quiet timing keeps lending only to truly idle jobs; a heavy
-            // request also sits beside light jobs, since measured CPU gates it.
-            // a simulator runs outside its job's tree, so the job reads idle while it
-            // holds memory. eight such jobs on three slots filled pro-64's swap.
-            let mut lent = if kind == WindowKind::Heavy
-                && measured
-                    .memory_pressure
-                    .is_some_and(|level| level > MemoryPressureLevel::Normal)
-            {
-                Default::default()
-            } else if kind == WindowKind::Heavy {
-                state.lent_to_heavy(
-                    measured.now_ms,
+            let (
+                queued_decision,
+                heavy_waits_on_cpu_idle,
+                heavy_beside_idle,
+                heavy_draining_head,
+                scope_blocker,
+                lent,
+                view,
+            ) = if kind == WindowKind::Heavy {
+                let outcome = match windows::decide_heavy_full(
+                    state,
+                    me,
+                    admission_policy,
+                    &measured,
                     configured.idle_heavy_lend_ms,
-                    configured.idle_heavy_sample_ms.saturating_mul(2),
+                    configured.idle_heavy_sample_ms,
+                    live_agents,
+                ) {
+                    Ok(outcome) => outcome,
+                    Err(error) => windows::HeavyAdmitOutcome {
+                        decision: Decision::Wait(format!(
+                            "heavy window policy unavailable: {error:#}"
+                        )),
+                        waits_on_cpu_idle: false,
+                        beside_idle: false,
+                        draining_whole_host_head: None,
+                    },
+                };
+                (
+                    outcome.decision,
+                    outcome.waits_on_cpu_idle,
+                    outcome.beside_idle,
+                    outcome.draining_whole_host_head,
+                    None,
+                    std::collections::HashSet::new(),
+                    state.clone(),
                 )
             } else {
-                state.lent_grants(measured.now_ms, configured.idle_heavy_lend_ms)
-            };
-            if kind == WindowKind::Quiet {
+                // quiet timing keeps lending only to truly idle jobs.
+                let mut lent = state.lent_grants(measured.now_ms, configured.idle_heavy_lend_ms);
                 for grant in state.grants.iter().filter(|grant| grant.borrowed_quiet) {
                     lent.remove(&grant.id);
                 }
-            }
-            let mut view = windows::without_lent(state, &lent);
-            if kind == WindowKind::Heavy && !windows::light_heavy(me) {
-                windows::retain_quiet_drain(state, &mut view, &policy, measured.now_ms);
-            }
-            // idle CPU capacity may be lent; ownership of a named resource
-            // lasts until release, even while its command is idle.
-            let scope_blocker = windows::admission_scope_wait(state, me, &policy, &measured);
+                let view = windows::without_lent(state, &lent);
+                // idle CPU capacity may be lent; ownership of a named resource
+                // lasts until release, even while its command is idle.
+                let scope_blocker = windows::admission_scope_wait(state, me, &policy, &measured);
+                let queued_decision = windows::decide(&view, me, admission_policy, &measured);
+                (
+                    queued_decision,
+                    false,
+                    false,
+                    None,
+                    scope_blocker,
+                    lent,
+                    view,
+                )
+            };
             let uses_simulator = kind == WindowKind::Heavy
                 && !claims.is_empty()
                 && simulator_owner
@@ -1491,20 +1518,6 @@ fn run_in_window_terms(
                         .then(|| windows::simulator_heavy_wait(state, me, &policy, measured.now_ms))
                         .flatten()
                 });
-            let heavy_limit_blocker = (kind == WindowKind::Heavy)
-                .then(|| {
-                    windows::heavy_limit_blocker(
-                        &policy,
-                        live_agents.map(|agents| windows::heavy_admission_counts(state, agents)),
-                        windows::light_heavy(me),
-                        me.service,
-                    )
-                })
-                .flatten();
-            let heavy_limit_reached = heavy_limit_blocker.is_some();
-            let queued_decision = heavy_limit_blocker
-                .map(Decision::Wait)
-                .unwrap_or_else(|| windows::decide(&view, me, admission_policy, &measured));
             let unavailable = matches!(queued_decision, Decision::Unavailable(_));
             sampling &= !unavailable;
             if kind == WindowKind::Quiet && simulator_policy {
@@ -1613,26 +1626,18 @@ fn run_in_window_terms(
             } else {
                 decision
             };
-            on_cpu_idle = !heavy_limit_reached
-                && scope_blocker.is_none()
+            on_cpu_idle = kind == WindowKind::Heavy
                 && matches!(decision, Decision::Wait(_))
-                && windows::waits_on_cpu_idle(&view, me, &policy, &measured);
+                && simulator_wait.is_none()
+                && orphan_blocker.is_none()
+                && heavy_waits_on_cpu_idle;
             if kind == WindowKind::Heavy
                 && !on_cpu_idle
                 && matches!(decision, Decision::Wait(_))
-                && state.grants.is_empty()
-                && let Some(head) = state.pending.first()
-                && head.id != me.id
-                && windows::effective_priority(head, &policy, measured.now_ms)
-                    >= windows::effective_priority(me, &policy, measured.now_ms)
-                && head.kind == WindowKind::Heavy
-                && u64::from(head.cores) == measured.cores
+                && let Some(head_id) = heavy_draining_head
             {
                 let interval = POLL.saturating_mul(state.pending.len() as u32);
-                draining = Some((
-                    head.id.clone(),
-                    Instant::now() + interval.min(POLICY_REREAD),
-                ));
+                draining = Some((head_id, Instant::now() + interval.min(POLICY_REREAD)));
             }
             // no other window is held or goes first, so only this host's noise can hold it.
             let alone = me.kind == WindowKind::Quiet
@@ -1663,8 +1668,13 @@ fn run_in_window_terms(
                 decision => decision,
             };
             beside_idle = decision == Decision::Grant
-                && !lent.is_empty()
-                && windows::decide(state, me, admission_policy, &measured) != Decision::Grant;
+                && if kind == WindowKind::Heavy {
+                    heavy_beside_idle
+                } else {
+                    !lent.is_empty()
+                        && windows::decide(state, me, admission_policy, &measured)
+                            != Decision::Grant
+                };
             match &decision {
                 // only a one-shot heavy check releases its queue place.
                 // explicit waiters and service provisioning keep their order

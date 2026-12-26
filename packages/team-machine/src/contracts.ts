@@ -241,6 +241,44 @@ export interface HarnessMaintenance {
   version(input: HarnessVersionInput): MaybePromise<HarnessVersionResult>
 }
 
+export interface HarnessConversationInput {
+  ctx: ScriptContext
+  /** Session id for error messages. */
+  sessionId: string
+  /** Native provider conversation or thread id. */
+  id: string
+  /** Provider home directory override; omit for default profile. */
+  home?: string
+  /** Session working directory. */
+  cwd: string
+  /** True when reading a move/carry source (requires primary conversation files to exist). */
+  source: boolean
+  /** Optional target working directory to rekey cwd-scoped relative paths. */
+  targetCwd?: string
+  /** Optional manifest paths to rewrite from cwd to targetCwd during cross-machine import. */
+  rewritePaths?: string[]
+}
+
+export interface HarnessConversationFile {
+  /** Absolute file path on disk. */
+  path: string
+  /** Path relative to `home`, rekeyed for `targetCwd` when provided. */
+  relativePath: string
+}
+
+export interface HarnessConversationResult {
+  /** Effective provider home root that `relativePath` sits under. */
+  home: string
+  /** Whether a saved conversation can resume under a different account of the same provider. */
+  canSwitchAccount: boolean
+  /** Whether conversation file paths depend on the session working directory. */
+  cwdScoped?: boolean
+  /** Discovered conversation files on disk. */
+  files: HarnessConversationFile[]
+  /** Manifest paths rewritten for `targetCwd` when `rewritePaths` was supplied. */
+  rewrittenPaths?: string[]
+}
+
 export interface HarnessScript extends HarnessMaintenance {
   /** Recovery hint shown when manual sign-in is needed (e.g. "claude auth login"). */
   loginHint?: string
@@ -248,6 +286,8 @@ export interface HarnessScript extends HarnessMaintenance {
   credentials(input: HarnessCredentialsInput): MaybePromise<HarnessCredentialsResult>
   signedIn(input: HarnessSignedInInput): MaybePromise<HarnessSignedInResult>
   prepareHome(input: HarnessPrepareHomeInput): MaybePromise<HarnessPrepareHomeResult>
+  /** Locate and rekey saved native conversation files for move, fork, and account switch. */
+  conversation?(input: HarnessConversationInput): MaybePromise<HarnessConversationResult>
   /** Measure the account's subscription usage; absent when the provider has no probe. */
   usage?(input: HarnessUsageInput): MaybePromise<HarnessUsageResult>
 }

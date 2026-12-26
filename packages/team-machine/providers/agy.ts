@@ -22,6 +22,8 @@ import { basename, delimiter, dirname, join, resolve } from 'node:path'
 import {
   defineHarness,
   type HarnessAccountIdentity,
+  type HarnessConversationInput,
+  type HarnessConversationResult,
   type HarnessCredentialsInput,
   type HarnessCredentialsResult,
   type HarnessInstallInput,
@@ -41,6 +43,13 @@ import {
   type ScriptContext,
 } from 'team-machine'
 import { inUse, pruneRetainedExecutables, publishNativeVersion, shellInstall } from './lib/native'
+import {
+  collectConversationFiles,
+  normalizeHome,
+  validateConversationId,
+  withConfigLock,
+  writeAtomicPrivate,
+} from './lib/credentials'
 
 const AUTH_FILE = 'antigravity-oauth-token'
 const ONBOARDING_FILE = 'cache/onboarding.json'
@@ -422,6 +431,42 @@ function agyUsage({ ctx, env }: HarnessUsageInput): HarnessUsageResult {
   return agyUsageFromAnswer(JSON.parse(result.stdout.trim()))
 }
 
+export async function ensureAgyFirstRunSettings(configDir: string): Promise<void> {
+  const onboardingPath = join(configDir, ONBOARDING_FILE)
+  try {
+    const onboarding = JSON.parse(readFileSync(onboardingPath, 'utf8'))
+    if (isObject(onboarding) && onboarding.onboardingComplete === true) return
+  } catch {
+    // onboarding missing or unreadable -> ensure first-run TUI defaults
+  }
+  const settingsPath = join(configDir, 'settings.json')
+  mkdirSync(configDir, { recursive: true })
+  await withConfigLock(settingsPath, () => {
+    let settings: unknown = {}
+    if (existsSync(settingsPath)) {
+      try {
+        settings = JSON.parse(readFileSync(settingsPath, 'utf8'))
+      } catch {
+        throw new Error(`parse agy settings at ${settingsPath}: invalid JSON`)
+      }
+    }
+    if (!isObject(settings)) {
+      throw new Error(`agy settings at ${settingsPath} must contain a JSON object`)
+    }
+    let changed = false
+    if (!Object.hasOwn(settings, 'colorScheme')) {
+      settings.colorScheme = 'terminal'
+      changed = true
+    }
+    if (!Object.hasOwn(settings, 'altScreenMode')) {
+      settings.altScreenMode = 'default'
+      changed = true
+    }
+    if (!changed) return
+    writeAtomicPrivate(settingsPath, Buffer.from(JSON.stringify(settings, null, 2), 'utf8'))
+  })
+}
+
 export default defineHarness({
   name: 'agy',
   loginHint: 'agy',
@@ -555,6 +600,7 @@ export default defineHarness({
   async prepareHome({
     ctx,
     home,
+    purpose,
     readonly,
   }: HarnessPrepareHomeInput): Promise<HarnessPrepareHomeResult> {
     const resolvedHome = home && home.trim() ? home : defaultAgyHome(ctx)
@@ -562,6 +608,9 @@ export default defineHarness({
     if (!readonly) {
       try {
         syncProfileHome(resolvedHome, ctx.loginHome)
+        if (purpose === 'launch') {
+          await ensureAgyFirstRunSettings(resolvedHome)
+        }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
         return {
@@ -579,6 +628,30 @@ export default defineHarness({
       cacheFiles: status.cacheFiles,
       keychainChecked: status.keychainChecked,
     }
+  },
+  conversation({
+    ctx,
+    sessionId,
+    id: rawId,
+    home: rawHome,
+    source,
+    rewritePaths,
+  }: HarnessConversationInput): HarnessConversationResult {
+    const home = normalizeHome(rawHome) ?? join(ctx.loginHome, '.gemini/antigravity-cli')
+    if (rewritePaths) {
+      return { home, canSwitchAccount: false, files: [], rewrittenPaths: rewritePaths }
+    }
+    const id = validateConversationId(rawId)
+    const db = join(home, 'conversations', `${id}.db`)
+    const files = collectConversationFiles({
+      provider: 'agy',
+      sessionId,
+      home,
+      source,
+      required: [db],
+      optional: [`${db}-wal`, join(home, 'brain', id)],
+    })
+    return { home, canSwitchAccount: false, files }
   },
   usage: agyUsage,
 })

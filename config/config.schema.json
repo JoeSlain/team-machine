@@ -1255,17 +1255,6 @@
           "format": "uint64",
           "minimum": 0
         },
-        "browser_admission": {
-          "description": "a heavy request whose command matches waits while this many browser\ntickets are live, so it is not granted a slot it cannot use.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/BrowserAdmission"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
         "priority_aging_secs": {
           "description": "seconds a waiting heavy request waits per priority step; zero or\nabsent keeps arrival order within a priority.",
           "type": [
@@ -1570,32 +1559,6 @@
       "enum": [
         "heavy",
         "quiet"
-      ]
-    },
-    "BrowserAdmission": {
-      "description": "a host-wide queue of browser launch tickets named `<pid>-<start>-<random>`,\none file per live launcher; the first `limit` live tickets hold lanes.",
-      "type": "object",
-      "properties": {
-        "dir": {
-          "type": "string"
-        },
-        "limit": {
-          "description": "absent is the launcher's own `max(2, cpus / 3)`, so one policy fits\nhosts of every size.",
-          "type": [
-            "integer",
-            "null"
-          ],
-          "format": "uint32",
-          "minimum": 0
-        },
-        "command_regex": {
-          "description": "commands that launch a browser and so need a lane.",
-          "type": "string"
-        }
-      },
-      "required": [
-        "dir",
-        "command_regex"
       ]
     },
     "WindowsSettings": {

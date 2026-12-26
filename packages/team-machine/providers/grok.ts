@@ -2,6 +2,8 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSy
 import { join } from 'node:path'
 import type {
   HarnessAccountIdentity,
+  HarnessConversationInput,
+  HarnessConversationResult,
   HarnessCredentialsInput,
   HarnessCredentialsResult,
   HarnessLoginInput,
@@ -16,10 +18,12 @@ import type {
 } from 'team-machine'
 import {
   checkFileRestoreConflict,
+  collectConversationFiles,
   isObject,
   normalizeHome,
   readRegularCredential,
   toBlob,
+  validateConversationId,
   validateJsonObject,
 } from './lib/credentials'
 import { checked, findBinary, nativeHarness, retainExecutable, run, shellInstall } from './lib/native'
@@ -126,6 +130,33 @@ async function grokUsage({ ctx, account, env }: HarnessUsageInput): Promise<Harn
   }
 }
 
+export function encodeGrokSessionGroup(cwd: string): string {
+  const bytes = Buffer.from(cwd, 'utf8')
+  let out = ''
+  for (const byte of bytes) {
+    if (
+      (byte >= 0x41 && byte <= 0x5a)
+      || (byte >= 0x61 && byte <= 0x7a)
+      || (byte >= 0x30 && byte <= 0x39)
+      || byte === 0x2d
+      || byte === 0x2e
+      || byte === 0x5f
+      || byte === 0x7e
+    ) {
+      out += String.fromCharCode(byte)
+    } else {
+      out += `%${byte.toString(16).toUpperCase().padStart(2, '0')}`
+    }
+  }
+  if (out.length <= 255) return out
+  let hash = 0xcbf29ce484222325n
+  for (const byte of bytes) {
+    hash ^= BigInt(byte)
+    hash = BigInt.asUintN(64, hash * 0x100000001b3n)
+  }
+  return `cwd-${hash.toString(16).padStart(16, '0')}`
+}
+
 export default nativeHarness('grok', '.grok/bin/grok', {
   install(ctx) {
     retainGrokDownloads(ctx)
@@ -194,6 +225,41 @@ export default nativeHarness('grok', '.grok/bin/grok', {
       env: home ? { GROK_HOME: home } : {},
       cacheFiles: home ? [join(home, 'auth.json')] : [],
     }
+  },
+  conversation({
+    ctx,
+    sessionId,
+    id: rawId,
+    home: rawHome,
+    cwd,
+    source,
+    targetCwd,
+    rewritePaths,
+  }: HarnessConversationInput): HarnessConversationResult {
+    const home = normalizeHome(rawHome) ?? join(ctx.loginHome, '.grok')
+    const fromGroup = encodeGrokSessionGroup(cwd)
+    const toGroup = targetCwd ? encodeGrokSessionGroup(targetCwd) : fromGroup
+    if (rewritePaths) {
+      return {
+        home,
+        canSwitchAccount: true,
+        cwdScoped: true,
+        files: [],
+        rewrittenPaths: rewritePaths.map((p) => p.replace(`/sessions/${fromGroup}/`, `/sessions/${toGroup}/`)),
+      }
+    }
+    const id = validateConversationId(rawId)
+    const fromPrefix = `sessions/${fromGroup}/`
+    const toPrefix = `sessions/${toGroup}/`
+    const files = collectConversationFiles({
+      provider: 'grok',
+      sessionId,
+      home,
+      source,
+      required: [join(home, 'sessions', fromGroup, id)],
+      rekey: (rel) => (fromGroup !== toGroup && rel.startsWith(fromPrefix) ? `${toPrefix}${rel.slice(fromPrefix.length)}` : rel),
+    })
+    return { home, canSwitchAccount: true, cwdScoped: true, files }
   },
   usage: grokUsage,
 })

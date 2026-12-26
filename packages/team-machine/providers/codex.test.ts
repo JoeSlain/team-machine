@@ -1,7 +1,8 @@
 import { expect, test } from 'bun:test'
-import { readFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { codexUsageFromProbe, type CodexProbe } from './codex'
+import { codexUsageFromProbe, ensureCodexTrustedWithHome, type CodexProbe } from './codex'
 
 const fixture = (name: string): CodexProbe =>
   JSON.parse(readFileSync(join(import.meta.dir, '../../../tests/fixtures/account-usage', name), 'utf8'))
@@ -61,4 +62,71 @@ test('credits and ordinary usage come only from what the provider reports', () =
   }
   delete result.ordinaryUsageAllowed
   expect(codexUsageFromProbe(work).subscriptionUsageAllowed).toBeUndefined()
+})
+
+test('ensureCodexTrustedWithHome trusts target cwd, prunes confirmed-missing auto-trusted projects, and preserves custom config', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'tm-codex-trust-'))
+  try {
+    const codexHome = join(root, 'codex-home')
+    const existing = join(root, 'live-proj')
+    const target = join(root, 'target-proj')
+    const dead = join(root, 'gone-proj')
+    const deadCustom = join(root, 'gone-custom')
+    const deadUntrusted = join(root, 'gone-untrusted')
+    const deadEmpty = join(root, 'gone-empty')
+    mkdirSync(codexHome, { recursive: true })
+    mkdirSync(existing, { recursive: true })
+    mkdirSync(target, { recursive: true })
+
+    const existingKey = realpathSync(existing)
+    const targetKey = realpathSync(target)
+    writeFileSync(
+      join(codexHome, 'config.toml'),
+      [
+        'model = "gpt-5.5"',
+        `[projects.${JSON.stringify(existingKey)}]`,
+        'trust_level = "trusted"',
+        `[projects.${JSON.stringify(dead)}]`,
+        'trust_level = "trusted"',
+        `[projects.${JSON.stringify(deadCustom)}]`,
+        'trust_level = "trusted"',
+        'sandbox_mode = "read-only"',
+        `[projects.${JSON.stringify(deadUntrusted)}]`,
+        'trust_level = "untrusted"',
+        `[projects.${JSON.stringify(deadEmpty)}]`,
+        '',
+      ].join('\n'),
+    )
+
+    await ensureCodexTrustedWithHome(target, codexHome)
+    const doc = Bun.TOML.parse(readFileSync(join(codexHome, 'config.toml'), 'utf8')) as Record<string, any>
+    expect(doc.model).toBe('gpt-5.5')
+    expect(doc.notice?.hide_rate_limit_model_nudge).toBe(true)
+    expect(doc.projects?.[existingKey]?.trust_level).toBe('trusted')
+    expect(doc.projects?.[targetKey]?.trust_level).toBe('trusted')
+    expect(doc.projects?.[dead]).toBeUndefined()
+    expect(doc.projects?.[deadCustom]).toEqual({ trust_level: 'trusted', sandbox_mode: 'read-only' })
+    expect(doc.projects?.[deadUntrusted]).toEqual({ trust_level: 'untrusted' })
+    expect(doc.projects?.[deadEmpty]).toEqual({})
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('ensureCodexTrustedWithHome clears a legacy regular config.toml.lock file', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'tm-codex-legacy-lock-'))
+  try {
+    const codexHome = join(root, 'codex-home')
+    const target = join(root, 'target-proj')
+    mkdirSync(codexHome, { recursive: true })
+    mkdirSync(target, { recursive: true })
+    writeFileSync(join(codexHome, 'config.toml'), '')
+    writeFileSync(join(codexHome, 'config.toml.lock'), '')
+
+    await ensureCodexTrustedWithHome(target, codexHome)
+    const doc = Bun.TOML.parse(readFileSync(join(codexHome, 'config.toml'), 'utf8')) as Record<string, any>
+    expect(doc.projects?.[realpathSync(target)]?.trust_level).toBe('trusted')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
 })

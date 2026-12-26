@@ -280,6 +280,37 @@ pub(crate) struct HarnessPrepareHomeResult {
     pub keychain_checked: bool,
 }
 
+#[derive(Debug)]
+pub(crate) struct HarnessConversationRequest<'a> {
+    pub session_id: &'a str,
+    pub id: &'a str,
+    pub home: Option<&'a Path>,
+    pub cwd: &'a Path,
+    pub source: bool,
+    pub target_cwd: Option<&'a Path>,
+    pub rewrite_paths: Option<&'a [String]>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HarnessConversationFile {
+    pub path: String,
+    pub relative_path: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HarnessConversationResult {
+    pub home: String,
+    pub can_switch_account: bool,
+    #[serde(default)]
+    pub cwd_scoped: bool,
+    #[serde(default)]
+    pub files: Vec<HarnessConversationFile>,
+    #[serde(default)]
+    pub rewritten_paths: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct HarnessCacheKey {
     harness: String,
@@ -317,11 +348,13 @@ static HARNESS_CACHE: LazyLock<Mutex<HashMap<HarnessCacheKey, CachedHarnessValue
     LazyLock::new(Default::default);
 
 #[cfg(test)]
-static HARNESS_INVOCATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+thread_local! {
+    static HARNESS_INVOCATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 #[cfg(test)]
 pub(crate) fn harness_invocations_count() -> u64 {
-    HARNESS_INVOCATIONS.load(std::sync::atomic::Ordering::Relaxed)
+    HARNESS_INVOCATIONS.with(std::cell::Cell::get)
 }
 
 fn stat_file_stamp(path: &Path) -> Option<FileStamp> {
@@ -391,14 +424,21 @@ fn run_harness_raw(
     timeout: Duration,
 ) -> Result<serde_json::Value> {
     #[cfg(test)]
-    HARNESS_INVOCATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    HARNESS_INVOCATIONS.with(|count| count.set(count.get() + 1));
+    let fallback_cwd;
+    let run_cwd = if cwd.is_dir() {
+        cwd
+    } else {
+        fallback_cwd = default_cwd();
+        &fallback_cwd
+    };
     let empty_env = BTreeMap::new();
     let output = workflow::run_bun_module(
         &resolved.path,
         Some(export_name),
         input,
         &ScriptRunOptions {
-            cwd,
+            cwd: run_cwd,
             timeout,
             env: &empty_env,
             background: false,
@@ -634,7 +674,12 @@ pub(crate) fn harness_signed_in_batch(
         return Ok(());
     }
     #[cfg(test)]
-    HARNESS_INVOCATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    HARNESS_INVOCATIONS.with(|count| count.set(count.get() + 1));
+    let run_cwd = if effective_cwd.is_dir() {
+        effective_cwd.clone()
+    } else {
+        default_cwd()
+    };
     let items: Vec<workflow::ScriptBatchItem<'_>> = pending
         .iter()
         .map(|(home, _)| workflow::ScriptBatchItem {
@@ -646,14 +691,14 @@ pub(crate) fn harness_signed_in_batch(
                 "env": serde_json::Value::Null,
                 "probeCli": false,
             }),
-            cwd: &effective_cwd,
+            cwd: &run_cwd,
         })
         .collect();
     let empty_env = BTreeMap::new();
     let output = workflow::run_bun_batch(
         &items,
         &ScriptRunOptions {
-            cwd: &effective_cwd,
+            cwd: &run_cwd,
             timeout: HARNESS_SCRIPT_TIMEOUT,
             env: &empty_env,
             background: false,
@@ -859,6 +904,34 @@ pub(crate) fn harness_prepare_home(
         );
     }
     Ok(Some(parsed))
+}
+
+pub(crate) fn harness_conversation(
+    name: &str,
+    req: &HarnessConversationRequest<'_>,
+) -> Result<Option<HarnessConversationResult>> {
+    let Some(resolved) = resolve_account_harness(name)? else {
+        return Ok(None);
+    };
+    let ctx = script_context(req.cwd);
+    let run_cwd = default_cwd();
+    let value = run_harness_raw(
+        &resolved,
+        "conversation",
+        serde_json::json!({
+            "ctx": ctx,
+            "sessionId": req.session_id,
+            "id": req.id,
+            "home": req.home.map(|p| p.to_string_lossy().into_owned()),
+            "cwd": req.cwd.to_string_lossy(),
+            "source": req.source,
+            "targetCwd": req.target_cwd.map(|p| p.to_string_lossy().into_owned()),
+            "rewritePaths": req.rewrite_paths,
+        }),
+        &run_cwd,
+        HARNESS_SCRIPT_TIMEOUT,
+    )?;
+    decode_harness_output(name, "conversation", value).map(Some)
 }
 
 #[derive(Debug, Default, Deserialize)]

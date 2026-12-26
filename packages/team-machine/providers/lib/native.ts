@@ -168,6 +168,7 @@ export function nativeHarness(
     credentials?: HarnessScript['credentials']
     signedIn?: HarnessScript['signedIn']
     prepareHome?: HarnessScript['prepareHome']
+    conversation?: HarnessScript['conversation']
     usage?: HarnessScript['usage']
   },
 ) {
@@ -204,6 +205,7 @@ export function nativeHarness(
       credentials: options.credentials,
       signedIn: options.signedIn,
       prepareHome: options.prepareHome,
+      conversation: options.conversation,
       usage: options.usage,
     })
   }

@@ -1,5 +1,8 @@
 import { expect, test } from 'bun:test'
-import { agyUsageFromAnswer } from './agy'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { agyUsageFromAnswer, ensureAgyFirstRunSettings } from './agy'
 
 // the /usage answer a live probe read on 2026-10-31
 const observed = {
@@ -28,4 +31,24 @@ test('a spent bucket exhausts the account until its reset', () => {
   spent.command.data.groups[0]!.buckets[0]!.remaining_fraction = 0
   expect(agyUsageFromAnswer(spent)).toMatchObject({ status: 'quota_exceeded', resetAtMs: Date.parse('2026-11-07T02:55:35Z') })
   expect(() => agyUsageFromAnswer({ command: { data: { groups: [] } } })).toThrow('gemini-5h')
+})
+
+test('ensureAgyFirstRunSettings seeds uninitialized profiles and leaves onboarded ones untouched', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'tm-agy-settings-'))
+  try {
+    const fresh = join(root, 'fresh')
+    await ensureAgyFirstRunSettings(fresh)
+    expect(JSON.parse(readFileSync(join(fresh, 'settings.json'), 'utf8'))).toEqual({
+      colorScheme: 'terminal',
+      altScreenMode: 'default',
+    })
+
+    const onboarded = join(root, 'onboarded')
+    mkdirSync(join(onboarded, 'cache'), { recursive: true })
+    writeFileSync(join(onboarded, 'cache/onboarding.json'), JSON.stringify({ onboardingComplete: true }))
+    await ensureAgyFirstRunSettings(onboarded)
+    expect(existsSync(join(onboarded, 'settings.json'))).toBe(false)
+  } finally {
+    rmSync(root, { recursive: true, force: true })
+  }
 })

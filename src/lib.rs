@@ -31,7 +31,6 @@ mod cloud_row;
 mod cloud_spawn_privilege;
 mod codex_modal;
 mod codex_refresh;
-mod codex_trust;
 pub mod commands;
 mod computer;
 mod config;

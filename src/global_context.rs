@@ -106,21 +106,10 @@ pub struct ContextManifest {
     pub git: GitConfig,
     #[serde(default)]
     pub targets: Vec<ContextTarget>,
-    #[serde(default)]
-    pub dependencies: Vec<ContextDependency>,
 }
 
 fn default_manifest_version() -> u32 {
     1
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ContextDependency {
-    #[serde(alias = "repo")]
-    pub repository: String,
-    pub revision: String,
-    #[serde(default)]
-    pub subdirectory: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -567,11 +556,6 @@ pub fn validate_manifest(manifest: &ContextManifest) -> Result<()> {
         bail!("unsupported context manifest version {}", manifest.version);
     }
     validate_target_declarations(&manifest.targets)?;
-    if !manifest.dependencies.is_empty() {
-        bail!(
-            "context dependencies are not supported yet; vendor dependency files into the context repository"
-        );
-    }
     if !manifest.git.remote.trim().is_empty() && manifest.git.branch.trim().is_empty() {
         bail!("context git branch must not be empty");
     }

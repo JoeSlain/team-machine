@@ -609,9 +609,9 @@ function convertDecideCommand(config: string, argv: string[], out: Out) {
     for (const [rule, file] of Object.entries({ placement: 'placement', window: 'window', governor: 'governor', 'fleet-idle': 'fleet-idle', 'mail-delivery': 'mail-delivery', respawn: 'respawn', 'runner-select': 'runner-select', 'owner-status': 'owner-status' })) {
       const override = join(config, 'scripts', 'policy', `${file}.ts`)
       if (!existsSync(override)) continue
-      const exported = { placement: 'decidePlacement(ctx.state as never, request as never)', window: "request.operation === 'window' ? policy.decideWindow(ctx.state as never, request as never) : policy.decideWindowBackground(ctx.state as never, request as never)", governor: 'decideGovernor(ctx.state as never)', 'fleet-idle': 'decideFleetIdle(ctx.state as never)', 'mail-delivery': 'decideMailDelivery(ctx.state as never, request as never)', respawn: 'decideRespawnPolicy(ctx.state as never, request as never)', 'runner-select': 'decideRunnerSelect(request as never)', 'owner-status': 'decideOwnerStatus(ctx.state as never)' }[rule]!
+      const exported = { placement: 'decidePlacement(ctx.state as never, request as never)', window: "request.operation === 'window' ? policy.decideWindow(ctx.state as never, request as never) : request.operation === 'admit_heavy' ? shippedWindow.decideAdmitHeavy(ctx.state as never, request as never) : policy.decideWindowBackground(ctx.state as never, request as never)", governor: 'decideGovernor(ctx.state as never)', 'fleet-idle': 'decideFleetIdle(ctx.state as never)', 'mail-delivery': 'decideMailDelivery(ctx.state as never, request as never)', respawn: 'decideRespawnPolicy(ctx.state as never, request as never)', 'runner-select': 'decideRunnerSelect(request as never)', 'owner-status': 'decideOwnerStatus(ctx.state as never)' }[rule]!
       out.write(`rules/${rule}.ts`, `import { defineRule } from 'team-machine'
-import * as policy from '../lib/policy/${file}'
+${rule === 'window' ? "import * as shippedWindow from 'team-machine/defaults/rules/window'\n" : ''}import * as policy from '../lib/policy/${file}'
 
 export default defineRule((ctx, request) => ${exported.includes('policy.') ? exported : 'policy.' + exported})`)
     }
@@ -643,9 +643,11 @@ export function decide(state: unknown, request: unknown) {
     const request = operation ? `{ ...(request as object), operation: '${operation}' }` : 'request'
     const body = rule === 'process-hygiene'
       ? `'subject' in request ? decide(ctx.state, ${request}) : shipped.decide!(ctx, request)`
-      : `decide(ctx.state, ${request})`
+      : rule === 'window'
+        ? `request.operation === 'admit_heavy' ? shipped.decide!(ctx, request) : decide(ctx.state, ${request})`
+        : `decide(ctx.state, ${request})`
     out.write(`rules/${rule}.ts`, `import { defineRule } from 'team-machine'
-${rule === 'process-hygiene' ? "import shipped from 'team-machine/defaults/rules/process-hygiene'\n" : ''}import { decide } from '../lib/decide-command'
+${rule === 'process-hygiene' || rule === 'window' ? `import shipped from 'team-machine/defaults/rules/${rule}'\n` : ''}import { decide } from '../lib/decide-command'
 
 export default defineRule<'${rule}'>((ctx, request) => ${body})`)
   }

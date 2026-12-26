@@ -2,7 +2,6 @@
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::io;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -51,17 +50,6 @@ pub(crate) fn prepare(harness: Harness, cwd: &Path, headless: bool) -> Result<Pr
             .chain(crate::process_env::CLAUDE_PARENT_IDENTITY_ENV)
             .map(|key| (*key).to_string()),
     );
-    if harness == Harness::Codex
-        && let Err(error) = crate::codex_trust::ensure_trusted_with_home(
-            cwd,
-            account_env.get("CODEX_HOME").map(Path::new),
-        )
-    {
-        crate::tm_eprintln!("warning: could not pre-trust codex cwd: {error:#}");
-    }
-    if harness == Harness::Agy && headless {
-        prepare_agy_headless_settings(account_env.get("HOME").map(Path::new))?;
-    }
 
     let mut defaults = Vec::new();
     for &(key, value) in harness.autoupdate_opt_out() {
@@ -143,11 +131,13 @@ impl PreparedLaunch {
     }
 }
 
-/// a launch that came through `tm run` already prepared its home; a bare `_session` has not. returns the variables the provider wants gone.
-fn prepare_home(harness: Harness, cwd: &Path, env: &mut BTreeMap<String, String>) -> Vec<String> {
-    if std::env::var_os(crate::commands::spawn::HARNESS_HOME_PREPARED_ENV).is_some() {
-        return Vec::new();
-    }
+/// prepare a provider's profile home and workspace trust settings through `providers/<name>.ts`.
+pub(crate) fn prepare_provider_home(
+    harness: Harness,
+    cwd: Option<&Path>,
+    env: &mut BTreeMap<String, String>,
+    dry_run: bool,
+) -> Result<Option<crate::scripts::HarnessPrepareHomeResult>> {
     let (name, home) = match harness {
         Harness::Agy => {
             let mut agy_env = env.clone();
@@ -162,89 +152,47 @@ fn prepare_home(harness: Harness, cwd: &Path, env: &mut BTreeMap<String, String>
                 .map(PathBuf::from)
                 .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from)),
         ),
-        _ => return Vec::new(),
+        Harness::Codex => (
+            "codex",
+            env.get("CODEX_HOME")
+                .map(PathBuf::from)
+                .or_else(|| std::env::var_os("CODEX_HOME").map(PathBuf::from)),
+        ),
+        _ => return Ok(None),
     };
-    match crate::scripts::harness_prepare_home(
+    if !crate::scripts::has_account_harness(name) {
+        return Ok(None);
+    }
+    let prepared = crate::scripts::harness_prepare_home(
         name,
         home.as_deref(),
-        Some(cwd),
+        cwd,
         crate::scripts::HarnessPreparePurpose::Launch,
-        false,
-    ) {
-        Ok(Some(prepared)) => {
-            env.retain(|key, _| !prepared.env_remove.contains(key));
-            env.extend(prepared.env);
-            prepared.env_remove
-        }
+        dry_run,
+    )?;
+    if let Some(prepared) = &prepared {
+        env.retain(|key, _| !prepared.env_remove.contains(key));
+        env.extend(prepared.env.clone());
+    }
+    Ok(prepared)
+}
+
+/// a launch that came through `tm run` already prepared its home; a bare `_session` has not. returns the variables the provider wants gone.
+fn prepare_home(harness: Harness, cwd: &Path, env: &mut BTreeMap<String, String>) -> Vec<String> {
+    if std::env::var_os(crate::commands::spawn::HARNESS_HOME_PREPARED_ENV).is_some() {
+        return Vec::new();
+    }
+    match prepare_provider_home(harness, Some(cwd), env, false) {
+        Ok(Some(prepared)) => prepared.env_remove,
         Ok(None) => Vec::new(),
         Err(error) => {
-            crate::tm_eprintln!("warning: could not prepare {name} home: {error:#}");
+            crate::tm_eprintln!(
+                "warning: could not prepare {} home: {error:#}",
+                harness.as_str()
+            );
             Vec::new()
         }
     }
-}
-
-/// configures Antigravity's first-launch choices before a headless worker starts: the TUI otherwise opens a color-scheme picker and never reaches the composer where `tm run --prompt` delivers its brief. initialized profiles stay byte-for-byte unchanged.
-fn prepare_agy_headless_settings(home_override: Option<&Path>) -> Result<()> {
-    let home = home_override
-        .map(Path::to_path_buf)
-        .or_else(|| std::env::var_os("HOME").map(PathBuf::from))
-        .context("agy headless launch requires HOME to preconfigure first-run settings")?;
-    let config_dir = home.join(".gemini/antigravity-cli");
-    let onboarding_path = config_dir.join("cache/onboarding.json");
-    if let Ok(bytes) = std::fs::read(&onboarding_path)
-        && serde_json::from_slice::<serde_json::Value>(&bytes)
-            .ok()
-            .and_then(|value| value.get("onboardingComplete").and_then(|v| v.as_bool()))
-            == Some(true)
-    {
-        return Ok(());
-    }
-
-    let settings_path = config_dir.join("settings.json");
-    let mut settings = match std::fs::read(&settings_path) {
-        Ok(bytes) => serde_json::from_slice::<serde_json::Value>(&bytes)
-            .with_context(|| format!("parse agy settings at {}", settings_path.display()))?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => serde_json::json!({}),
-        Err(error) => {
-            return Err(error)
-                .with_context(|| format!("read agy settings at {}", settings_path.display()));
-        }
-    };
-    let object = settings.as_object_mut().with_context(|| {
-        format!(
-            "agy settings at {} must contain a JSON object",
-            settings_path.display()
-        )
-    })?;
-    let mut changed = false;
-    if !object.contains_key("colorScheme") {
-        object.insert(
-            "colorScheme".to_string(),
-            serde_json::Value::String("terminal".to_string()),
-        );
-        changed = true;
-    }
-    if !object.contains_key("altScreenMode") {
-        object.insert(
-            "altScreenMode".to_string(),
-            serde_json::Value::String("default".to_string()),
-        );
-        changed = true;
-    }
-    if !changed {
-        return Ok(());
-    }
-
-    std::fs::create_dir_all(&config_dir)
-        .with_context(|| format!("create agy config directory {}", config_dir.display()))?;
-    let bytes = serde_json::to_vec_pretty(&settings).context("serialize agy first-run settings")?;
-    crate::paths::atomic_write_private(&settings_path, &bytes).with_context(|| {
-        format!(
-            "write agy first-run settings at {}",
-            settings_path.display()
-        )
-    })
 }
 
 /// whether a same-id replacement already owns `record`'s id (the live record carries a different launch receipt); reads without repairing, so a fresh replacement that has not bound its socket is never archived by asking.

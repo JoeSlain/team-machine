@@ -1,4 +1,12 @@
-import { writeAtomicPrivate } from './lib/claude-home'
+import {
+  collectConversationFiles,
+  isObject,
+  normalizeHome,
+  trustKey,
+  validateConversationId,
+  withConfigLock,
+  writeAtomicPrivate,
+} from './lib/credentials'
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
@@ -12,7 +20,6 @@ import {
   openSync,
   readFileSync,
   realpathSync,
-  rmdirSync,
   rmSync,
   statSync,
 } from 'node:fs'
@@ -20,6 +27,8 @@ import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:pa
 import {
   defineHarness,
   type HarnessAccountIdentity,
+  type HarnessConversationInput,
+  type HarnessConversationResult,
   type HarnessCredentialsInput,
   type HarnessCredentialsResult,
   type HarnessInstallInput,
@@ -43,7 +52,6 @@ const OAUTH_TOKEN_FILE = '.oauth-token'
 const CREDENTIALS_FILE = '.credentials.json'
 const KEYCHAIN_BASE = 'Claude Code-credentials'
 const MAX_CREDENTIAL_BYTES = 1024 * 1024
-const CONFIG_LOCK_STALE_MS = 10_000
 
 function isExecutable(path: string): boolean {
   try {
@@ -141,15 +149,6 @@ async function readBinaryVersion(bin: string): Promise<string | null> {
     .map((line) => line.trim())
     .find(Boolean)
   return first ?? 'version unavailable'
-}
-
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-function normalizeHome(home?: string): string | null {
-  const trimmed = home?.trim()
-  return trimmed && trimmed.length > 0 ? trimmed : null
 }
 
 function configPath(home: string | null, ctx: ScriptContext): string {
@@ -255,56 +254,6 @@ function decodeClaudeIdentity(path: string): HarnessAccountIdentity | null {
   }
 }
 
-async function withConfigLock<T>(path: string, fn: () => T): Promise<T> {
-  let target = path
-  try {
-    target = realpathSync(path)
-  } catch {
-    // file may not exist yet
-  }
-  const lockDir = `${target}.lock`
-  let delay = 20
-  let acquired = false
-  for (let attempt = 0; attempt < 12; attempt++) {
-    try {
-      mkdirSync(lockDir)
-      acquired = true
-      break
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
-        throw new Error(`lock ${lockDir}: ${error instanceof Error ? error.message : String(error)}`)
-      }
-      try {
-        const ageMs = Date.now() - statSync(lockDir).mtimeMs
-        if (ageMs > CONFIG_LOCK_STALE_MS) {
-          try {
-            rmdirSync(lockDir)
-          } catch {
-            // raced another process
-          }
-          continue
-        }
-      } catch {
-        continue
-      }
-      await new Promise((done) => setTimeout(done, delay))
-      delay = Math.min(delay * 2, 500)
-    }
-  }
-  if (!acquired) {
-    throw new Error(`config lock ${lockDir} is held by another process`)
-  }
-  try {
-    return fn()
-  } finally {
-    try {
-      rmdirSync(lockDir)
-    } catch {
-      // best effort
-    }
-  }
-}
-
 async function updateJson(
   path: string,
   edit: (doc: Record<string, unknown>) => boolean,
@@ -331,14 +280,6 @@ async function updateJson(
     if (!edit(doc)) return
     writeAtomicPrivate(path, Buffer.from(JSON.stringify(doc), 'utf8'))
   })
-}
-
-function trustKey(cwd: string): string {
-  try {
-    return realpathSync(cwd)
-  } catch {
-    return cwd
-  }
 }
 
 function linkedWorktreeMainRoot(cwd: string): string | null {
@@ -896,6 +837,44 @@ export default defineHarness({
     }
 
     return { env, cacheFiles }
+  },
+  conversation({
+    ctx,
+    sessionId,
+    id: rawId,
+    home: rawHome,
+    cwd,
+    source,
+    targetCwd,
+    rewritePaths,
+  }: HarnessConversationInput): HarnessConversationResult {
+    const projectKey = (dir: string) => dir.replace(/[^A-Za-z0-9]/g, '-')
+    const fromKey = projectKey(cwd)
+    const toKey = targetCwd ? projectKey(targetCwd) : fromKey
+    if (rewritePaths) {
+      return {
+        home: normalizeHome(rawHome) ?? join(ctx.loginHome, '.claude'),
+        canSwitchAccount: true,
+        cwdScoped: true,
+        files: [],
+        rewrittenPaths: rewritePaths.map((p) => p.replace(`/projects/${fromKey}/`, `/projects/${toKey}/`)),
+      }
+    }
+    const id = validateConversationId(rawId)
+    const home = normalizeHome(rawHome) ?? join(ctx.loginHome, '.claude')
+    const projectDir = join(home, 'projects', fromKey)
+    const fromPrefix = `projects/${fromKey}/`
+    const toPrefix = `projects/${toKey}/`
+    const files = collectConversationFiles({
+      provider: 'claude',
+      sessionId,
+      home,
+      source,
+      required: [join(projectDir, `${id}.jsonl`)],
+      optional: [join(projectDir, id), join(home, 'file-history', id)],
+      rekey: (rel) => (fromKey !== toKey && rel.startsWith(fromPrefix) ? `${toPrefix}${rel.slice(fromPrefix.length)}` : rel),
+    })
+    return { home, canSwitchAccount: true, cwdScoped: true, files }
   },
   usage: claudeUsage,
 })

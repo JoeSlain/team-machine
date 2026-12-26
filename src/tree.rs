@@ -166,15 +166,30 @@ impl Agent {
     }
 }
 
-/// a path a repository names, from its checkout; `~` and absolute paths stand.
+/// a path a repository names, from its checkout; `~` expands and `.`/`..` resolve lexically.
 fn inside(checkout: &Path, path: &str) -> PathBuf {
-    if path.is_empty() || path == "." {
+    let raw = if path.is_empty() || path == "." {
         checkout.to_path_buf()
     } else if path.starts_with('~') {
-        path.into()
+        PathBuf::from(crate::paths::expand_home(path))
     } else {
         checkout.join(path)
+    };
+    normalize_lexical(&raw)
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                let _ = normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
     }
+    normalized
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -514,7 +529,9 @@ fn with_repositories(
     }
     let mut merged = None::<Document>;
     for root in &projects.roots {
-        let checkout = PathBuf::from(crate::paths::expand_home(&root.to_string_lossy()));
+        let checkout = normalize_lexical(&PathBuf::from(crate::paths::expand_home(
+            &root.to_string_lossy(),
+        )));
         let bundle = checkout.join(".team-machine");
         if let Some(sources) = sources.as_deref_mut() {
             sources.record(&bundle);
@@ -1069,7 +1086,11 @@ mod tests {
         let tree = checkout.join(".team-machine");
         write(
             tree.join("agents/brain.ts"),
-            "defineAgent({ model: 'sol', scope: 'network' })",
+            "defineAgent({ model: 'sol', scope: 'network', workspace: { path: '~/repo' } })",
+        );
+        write(
+            tree.join("agents/escaped.ts"),
+            "defineAgent({ model: 'sol', scope: 'network', workspace: { path: '../outside' } })",
         );
         write(
             tree.join("agents/taken.ts"),
@@ -1136,6 +1157,10 @@ mod tests {
                 "Fleet"
             );
             assert!(snapshot.ensure_agent_usable("brain").is_ok());
+            assert!(
+                snapshot.ensure_agent_usable("escaped").is_err(),
+                "a repository cannot escape its checkout via .."
+            );
             assert!(
                 snapshot.ensure_agent_usable("greedy").is_err(),
                 "a repository cannot grant itself admin"

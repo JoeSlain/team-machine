@@ -328,8 +328,6 @@ pub const IDLE_HEAVY_SAMPLE_MS: u64 = 0;
 const HEAVY_CPU_AVERAGE_MS: u64 = 120_000;
 const HEAVY_CPU_FRESH_MS: u64 = 30_000;
 
-const SMALL_HEAVY_OVERDUE_MS: u64 = 20_000;
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
 pub struct QuietWait {
     timeout_ms: Option<u64>,
@@ -723,32 +721,13 @@ fn reserved_heavy_cores(
     now_ms: u64,
     lent: Option<&std::collections::HashSet<String>>,
 ) -> u32 {
-    reserved_heavy_cores_mode(state, now_ms, lent, true)
-}
-
-fn nominal_heavy_cores(state: &WindowState, now_ms: u64) -> u32 {
-    reserved_heavy_cores_mode(state, now_ms, None, false)
-}
-
-fn reserved_heavy_cores_mode(
-    state: &WindowState,
-    now_ms: u64,
-    lent: Option<&std::collections::HashSet<String>>,
-    use_measured: bool,
-) -> u32 {
     let counted = || {
         counted_heavy(&state.grants).filter(|grant| lent.is_none_or(|ids| !ids.contains(&grant.id)))
     };
     counted()
         // in-process maintenance joins the gate for quiet ordering; its cpu is the daemon's, which measured idle still gates, so counting it would refuse the promotion that replaces it.
         .filter(|grant| !(grant.id.starts_with("maintenance-") && grant.pgid.is_none()))
-        .map(|grant| {
-            if use_measured {
-                charged_heavy_cores(state, grant, now_ms)
-            } else {
-                grant.cores
-            }
-        })
+        .map(|grant| charged_heavy_cores(state, grant, now_ms))
         .chain(
             state
                 .cpu_repayments
@@ -779,16 +758,6 @@ fn charged_heavy_cores(state: &WindowState, grant: &WindowEntry, now_ms: u64) ->
     measured_heavy_cores(state, grant, now_ms)
         .filter(|&cores| cores <= reserved / 4.0)
         .map_or(grant.cores, |_| (reserved / 4.0).ceil() as u32)
-}
-
-fn nominal_overcommit_blocker(nominal: u32, requested: u32, total_cores: u64) -> Option<String> {
-    if total_cores == 0 {
-        return None;
-    }
-    let cap = total_cores.saturating_add((total_cores / 8).max(1));
-    (u64::from(nominal).saturating_add(u64::from(requested)) > cap).then(|| {
-        format!("{nominal} cores reserved of {total_cores} cores, under the {requested} requested")
-    })
 }
 
 /// a wide grant takes a slot, `per_slot` narrow grants share one; services use the core budget instead.
@@ -890,19 +859,6 @@ pub(crate) fn record_quiet_yield(
     });
     if let Some(index) = yielding {
         state.pending[index].yielded += 1;
-    }
-}
-
-pub(crate) fn retain_quiet_drain(
-    state: &WindowState,
-    view: &mut WindowState,
-    policy: &MachinePolicy,
-    now_ms: u64,
-) {
-    for quiet in &mut view.pending {
-        if quiet.kind == WindowKind::Quiet && !quiet_yields_to_heavy(state, quiet, policy, now_ms) {
-            quiet.noise_wait = false;
-        }
     }
 }
 
@@ -1299,6 +1255,152 @@ impl Drop for BackgroundWindow {
     }
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct HeavyAdmitOutcome {
+    pub decision: Decision,
+    pub waits_on_cpu_idle: bool,
+    pub beside_idle: bool,
+    pub draining_whole_host_head: Option<String>,
+}
+
+fn admit_heavy_entry(entry: &WindowEntry) -> crate::window_policy::AdmitHeavyEntry<'_> {
+    crate::window_policy::AdmitHeavyEntry {
+        id: &entry.id,
+        kind: entry.kind,
+        cores: entry.cores,
+        narrow: entry.narrow,
+        resource_sized: entry.resource_sized,
+        requires_console: entry.requires_console,
+        movable: entry.movable,
+        service: entry.service,
+        holder_pid: entry.holder_pid,
+        pgid: entry.pgid,
+        session: entry.session.as_deref(),
+        command: &entry.command,
+        since_ms: entry.since_ms,
+        granted_ms: entry.granted_ms,
+        quiet_wait: entry.quiet_wait,
+        noise_wait: entry.noise_wait,
+        alone_since_ms: entry.alone_since_ms,
+        unavailable: entry.unavailable,
+        quiet_deferred: entry.quiet_deferred,
+        yielded: entry.yielded,
+        priority: entry.priority,
+        boost: entry.boost,
+        memory_mib: entry.memory_mib,
+        expected_memory_mib: entry.expected_memory_mib,
+        memory_exempt: entry.memory_exempt,
+        scopes: &entry.scopes,
+        successor_of: entry.successor_of.as_deref(),
+        hold_cores: entry.hold_cores,
+    }
+}
+
+pub(crate) fn decide_heavy_full(
+    state: &WindowState,
+    me: &WindowEntry,
+    policy: &MachinePolicy,
+    measured: &Measured,
+    idle_heavy_lend_ms: u64,
+    idle_heavy_sample_ms: u64,
+    live_agents: Option<u32>,
+) -> Result<HeavyAdmitOutcome> {
+    if crate::daemon_restart::launches_closed() {
+        return Ok(HeavyAdmitOutcome {
+            decision: Decision::Wait("waiting for daemon restart".into()),
+            waits_on_cpu_idle: false,
+            beside_idle: false,
+            draining_whole_host_head: None,
+        });
+    }
+    let rule_state = crate::window_policy::AdmitHeavyState {
+        grants: state.grants.iter().map(admit_heavy_entry).collect(),
+        pending: state.pending.iter().map(admit_heavy_entry).collect(),
+        idle_samples: state
+            .idle_samples
+            .iter()
+            .map(|(id, sample)| {
+                (
+                    id.as_str(),
+                    crate::window_policy::AdmitHeavyIdleSample {
+                        at_ms: sample.at_ms,
+                        idle_since_ms: sample.idle_since_ms,
+                        light_since_ms: sample.light_since_ms,
+                        average: sample.average.map(|avg| {
+                            crate::window_policy::AdmitHeavyIdleAverage {
+                                cores: avg.cores,
+                                observed_ms: avg.observed_ms,
+                                fresh_until_ms: avg.fresh_until_ms,
+                            }
+                        }),
+                    },
+                )
+            })
+            .collect(),
+        cpu_repayments: &state.cpu_repayments,
+        measured: crate::window_policy::AdmitHeavyMeasured {
+            now_ms: measured.now_ms,
+            cores: measured.cores,
+            governor_paused_jobs: measured.governor_paused_jobs,
+            recovery_idle_percent: measured.recovery_idle_percent,
+            cpu_idle_percent: measured.cpu_idle_percent,
+            free_disk_gib: measured.free_disk_gib,
+            free_disk_volume: measured
+                .host
+                .job_volume
+                .as_ref()
+                .map(|path| path.display().to_string()),
+            home_free_disk_gib: measured.home_free_disk_gib,
+            home_free_disk_volume: measured
+                .host
+                .home_volume
+                .as_ref()
+                .map(|path| path.display().to_string()),
+            external_disk_used_percent: measured.host.external_used_percent,
+            memory_pressure: measured.memory_pressure,
+            memory_available_bytes: measured.memory_available_bytes,
+            console_aqua: measured.host.console_aqua,
+            host_admission: measured.host.admission.host_admission(),
+        },
+        policy: crate::window_policy::AdmitHeavyPolicy {
+            heavy_windows: policy.heavy_windows,
+            heavy_memory_mib: policy.heavy_memory_mib,
+            heavy_unsized_memory_mib_per_core: policy.heavy_unsized_memory_mib_per_core,
+            minimum_available_memory_mib: policy.minimum_available_memory_mib,
+            minimum_free_disk_gib: policy.minimum_free_disk_gib,
+            minimum_home_free_disk_gib: policy.minimum_home_free_disk_gib,
+            maximum_external_disk_used_percent: policy.maximum_external_disk_used_percent,
+            whole_host_idle_percent: policy.whole_host_idle_percent,
+            priority_aging_secs: policy.priority_aging_secs,
+            priority_aging_step: policy.priority_aging_step,
+            priority_aging_ceiling: policy.priority_aging_ceiling,
+            heavy_backfill_secs: policy.heavy_backfill_secs,
+            quiet_admits_narrow: policy.quiet_admits_narrow,
+            quiet_exclusive_drain_secs: policy.quiet_exclusive_drain_secs,
+            quiet_noise_hold_secs: policy.quiet_noise_hold_secs,
+            idle_heavy_lend_ms,
+            idle_heavy_sample_ms,
+            heavy_limits: policy.heavy_limits,
+            live_agents,
+        },
+    };
+    let verdict = crate::window_policy::admit_heavy(&rule_state, admit_heavy_entry(me))?;
+    let decision = match verdict.decision {
+        crate::window_policy::AdmitHeavyVerdict::Allow => Decision::Grant,
+        crate::window_policy::AdmitHeavyVerdict::Wait => Decision::Wait(verdict.reason),
+        crate::window_policy::AdmitHeavyVerdict::Refuse => Decision::Refuse(verdict.reason),
+        crate::window_policy::AdmitHeavyVerdict::Unavailable => {
+            Decision::Unavailable(verdict.reason)
+        }
+    };
+    Ok(HeavyAdmitOutcome {
+        decision,
+        waits_on_cpu_idle: verdict.waits_on_cpu_idle,
+        beside_idle: !verdict.lend_from.is_empty(),
+        draining_whole_host_head: verdict.draining_whole_host_head,
+    })
+}
+
 pub fn decide(
     state: &WindowState,
     me: &WindowEntry,
@@ -1308,6 +1410,21 @@ pub fn decide(
     if crate::daemon_restart::launches_closed() {
         return Decision::Wait("waiting for daemon restart".into());
     }
+    if me.kind == WindowKind::Heavy {
+        return match decide_heavy_full(state, me, policy, measured, 0, 0, None) {
+            Ok(outcome) => outcome.decision,
+            Err(error) => Decision::Wait(format!("heavy window policy unavailable: {error:#}")),
+        };
+    }
+    decide_quiet(state, me, policy, measured)
+}
+
+fn decide_quiet(
+    state: &WindowState,
+    me: &WindowEntry,
+    policy: &MachinePolicy,
+    measured: &Measured,
+) -> Decision {
     if let Some(budget) = policy.heavy_memory_mib {
         let requested = memory_reservation(me, budget, policy);
         if requested > budget {
@@ -1316,23 +1433,6 @@ pub fn decide(
             ));
         }
     }
-    let light = light_heavy(me);
-    // the governor resumes paused jobs once idle clears its recovery margin, so only a request that would eat into that margin waits.
-    let leaves_recovery_margin = measured
-        .cpu_idle_percent
-        .filter(|_| measured.cores > 0)
-        .is_some_and(|idle| {
-            idle - f64::from(me.cores) / measured.cores as f64 * 100.0
-                >= measured.recovery_idle_percent
-        });
-    if me.kind == WindowKind::Heavy
-        && !light
-        && !leaves_recovery_margin
-        && let Some(reason) = WindowSummary::recovery_blocker(measured.governor_paused_jobs)
-    {
-        return Decision::Wait(reason);
-    }
-    // quiet work drains heavy work instead of holding a cpu floor; memory and disk hold both kinds.
     if let Some(reason) =
         crate::placement::console_aqua_refusal(me.requires_console, measured.host.console_aqua)
     {
@@ -1353,317 +1453,66 @@ pub fn decide(
         },
     };
     let floors = crate::admission::Floors {
-        idle_percent: match me.kind {
-            // a probe's own load is one short bounded command; without this a saturated host would hold a one-second probe behind every larger request.
-            WindowKind::Heavy => measured.host.admission.idle_floor(light),
-            WindowKind::Quiet => 0.0,
-        },
+        idle_percent: 0.0,
         available_memory_mib: available_memory_floor(me, policy),
         ..crate::placement::machine_floors(policy, "heavy-work")
     };
     if let Some(reason) = crate::admission::disk_blocker(reading, floors) {
         return Decision::Unavailable(reason);
     }
-    // outside work can keep a host busy forever. overdue requests may use their nominal
-    // reservation after a short peak, with the same memory and disk checks.
-    let overdue = |entry: &WindowEntry| {
-        let mut patience = backfill_patience_ms(policy).saturating_mul(2);
-        if entry.cores > 0 && u64::from(entry.cores) * 4 <= measured.cores {
-            patience = patience.min(SMALL_HEAVY_OVERDUE_MS);
-        }
-        patience > 0 && measured.now_ms.saturating_sub(entry.since_ms) >= patience
-    };
-    let mut ahead_cores = 0u32;
-    let mut after_release_cores = 0u32;
-    let held_cores = reserved_heavy_cores(state, measured.now_ms, None);
-    let nominal_held = nominal_heavy_cores(state, measured.now_ms);
-    match me.kind {
-        WindowKind::Heavy => {
-            if policy.heavy_windows == 0 {
-                return Decision::Refuse("this machine takes no heavy windows".into());
-            }
-            if measured.cores > 0 && u64::from(me.cores) > measured.cores {
-                return Decision::Refuse(format!(
-                    "{} cores requested, over the machine's {}",
-                    me.cores, measured.cores
+    if let Some(reason) = measured.host.admission.quiet_refusal() {
+        return Decision::Refuse(reason.to_owned());
+    }
+    if let Some(reason) = measured.host.admission.quiet_wait() {
+        return Decision::Wait(reason.to_owned());
+    }
+    if let Some(wait) = quiet_queue_wait(state, me, policy, measured) {
+        return wait;
+    }
+    // caller timing thresholds gate the grant without holding it: the request keeps its queue position, and a missing sample never satisfies a threshold.
+    if let Some(minimum) = me.min_cpu_idle_percent {
+        match measured.cpu_idle_percent {
+            None => {
+                return Decision::Wait(format!(
+                    "no CPU idle sample for the requested {minimum:.0}% minimum idle"
                 ));
             }
-            // a request over the budget above the idle floor never fits however idle the host: refuse it so the caller picks a feasible core count.
-            let largest = crate::admission::max_request_cores(measured.cores, floors.idle_percent);
-            if measured.cores > 0 && u64::from(me.cores) > largest {
-                return Decision::Refuse(format!(
-                    "{} cores requested, over the {largest} this machine can schedule with its {:.0}% idle floor (of {} cores)",
-                    me.cores, floors.idle_percent, measured.cores
+            Some(idle) if idle < minimum => {
+                return Decision::Wait(format!(
+                    "CPU idle {idle:.0}% is under the requested {minimum:.0}% minimum"
                 ));
             }
-            if !(light && policy.quiet_admits_narrow)
-                && let Some(reason) = heavy_quiet_wait(state, measured.now_ms)
-            {
-                return Decision::Wait(reason);
-            }
-            let earlier_quiet = state
-                .pending
-                .iter()
-                .take_while(|p| p.id != me.id)
-                .find(|p| p.queued_quiet(policy, measured.now_ms));
-            let quiet_blocker = earlier_quiet.filter(|quiet| {
-                quiet_blocks_later_heavy(state, quiet, me, policy, measured.now_ms)
-            });
-            if me.successor_of.is_none()
-                && !(light && policy.quiet_admits_narrow)
-                && let Some(quiet) = quiet_blocker
-            {
-                return Decision::Wait(earlier_quiet_reason(state, quiet, policy, measured.now_ms));
-            }
-            if let Some(reason) = browser_wait(me, policy) {
-                return Decision::Wait(reason);
-            }
-            let mut ahead_memory = 0u64;
-            // the shared core budget admits another window whenever its cores fit above the idle floor and held reservations; a fixed holder count would refuse idle hosts. a larger earlier request that cannot fit does not block a smaller later one that does (for a bounded time); every floor still gates the smaller one.
-            let fits_beside_blocked = |ahead: &WindowEntry| {
-                if policy.heavy_backfill_secs == 0 || memory_wait(state, me, policy).is_some() {
-                    return false;
-                }
-                let drain_since = ahead.since_ms.saturating_add(backfill_patience_ms(policy));
-                // a lower priority never takes the memory a higher one waits for, so that drain starts at once.
-                let outranked = effective_priority(ahead, policy, measured.now_ms)
-                    > effective_priority(me, policy, measured.now_ms)
-                    && memory_wait(state, ahead, policy).is_some();
-                let patient = outranked || measured.now_ms >= drain_since;
-                let quiet_allows = quiet_blocker.is_none();
-                // memory passes on the same terms as cores: freely until the drain, then only while the earlier request still fits once the largest reservation ends.
-                let mut memory_beside = true;
-                if let Some(budget) = policy.heavy_memory_mib {
-                    let reserved = |entry: &WindowEntry| memory_reservation(entry, budget, policy);
-                    let held_by = |service: bool| {
-                        state
-                            .grants
-                            .iter()
-                            .filter(move |grant| grant.service == service)
-                            .map(reserved)
-                    };
-                    let services = held_by(true).fold(0, u64::saturating_add);
-                    let held = held_by(false).fold(services, u64::saturating_add);
-                    let drained = held.saturating_sub(held_by(false).max().unwrap_or(0));
-                    let (mine, theirs) = (reserved(me), reserved(ahead));
-                    let fits = |held: u64, beside: u64| {
-                        held.saturating_add(beside).saturating_add(theirs) <= budget
-                    };
-                    let together = ahead_memory.saturating_add(mine);
-                    if mine > 0 && !fits(held, together) {
-                        // a request that can start now keeps its memory; taking it would send that request back to waiting.
-                        memory_beside = !(fits(held, 0) && fits(drained, ahead_memory));
-                        let still_fits = fits(drained, together)
-                            || !fits(services, 0)
-                            || (ahead_memory > 0
-                                && !fits(drained, ahead_memory)
-                                && fits(drained, mine));
-                        if patient && !(quiet_allows && still_fits) {
-                            return false;
-                        }
-                    }
-                    ahead_memory = ahead_memory.saturating_add(theirs);
-                }
-                let fits_under = |cores| {
-                    crate::admission::heavy_blocker(
-                        reading,
-                        floors,
-                        crate::admission::Capacity {
-                            total_cores: measured.cores,
-                            held_cores: held_cores.saturating_add(ahead_cores),
-                            requested_cores: cores,
-                        },
-                    )
-                    .is_none()
-                        && nominal_overcommit_blocker(
-                            nominal_held.saturating_add(ahead_cores),
-                            cores,
-                            measured.cores,
-                        )
-                        .is_none()
-                };
-                let fits_after_release = |freed: f64, extra_cores: u32, held_after: u32| {
-                    let cpu_idle_percent = reading
-                        .cpu_idle_percent
-                        .filter(|_| measured.cores > 0)
-                        .map(|idle| {
-                            let total = measured.cores as f64;
-                            let busy_now = (100.0 - idle) / 100.0 * total;
-                            let busy_after = (busy_now - freed).max(0.0) + f64::from(extra_cores);
-                            ((total - busy_after) / total * 100.0).clamp(0.0, 100.0)
-                        });
-                    crate::admission::heavy_blocker(
-                        crate::admission::Reading {
-                            cpu_idle_percent,
-                            ..reading
-                        },
-                        floors,
-                        crate::admission::Capacity {
-                            total_cores: measured.cores,
-                            held_cores: held_after.saturating_add(extra_cores),
-                            requested_cores: ahead.cores,
-                        },
-                    )
-                    .is_none()
-                };
-                let me_fits = fits_under(me.cores);
-                let ahead_fits = fits_under(ahead.cores);
-                let smaller_fits = ahead.cores > me.cores && me_fits && !ahead_fits;
-                if smaller_fits {
-                    if !patient {
-                        return true;
-                    }
-                    if quiet_allows {
-                        if counted_heavy(&state.grants).all(|grant| grant.service) {
-                            return true;
-                        }
-                        let releasable_cores: f64 = counted_heavy(&state.grants)
-                            .map(|grant| {
-                                measured_heavy_cores(state, grant, measured.now_ms)
-                                    .unwrap_or_default()
-                                    .max(f64::from(grant.cores))
-                            })
-                            .sum();
-                        if !fits_after_release(releasable_cores, 0, 0) {
-                            return true;
-                        }
-                    }
-                }
-                // draining for the aged head only helps if its start waits on a release; when it fits beside this request once the largest held grant ends, a long-held grant (a vm or active build) must not hold small requests behind it.
-                if patient
-                    && quiet_allows
-                    && smaller_fits
-                    && let Some((largest, charge)) = counted_heavy(&state.grants)
-                        .map(|grant| (grant, charged_heavy_cores(state, grant, measured.now_ms)))
-                        .max_by_key(|(_, charge)| *charge)
-                {
-                    let largest_idle = state
-                        .idle_samples
-                        .get(&largest.id)
-                        .is_some_and(|sample| sample.idle_since_ms.is_some());
-                    let freed = measured_heavy_cores(state, largest, measured.now_ms).unwrap_or(
-                        if largest_idle {
-                            0.0
-                        } else {
-                            f64::from(largest.cores)
-                        },
-                    );
-                    // reserve the overdue head's start on nominal cores. if it still needs
-                    // a release, spare only what even the smallest release would leave.
-                    let spare = if overdue(ahead) {
-                        let needed = u64::from(nominal_heavy_cores(state, measured.now_ms))
-                            + u64::from(ahead.cores);
-                        let release = if needed > measured.cores {
-                            counted_heavy(&state.grants)
-                                .map(|g| g.cores)
-                                .min()
-                                .unwrap_or(0)
-                        } else {
-                            0
-                        };
-                        (measured.cores + u64::from(release)).checked_sub(needed)
-                    } else {
-                        None
-                    };
-                    let fits_after = |extra_cores| {
-                        spare.is_some_and(|cores| u64::from(extra_cores) <= cores)
-                            || fits_after_release(
-                                freed,
-                                extra_cores,
-                                held_cores.saturating_sub(charge),
-                            )
-                    };
-                    let after_base = ahead_cores.saturating_add(after_release_cores);
-                    if fits_after(after_base.saturating_add(me.cores)) {
-                        after_release_cores = after_release_cores.saturating_add(ahead.cores);
-                        return true;
-                    }
-                    if after_base > 0
-                        && !fits_after(after_base)
-                        && fits_after(ahead_cores.saturating_add(me.cores))
-                    {
-                        return true;
-                    }
-                }
-                // both fit beside the held reservations at once, so granting this one cannot starve the earlier one: each grant consumes the shared budget before the next check.
-                let beside = (!patient || quiet_allows)
-                    && memory_beside
-                    && me_fits
-                    && ahead_fits
-                    && fits_under(ahead.cores.saturating_add(me.cores));
-                if beside {
-                    ahead_cores = ahead_cores.saturating_add(ahead.cores);
-                }
-                beside
-            };
-            if !light
-                && let Some((higher_priority, who)) =
-                    heavy_ahead(state, me, policy, measured, fits_beside_blocked)
-            {
-                let kind = if higher_priority {
-                    "a higher-priority heavy request"
-                } else {
-                    "an earlier heavy request"
-                };
-                return Decision::Wait(format!("{kind} goes first ({who})"));
-            }
+            _ => {}
         }
-        WindowKind::Quiet => {
-            if let Some(reason) = measured.host.admission.quiet_refusal() {
-                return Decision::Refuse(reason.to_owned());
+    }
+    if let Some(maximum) = me.max_load_1m {
+        match measured.load_1m.filter(|load| load.is_finite()) {
+            None => {
+                return Decision::Wait(format!(
+                    "no one-minute load sample for the requested {maximum:.2} maximum"
+                ));
             }
-            if let Some(reason) = measured.host.admission.quiet_wait() {
-                return Decision::Wait(reason.to_owned());
+            Some(load) if load > maximum => {
+                return Decision::Wait(format!(
+                    "one-minute load {load:.2} is over the requested {maximum:.2} maximum"
+                ));
             }
-            if let Some(wait) = quiet_queue_wait(state, me, policy, measured) {
-                return wait;
+            _ => {}
+        }
+    }
+    if let Some(maximum) = me.max_gpu_busy_percent {
+        match measured.gpu_busy_percent {
+            None => {
+                return Decision::Wait(format!(
+                    "no GPU busy sample for the requested {maximum:.0}% maximum busy"
+                ));
             }
-            // caller timing thresholds gate the grant without holding it: the request keeps its queue position, and a missing sample never satisfies a threshold.
-            if let Some(minimum) = me.min_cpu_idle_percent {
-                match measured.cpu_idle_percent {
-                    None => {
-                        return Decision::Wait(format!(
-                            "no CPU idle sample for the requested {minimum:.0}% minimum idle"
-                        ));
-                    }
-                    Some(idle) if idle < minimum => {
-                        return Decision::Wait(format!(
-                            "CPU idle {idle:.0}% is under the requested {minimum:.0}% minimum"
-                        ));
-                    }
-                    _ => {}
-                }
+            Some(busy) if busy > maximum => {
+                return Decision::Wait(format!(
+                    "GPU busy {busy:.0}% is over the requested {maximum:.0}% maximum"
+                ));
             }
-            if let Some(maximum) = me.max_load_1m {
-                match measured.load_1m.filter(|load| load.is_finite()) {
-                    None => {
-                        return Decision::Wait(format!(
-                            "no one-minute load sample for the requested {maximum:.2} maximum"
-                        ));
-                    }
-                    Some(load) if load > maximum => {
-                        return Decision::Wait(format!(
-                            "one-minute load {load:.2} is over the requested {maximum:.2} maximum"
-                        ));
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(maximum) = me.max_gpu_busy_percent {
-                match measured.gpu_busy_percent {
-                    None => {
-                        return Decision::Wait(format!(
-                            "no GPU busy sample for the requested {maximum:.0}% maximum busy"
-                        ));
-                    }
-                    Some(busy) if busy > maximum => {
-                        return Decision::Wait(format!(
-                            "GPU busy {busy:.0}% is over the requested {maximum:.0}% maximum"
-                        ));
-                    }
-                    _ => {}
-                }
-            }
+            _ => {}
         }
     }
     if let Some(reason) = admission_scope_wait(state, me, policy, measured) {
@@ -1672,67 +1521,7 @@ pub fn decide(
     if let Some(reason) = memory_wait(state, me, policy) {
         return Decision::Wait(reason);
     }
-    let normal_heavy = |held, nominal| {
-        crate::admission::heavy_blocker(
-            reading,
-            floors,
-            crate::admission::Capacity {
-                total_cores: measured.cores,
-                held_cores: held,
-                requested_cores: me.cores,
-            },
-        )
-        .or_else(|| nominal_overcommit_blocker(nominal, me.cores, measured.cores))
-    };
-    let blocker = match me.kind {
-        WindowKind::Quiet => crate::admission::blocker(reading, floors),
-        WindowKind::Heavy if overdue(me) => normal_heavy(
-            held_cores.saturating_add(ahead_cores),
-            nominal_held.saturating_add(ahead_cores),
-        )
-        .and_then(|_| {
-            let nominal = nominal_held.saturating_add(ahead_cores);
-            if measured.cores > 0
-                && u64::from(nominal).saturating_add(u64::from(me.cores)) > measured.cores
-            {
-                Some(format!(
-                    "{nominal} cores reserved of {} cores, under the {} requested",
-                    measured.cores, me.cores
-                ))
-            } else {
-                crate::admission::heavy_blocker(
-                    crate::admission::Reading {
-                        cpu_idle_percent: Some(100.0),
-                        ..reading
-                    },
-                    crate::admission::Floors {
-                        idle_percent: 0.0,
-                        ..floors
-                    },
-                    crate::admission::Capacity {
-                        total_cores: measured.cores,
-                        held_cores: nominal,
-                        requested_cores: me.cores,
-                    },
-                )
-            }
-        }),
-        WindowKind::Heavy => normal_heavy(
-            held_cores.saturating_add(ahead_cores),
-            nominal_held.saturating_add(ahead_cores),
-        ),
-    };
-    if me.kind == WindowKind::Heavy
-        && !light
-        && blocker.is_none()
-        && let Some(reason) = measured
-            .host
-            .admission
-            .wait_at(asked_priority(me), me.cores)
-    {
-        return Decision::Wait(reason.to_owned());
-    }
-    match blocker {
+    match crate::admission::blocker(reading, floors) {
         Some(reason) => Decision::Wait(reason),
         None => Decision::Grant,
     }
@@ -1872,59 +1661,6 @@ pub(crate) fn admission_scope_wait(
     scope_wait(state, me, &passed)
 }
 
-/// how long a larger request that does not fit can be passed by smaller ones (`heavy_backfill_secs`); past it, held reservations drain for it. zero keeps strict arrival order.
-fn backfill_patience_ms(policy: &MachinePolicy) -> u64 {
-    policy.heavy_backfill_secs.saturating_mul(1000)
-}
-
-fn heavy_ahead(
-    state: &WindowState,
-    me: &WindowEntry,
-    policy: &MachinePolicy,
-    measured: &Measured,
-    mut passes: impl FnMut(&WindowEntry) -> bool,
-) -> Option<(bool, String)> {
-    let now_ms = measured.now_ms;
-    let held = |entry: &WindowEntry| {
-        let admission = &measured.host.admission;
-        admission
-            .wait_at(asked_priority(entry), entry.cores)
-            .is_some()
-    };
-    let may_start = !held(me);
-    let mine = effective_priority(me, policy, now_ms);
-    let my_place = state.pending.iter().position(|p| p.id == me.id);
-    state
-        .pending
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| p.heavy_barrier() && p.id != me.id)
-        // a later heavy request cannot overtake an earlier quiet request and deadlock a heavy predecessor the quiet request waits for.
-        .filter(|(place, heavy)| {
-            !my_place.is_some_and(|mine| {
-                mine < *place
-                    && state.pending[mine + 1..*place].iter().any(|p| {
-                        p.queued_quiet(policy, now_ms)
-                            && quiet_blocks_later_heavy(state, p, heavy, policy, now_ms)
-                    })
-            })
-        })
-        .filter(|(_, p)| scope_wait(state, p, &[]).is_none())
-        // the policy's hold can end only after work it lets through, so a held request never blocks that work.
-        .filter(|(_, p)| !(may_start && held(p)))
-        .find_map(|(place, p)| {
-            let theirs = effective_priority(p, policy, now_ms);
-            ((theirs > mine || (theirs == mine && my_place.is_none_or(|mine| place < mine)))
-                && !passes(p))
-            .then(|| {
-                (
-                    theirs > mine,
-                    format!("{}, waiting {}", holder_label(p), age(now_ms, p.since_ms)),
-                )
-            })
-        })
-}
-
 fn scope_parts(scope: &str) -> (&str, Option<&str>) {
     match scope.split_once('=') {
         Some((name, group)) => (name, Some(group)),
@@ -1994,32 +1730,6 @@ fn scope_wait(state: &WindowState, me: &WindowEntry, passed: &[&str]) -> Option<
                 holder_label(p)
             )
         })
-}
-
-/// a command that launches a browser waits while every browser lane is held, or it would sit on a slot until its own deadline. a ticket counts while its process lives.
-fn browser_wait(me: &WindowEntry, policy: &MachinePolicy) -> Option<String> {
-    let gate = policy.browser_admission.as_ref()?;
-    if !gate.matches_command(&me.command) {
-        return None;
-    }
-    let live = fs::read_dir(&gate.dir)
-        .ok()?
-        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
-        .filter_map(|name| name.split('-').next()?.parse::<i32>().ok())
-        .filter(|&pid| {
-            // SAFETY: signal 0 only probes whether the pid exists.
-            let exists = unsafe { libc::kill(pid, 0) } == 0;
-            exists || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
-        })
-        .count();
-    let limit = gate.limit.map_or_else(
-        || {
-            let cpus = unsafe { libc::sysconf(libc::_SC_NPROCESSORS_ONLN) }.max(1) as usize;
-            (cpus / 3).max(2)
-        },
-        |limit| limit as usize,
-    );
-    (live >= limit).then(|| format!("{live} of {limit} browser lanes are held on this host"))
 }
 
 /// the name runs of one job share, whatever their folders, versions and commits.
@@ -2129,19 +1839,6 @@ fn memory_wait(state: &WindowState, me: &WindowEntry, policy: &MachinePolicy) ->
             held, requested
         )
     })
-}
-
-pub fn waits_on_cpu_idle(
-    state: &WindowState,
-    me: &WindowEntry,
-    policy: &MachinePolicy,
-    measured: &Measured,
-) -> bool {
-    let idle = Measured {
-        cpu_idle_percent: Some(100.0),
-        ..measured.clone()
-    };
-    me.kind == WindowKind::Heavy && decide(state, me, policy, &idle) == Decision::Grant
 }
 
 pub fn quiet_waits_on_noise(
@@ -4082,6 +3779,12 @@ mod tests {
     }
 
     // admission reads the real daemon-restart marker; a deploy restarting the daemon mid-run would close launches under every pure decision test.
+    const SMALL_HEAVY_OVERDUE_MS: u64 = 20_000;
+
+    fn backfill_patience_ms(policy: &MachinePolicy) -> u64 {
+        policy.heavy_backfill_secs.saturating_mul(1000)
+    }
+
     fn decide(
         state: &WindowState,
         me: &WindowEntry,

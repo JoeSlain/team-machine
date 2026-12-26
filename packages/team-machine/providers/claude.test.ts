@@ -1,8 +1,13 @@
 import { expect, test } from 'bun:test'
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { claudeUsageFromCapture, runProcess } from './claude'
+import type { HarnessScript, ScriptContext } from 'team-machine'
+import agy from './agy'
+import claude, { claudeUsageFromCapture, runProcess } from './claude'
+import codex from './codex'
+import grok, { encodeGrokSessionGroup } from './grok'
+import muse from './muse'
 
 const fixture = (name: string) => readFileSync(join(import.meta.dir, '../../../tests/fixtures/account-usage', name), 'utf8')
 const render = (fiveHour: number, week: number) =>
@@ -55,5 +60,82 @@ test('runProcess reaps descendant processes in the process group on timeout', as
     expect(alive).toBe(false)
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('provider conversation scripts locate and rekey saved conversations across providers', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'tm-provider-conv-'))
+  try {
+    const ctx: ScriptContext = {
+      loginHome: root,
+      home: root,
+      ownerHome: root,
+      stateDir: join(root, '.tm'),
+      cwd: '/Users/alex/soot',
+      platform: 'darwin',
+      arch: 'arm64',
+      useKeychain: false,
+    }
+    expect(encodeGrokSessionGroup('/Users/alex/soot')).toBe('%2FUsers%2Falex%2Fsoot')
+
+    // Claude
+    const claudeDir = join(root, 'claude-work', 'projects', '-Users-alex-soot')
+    mkdirSync(claudeDir, { recursive: true })
+    writeFileSync(join(claudeDir, 'n1.jsonl'), 'thread\n')
+    const claudeConv = await claude.conversation!({
+      ctx, sessionId: 'c1', id: 'n1', home: join(root, 'claude-work'), cwd: '/Users/alex/soot', source: true, targetCwd: '/Users/bob/soot',
+    })
+    expect(claudeConv.canSwitchAccount).toBe(true)
+    expect(claudeConv.files).toEqual([
+      { path: join(claudeDir, 'n1.jsonl'), relativePath: 'projects/-Users-bob-soot/n1.jsonl' },
+    ])
+
+    // Codex
+    const codexDir = join(root, 'codex-acct', 'sessions', '2026', '12')
+    mkdirSync(codexDir, { recursive: true })
+    writeFileSync(join(codexDir, 'rollout-123-t1.jsonl'), '{}')
+    const codexConv = await codex.conversation!({
+      ctx, sessionId: 'x1', id: 't1', home: join(root, 'codex-acct'), cwd: '/Users/alex/soot', source: true,
+    })
+    expect(codexConv.files[0]?.relativePath).toBe('sessions/2026/12/rollout-123-t1.jsonl')
+
+    // Agy
+    const agyHome = join(root, 'agy-acct', '.gemini', 'antigravity-cli')
+    mkdirSync(join(agyHome, 'conversations'), { recursive: true })
+    mkdirSync(join(agyHome, 'brain', 'g1'), { recursive: true })
+    writeFileSync(join(agyHome, 'conversations', 'g1.db'), 'sqlite')
+    writeFileSync(join(agyHome, 'conversations', 'g1.db-wal'), 'wal')
+    writeFileSync(join(agyHome, 'brain', 'g1', 'plan.md'), 'plan')
+    const agyConv = await agy.conversation!({
+      ctx, sessionId: 'm1', id: 'g1', home: agyHome, cwd: '/Users/alex/soot', source: true,
+    })
+    expect(agyConv.canSwitchAccount).toBe(false)
+    expect(agyConv.files.map((f) => f.relativePath)).toEqual([
+      'conversations/g1.db',
+      'conversations/g1.db-wal',
+      'brain/g1/plan.md',
+    ])
+
+    // Grok & Muse
+    const grokScript = grok as HarnessScript
+    const museScript = muse as HarnessScript
+    const grokDir = join(root, '.grok', 'sessions', '%2FUsers%2Falex%2Fsoot', 'gr1')
+    mkdirSync(grokDir, { recursive: true })
+    writeFileSync(join(grokDir, 'updates.jsonl'), '{}')
+    const grokConv = await grokScript.conversation!({
+      ctx, sessionId: 'k1', id: 'gr1', cwd: '/Users/alex/soot', source: true, targetCwd: '/Users/bob/soot',
+    })
+    expect(grokConv.files[0]?.relativePath).toBe('sessions/%2FUsers%2Fbob%2Fsoot/gr1/updates.jsonl')
+
+    const museDir = join(root, 'muse-acct', 'data', 'muse', 'sessions', '2026', '12', '26', 'mu1')
+    mkdirSync(museDir, { recursive: true })
+    writeFileSync(join(museDir, 'thread.json'), '{}')
+    const museConv = await museScript.conversation!({
+      ctx, sessionId: 'u1', id: 'mu1', home: join(root, 'muse-acct'), cwd: '/Users/alex/soot', source: true,
+    })
+    expect(museConv.canSwitchAccount).toBe(false)
+    expect(museConv.files[0]?.relativePath).toBe('data/muse/sessions/2026/12/26/mu1/thread.json')
+  } finally {
+    rmSync(root, { recursive: true, force: true })
   }
 })

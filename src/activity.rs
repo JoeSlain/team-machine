@@ -944,7 +944,6 @@ pub use codex_transport::{
 pub use grok_guard::{GrokSessionGuard, GrokTuiGuard};
 pub use grok_transport::GrokSessionLogTransport;
 pub(crate) use grok_transport::command_supports_grok_session_log;
-pub(crate) use grok_transport::encode_session_group;
 pub use muse_transport::{MuseMailBridge, MuseSessionLogTransport, forward_muse_mail_payload};
 pub(crate) use muse_transport::{
     cleanup_muse_hook_settings, command_supports_muse_policy_hook,

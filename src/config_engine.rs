@@ -102,7 +102,7 @@ pub struct ConfigError {
 }
 
 impl ConfigError {
-    fn new(
+    pub(crate) fn new(
         path: impl Into<PathBuf>,
         pointer: impl Into<String>,
         message: impl Into<String>,
@@ -659,39 +659,6 @@ pub struct QuietLending {
     pub max_ms: std::num::NonZeroU64,
 }
 
-/// a host-wide queue of browser launch tickets named `<pid>-<start>-<random>`,
-/// one file per live launcher; the first `limit` live tickets hold lanes.
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
-pub struct BrowserAdmission {
-    pub dir: PathBuf,
-    /// absent is the launcher's own `max(2, cpus / 3)`, so one policy fits
-    /// hosts of every size.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub limit: Option<u32>,
-    /// commands that launch a browser and so need a lane.
-    command_regex: String,
-    #[serde(skip)]
-    #[schemars(skip)]
-    matcher: Arc<OnceLock<Option<regex::Regex>>>,
-}
-
-impl PartialEq for BrowserAdmission {
-    fn eq(&self, other: &Self) -> bool {
-        self.dir == other.dir
-            && self.limit == other.limit
-            && self.command_regex == other.command_regex
-    }
-}
-
-impl BrowserAdmission {
-    pub(crate) fn matches_command(&self, command: &str) -> bool {
-        self.matcher
-            .get_or_init(|| regex::Regex::new(&self.command_regex).ok())
-            .as_ref()
-            .is_some_and(|matcher| matcher.is_match(command))
-    }
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct MachinePolicyOverride {
     /// Named machine pool whose policy this machine inherits before its own overrides.
@@ -777,10 +744,6 @@ pub struct MachinePolicyOverride {
     /// `heavy_memory_mib`; absent reserves the whole budget, so unsized heavy jobs run alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heavy_unsized_memory_mib_per_core: Option<u64>,
-    /// a heavy request whose command matches waits while this many browser
-    /// tickets are live, so it is not granted a slot it cannot use.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub browser_admission: Option<BrowserAdmission>,
     /// seconds a waiting heavy request waits per priority step; zero or
     /// absent keeps arrival order within a priority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -936,7 +899,6 @@ pub struct MachinePolicy {
     pub emulator_heavy_slots: u32,
     pub heavy_memory_mib: Option<u64>,
     pub heavy_unsized_memory_mib_per_core: Option<u64>,
-    pub browser_admission: Option<BrowserAdmission>,
     pub priority_aging_secs: u64,
     pub heavy_backfill_secs: u64,
     pub whole_host_idle_percent: Option<f64>,
@@ -1033,7 +995,6 @@ pub fn machine_policy_with_pools(
         heavy_memory_mib: None,
         heavy_unsized_memory_mib_per_core: None,
         minimum_available_memory_mib: 0,
-        browser_admission: None,
         priority_aging_secs: 0,
         heavy_backfill_secs: 600,
         whole_host_idle_percent: None,
@@ -1145,9 +1106,6 @@ pub fn machine_policy_with_pools(
         }
         if let Some(value) = entry.minimum_available_memory_mib {
             policy.minimum_available_memory_mib = value;
-        }
-        if let Some(value) = &entry.browser_admission {
-            policy.browser_admission = Some(value.clone());
         }
         if let Some(value) = entry.priority_aging_secs {
             policy.priority_aging_secs = value;
@@ -5264,6 +5222,9 @@ pub(crate) fn check_context(
             .into_iter()
             .map(|warning| ConfigError::new(warning.path, warning.pointer, warning.message)),
     );
+    if let Some(warning) = crate::window_policy::legacy_window_rule_warning() {
+        warnings.push(warning);
+    }
     warnings
         .sort_by(|a, b| (&a.path, &a.pointer, &a.message).cmp(&(&b.path, &b.pointer, &b.message)));
     warnings.dedup();
@@ -6563,7 +6524,8 @@ struct Loader {
     shadowed_runners: BTreeMap<String, ShadowedRunnerInfo>,
     failed_unmanaged_runners: BTreeMap<String, (PathBuf, String)>,
     sources: SourceStamps,
-    source_bytes: BTreeMap<PathBuf, Vec<u8>>,
+    warning_paths: BTreeSet<PathBuf>,
+    revision_parts: Vec<(String, Vec<u8>)>,
     engine: Option<Sourced<EngineFile>>,
     providers: BTreeMap<String, Sourced<ProviderDefinition>>,
     runners: BTreeMap<String, Sourced<RunnerDefinition>>,
@@ -6591,7 +6553,8 @@ impl Loader {
             shadowed_runners: BTreeMap::new(),
             failed_unmanaged_runners: BTreeMap::new(),
             sources: SourceStamps::default(),
-            source_bytes: BTreeMap::new(),
+            warning_paths: BTreeSet::new(),
+            revision_parts: Vec::new(),
             engine: None,
             providers: BTreeMap::new(),
             runners: BTreeMap::new(),
@@ -6662,20 +6625,13 @@ impl Loader {
     }
 
     fn load_document(&mut self, document: &crate::tree::Document, scope: ConfigScope) {
-        for input in &document.inputs {
-            if !self.sources.dirs.contains(input)
-                && let Ok(bytes) = std::fs::read(input)
-            {
-                self.source_bytes.insert(input.clone(), bytes);
-            }
-        }
+        self.revision_parts.push((
+            format!("tree:{}", scope.qualifier()),
+            document.stamp.as_bytes().to_vec(),
+        ));
         let fleet = document.fleet_file();
+        self.warning_paths.insert(fleet.clone());
         if scope == ConfigScope::Global {
-            if let Ok(settings) = crate::tree::local_settings_path()
-                && let Ok(bytes) = std::fs::read(&settings)
-            {
-                self.source_bytes.insert(settings, bytes);
-            }
             match tm_machine::config_file::parse::<EngineFile>(document.engine.clone(), &fleet) {
                 Ok(parsed) => {
                     self.engine_explain = Some(EngineExplainSources {
@@ -6705,11 +6661,13 @@ impl Loader {
             self.push_agent_warning(scope, None, notice);
         }
         for (id, agent) in &document.agents {
+            let agent_path = document.original(&agent.file);
+            self.warning_paths.insert(agent_path.clone());
             // one copy for the whole fleet: the global tree has it.
             if scope == ConfigScope::Project && agent.runs_once() {
                 if !self.agents.contains_key(&format!("global:{id}")) {
                     let error = ConfigError::new(
-                        document.original(&agent.file),
+                        agent_path,
                         "/lifecycle/placement",
                         "an agent with scope 'network' needs its repository in projects.roots",
                     );
@@ -6719,7 +6677,7 @@ impl Loader {
             }
             match tm_machine::config_file::parse::<AgentDefinition>(
                 agent.definition.clone(),
-                &agent.file,
+                &agent_path,
             ) {
                 Ok(definition) => {
                     let qualified_id = format!("{}:{id}", scope.qualifier());
@@ -6729,7 +6687,7 @@ impl Loader {
                             id: id.clone(),
                             qualified_id: qualified_id.clone(),
                             scope,
-                            path: document.original(&agent.file),
+                            path: agent_path,
                             value: AgentRecord {
                                 definition: definition.value,
                                 prompt: agent.instructions.trim().to_string(),
@@ -6740,21 +6698,22 @@ impl Loader {
                     self.effective_agents.insert(id.clone(), qualified_id);
                 }
                 Err(error) => {
-                    let error =
-                        ConfigError::new(document.original(&agent.file), "/", format!("{error:#}"));
+                    let error = ConfigError::new(agent_path, "/", format!("{error:#}"));
                     self.push_agent_warning(scope, Some(id), error);
                 }
             }
         }
         for (id, command) in &document.scripts {
+            let command_path = document.original(&command.file);
+            self.warning_paths.insert(command_path.clone());
             let definition = match tm_machine::config_file::parse::<WorkflowDefinition>(
                 command.definition.clone(),
-                &command.file,
+                &command_path,
             ) {
                 Ok(definition) => definition.value,
                 Err(error) => {
                     self.errors
-                        .push(ConfigError::new(&command.file, "/", format!("{error:#}")));
+                        .push(ConfigError::new(&command_path, "/", format!("{error:#}")));
                     continue;
                 }
             };
@@ -7048,7 +7007,9 @@ impl Loader {
                 return None;
             }
         };
-        self.source_bytes.insert(path.to_path_buf(), bytes.clone());
+        self.warning_paths.insert(path.to_path_buf());
+        self.revision_parts
+            .push((path.to_string_lossy().into_owned(), bytes.clone()));
         match serde_yaml::from_slice::<serde_json::Value>(&bytes)
             .map_err(anyhow::Error::from)
             .and_then(|raw| {
@@ -9071,7 +9032,7 @@ impl Loader {
         all_warnings.extend(
             tm_machine::config_file::warnings()
                 .into_iter()
-                .filter(|warning| self.source_bytes.contains_key(&warning.path))
+                .filter(|warning| self.warning_paths.contains(&warning.path))
                 .map(|warning| ConfigError::new(warning.path, warning.pointer, warning.message)),
         );
 
@@ -9092,9 +9053,11 @@ impl Loader {
                 sources: self.sources,
             };
         }
+        self.revision_parts
+            .sort_by(|left, right| left.0.cmp(&right.0));
         let mut digest = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
-        for (path, bytes) in &self.source_bytes {
-            digest.update(path.to_string_lossy().as_bytes());
+        for (key, bytes) in &self.revision_parts {
+            digest.update(key.as_bytes());
             digest.update(&[0]);
             digest.update(bytes);
             digest.update(&[0xff]);

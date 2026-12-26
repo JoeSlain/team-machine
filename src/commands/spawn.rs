@@ -6970,36 +6970,15 @@ fn resolve_spawn_candidate(
     }
     // prepare the winning launch plan's harness home once, after resolved_cwd (including agent
     // state/path workspaces) is finalized. outer selector probes skip prepareHome; dry-run/preview is readonly.
-    let harness_script_name = match harness {
-        crate::harness::Harness::Agy => Some("agy"),
-        crate::harness::Harness::Claude => Some("claude"),
-        _ => None,
-    };
-    if !probe
-        && let Some(script_name) =
-            harness_script_name.filter(|name| crate::scripts::has_account_harness(name))
-    {
-        let script_home: Option<PathBuf> = match harness {
-            crate::harness::Harness::Agy => Some(crate::activity::agy_home(&env)),
-            crate::harness::Harness::Claude => env
-                .get("CLAUDE_CONFIG_DIR")
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from)),
-            _ => None,
-        };
-        let prepared = crate::scripts::harness_prepare_home(
-            script_name,
-            script_home.as_deref(),
+    if !probe {
+        let prepared = crate::session_launch::prepare_provider_home(
+            harness,
             Some(resolved_cwd.as_path()).filter(|cwd| !request.dry_run || cwd.is_dir()),
-            crate::scripts::HarnessPreparePurpose::Launch,
+            &mut env,
             request.dry_run,
         );
         match prepared {
             Ok(Some(prepared)) => {
-                for key in &prepared.env_remove {
-                    env.remove(key);
-                }
-                env.extend(prepared.env);
                 if !request.dry_run {
                     env.insert(HARNESS_HOME_PREPARED_ENV.to_string(), "1".to_string());
                 }
@@ -7019,7 +6998,7 @@ fn resolve_spawn_candidate(
                     return Err(error);
                 }
                 tracing::warn!(
-                    harness = script_name,
+                    harness = harness.as_str(),
                     "prepare harness home failed: {error:#}"
                 );
             }

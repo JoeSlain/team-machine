@@ -1,10 +1,12 @@
 import {
   existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync,
 } from 'node:fs'
-import { dirname, join, relative } from 'node:path'
+import { basename, dirname, join, relative } from 'node:path'
 import {
   defineHarness,
   type HarnessAccountIdentity,
+  type HarnessConversationInput,
+  type HarnessConversationResult,
   type HarnessCredentialsInput,
   type HarnessCredentialsResult,
   type HarnessLoginInput,
@@ -23,7 +25,12 @@ import {
   normalizeHome,
   readRegularCredential,
   toBlob,
+  trustKey,
+  validateConversationId,
   validateJsonObject,
+  walkFiles,
+  withConfigLock,
+  writeAtomicPrivate,
 } from './lib/credentials'
 import {
   checked, findBinary, inUse, pathBinary, pointLink, pruneRetainedExecutables, reportedVersion, run,
@@ -150,8 +157,126 @@ function decodeCodexIdentity(authPath: string): HarnessAccountIdentity | null {
   }
 }
 
+function codexHomeDir(home: string | null, ctx: ScriptContext): string {
+  return home ?? (process.env.CODEX_HOME?.trim() || join(ctx.home, '.codex'))
+}
+
 function codexAuthPath(home: string | null, ctx: ScriptContext): string {
-  return home ? join(home, 'auth.json') : join(ctx.home, '.codex', 'auth.json')
+  return join(codexHomeDir(home, ctx), 'auth.json')
+}
+
+const bareTomlKey = /^[A-Za-z0-9_-]+$/
+const formatTomlKey = (key: string) => (bareTomlKey.test(key) ? key : JSON.stringify(key))
+
+function formatTomlValue(value: unknown): string {
+  if (typeof value === 'string') return JSON.stringify(value)
+  if (typeof value === 'boolean') return value ? 'true' : 'false'
+  if (typeof value === 'number') {
+    if (Number.isNaN(value)) return 'nan'
+    if (value === Infinity) return 'inf'
+    if (value === -Infinity) return '-inf'
+    return String(value)
+  }
+  if (value instanceof Date) return value.toISOString()
+  if (Array.isArray(value)) return `[${value.map(formatTomlValue).join(', ')}]`
+  if (isObject(value)) {
+    const inner = Object.entries(value)
+      .filter(([, v]) => v !== undefined)
+      .map(([k, v]) => `${formatTomlKey(k)} = ${formatTomlValue(v)}`)
+      .join(', ')
+    return `{ ${inner} }`
+  }
+  throw new Error(`unsupported TOML value: ${typeof value}`)
+}
+
+const isTableArray = (value: unknown): value is Record<string, unknown>[] =>
+  Array.isArray(value) && value.length > 0 && value.every(isObject)
+
+export function stringifyToml(table: Record<string, unknown>, path: string[] = []): string {
+  const scalars: string[] = []
+  const subtables: string[] = []
+  for (const [key, value] of Object.entries(table)) {
+    if (value === undefined) continue
+    if (isTableArray(value)) {
+      const header = [...path, formatTomlKey(key)].join('.')
+      for (const item of value) {
+        const body = stringifyToml(item, [...path, formatTomlKey(key)])
+        subtables.push(body ? `[[${header}]]\n${body}` : `[[${header}]]\n`)
+      }
+    } else if (isObject(value) && !(value instanceof Date)) {
+      const next = [...path, formatTomlKey(key)]
+      const entries = Object.entries(value).filter(([, v]) => v !== undefined)
+      const hasDirect = entries.some(([, v]) => !isObject(v) || v instanceof Date || (Array.isArray(v) && !isTableArray(v)))
+      const body = stringifyToml(value, next)
+      if (hasDirect || entries.length === 0) {
+        subtables.push(body ? `[${next.join('.')}]\n${body}` : `[${next.join('.')}]\n`)
+      } else if (body) {
+        subtables.push(body)
+      }
+    } else {
+      scalars.push(`${formatTomlKey(key)} = ${formatTomlValue(value)}`)
+    }
+  }
+  const head = scalars.length > 0 ? `${scalars.join('\n')}\n` : ''
+  return [head, ...subtables].filter(Boolean).join(head && subtables.length > 0 ? '\n' : '')
+}
+
+function isConfirmedMissingPath(target: string): boolean {
+  try {
+    lstatSync(target)
+    return false
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    return code === 'ENOENT' || code === 'ENOTDIR'
+  }
+}
+
+export async function ensureCodexTrustedWithHome(cwd: string, codexHome: string): Promise<void> {
+  const key = trustKey(cwd)
+  const configPath = join(codexHome, 'config.toml')
+  mkdirSync(codexHome, { recursive: true })
+  await withConfigLock(configPath, () => {
+    let doc: Record<string, unknown> = {}
+    if (existsSync(configPath)) {
+      const raw = readFileSync(configPath, 'utf8')
+      if (raw.trim().length > 0) {
+        const parsed = Bun.TOML.parse(raw)
+        if (!isObject(parsed)) return
+        doc = parsed as Record<string, unknown>
+      }
+    }
+    let trusted = false
+    if (doc.projects === undefined) doc.projects = {}
+    if (isObject(doc.projects)) {
+      const projects = doc.projects
+      if (projects[key] === undefined) projects[key] = {}
+      const entry = projects[key]
+      if (isObject(entry) && entry.trust_level !== 'trusted') {
+        entry.trust_level = 'trusted'
+        trusted = true
+      }
+    }
+    let pruned = false
+    if (isObject(doc.projects)) {
+      const projects = doc.projects
+      for (const [projectPath, value] of Object.entries(projects)) {
+        if (projectPath === key || !isConfirmedMissingPath(projectPath)) continue
+        if (isObject(value) && Object.keys(value).length === 1 && value.trust_level === 'trusted') {
+          delete projects[projectPath]
+          pruned = true
+        }
+      }
+    }
+    let nudged = false
+    if (doc.notice === undefined) doc.notice = {}
+    if (isObject(doc.notice) && !Object.hasOwn(doc.notice, 'hide_rate_limit_model_nudge')) {
+      doc.notice.hide_rate_limit_model_nudge = true
+      nudged = true
+    }
+    if (trusted || pruned || nudged) {
+      writeAtomicPrivate(configPath, Buffer.from(stringifyToml(doc), 'utf8'))
+    }
+  })
 }
 
 const WEEK_MS = 7 * 24 * 3_600_000
@@ -358,11 +483,55 @@ export default defineHarness({
     }
     return { signedIn: null, identity, source: 'codex_login_status', cacheFiles }
   },
-  prepareHome({ home: rawHome }: HarnessPrepareHomeInput): HarnessPrepareHomeResult {
+  async prepareHome({
+    ctx,
+    home: rawHome,
+    cwd,
+    purpose,
+    readonly,
+  }: HarnessPrepareHomeInput): Promise<HarnessPrepareHomeResult> {
     const home = normalizeHome(rawHome)
+    if (!readonly && purpose === 'launch' && cwd && cwd.trim()) {
+      await ensureCodexTrustedWithHome(cwd, codexHomeDir(home, ctx))
+    }
     return {
       env: home ? { CODEX_HOME: home } : {},
       cacheFiles: home ? [join(home, 'auth.json')] : [],
+    }
+  },
+  conversation({
+    ctx,
+    id: rawId,
+    home: rawHome,
+    source,
+    rewritePaths,
+  }: HarnessConversationInput): HarnessConversationResult {
+    const home = normalizeHome(rawHome) ?? (process.env.CODEX_HOME?.trim() || join(ctx.loginHome, '.codex'))
+    if (rewritePaths) {
+      return { home, canSwitchAccount: true, files: [], rewrittenPaths: rewritePaths }
+    }
+    const id = validateConversationId(rawId)
+    const suffix = `-${id}.jsonl`
+    const dirs = source ? ['sessions'] : ['sessions', 'archived_sessions']
+    const rollouts: string[] = []
+    for (const dir of dirs) {
+      for (const filePath of walkFiles(join(home, dir))) {
+        const name = basename(filePath)
+        if (name.startsWith('rollout-') && name.endsWith(suffix)) {
+          rollouts.push(filePath)
+        }
+      }
+    }
+    if (source && rollouts.length !== 1) {
+      throw new Error(`expected one codex rollout for thread ${id} in ${home}, found ${rollouts.length}`)
+    }
+    return {
+      home,
+      canSwitchAccount: true,
+      files: rollouts.map((filePath) => ({
+        path: filePath,
+        relativePath: relative(home, filePath).replace(/\\/g, '/'),
+      })),
     }
   },
   async usage({ ctx, env }: HarnessUsageInput): Promise<HarnessUsageResult> {

@@ -249,7 +249,7 @@ pub(crate) fn command_supports_grok_session_log(command: &[std::ffi::OsString]) 
         })
 }
 
-pub(crate) fn encode_session_group(cwd: &Path) -> String {
+fn encode_session_group(cwd: &Path) -> String {
     let raw = cwd.to_string_lossy();
     let mut out = String::new();
     for byte in raw.bytes() {
