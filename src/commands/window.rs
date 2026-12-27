@@ -3901,7 +3901,7 @@ fn status(all: bool, json: bool) -> Result<i32> {
             return Ok(0);
         }
         println!(
-            "{:<12} {:>10} {:>13}  {:<7}  {:<17}  oldest active",
+            "{:<12} {:>10} {:>13}  {:<7}  {:<17}  oldest active (queue + run)",
             "machine", "heavy held", "heavy waiting", "quiet", "oldest wait"
         );
         let now_ms = crate::events::now_ms();

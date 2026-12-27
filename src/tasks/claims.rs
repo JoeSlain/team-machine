@@ -1377,7 +1377,7 @@ pub(super) fn cache_matches_task_refs(
 ) -> Result<bool> {
     let cached: std::collections::HashMap<_, _> = cached
         .iter()
-        .map(|(_, _, entry)| (entry.id(), entry))
+        .map(|(_, entry)| (entry.id(), entry))
         .collect();
     let mut refs: Vec<(String, String)> = task_ref_oids(lane)?.into_iter().collect();
     // a blob the object cache already parsed compares in place, uncloned
@@ -1436,7 +1436,7 @@ pub(super) fn foreign_cache_ownership(
     };
     if !cache_matches_task_refs(&lane, &entries)? {
         let mut mentioned = Vec::new();
-        for (path, fingerprint, entry) in entries {
+        for (file, entry) in entries {
             if !entry.mentions_owner(owner) {
                 continue;
             }
@@ -1444,8 +1444,8 @@ pub(super) fn foreign_cache_ownership(
                 CachedTask::Full(record) => mentioned.push(record),
                 CachedTask::Terminal(_) => {
                     if let Some(record) = read_task_file_uncached(
-                        &path,
-                        fingerprint,
+                        &file.path,
+                        file.fingerprint,
                         true,
                         &Cell::new(false),
                         &|_| true,
@@ -1462,7 +1462,7 @@ pub(super) fn foreign_cache_ownership(
     }
     let mut held: Vec<_> = entries
         .into_iter()
-        .filter_map(|(_, _, entry)| match entry {
+        .filter_map(|(_, entry)| match entry {
             CachedTask::Full(record) if holds(&record) => Some(record),
             _ => None,
         })
@@ -1975,8 +1975,8 @@ pub(super) fn claim_should_release(
 
 #[derive(Clone)]
 pub(crate) struct MirrorEntry {
-    pub(crate) path: PathBuf,
-    pub(crate) fingerprint: Option<(u64, u128)>,
+    /// the listed file behind a scanned entry; a record handed over directly has none.
+    file: Option<Arc<ListedTask>>,
     pub(crate) project: Option<Arc<str>>,
     pub(super) task: CachedTask,
 }
@@ -2016,11 +2016,20 @@ impl MirrorEntry {
 
     pub(crate) fn from_record(record: Arc<TaskRecord>, project: Option<Arc<str>>) -> Self {
         Self {
-            path: PathBuf::new(),
-            fingerprint: None,
+            file: None,
             project,
             task: CachedTask::Full(record),
         }
+    }
+
+    /// the file and the version of it this entry was read from.
+    pub(crate) fn version(&self) -> Option<(&Path, (u64, u128))> {
+        let file = self.file.as_ref()?;
+        Some((&file.path, file.fingerprint?))
+    }
+
+    pub(crate) fn blocked_by(&self, id: &str) -> bool {
+        self.task.blocked_by(id)
     }
 
     pub(crate) fn is_cloud_authority(&self) -> bool {
@@ -2048,9 +2057,13 @@ impl MirrorEntry {
         if let CachedTask::Full(record) = &self.task {
             return Ok(Arc::clone(record));
         }
+        let file = self
+            .file
+            .as_ref()
+            .context("a closed task was scanned without its file")?;
         let Some(record) = read_task_file_uncached(
-            &self.path,
-            self.fingerprint,
+            &file.path,
+            file.fingerprint,
             false,
             &Cell::new(false),
             &|_| true,
@@ -2058,7 +2071,7 @@ impl MirrorEntry {
         else {
             bail!(
                 "task file {} vanished during mirror projection",
-                self.path.display()
+                file.path.display()
             );
         };
         if let Some(project) = self.project.as_deref()
@@ -2079,9 +2092,8 @@ pub(crate) fn scan_complete_entries(dir: &Path, project: Option<&str>) -> Result
     let project_arc: Option<Arc<str>> = project.map(Arc::from);
     Ok(scan_files_listed_cached(dir, true, &Cell::new(false))?
         .into_iter()
-        .map(|(path, fingerprint, task)| MirrorEntry {
-            path,
-            fingerprint,
+        .map(|(file, task)| MirrorEntry {
+            file: Some(file),
             project: project_arc.clone(),
             task,
         })
@@ -2146,7 +2158,10 @@ pub(crate) fn scan_and_release_dead_claims_entries(
                     updated.project = Some(project.to_string());
                 }
                 let slot = &mut std::sync::Arc::make_mut(&mut records)[index];
-                slot.fingerprint = task_file_fingerprint(&slot.path);
+                slot.file = slot.file.take().map(|file| {
+                    let fingerprint = task_file_fingerprint(&file.path);
+                    ListedTask::new(file.path.clone(), file.inode, fingerprint)
+                });
                 slot.task = CachedTask::from_record(Arc::new(updated));
             }
             Err(error) => {
@@ -2242,7 +2257,7 @@ pub(super) fn mirror_scan(dir: &Path, project: Option<&str>) -> Arc<MirrorScan> 
         scan_task_listing_cached(&listing, false, &Cell::new(false))
             .unwrap_or_default()
             .into_iter()
-            .map(|(path, fingerprint, mut task)| {
+            .map(|(file, mut task)| {
                 if let (Some(project), CachedTask::Full(record)) = (project, &mut task)
                     && record.project.as_deref() != Some(project)
                 {
@@ -2260,8 +2275,7 @@ pub(super) fn mirror_scan(dir: &Path, project: Option<&str>) -> Arc<MirrorScan> 
                     );
                 }
                 MirrorEntry {
-                    path,
-                    fingerprint,
+                    file: Some(file),
                     project: project_arc.clone(),
                     task,
                 }

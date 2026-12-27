@@ -620,6 +620,7 @@ pub(super) fn project_session_views_for_actor(
         view.record.cwd.clear();
         view.record.pending_question = None;
         view.record.latest_summary = None;
+        view.record.last_error = None;
         view.record.title = None;
         view.record.slug = None;
         view.record.harness_session_id = None;
@@ -638,25 +639,6 @@ pub(super) fn project_session_views_for_actor(
 #[cfg(test)]
 mod backend_identity_projection_tests {
     use super::*;
-
-    fn observer_actor() -> crate::authorization::Actor {
-        let now = session::now_ms();
-        crate::authorization::Actor {
-            reply_source_session: None,
-            claim_version: crate::authorization::ACTOR_CLAIM_VERSION,
-            permission_profile: None,
-            large_model: false,
-            kind: crate::authorization::ActorKind::AgentSession,
-            id: "p-observer".to_string(),
-            grants: Vec::new(),
-            issued_at_ms: now,
-            expires_at_ms: now + 1_000,
-            machine_id: None,
-            project_id: None,
-            parent_id: None,
-            team_run_id: None,
-        }
-    }
 
     fn backend_receipt(
         provider_id: &str,
@@ -722,7 +704,8 @@ mod backend_identity_projection_tests {
             r#"{
                 "id": "ab-muse", "pid": 1, "command": ["claude"],
                 "cwd": "/tmp/proj", "scope": "proj", "harness": "claude",
-                "state": "running", "awaiting_answer": false, "started_at_ms": 1,
+                "state": "errored", "awaiting_answer": false, "started_at_ms": 1,
+                "last_error": "provider response",
                 "socket_path": "/tmp/ab-muse.sock", "pty_log_path": "/tmp/ab-muse.pty.log",
                 "events_path": "/tmp/ab-muse.events.jsonl", "summary_path": "/tmp/ab-muse.md"
             }"#,
@@ -778,11 +761,13 @@ mod backend_identity_projection_tests {
 
     #[test]
     fn fleet_observer_projection_keeps_backend_identity_without_secrets() {
-        let actor = observer_actor();
+        use crate::authorization::{Actor, ActorKind};
+        let actor = Actor::unprivileged(ActorKind::AgentSession, "p-observer", session::now_ms());
         let mut views = vec![muse_view()];
         project_session_views_for_actor(&actor, &mut views);
         let record = &views[0].record;
         assert!(record.provider_env.is_empty());
+        assert!(record.last_error.is_none());
         assert!(record.launch_receipt.is_some());
         assert!(record.runner_schema.is_some());
         assert_eq!(session::backend_provider(record), "meta");

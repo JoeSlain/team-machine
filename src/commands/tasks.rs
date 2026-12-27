@@ -833,27 +833,6 @@ fn list_reads(cwd: &Path, all_projects: bool, global: bool) -> Result<Vec<ListRe
 struct DependencyLane {
     records: Vec<tasks::MirrorEntry>,
     project: Option<String>,
-    by_id: std::collections::HashMap<String, Vec<usize>>,
-    reverse: std::collections::HashMap<String, Vec<usize>>,
-}
-
-impl DependencyLane {
-    fn new(records: Vec<tasks::MirrorEntry>, project: Option<String>) -> Self {
-        let mut by_id = std::collections::HashMap::<String, Vec<usize>>::new();
-        let mut reverse = std::collections::HashMap::<String, Vec<usize>>::new();
-        for (index, entry) in records.iter().enumerate() {
-            by_id.entry(entry.id().to_string()).or_default().push(index);
-            for blocker in entry.blockers() {
-                reverse.entry(blocker).or_default().push(index);
-            }
-        }
-        Self {
-            records,
-            project,
-            by_id,
-            reverse,
-        }
-    }
 }
 
 impl ListRead {
@@ -861,13 +840,6 @@ impl ListRead {
         &self,
         filter: &tasks::TaskFilter,
     ) -> Result<(PathBuf, std::sync::Arc<DependencyLane>)> {
-        type Snapshot = Option<(tasks::DependencyLaneStamp, std::sync::Arc<DependencyLane>)>;
-        type Cache = std::collections::HashMap<
-            (PathBuf, Option<String>),
-            std::sync::Arc<std::sync::Mutex<Snapshot>>,
-        >;
-        static CACHE: std::sync::OnceLock<std::sync::Mutex<Cache>> = std::sync::OnceLock::new();
-        // keyed by `(dir, project)` so `Current` and `Other` share one snapshot per repo lane.
         let (dir, project, git_root) = match self {
             ListRead::Current(cwd, project) => {
                 let (dir, git) = tasks::project_read_dir(cwd);
@@ -880,6 +852,23 @@ impl ListRead {
             ),
             ListRead::Global(dir) => (dir.clone(), None, None),
         };
+        let version = match tasks::lane_source(&dir, git_root) {
+            tasks::LaneSource::Folder => {
+                let records = tasks::scan_complete_entries(&dir, project.as_deref())?;
+                return Ok((
+                    dir,
+                    std::sync::Arc::new(DependencyLane { records, project }),
+                ));
+            }
+            tasks::LaneSource::Refs(version) => version,
+        };
+        type Snapshot = Option<(tasks::RefLaneVersion, std::sync::Arc<DependencyLane>)>;
+        type Cache = std::collections::HashMap<
+            (PathBuf, Option<String>),
+            std::sync::Arc<std::sync::Mutex<Snapshot>>,
+        >;
+        static CACHE: std::sync::OnceLock<std::sync::Mutex<Cache>> = std::sync::OnceLock::new();
+        // keyed by `(dir, project)` so `Current` and `Other` share one snapshot per repo lane.
         let key = (dir.clone(), project.clone());
         let slot = {
             let mut cache = CACHE
@@ -892,35 +881,21 @@ impl ListRead {
             cache.entry(key).or_default().clone()
         };
         let mut cached = slot.lock().unwrap_or_else(|e| e.into_inner());
-        let stamp = tasks::dependency_lane_stamp(&dir, git_root);
         if let Some((seen, snapshot)) = cached.as_ref()
-            && stamp.as_ref() == Some(seen)
+            && version.as_ref() == Some(seen)
         {
             return Ok((dir, snapshot.clone()));
         }
         let project_arc: Option<std::sync::Arc<str>> = project.as_deref().map(std::sync::Arc::from);
-        let (actual_dir, records) = if stamp
-            .as_ref()
-            .is_some_and(tasks::DependencyLaneStamp::reads_cloud_cache)
-            || git_root.is_none()
-        {
-            let records = tasks::scan_complete_entries(&dir, project.as_deref())?;
-            (dir, records)
-        } else {
-            let (dir, records) = self.records(filter)?;
-            let records = records
-                .into_iter()
-                .map(|record| {
-                    tasks::MirrorEntry::from_record(
-                        std::sync::Arc::new(record),
-                        project_arc.clone(),
-                    )
-                })
-                .collect();
-            (dir, records)
-        };
-        let snapshot = std::sync::Arc::new(DependencyLane::new(records, project));
-        *cached = stamp.map(|stamp| (stamp, snapshot.clone()));
+        let (actual_dir, records) = self.records(filter)?;
+        let records = records
+            .into_iter()
+            .map(|record| {
+                tasks::MirrorEntry::from_record(std::sync::Arc::new(record), project_arc.clone())
+            })
+            .collect();
+        let snapshot = std::sync::Arc::new(DependencyLane { records, project });
+        *cached = version.map(|version| (version, snapshot.clone()));
         Ok((actual_dir, snapshot))
     }
 }
@@ -962,35 +937,28 @@ fn select_task_dependencies(
     lanes: &[std::sync::Arc<DependencyLane>],
     record: &TaskRecord,
 ) -> Vec<TaskRecord> {
+    let entries = || lanes.iter().flat_map(|lane| &lane.records);
     let mut wanted: std::collections::BTreeSet<String> = record.blockers().into_iter().collect();
     wanted.insert(record.id.clone());
-    for lane in lanes {
-        if let Some(indices) = lane.reverse.get(&record.id) {
-            wanted.extend(indices.iter().map(|&i| lane.records[i].id().to_string()));
-        }
-    }
+    wanted.extend(
+        entries()
+            .filter(|entry| entry.blocked_by(&record.id))
+            .map(|entry| entry.id().to_string()),
+    );
     let mut status_inputs = wanted.clone();
-    for lane in lanes {
-        for id in &wanted {
-            if let Some(indices) = lane.by_id.get(id) {
-                for &index in indices {
-                    status_inputs.extend(lane.records[index].blockers());
-                }
-            }
-        }
-    }
+    status_inputs.extend(
+        entries()
+            .filter(|entry| wanted.contains(entry.id()))
+            .flat_map(|entry| entry.blockers()),
+    );
     let mut records = Vec::new();
     for lane in lanes {
-        let mut indices: Vec<usize> = status_inputs
+        let needed = lane
+            .records
             .iter()
-            .filter_map(|id| lane.by_id.get(id))
-            .flatten()
-            .copied()
-            .collect();
-        indices.sort_unstable();
-        indices.dedup();
-        records.extend(indices.into_iter().filter_map(|i| {
-            let mut record = std::sync::Arc::unwrap_or_clone(lane.records[i].materialize().ok()?);
+            .filter(|entry| status_inputs.contains(entry.id()));
+        records.extend(needed.filter_map(|entry| {
+            let mut record = std::sync::Arc::unwrap_or_clone(entry.materialize().ok()?);
             record.body.clear();
             if lane.project.is_some() {
                 record.project.clone_from(&lane.project);
@@ -3378,7 +3346,10 @@ mod tests {
                 .all(|e| e.as_full().is_none())
         );
 
-        let lane = std::sync::Arc::new(super::DependencyLane::new(entries, Some("p-test".into())));
+        let lane = std::sync::Arc::new(super::DependencyLane {
+            records: entries,
+            project: Some("p-test".into()),
+        });
         let target = crate::tasks::load_record(root, "t-target").unwrap();
         let deps = super::select_task_dependencies(&[lane], &target);
         let ids: std::collections::BTreeSet<&str> = deps.iter().map(|r| r.id.as_str()).collect();

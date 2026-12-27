@@ -167,14 +167,14 @@ enum ProjectedTaskKey {
     Full(std::sync::Weak<crate::tasks::TaskRecord>),
     /// Unchanged terminal task verified via file path + live fingerprint, so
     /// the projection map pins zero full `TaskRecord` bytes in memory.
-    Terminal(PathBuf, Option<(u64, u128)>),
+    Terminal(Option<(PathBuf, (u64, u128))>),
 }
 
 impl ProjectedTaskKey {
     fn from_entry(entry: &crate::tasks::MirrorEntry) -> Self {
         match entry.as_full() {
             Some(record) => Self::Full(Arc::downgrade(record)),
-            None => Self::Terminal(entry.path.clone(), entry.fingerprint),
+            None => Self::Terminal(entry.version().map(|(path, at)| (path.to_path_buf(), at))),
         }
     }
 
@@ -183,9 +183,9 @@ impl ProjectedTaskKey {
             (Self::Full(weak), Some(record)) => {
                 weak.strong_count() > 0 && std::ptr::eq(weak.as_ptr(), Arc::as_ptr(record))
             }
-            (Self::Terminal(path, fingerprint), None) => {
-                fingerprint.is_some() && path == &entry.path && *fingerprint == entry.fingerprint
-            }
+            (Self::Terminal(Some((path, at))), None) => entry
+                .version()
+                .is_some_and(|(now, seen)| *at == seen && path.as_os_str() == now.as_os_str()),
             _ => false,
         }
     }

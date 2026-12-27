@@ -237,6 +237,11 @@ fn finished_dir() -> Result<PathBuf> {
 }
 
 fn record_path(id: &str) -> Result<PathBuf> {
+    if id.contains('/') || id.contains(char::is_whitespace) {
+        bail!(
+            "expected a wait job id like w-123abc. Start a command with tm wait --exec '<command>' --timeout <duration>"
+        );
+    }
     Ok(record_path_in(&jobs_dir()?, id))
 }
 
@@ -593,24 +598,9 @@ fn read_job_unlocked(path: &Path) -> Result<WaitJob> {
 }
 
 pub(crate) fn load_job(id: &str) -> Result<WaitJob> {
-    let active = record_path(id)?;
-    if active.try_exists()? {
-        match load_job_at(&active) {
-            Ok(job) => return Ok(job),
-            Err(error) => {
-                let finished = finished_record_path(id)?;
-                if finished.try_exists()? {
-                    return read_job_unlocked(&finished);
-                }
-                return Err(error);
-            }
-        }
-    }
-    let finished = finished_record_path(id)?;
-    if finished.try_exists()? {
-        return read_job_unlocked(&finished);
-    }
-    load_job_at(&active)
+    load_named_job(id)?.ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, format!("no wait job {id}")).into()
+    })
 }
 
 pub(crate) fn load_named_job(id: &str) -> Result<Option<WaitJob>> {
@@ -682,34 +672,17 @@ pub(crate) fn store_job(job: &WaitJob) -> Result<WaitJob> {
     let lock_path = path.with_extension("lock");
     let lock = crate::session_id::FileLock::acquire(&lock_path)?;
     let mut published = job.clone();
-    if !path.try_exists()? {
+    let active = path.try_exists()?;
+    let archived = if active {
+        None
+    } else {
         let finished = finished_record_path(&job.id)?;
-        if finished.try_exists()? {
-            let current = read_job_unlocked(&finished)?;
-            published = current.clone();
-            if job.state == current.state
-                && job.exit_code == current.exit_code
-                && job.signal == current.signal
-                && job.finished_at_ms == current.finished_at_ms
-                && published.wake.is_none()
-            {
-                published.wake = job.wake.clone();
-            }
-            published.read_bytes = published
-                .read_bytes
-                .into_iter()
-                .chain(current.read_bytes)
-                .chain(job.read_bytes)
-                .max();
-            write_job_unlocked(&finished, &published)?;
-            drop(lock);
-            let _ = fs::remove_file(&lock_path);
-            return Ok(published);
-        }
-    }
-    if path.try_exists()? {
-        let current = read_job_unlocked(&path)?;
-        if current.state != WaitState::Running {
+        finished.try_exists()?.then_some(finished)
+    };
+    let path = archived.as_ref().unwrap_or(&path);
+    if active || archived.is_some() {
+        let current = read_job_unlocked(path)?;
+        if archived.is_some() || current.state != WaitState::Running {
             published = current.clone();
             if job.state == current.state
                 && job.exit_code == current.exit_code
@@ -752,7 +725,11 @@ pub(crate) fn store_job(job: &WaitJob) -> Result<WaitJob> {
             .chain(job.read_bytes)
             .max();
     }
-    write_job_unlocked(&path, &published)?;
+    write_job_unlocked(path, &published)?;
+    if archived.is_some() {
+        drop(lock);
+        let _ = fs::remove_file(&lock_path);
+    }
     Ok(published)
 }
 
@@ -774,15 +751,28 @@ fn write_job_unlocked(path: &Path, job: &WaitJob) -> Result<()> {
     Ok(())
 }
 
-/// short, typo-resistant, distinct from session ids. six hex digits: four collided across the fleet often enough that an agent read a peer's job as its own.
-fn allocate_id() -> Result<String> {
+/// an id owns its output until the archived record expires. hold the same lock as the archiver through publication.
+fn create_job(build: impl FnOnce(String) -> WaitJob) -> Result<WaitJob> {
     let dir = jobs_dir()?;
+    let finished = finished_dir()?;
     for _ in 0..64 {
         let suffix = format!("{:06x}", rand::random::<u32>() & 0xff_ffff);
         let id = format!("w-{suffix}");
-        if !dir.join(format!("{id}.json")).exists() {
-            return Ok(id);
+        let path = record_path_in(&dir, &id);
+        let Some(_lock) = crate::session_id::FileLock::try_acquire(&path.with_extension("lock"))?
+        else {
+            continue;
+        };
+        if path.try_exists()? || record_path_in(&finished, &id).try_exists()? {
+            continue;
         }
+        let job = build(id);
+        if !matches!(job.recovery, Some(WaitRecovery::Reminder { .. })) {
+            arm_delegation(&job.id)?;
+        }
+        remove_file_if_present(&log_path(&job.id)?)?;
+        write_job_unlocked(&path, &job)?;
+        return Ok(job);
     }
     bail!("could not allocate a wait job id")
 }
@@ -1294,9 +1284,9 @@ fn start(
         anyhow::bail!("{}", stalled_rearm_refusal(&older, &newer, &command));
     }
 
-    let job = WaitJob {
-        id: allocate_id()?,
-        command: command.clone(),
+    let job = create_job(|id| WaitJob {
+        id,
+        command,
         cwd: cwd.to_string_lossy().into_owned(),
         label,
         message: None,
@@ -1322,11 +1312,8 @@ fn start(
         observed_at_ms: None,
         observed_summary: None,
         remote_commands: Vec::new(),
-    };
-    arm_delegation(&job.id)?;
-    store_job(&job)?;
+    })?;
     drop(_arming);
-    let _ = fs::remove_file(log_path(&job.id)?);
     // a caller arming its own command stays on the call long enough to take a quick result directly; the marker tells the supervisor it is still here.
     let inline =
         (own_command && session.is_some() && session == crate::authorization::current_session())
@@ -4514,11 +4501,12 @@ pub fn run_wake(request: WakeRequest) -> Result<i32> {
         return Ok(0);
     }
     let seconds = delay_ms.div_ceil(1000);
+    let cwd = std::env::current_dir()?;
     let started_at_ms = session::now_ms();
-    let job = WaitJob {
-        id: allocate_id()?,
+    let job = create_job(|id| WaitJob {
+        id,
         command: format!("sleep {seconds}"),
-        cwd: std::env::current_dir()?.to_string_lossy().into_owned(),
+        cwd: cwd.to_string_lossy().into_owned(),
         label: Some(format!("wake {session_id}")),
         message: Some(message.to_string()),
         session: Some(session_id.clone()),
@@ -4545,9 +4533,7 @@ pub fn run_wake(request: WakeRequest) -> Result<i32> {
         observed_at_ms: None,
         observed_summary: None,
         remote_commands: Vec::new(),
-    };
-    store_job(&job)?;
-    let _ = fs::remove_file(log_path(&job.id)?);
+    })?;
     let job = spawn_supervisor(&job.id)?;
     if request.json {
         println!("{}", serde_json::to_string_pretty(&job.shown())?);

@@ -520,7 +520,7 @@ struct SlotSnapshotCache {
 }
 
 type MaterializedTerminalMap =
-    std::collections::HashMap<PathBuf, (Option<(u64, u128)>, Arc<crate::tasks::TaskRecord>)>;
+    std::collections::HashMap<PathBuf, ((u64, u128), Arc<crate::tasks::TaskRecord>)>;
 
 struct CachedSlotDir {
     entries: Arc<Vec<crate::tasks::MirrorEntry>>,
@@ -621,21 +621,18 @@ fn build_slot_scans(
             if !needed {
                 continue;
             }
-            if entry.fingerprint.is_some()
-                && let Some((prev_fp, prev_record)) = prev_materialized.get(&entry.path)
-                && *prev_fp == entry.fingerprint
-            {
-                rows.push(Arc::clone(prev_record));
-                next_materialized.insert(
-                    entry.path.clone(),
-                    (entry.fingerprint, Arc::clone(prev_record)),
-                );
+            let version = entry.version();
+            let kept = version.and_then(|(path, at)| {
+                let (seen, record) = prev_materialized.get(path)?;
+                (*seen == at).then(|| Arc::clone(record))
+            });
+            let Some(record) = kept.or_else(|| entry.materialize().ok()) else {
                 continue;
+            };
+            if let Some((path, at)) = version {
+                next_materialized.insert(path.to_path_buf(), (at, Arc::clone(&record)));
             }
-            if let Ok(record) = entry.materialize() {
-                rows.push(Arc::clone(&record));
-                next_materialized.insert(entry.path.clone(), (entry.fingerprint, record));
-            }
+            rows.push(record);
         }
 
         let rows = Arc::new(rows);

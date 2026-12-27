@@ -1515,28 +1515,34 @@ fn owners_path() -> Result<PathBuf> {
     Ok(crate::paths::state_dir()?.join("moved-sessions.json"))
 }
 
-fn load_owners() -> BTreeMap<String, String> {
-    owners_path()
-        .ok()
-        .and_then(|path| std::fs::read(path).ok())
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
-}
+type Owners = BTreeMap<String, String>;
 
 pub fn moved_owner(session_id: &str) -> Option<String> {
-    load_owners().remove(session_id)
+    use std::sync::Arc;
+    static OWNERS: session::StampedMemo<session::FileVersion, Arc<Owners>> =
+        session::StampedMemo::new();
+    let path = owners_path().ok()?;
+    let version = session::file_version(&path).ok()??;
+    OWNERS
+        .get_or_read(&path, version, || {
+            crate::paths::read_json(&path).map(Arc::new)
+        })
+        .ok()?
+        .get(session_id)
+        .cloned()
 }
 
 pub fn set_owner(session_id: &str, machine_id: &str, prefix_owner: Option<&str>) -> Result<()> {
     static OWNER_WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _write = OWNER_WRITES.lock().expect("move owner lock poisoned");
-    let mut owners = load_owners();
+    let path = owners_path()?;
+    let mut owners: Owners = crate::paths::read_json_opt(&path)?.unwrap_or_default();
     if prefix_owner == Some(machine_id) {
         owners.remove(session_id);
     } else {
         owners.insert(session_id.to_string(), machine_id.to_string());
     }
-    crate::paths::atomic_write_private(&owners_path()?, &serde_json::to_vec_pretty(&owners)?)
+    crate::paths::atomic_write_private(&path, &serde_json::to_vec_pretty(&owners)?)
 }
 
 /// preserve the driver before release since stopping cancels waits and revokes its bearer.
@@ -2019,6 +2025,22 @@ fn walk(path: &Path) -> Result<Vec<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moved_owner_tracks_replacements_without_overwriting_unreadable_routes() {
+        let _home = crate::machine::TempStateHome::new();
+        let path = owners_path().unwrap();
+        assert_eq!(moved_owner("s1"), None);
+        set_owner("s1", "mc-a", None).unwrap();
+        assert_eq!(moved_owner("s1").as_deref(), Some("mc-a"));
+        set_owner("s1", "mc-b", None).unwrap();
+        assert_eq!(moved_owner("s1").as_deref(), Some("mc-b"));
+        set_owner("s1", "mc-c", Some("mc-c")).unwrap();
+        assert_eq!(moved_owner("s1"), None);
+        crate::paths::atomic_write_private(&path, b"{").unwrap();
+        assert!(set_owner("s2", "mc-a", None).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"{");
+    }
 
     #[test]
     fn respawn_account_switch_carries_claude_thread_without_losing_turns() {

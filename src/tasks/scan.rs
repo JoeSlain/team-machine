@@ -32,7 +32,7 @@ pub(crate) fn count_matching(dir: &Path, filter: &TaskFilter) -> usize {
     {
         return entries
             .into_iter()
-            .filter(|(_, _, cached)| cached.keep_filter(filter))
+            .filter(|(_, cached)| cached.keep_filter(filter))
             .count();
     }
     let no_bodies = TaskFilter {
@@ -541,8 +541,7 @@ pub(super) fn scan_durable_with_scope(
                 }
             }
             None => {
-                for (_, _, entry) in scan_files_listed_cached(&cache_dir, true, &Cell::new(false))?
-                {
+                for (_, entry) in scan_files_listed_cached(&cache_dir, true, &Cell::new(false))? {
                     if entry.mentions_owner(owner) {
                         candidate_ids.insert(entry.id().to_string());
                     }
@@ -740,6 +739,11 @@ impl TaskFilter {
         parent_id: Option<&str>,
         sessions: &[S],
     ) -> bool {
+        match self.status {
+            Some(wanted) if status != wanted => return false,
+            None if !self.include_terminal && status.is_terminal() => return false,
+            _ => {}
+        }
         if !self.parent_ids.is_empty()
             && !self
                 .parent_ids
@@ -754,11 +758,6 @@ impl TaskFilter {
             .all(|label| labels.iter().any(|item| item.as_ref() == label))
         {
             return false;
-        }
-        match self.status {
-            Some(wanted) if status != wanted => return false,
-            None if !self.include_terminal && status.is_terminal() => return false,
-            _ => {}
         }
         (self.assignees.is_empty() && self.released_by.is_none())
             || self.assignees.iter().any(|who| {

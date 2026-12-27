@@ -600,69 +600,42 @@ pub(super) fn lane_inputs(dir: &Path, lane: &GitTaskLane) -> Option<LaneInputs> 
     Some(LaneInputs { files, refs })
 }
 
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct DependencyLaneStamp(DependencyLaneStampKind);
-
-impl DependencyLaneStamp {
-    pub(crate) fn reads_cloud_cache(&self) -> bool {
-        matches!(self.0, DependencyLaneStampKind::Cloud(..))
-    }
+/// what a lane's complete records are read from.
+pub(crate) enum LaneSource {
+    /// the folder alone. a listing keeps each unchanged file's parse, so reading it again is cheap.
+    Folder,
+    /// refs merged with the folder, unchanged while the version is. `None` when it cannot be told.
+    Refs(Option<RefLaneVersion>),
 }
 
-#[derive(Clone, PartialEq, Eq)]
-pub(super) enum DependencyLaneStampKind {
-    Files(DependencyFileStamp),
-    Cloud(Vec<u8>, (u64, u128), String, DependencyFileStamp),
-    Git(Vec<u8>, (u64, u128), LaneInputs),
+#[derive(PartialEq, Eq)]
+pub(crate) struct RefLaneVersion {
+    marker: Vec<u8>,
+    config: (u64, u128),
+    inputs: LaneInputs,
 }
 
-#[derive(Clone, PartialEq, Eq)]
-pub(super) enum DependencyFileStamp {
-    Quiet(DirStamp),
-    Listing(Arc<CachedListing>),
-}
-
-pub(super) fn dependency_file_stamp(dir: &Path) -> Option<DependencyFileStamp> {
-    if let Some(stamp) = task_dir_stamp(dir) {
-        return Some(DependencyFileStamp::Quiet(stamp));
-    }
-    let listing = md_listing_stamped(dir).ok()?;
-    listing
-        .files
-        .values()
-        .all(|file| file.fingerprint.is_some())
-        .then_some(DependencyFileStamp::Listing(listing))
-}
-
-pub(crate) fn dependency_lane_stamp(
-    dir: &Path,
-    git_root: Option<&Path>,
-) -> Option<DependencyLaneStamp> {
-    if let Some(git_root) = git_root {
+pub(crate) fn lane_source(dir: &Path, git_root: Option<&Path>) -> LaneSource {
+    let Some(git_root) = git_root else {
+        return LaneSource::Folder;
+    };
+    let source = || {
         let marker = fs::read(dir.join(GIT_LANE_MARKER)).ok()?;
         let lane: GitTaskLane = serde_json::from_slice(&marker).ok()?;
         if git_common_dir_complete(git_root).ok()? != lane.git_dir {
             return None;
         }
-        let config = task_file_fingerprint(&lane.git_dir.join("config"))?;
         if let Some(key) = cloud_key(&lane) {
             refresh_cloud_lane(dir, &key, false);
-            return Some(DependencyLaneStamp(DependencyLaneStampKind::Cloud(
-                marker,
-                config,
-                key,
-                dependency_file_stamp(dir)?,
-            )));
+            return Some(LaneSource::Folder);
         }
-        return Some(DependencyLaneStamp(DependencyLaneStampKind::Git(
+        Some(LaneSource::Refs(Some(RefLaneVersion {
+            config: task_file_fingerprint(&lane.git_dir.join("config"))?,
+            inputs: lane_inputs(dir, &lane)?,
             marker,
-            config,
-            lane_inputs(dir, &lane)?,
-        )));
-    }
-    Some(DependencyLaneStamp(DependencyLaneStampKind::Files(
-        dependency_file_stamp(dir)?,
-    )))
+        })))
+    };
+    source().unwrap_or(LaneSource::Refs(None))
 }
 
 pub(crate) fn project_read_dir(cwd: &Path) -> (PathBuf, bool) {

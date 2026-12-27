@@ -221,7 +221,7 @@ pub(super) fn compact_task_storage(dir: &Path, lane: &GitTaskLane) -> Result<()>
     let archived = archive_entries(lane, lane.archive_ref())?;
     let mut record_ids: Vec<String> = scan_files_listed_cached(dir, false, &Cell::new(false))?
         .into_iter()
-        .filter_map(|(_, _, cached)| {
+        .filter_map(|(_, cached)| {
             let id = cached.id();
             (with_ref.contains_key(id)
                 || cached.status().is_terminal() != archived.contains_key(id))
@@ -769,8 +769,8 @@ pub(super) fn reconcile_stale_cloud_cache_with(
     } else {
         scan_files_listed_cached(dir, true, &Cell::new(false))?
             .into_iter()
-            .filter(|(_, _, cached)| !cached.status().is_terminal())
-            .map(|(_, _, cached)| cached.id().to_string())
+            .filter(|(_, cached)| !cached.status().is_terminal())
+            .map(|(_, cached)| cached.id().to_string())
             .collect()
     };
     for id in open_ids {
@@ -1441,6 +1441,13 @@ impl CachedTask {
         }
     }
 
+    pub(super) fn blocked_by(&self, id: &str) -> bool {
+        match self {
+            Self::Full(r) => r.blockers().iter().any(|blocker| blocker == id),
+            Self::Terminal(s) => s.blockers.iter().any(|blocker| **blocker == *id),
+        }
+    }
+
     pub(super) fn is_cloud_authority(&self, project_override: Option<&str>) -> bool {
         match self {
             Self::Full(r) => r.is_cloud_authority(),
@@ -1610,7 +1617,7 @@ pub(super) fn share_task_object(oid: String, record: Arc<TaskRecord>) -> Arc<Tas
     }
 }
 
-pub(super) type CachedTaskEntry = (PathBuf, Option<(u64, u128)>, CachedTask);
+pub(super) type CachedTaskEntry = (Arc<ListedTask>, CachedTask);
 
 /// `gaps` is set when a soft read could not read a file this time (see [`ref_records_with`]); a file that reads but does not parse is skipped without one. only records `keep` accepts are returned, so a census wanting a few open tasks does not clone every closed one.
 pub(super) fn scan_files_with(
@@ -1667,14 +1674,51 @@ pub(super) fn task_dir_stamp(dir: &Path) -> Option<DirStamp> {
     ))
 }
 
-#[derive(Debug, PartialEq, Eq)]
 pub(super) struct ListedTask {
     pub(super) path: PathBuf,
     pub(super) inode: u64,
     pub(super) fingerprint: Option<(u64, u128)>,
+    /// this version's parse. a listing keeps an unchanged file's entry, so a rescan looks nothing up.
+    parsed: OnceLock<CachedTask>,
 }
 
-#[derive(PartialEq, Eq)]
+impl ListedTask {
+    pub(super) fn new(path: PathBuf, inode: u64, fingerprint: Option<(u64, u128)>) -> Arc<Self> {
+        Arc::new(Self {
+            path,
+            inode,
+            fingerprint,
+            parsed: OnceLock::new(),
+        })
+    }
+
+    fn cached(&self) -> Option<&CachedTask> {
+        if let Some(task) = self.parsed.get() {
+            return Some(task);
+        }
+        // only a stamped file whose record matches its name is remembered.
+        let cache = PARSED_TASKS.read().ok()?;
+        let (seen, task) = cache.get(self.path.as_os_str())?;
+        (Some(*seen) == self.fingerprint).then(|| self.parsed.get_or_init(|| task.clone()))
+    }
+
+    fn task(&self, complete: bool, gaps: &Cell<bool>) -> Result<Option<CachedTask>> {
+        if let Some(task) = self.cached() {
+            return Ok(Some(task.clone()));
+        }
+        let Some(record) =
+            read_task_file_uncached(&self.path, self.fingerprint, complete, gaps, &|_| true)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(
+            self.cached()
+                .cloned()
+                .unwrap_or_else(|| CachedTask::from_record(record)),
+        ))
+    }
+}
+
 pub(super) struct CachedListing {
     pub(super) stamp: Option<DirStamp>,
     pub(super) files: Arc<ListedTaskFiles>,
@@ -1741,11 +1785,7 @@ pub(super) fn load_persisted_listing(
         };
         files.insert(
             name.into(),
-            Arc::new(ListedTask {
-                path: dir.join(name),
-                inode,
-                fingerprint,
-            }),
+            ListedTask::new(dir.join(name), inode, fingerprint),
         );
     }
     Some(Arc::new(CachedListing {
@@ -1854,11 +1894,7 @@ pub(super) fn md_listing(dir: &Path, refresh: bool) -> std::io::Result<Arc<Cache
                 Arc::clone(previous)
             } else {
                 changed = true;
-                Arc::new(ListedTask {
-                    path: entry.path(),
-                    inode,
-                    fingerprint,
-                })
+                ListedTask::new(entry.path(), inode, fingerprint)
             }
         };
         files.insert(name, file);
@@ -2043,31 +2079,13 @@ pub(super) fn scan_task_listing_cached(
     complete: bool,
     gaps: &Cell<bool>,
 ) -> Result<Vec<CachedTaskEntry>> {
-    let candidates = listing
-        .files
-        .iter()
-        .filter(|(name, _)| !matches!(name.to_str(), Some("INDEX.md" | "TASKS.md")))
-        .map(|(_, file)| (&file.path, file.fingerprint));
     let mut entries = Vec::with_capacity(listing.files.len());
-    let mut misses = Vec::new();
-    if let Ok(cache) = PARSED_TASKS.read() {
-        for (path, fingerprint) in candidates {
-            if let Some(at) = fingerprint
-                && let Some((seen, cached)) = cache.get(path.as_os_str())
-                && *seen == at
-            {
-                entries.push((path.clone(), fingerprint, cached.clone()));
-            } else {
-                misses.push((path, fingerprint));
-            }
+    for (name, file) in listing.files.iter() {
+        if matches!(name.to_str(), Some("INDEX.md" | "TASKS.md")) {
+            continue;
         }
-    } else {
-        misses.extend(candidates);
-    }
-    for (path, fingerprint) in misses {
-        if let Some(record) = read_task_file_uncached(path, fingerprint, complete, gaps, &|_| true)?
-        {
-            entries.push((path.clone(), fingerprint, CachedTask::from_record(record)));
+        if let Some(task) = file.task(complete, gaps)? {
+            entries.push((Arc::clone(file), task));
         }
     }
     Ok(entries)
@@ -2080,12 +2098,31 @@ pub(super) fn scan_task_listing_matching(
     keep_cached: &dyn Fn(&CachedTask) -> bool,
     keep: &dyn Fn(&TaskRecord) -> bool,
 ) -> Result<Vec<Arc<TaskRecord>>> {
-    let candidates = listing
-        .files
-        .iter()
-        .filter(|(name, _)| !matches!(name.to_str(), Some("INDEX.md" | "TASKS.md")))
-        .map(|(_, file)| (&file.path, file.fingerprint));
-    scan_fingerprinted_files_matching(candidates, complete, gaps, keep_cached, keep)
+    let mut records = Vec::new();
+    for (name, file) in listing.files.iter() {
+        if matches!(name.to_str(), Some("INDEX.md" | "TASKS.md")) {
+            continue;
+        }
+        if let Some(task) = file.cached() {
+            if !keep_cached(task) {
+                continue;
+            }
+            if let CachedTask::Full(record) = task {
+                if keep(record) {
+                    records.push(Arc::clone(record));
+                }
+                continue;
+            }
+        }
+        records.extend(read_task_file_uncached(
+            &file.path,
+            file.fingerprint,
+            complete,
+            gaps,
+            keep,
+        )?);
+    }
+    Ok(records)
 }
 
 pub(super) fn scan_fingerprinted_files(
@@ -2330,8 +2367,8 @@ mod cached_task_tests {
 
         let done_entry = entries
             .iter()
-            .find(|(_, _, entry)| entry.id() == "t-term-cache-1")
-            .map(|(_, _, entry)| entry)
+            .find(|(_, entry)| entry.id() == "t-term-cache-1")
+            .map(|(_, entry)| entry)
             .unwrap();
         assert!(
             matches!(done_entry, CachedTask::Terminal(_)),
@@ -2346,8 +2383,8 @@ mod cached_task_tests {
 
         let open_entry = entries
             .iter()
-            .find(|(_, _, entry)| entry.id() == "t-open-cache-1")
-            .map(|(_, _, entry)| entry)
+            .find(|(_, entry)| entry.id() == "t-open-cache-1")
+            .map(|(_, entry)| entry)
             .unwrap();
         assert!(matches!(open_entry, CachedTask::Full(_)));
 
