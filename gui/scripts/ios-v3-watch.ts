@@ -716,8 +716,9 @@ async function checkInstalledHealth() {
     const journal = await readJournal(previous)
     // a JS host reload also emits ota.launch. only a new native process rotates the journal.
     const launch = launches.find(row => row.tsMs > journal.lastEventAt)
-    const lifecycle = journal.lastLifecycle()
-    if (launch && journal.start >= installedAt && journal.lastEventAt >= reportedAt && lifecycle !== 3) {
+    // only a run that ends while the app is active is unexpected: swiping it away, or iOS clearing it, ends one
+    // that is inactive, resuming or in the background, and a crash there still leaves an .ips report.
+    if (launch && journal.start >= installedAt && journal.lastEventAt >= reportedAt && journal.lastLifecycle() === 1) {
       const lifetimeMs = Math.max(0, journal.lastEventAt - journal.start)
       const gapS = Math.round((launch.tsMs - journal.start) / 1000)
       alertPhoneLane(
@@ -725,13 +726,11 @@ async function checkInstalledHealth() {
         'unexpected relaunch',
       )
       // Bun's crash handler can exit before iOS writes an .ips report; count active foreground deaths as crashes.
-      if (lifecycle === 1) {
-        const recorded = state.installCrashes ?? []
-        if (!recorded.includes(journal.lastEventAt)) {
-          state.installCrashes = [...recorded, journal.lastEventAt].sort((a, b) => a - b)
-        }
-        if (lifetimeMs < 15_000) startupCrash = true
+      const recorded = state.installCrashes ?? []
+      if (!recorded.includes(journal.lastEventAt)) {
+        state.installCrashes = [...recorded, journal.lastEventAt].sort((a, b) => a - b)
       }
+      if (lifetimeMs < 15_000) startupCrash = true
     }
     state.reportedRelaunchAt = latest.tsMs
     save()

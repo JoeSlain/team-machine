@@ -245,6 +245,16 @@ fn decode_account_quota_refusal(record: &Json, message: Option<&Json>, out: &mut
 }
 
 fn decode_assistant_record(record: &Json, out: &mut Vec<Activity>) {
+    // claude marks the thinking it writes for the person watching.
+    if record["thinkingDisplay"] == "updates" {
+        let blocks = record["message"]["content"].as_array();
+        out.extend(blocks.into_iter().flatten().filter_map(|block| {
+            let text = block["thinking"].as_str()?.trim();
+            (!text.is_empty()).then(|| Activity::Note {
+                text: text.to_string(),
+            })
+        }));
+    }
     let message = record.get("message");
     decode_account_quota_refusal(record, message, out);
     let usage = message.and_then(|message| message.get("usage"));

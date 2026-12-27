@@ -415,20 +415,11 @@ fn process_transcript_rows(
             turn_id.as_deref(),
             session_id,
         );
-        if let Some(thinking) = transcript_thinking(&record) {
-            // claude writes these for the person watching; other thinking is its own scratch and only shows live.
-            if record["thinkingDisplay"] == "updates" {
-                sink.emit_with(
-                    Activity::Note {
-                        text: thinking.trim().to_string(),
-                    },
-                    "claude_transcript",
-                    Confidence::Exact,
-                    turn_id.as_deref(),
-                );
-            } else {
-                sink.thinking(&format!("{thinking}\n"));
-            }
+        // the notes claude writes for the person watching are decoded above; this is its own scratch, shown only live.
+        if record["thinkingDisplay"] != "updates"
+            && let Some(thinking) = transcript_thinking(&record)
+        {
+            sink.thinking(&format!("{thinking}\n"));
         }
         for activity in transcript_tool_calls(&record) {
             sink.emit_with(
@@ -1608,7 +1599,27 @@ mod tests {
                 socket.shutdown(Shutdown::Write).unwrap();
                 socket.read_to_end(&mut Vec::new()).unwrap();
             };
-            post(json!({"hook_event_name":"UserPromptSubmit","prompt":"write two lines"}));
+            let transcript = dir.path().join("transcript.jsonl");
+            std::fs::write(&transcript, "").unwrap();
+            post(json!({
+                "hook_event_name":"UserPromptSubmit", "prompt":"write two lines", "transcript_path":transcript
+            }));
+            let thought = |text| {
+                json!({"type":"assistant", "thinkingDisplay":"updates", "message":{
+                    "content":[{"type":"thinking", "thinking":text}]
+                }})
+            };
+            let rows = format!("{}\n{}\n", thought(""), thought("Two lines, then done."));
+            std::fs::write(&transcript, rows).unwrap();
+            assert!(wait_until(|| {
+                crate::events::read_all(&events)
+                    .unwrap()
+                    .iter()
+                    .any(|event| {
+                        matches!(event, Event::Activity { activity: Activity::Note { text }, .. }
+                        if text == "Two lines, then done.")
+                    })
+            }));
             let send = |index, delta, finished| {
                 post(json!({
                     "hook_event_name":"MessageDisplay", "message_id":"msg", "index":index, "delta":delta, "final":finished
