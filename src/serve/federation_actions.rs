@@ -2727,12 +2727,14 @@ pub(super) fn authorize_local_machine_action(
 fn build_local_inventory() -> Result<MachineInventoryPayload> {
     let machine = crate::machine::Machine::load_or_init()?;
     let machine_id = machine.id().to_string();
-    let mut sessions = session::list_records(ScopeFilter {
-        scope: None,
-        all_scopes: true,
-        include_exited: false,
-    })
-    .unwrap_or_default();
+    let projects = crate::projects::configured_projects(Some(&machine_id));
+    let (mut sessions, catalogs) = match crate::agents::live_sessions() {
+        Ok(sessions) => {
+            let catalogs = crate::agents::catalogs_for_projects_with_live(&projects, &sessions);
+            (sessions, catalogs)
+        }
+        Err(error) => (Vec::new(), Err(error)),
+    };
     sessions.retain(|record| SessionKindFilter::Worker.matches(record.kind));
     for record in &mut sessions {
         record.machine_id = Some(machine_id.clone());
@@ -2740,25 +2742,23 @@ fn build_local_inventory() -> Result<MachineInventoryPayload> {
         record.worktree_id = None;
     }
 
-    let projects = crate::projects::configured_projects(Some(&machine_id));
     let mut worktrees = Vec::new();
     for project in &projects {
         worktrees.extend(crate::worktrees::list_for_project_projection(
             project, &sessions, true,
         ));
     }
-    let (agent_catalogs, agent_catalogs_error) =
-        match crate::agents::catalogs_for_projects(&projects) {
-            Ok(catalogs) => (Some(catalogs), None),
-            Err(error) => {
-                let detail = format!("{error:#}");
-                tracing::warn!(
-                    "machine inventory: agent catalog is unavailable, reporting checkouts \
+    let (agent_catalogs, agent_catalogs_error) = match catalogs {
+        Ok(catalogs) => (Some(catalogs), None),
+        Err(error) => {
+            let detail = format!("{error:#}");
+            tracing::warn!(
+                "machine inventory: agent catalog is unavailable, reporting checkouts \
                      without it: {detail}"
-                );
-                (None, Some(detail))
-            }
-        };
+            );
+            (None, Some(detail))
+        }
+    };
     let catalogs_digest = agent_catalogs.as_deref().map(catalogs_digest).transpose()?;
     let fleet_configuration =
         crate::fleet_policies::configuration(machine.label(), &machine_id, true);

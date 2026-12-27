@@ -3258,7 +3258,8 @@ fn run_command(
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
     #[cfg(not(target_os = "macos"))]
-    if code == 128 + libc::SIGKILL
+    // systemd stops the rest of a scope with SIGTERM once the kernel kills one of its processes.
+    if matches!(code - 128, libc::SIGKILL | libc::SIGTERM)
         && let (Some(limit), Some(before)) = (memory_max_mib, oom_kills_before)
         && oom_kills().is_some_and(|kills| kills > before)
     {

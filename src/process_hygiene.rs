@@ -968,7 +968,7 @@ fn linux_proc_tree_cpu_cs(pid: u32, clk_tck: u64) -> Option<u64> {
     parse_linux_proc_stat_tree_cpu_cs(&stat, clk_tck)
 }
 
-/// index the census once. a reparented job still counts through its process group, and one that left the group too through the grant's members.
+/// index the census once. a reparented job still counts through its process group, and one that left the group too through the grant's members. launchd starts a Mac job's XPC helpers, such as WebKit's page processes, so those count through the window macOS holds responsible.
 pub(crate) fn window_cpu_sampler(
     rows: &[PsRow],
 ) -> impl Fn(u32, Option<u32>, &[(u32, u64)]) -> WindowCpuSample + '_ {
@@ -1003,7 +1003,11 @@ pub(crate) fn window_cpu_sampler(
         }
         let mut live = HashMap::new();
         for row in rows {
-            if Some(row.pgid) != pgid && !members.contains(&row.pid) {
+            // a grant without a command belongs to the daemon, which is responsible for every session it starts.
+            let helper = || {
+                pgid.is_some() && row.uid == own_uid && responsible_pid(row.pid) == Some(holder_pid)
+            };
+            if Some(row.pgid) != pgid && !members.contains(&row.pid) && !helper() {
                 continue;
             }
             if members.insert(row.pid) {

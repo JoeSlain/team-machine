@@ -513,15 +513,18 @@ pub(crate) fn resolve_control_target(cwd: &Path, name: &str) -> Result<String> {
     Ok(agent.qualified_id.clone())
 }
 
-pub(crate) fn live_agent_sessions(
-    qualified_id: &str,
-) -> Result<Vec<crate::session::SessionRecord>> {
-    let live = crate::session::list_records(crate::session::ScopeFilter {
+pub(crate) fn live_sessions() -> Result<Vec<crate::session::SessionRecord>> {
+    crate::session::list_records(crate::session::ScopeFilter {
         scope: None,
         all_scopes: true,
         include_exited: false,
-    })?;
-    Ok(live
+    })
+}
+
+pub(crate) fn live_agent_sessions(
+    qualified_id: &str,
+) -> Result<Vec<crate::session::SessionRecord>> {
+    Ok(live_sessions()?
         .into_iter()
         .filter(|record| record.agent.as_deref() == Some(qualified_id))
         .collect())
@@ -866,77 +869,14 @@ fn print_status(cwd: &Path, name: &str, json: bool) -> Result<()> {
 }
 
 pub fn catalog(cwd: &Path) -> Result<AgentCatalog> {
-    let live = crate::session::list_records(crate::session::ScopeFilter {
-        scope: None,
-        all_scopes: true,
-        include_exited: false,
-    })?;
-    catalog_with_live(cwd, &live)
-}
-
-fn catalog_with_live(cwd: &Path, live: &[crate::session::SessionRecord]) -> Result<AgentCatalog> {
+    let live = live_sessions()?;
     let snapshot = crate::config_engine::runtime_snapshot(cwd)?;
-    let identities = resolve_live_identities(live);
-    catalog_from_snapshot(cwd, &identities, &snapshot)
-}
-
-#[derive(Debug, Clone)]
-struct LiveCatalogIdentity {
-    id: String,
-    agent: Option<String>,
-    bundle: Option<PathBuf>,
-}
-
-fn resolve_live_identities(live: &[crate::session::SessionRecord]) -> Vec<LiveCatalogIdentity> {
-    live.iter()
-        .map(|record| {
-            let bundle = crate::config_engine::project_config_bundle(
-                crate::session::config_resolution_cwd(record),
-            )
-            .ok()
-            .flatten()
-            .map(|actual| std::fs::canonicalize(&actual).unwrap_or(actual));
-            LiveCatalogIdentity {
-                id: record.id.clone(),
-                agent: record.agent.clone(),
-                bundle,
-            }
-        })
-        .collect()
-}
-
-fn agent_session_ids(
-    qualified_id: &str,
-    is_global: bool,
-    project_context: Option<&PathBuf>,
-    live: &[LiveCatalogIdentity],
-) -> Vec<String> {
-    let mut session_ids: Vec<String> = live
-        .iter()
-        .filter(|record| {
-            if record.agent.as_deref() != Some(qualified_id) {
-                return false;
-            }
-            is_global
-                || project_context.is_some_and(|expected| record.bundle.as_ref() == Some(expected))
-        })
-        .map(|record| record.id.clone())
-        .collect();
-    session_ids.sort();
-    session_ids
-}
-
-fn catalog_from_snapshot(
-    cwd: &Path,
-    live: &[LiveCatalogIdentity],
-    snapshot: &crate::config_engine::EffectiveConfigSnapshot,
-) -> Result<AgentCatalog> {
-    let (mut catalog, project_context) = catalog_static_from_snapshot(cwd, snapshot)?;
+    let (mut catalog, project_context) = catalog_static_from_snapshot(cwd, &snapshot)?;
     let stopped = crate::agent_desired_state::agents_in_state(
         &crate::agent_desired_state::this_machine_id()?,
         crate::agent_desired_state::DesiredRuntimeState::Stopped,
     )?;
-    overlay_catalog_runtime(&mut catalog, project_context.as_ref(), live, &stopped);
+    overlay_catalog_runtime(&mut catalog, project_context.as_ref(), &live, &stopped);
     Ok(catalog)
 }
 
@@ -953,7 +893,6 @@ fn catalog_static_build(
     snapshot: &crate::config_engine::EffectiveConfigSnapshot,
 ) -> Result<(AgentCatalog, Option<PathBuf>)> {
     let project_context = catalog_project_context(snapshot);
-    let no_live: &[LiveCatalogIdentity] = &[];
     let mut agents = snapshot
         .effective_agent_records()
         .filter_map(|agent| {
@@ -1028,12 +967,6 @@ fn catalog_static_build(
                     })
                     .unwrap_or_default();
                 option_defaults.extend(definition.runner_options());
-                let session_ids = agent_session_ids(
-                    agent.qualified_id.as_str(),
-                    agent.scope == crate::config_engine::ConfigScope::Global,
-                    project_context.as_ref(),
-                    no_live,
-                );
                 let pinned = definition.lifecycle.activation
                     == crate::config_engine::AgentActivation::Always
                     || definition.presentation.pinned.unwrap_or_else(|| {
@@ -1067,8 +1000,8 @@ fn catalog_static_build(
                         parked: pinned || definition.presentation.parked,
                     },
                     runtime: AgentRuntimeStatus {
-                        running: !session_ids.is_empty(),
-                        session_ids,
+                        running: false,
+                        session_ids: Vec::new(),
                         stopped: false,
                     },
                 })
@@ -1254,17 +1187,30 @@ fn catalog_project_context(
 fn overlay_catalog_runtime(
     catalog: &mut AgentCatalog,
     project_context: Option<&PathBuf>,
-    live: &[LiveCatalogIdentity],
+    live: &[crate::session::SessionRecord],
     stopped: &std::collections::HashSet<String>,
 ) {
     let global = crate::config_engine::ConfigScope::Global.qualifier();
     for entry in &mut catalog.agents {
-        let session_ids = agent_session_ids(
-            entry.id.as_str(),
-            entry.source.as_str() == global,
-            project_context,
-            live,
-        );
+        let mut session_ids: Vec<_> = live
+            .iter()
+            .filter(|record| record.agent.as_deref() == Some(entry.id.as_str()))
+            .filter(|record| {
+                entry.source == global
+                    || project_context.is_some_and(|expected| {
+                        crate::config_engine::project_config_bundle(
+                            crate::session::config_resolution_cwd(record),
+                        )
+                        .ok()
+                        .flatten()
+                        .is_some_and(|path| {
+                            std::fs::canonicalize(&path).unwrap_or(path) == *expected
+                        })
+                    })
+            })
+            .map(|record| record.id.clone())
+            .collect();
+        session_ids.sort();
         entry.runtime = AgentRuntimeStatus {
             running: !session_ids.is_empty(),
             session_ids,
@@ -1378,12 +1324,13 @@ fn catalog_cache() -> &'static Mutex<CatalogCache> {
 pub fn catalogs_for_projects(
     projects: &[crate::projects::ProjectRecord],
 ) -> Result<Vec<AgentCatalogContext>> {
-    let live = crate::session::list_records(crate::session::ScopeFilter {
-        scope: None,
-        all_scopes: true,
-        include_exited: false,
-    })?;
-    let identities = resolve_live_identities(&live);
+    catalogs_for_projects_with_live(projects, &live_sessions()?)
+}
+
+pub(crate) fn catalogs_for_projects_with_live(
+    projects: &[crate::projects::ProjectRecord],
+    live: &[crate::session::SessionRecord],
+) -> Result<Vec<AgentCatalogContext>> {
     let stopped = crate::agent_desired_state::agents_in_state(
         &crate::agent_desired_state::this_machine_id()?,
         crate::agent_desired_state::DesiredRuntimeState::Stopped,
@@ -1415,7 +1362,7 @@ pub fn catalogs_for_projects(
             overlay_catalog_runtime(
                 &mut context.catalog,
                 static_catalog.project_context.as_ref(),
-                &identities,
+                live,
                 &stopped,
             );
             context
