@@ -361,7 +361,6 @@ function launchSender(text: string): ActivityItem['sender'] | undefined {
 // harness plumbing delivered as a prompt: a background command's completion
 // notice or a finished `tm wait` job. each reads as one event line.
 const TASK_NOTIFICATION_RE = /^<task-notification>([\s\S]*?)<\/task-notification>/
-const HELPER_REPORT_RE = /^<task-notification>[\s\S]*?<summary>Agent "/
 const TM_WAIT_RE = /^\[tm wait\]\s*/i
 
 const harnessEventItems = new WeakMap<ActivityItem, ActivityItem | null>()
@@ -397,21 +396,6 @@ function noticeEvent(item: ActivityItem, title: 'wait' | 'notice', text: string)
     body: first.trim(),
     statusDetail: rest.join('\n').trim() || undefined,
     status: 'done',
-    tsMs: item.tsMs,
-    seq: item.seq,
-  }
-}
-
-function phoneWaitEvent(item: ActivityItem, text: string): ActivityItem | undefined {
-  if (!item.id.startsWith('wait-wake:')) return undefined
-  const [result = text, ...rest] = text.replace(TM_WAIT_RE, '').split('\n')
-  return {
-    id: item.id,
-    kind: 'tool',
-    title: 'wait',
-    body: result.trim(),
-    statusDetail: rest.join('\n').trim() || undefined,
-    status: /\b(?:failed|timed out|exited \d*[1-9])/i.test(result) ? 'failed' : 'done',
     tsMs: item.tsMs,
     seq: item.seq,
   }
@@ -730,7 +714,7 @@ function uncachedActivityChatRows(item: ActivityItem, live: boolean): ChatRow[] 
       }
       const batch = IS_WEB || IS_MACOS ? batchedMailRows(item, text) : undefined
       if (batch) return batch
-      const harness = IS_MOBILE && !HELPER_REPORT_RE.test(text) ? phoneWaitEvent(item, text) : harnessEventItem(item, text)
+      const harness = harnessEventItem(item, text)
       if (harness) return [eventRow(harness)]
       // wakes and Team Machine notices are part of the turn's activity, not messages
       if (id.startsWith('wake:')) return [eventRow(noticeEvent(item, 'wait', text))]

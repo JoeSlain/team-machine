@@ -957,16 +957,22 @@ export const OverviewGrid = memo(function OverviewGrid({
     return undefined
   }, [choosingParent, listItems, pickedKey, selectedSessionId])
   const returnSessionId = IS_MOBILE && publishMainOrder ? use(MainChatReturnSelectionContext) : ''
+  // the row tapped to open the chat, still lit as you slide back to it. the list centers this row when
+  // it is off screen, so a chat opened any other way names none and the list stays where you left it.
+  const tappedKeyRef = useRef<string | undefined>(undefined)
+  useEffect(() => {
+    if (!returnSessionId) tappedKeyRef.current = undefined
+  }, [returnSessionId])
   const navigationSelectionKey = useMemo(() => {
-    if (!returnSessionId || selectedItemKey !== undefined) return undefined
-    const item = listItems.find(
-      (entry) => (entry.type === 'card' || entry.type === 'child') && entry.card.sessionId === returnSessionId,
-    )
-    return item ? overviewListItemKey(item) : undefined
+    const tapped = tappedKeyRef.current
+    if (!returnSessionId || selectedItemKey !== undefined || !tapped) return undefined
+    return listItems.some((item) =>
+      'card' in item && item.card.sessionId === returnSessionId && overviewListItemKey(item) === tapped) ? tapped : undefined
   }, [listItems, returnSessionId, selectedItemKey])
   const handleSelectListItem = useCallback(
     (item: OverviewListItem) => {
       if (item.type !== 'card' && item.type !== 'child') return
+      tappedKeyRef.current = overviewListItemKey(item)
       if (selectedSessionId !== undefined) setPickedKey(overviewListItemKey(item))
       ;(onSelectSession ?? onOpenSession)?.(item.card.sessionId)
     },
