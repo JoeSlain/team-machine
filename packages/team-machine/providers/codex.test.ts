@@ -1,8 +1,8 @@
 import { expect, test } from 'bun:test'
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { codexUsageFromProbe, ensureCodexTrustedWithHome, type CodexProbe } from './codex'
+import codex, { codexUsageFromProbe, ensureCodexTrustedWithHome, type CodexProbe } from './codex'
 
 const fixture = (name: string): CodexProbe =>
   JSON.parse(readFileSync(join(import.meta.dir, '../../../tests/fixtures/account-usage', name), 'utf8'))
@@ -133,4 +133,41 @@ test('ensureCodexTrustedWithHome clears a legacy regular config.toml.lock file',
   } finally {
     rmSync(root, { recursive: true, force: true })
   }
+})
+
+test('a reset is asked for once per attempt id, and the soonest expiry is read', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'codex-reset-'))
+  const path = process.env.PATH
+  const asked = join(home, 'asked')
+  const outcome = join(home, 'outcome')
+  writeFileSync(join(home, 'codex'), `#!${process.execPath}
+import { appendFileSync, readFileSync } from 'node:fs'
+for await (const line of console) {
+  const { id, method, params } = JSON.parse(line)
+  if (method !== 'initialize') appendFileSync(${JSON.stringify(asked)}, method + ' ' + params.idempotencyKey + '\\n')
+  console.log(JSON.stringify({ id, result: method === 'initialize' ? {} : { outcome: readFileSync(${JSON.stringify(outcome)}, 'utf8') } }))
+}
+`)
+  chmodSync(join(home, 'codex'), 0o755)
+  process.env.PATH = `${home}:${path}`
+  const use = (answer: string) => {
+    writeFileSync(outcome, answer)
+    return codex.useReset!({ ctx: { loginHome: home, stateDir: home } as never, account: 'work', env: {}, attempt: 'tap-1' })
+  }
+  try {
+    expect(await use('reset')).toBe('reset')
+    expect(await use('alreadyRedeemed')).toBe('reset')
+    expect(await use('nothingToReset')).toBe('nothing_to_reset')
+    expect(await use('noCredit')).toBe('none_left')
+    await expect(use('somethingNew')).rejects.toThrow('somethingNew')
+    expect(new Set(readFileSync(asked, 'utf8').trim().split('\n'))).toEqual(new Set(['account/rateLimitResetCredit/consume tap-1']))
+  } finally {
+    process.env.PATH = path
+    rmSync(home, { recursive: true, force: true })
+  }
+  const probe = fixture('codex-work.json')
+  probe.rate_limits.result.rateLimitResetCredits = { availableCount: 2, credits: [
+    { status: 'available', expiresAt: 1_800_000_900 }, { status: 'available', expiresAt: 1_800_000_000 }, { status: 'redeemed', expiresAt: 1_700_000_000 },
+  ] }
+  expect(codexUsageFromProbe(probe)).toMatchObject({ availableUsageResets: 2, usageResetExpiresAtMs: 1_800_000_000_000 })
 })

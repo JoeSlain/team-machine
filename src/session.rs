@@ -463,6 +463,10 @@ impl RestartPolicy {
 }
 
 impl SessionRecord {
+    pub(crate) fn visible_in_list(&self, internal: bool) -> bool {
+        internal || self.roster_hidden != Some(true)
+    }
+
     pub(crate) fn set_chat_controls(&mut self, controls: ChatControls) -> Result<()> {
         let path = ChatControls::path(&self.id)?;
         paths::atomic_write_private(&path, &serde_json::to_vec(&controls)?)?;

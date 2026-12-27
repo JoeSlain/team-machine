@@ -19,6 +19,11 @@ pub(super) enum Request {
         provider: String,
         account: String,
     },
+    UseReset {
+        provider: String,
+        account: String,
+        attempt: String,
+    },
     Install {
         provider: String,
     },
@@ -298,6 +303,20 @@ pub(super) async fn handle(
             *state.reference_projection_next_reconcile.lock().await = Instant::now();
             mirror_accounts_to_sync(&state).await;
             Ok(reply(Json::Null))
+        }
+        Request::UseReset {
+            provider,
+            account,
+            attempt,
+        } => {
+            let outcome = tokio::task::spawn_blocking(move || {
+                crate::commands::account::use_reset(&provider, &account, &attempt)
+            })
+            .await
+            .map_err(|_| ApiError::internal("Account update failed."))?
+            .map_err(|_| ApiError::bad_request("Could not use a reset on this account."))?;
+            mirror_accounts_to_sync(&state).await;
+            Ok(reply(serde_json::json!({ "outcome": outcome })))
         }
         Request::Install { provider } => {
             if !actor.has_operator_tier_authority() {

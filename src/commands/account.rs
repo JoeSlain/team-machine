@@ -1514,6 +1514,25 @@ fn identity_note(cfg: &AccountConfig, provider: &AccountProvider, account: &str)
     }
 }
 
+/// spends one of the account's unused resets, then measures it again.
+pub(crate) fn use_reset(
+    raw: &str,
+    name: &str,
+    attempt: &str,
+) -> Result<crate::scripts::ResetOutcome> {
+    let cfg = load_account_config(None)?;
+    let provider = crate::accounts::configured_provider(cfg.as_ref(), raw)?;
+    let account = resolve_named_account(cfg.as_ref(), &provider, name)?;
+    let env = crate::accounts::account_env(cfg.as_ref(), &provider, &account)?;
+    let outcome = crate::scripts::harness_use_reset(provider.as_str(), &account, &env, attempt)?;
+    if let Err(error) =
+        crate::accounts::refresh_account_statuses(cfg.as_ref(), &provider, Some(&account), false)
+    {
+        tracing::warn!("measure {account} after its reset: {error:#}");
+    }
+    Ok(outcome)
+}
+
 pub(crate) fn change_account(
     raw: &str,
     name: &str,

@@ -23,7 +23,9 @@ import {
   accountPolicyFailure,
   accountViews,
   dashboardAgentOptions,
+  evenLeft,
   hourLine,
+  paceLine,
   loadTint,
   machineHarnessVersions,
   machineSessionCountLabel,
@@ -51,7 +53,7 @@ import { useSession } from '~/features/session/useSession'
 import type { MachineResourceSample, SessionRow } from '~/features/tm/zeroSchema'
 import { useFloatingPip } from '../../FloatingPip'
 import { NativeChoice, NativeForm, NativeSection } from '~/ui/NativeChoice.native'
-import { accountReason, ACCOUNTS_HINT, AGENT_ACCESS, defaultTitle, useAccountChanges } from '~/features/dashboard/accountActions'
+import { accountReason, ACCOUNTS_HINT, AGENT_ACCESS, defaultTitle, ENABLED_HINT, resetsLine, useAccountChanges } from '~/features/dashboard/accountActions'
 import { ADD_MACHINE, useAddMachine, useMachineChanges, versionText } from '~/features/dashboard/machineActions'
 import { useSignInFlow } from '~/features/dashboard/accountSignIn'
 import { AccountSignIn } from '../../AccountSignIn'
@@ -486,6 +488,7 @@ const DashboardContent = memo(function DashboardContent({
               onRefresh={() => accounts.refreshAccount(sheetAccount.provider, sheetAccount.account)}
               isDefault={changes.isDefault(sheetAccount)}
               onMakeDefault={() => changes.makeDefault(sheetAccount)}
+              onSpendReset={() => changes.spendReset(sheetAccount, now)}
               onRemove={() => changes.remove(sheetAccount, () => setSheetAccountKey(null))}
               onSignIn={() => {
                 setSheetAccountKey(null)
@@ -623,17 +626,26 @@ function TileRow({ testID, columns, children }: { testID?: string; columns: numb
 
 // flat 4pt capsule bar matching iOS linear ProgressView without hosting a
 // SwiftUI UIHostingController inside every scrolling dashboard tile.
-function TileBar({ value, tint, fullWidth }: {
+function TileBar({ value, tint, fullWidth, mark }: {
   value: number | null
   tint: (typeof STATUS)[string]['color']
   fullWidth?: boolean
+  // a tick at this percent: where even use would be
+  mark?: number
 }) {
   const clamped = value == null ? 0 : Math.max(0, Math.min(100, value))
-  return (
+  const track = (
     <div {...(fullWidth ? progressTrackFull : progressTrackFlex)} style={value == null ? PROGRESS_MUTED : undefined}>
       {clamped > 0 ? (
         <div {...progressFill} style={{ width: `${clamped}%`, backgroundColor: TONE[tint] }} />
       ) : null}
+    </div>
+  )
+  if (mark === undefined) return track
+  return (
+    <div {...progressMarked}>
+      {track}
+      <div {...progressMark} style={{ left: `${mark}%` }} />
     </div>
   )
 }
@@ -837,7 +849,7 @@ const AccountCard = memo(function AccountCard({
           {quota ? `${Math.round(quota.left)}%` : '–'}
         </div>
       </div>
-      <TileBar value={quota?.left ?? null} tint={status.color} fullWidth />
+      <TileBar value={quota?.left ?? null} tint={status.color} mark={quota && evenLeft(quota, now)} fullWidth />
       <div {...tileStatsRow}>
         {!reset ? (
           <div {...tileReset} style={{ color: status === STATUS.active ? systemColor.secondaryLabel : TONE[status.color] }}>{status.label}</div>
@@ -874,6 +886,8 @@ const progressTrack = style({ height: 4, borderRadius: 2, backgroundColor: syste
 const progressTrackFlex = style(progressTrack, { flex: 1, minWidth: 0 })
 const progressTrackFull = style(progressTrack, { width: '100%' })
 const progressFill = style({ height: '100%', borderRadius: 2 })
+const progressMarked = style({ position: 'relative', width: '100%' })
+const progressMark = style({ position: 'absolute', top: -2, width: 2, height: 8, marginLeft: -1, backgroundColor: systemColor.label })
 const tileRow = style(row, { alignItems: 'stretch', gap: TILE_GAP, paddingBottom: TILE_GAP })
 const tileRowSheet = style(tileRow, { gap: SHEET_EDGE, paddingBottom: SHEET_EDGE })
 const tileCell = style(row, { alignItems: 'stretch', flexGrow: 1, flexShrink: 1, flexBasis: 0, minWidth: 0 })
@@ -1013,6 +1027,7 @@ export function AccountScreen({ accountId }: { accountId: string }) {
           onRefresh={() => accounts.refreshAccount(selected.provider, selected.account)}
           isDefault={changes.isDefault(selected)}
           onMakeDefault={() => changes.makeDefault(selected)}
+          onSpendReset={() => changes.spendReset(selected, now)}
           onRemove={() => changes.remove(selected, () => router.back())}
           onSignIn={() => signIn.begin(selected.provider, selected.account)}
           onTogglePaused={(paused) => togglePaused(selected, paused)}
@@ -1047,6 +1062,7 @@ function AccountDetail({
   onSignIn,
   isDefault,
   onMakeDefault,
+  onSpendReset,
   onRemove,
   onTogglePaused,
   onToggleAgent,
@@ -1064,6 +1080,7 @@ function AccountDetail({
   onSignIn: () => void
   isDefault: boolean
   onMakeDefault: () => void
+  onSpendReset: () => void
   onRemove: () => void
   onTogglePaused: (paused: boolean) => void
   onToggleAgent: (agentId: string, disabled: boolean) => void
@@ -1072,6 +1089,8 @@ function AccountDetail({
   const status = STATUS[paused ? 'paused' : account.status] ?? STATUS.unknown
   const reason = accountReason(account, paused, now)
   const quota = usage(account)
+  const pace = quota && paceLine(quota, now)
+  const resets = resetsLine(account, now)
   const disabledSet = new Set(disabledAgents.map(normalizeAgentId))
   return (
     <Swift.List listStyle="insetGrouped" style={{ flex: 1 }} swiftStyle={swiftStyle} testID="next-account-detail">
@@ -1080,17 +1099,22 @@ function AccountDetail({
           <Swift.Button label="Sign in" onPress={onSignIn} />
         </Swift.Section>
       ) : null}
-      <Swift.Section>
-        <Swift.LabeledContent label="Status" value={reason ?? status.label} />
-        {account.identity?.email ? <Swift.LabeledContent label="Email" value={account.identity.email} /> : null}
-        {quota ? <Swift.LabeledContent label="Quota" value={usageLine(quota.label, quota, now)} swiftStyle={{ monospacedDigit: true }} /> : null}
-        {quota?.hour ? <Swift.LabeledContent label="5h window" value={hourLine(quota.hour, now)} swiftStyle={{ monospacedDigit: true }} /> : null}
+      <Swift.Section footer={reason ?? ENABLED_HINT}>
         <Swift.Toggle
-          label="Let agents pick it"
+          label="Enable"
           isOn={!paused}
           swiftStyle={{ disabled: onlineCount === 0 }}
           onIsOnChange={(on) => onTogglePaused(!on)}
         />
+      </Swift.Section>
+      <Swift.Section>
+        <Swift.LabeledContent label="Status" value={status.label} />
+        {account.identity?.email ? <Swift.LabeledContent label="Email" value={account.identity.email} /> : null}
+        {quota ? <Swift.LabeledContent label="Quota" value={usageLine(quota.label, quota, now)} swiftStyle={{ monospacedDigit: true }} /> : null}
+        {pace ? <Swift.LabeledContent label="Pace" value={pace} swiftStyle={{ monospacedDigit: true }} /> : null}
+        {quota?.hour ? <Swift.LabeledContent label="5h window" value={hourLine(quota.hour, now)} swiftStyle={{ monospacedDigit: true }} /> : null}
+        {resets ? <Swift.LabeledContent label="Unused resets" value={resets} /> : null}
+        {resets ? <Swift.Button label="Use a reset" onPress={onSpendReset} /> : null}
         {isDefault
           ? <Swift.LabeledContent label={defaultTitle(account)} value="Yes" />
           : <Swift.Button label="Make default" onPress={onMakeDefault} />}

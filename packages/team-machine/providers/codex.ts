@@ -17,6 +17,8 @@ import {
   type HarnessSignedInResult,
   type HarnessUsageInput,
   type HarnessUsageResult,
+  type HarnessUseResetInput,
+  type HarnessUseResetOutcome,
   type ScriptContext,
 } from 'team-machine'
 import {
@@ -300,6 +302,9 @@ export function codexUsageFromProbe(probe: CodexProbe): HarnessUsageResult {
   const creditsBalance = typeof credits === 'string' ? Number.parseFloat(credits)
     : typeof credits === 'number' ? credits : undefined
   const resets = result.rateLimitResetCredits?.availableCount
+  const expiries = (result.rateLimitResetCredits?.credits ?? [])
+    .filter((credit: Json) => credit.status === 'available' && typeof credit.expiresAt === 'number')
+    .map((credit: Json) => credit.expiresAt * 1000)
   const allowed = result.ordinaryUsageAllowed
   // subscription windows describe included usage, not whether a request can
   // run on credits; only a refused request establishes a quota hold.
@@ -309,6 +314,7 @@ export function codexUsageFromProbe(probe: CodexProbe): HarnessUsageResult {
     availableSecondaryPercent: secondary,
     creditsBalance: Number.isNaN(creditsBalance) ? undefined : creditsBalance,
     availableUsageResets: typeof resets === 'number' ? resets : undefined,
+    usageResetExpiresAtMs: expiries.length ? Math.min(...expiries) : undefined,
     subscriptionUsageAllowed: typeof allowed === 'boolean'
       ? allowed && (primary ?? 0) > 0 && (secondary === undefined || secondary > 0)
         && limits.spendControlReached === false && limits.individualLimit === null
@@ -322,7 +328,10 @@ export function codexUsageFromProbe(probe: CodexProbe): HarnessUsageResult {
   }
 }
 
-async function codexProbe(ctx: ScriptContext, env: Record<string, string>): Promise<CodexProbe> {
+type AppServerCall = [method: string, params: Json]
+
+// one short app-server connection: every call goes out together and answers in order.
+async function codexCalls(ctx: ScriptContext, env: Record<string, string>, calls: AppServerCall[]): Promise<Json[]> {
   const bin = pathBinary(ctx, 'codex', join(ctx.loginHome, '.local/bin/codex')) ?? 'codex'
   const child = Bun.spawn([bin, 'app-server', '--stdio'], {
     env: { ...process.env, HOME: ctx.loginHome, TM_NO_WRAP: '1', ...env },
@@ -360,21 +369,32 @@ async function codexProbe(ctx: ScriptContext, env: Record<string, string>): Prom
     child.stdin.flush()
     await waitFor([1], 5_000)
     if (!replies.has(1)) throw new Error('codex app-server did not initialize')
-    send(2, 'account/read', {})
-    send(3, 'account/rateLimits/read', {})
+    calls.forEach(([method, params], index) => send(index + 2, method, params))
     child.stdin.flush()
-    // both reads go to the provider; a loaded machine can take several seconds.
-    await waitFor([2, 3], 20_000)
+    // these go to the provider; a loaded machine can take several seconds.
+    await waitFor(calls.map((_, index) => index + 2), 20_000)
   } finally {
     child.kill()
     await child.exited
     await reading.catch(() => {})
   }
-  const account = replies.get(2)
-  const rateLimits = replies.get(3)
-  if (!account) throw new Error('codex app-server did not return account/read')
-  if (!rateLimits) throw new Error('codex app-server did not return account/rateLimits/read')
-  return { account, rate_limits: rateLimits }
+  return calls.map(([method], index) => {
+    const reply = replies.get(index + 2)
+    if (!reply) throw new Error(`codex app-server did not return ${method}`)
+    return reply
+  })
+}
+
+async function codexProbe(ctx: ScriptContext, env: Record<string, string>): Promise<CodexProbe> {
+  const [account, rate_limits] = await codexCalls(ctx, env, [['account/read', {}], ['account/rateLimits/read', {}]])
+  return { account, rate_limits } as CodexProbe
+}
+
+const RESET_OUTCOMES: Record<string, HarnessUseResetOutcome> = {
+  reset: 'reset',
+  alreadyRedeemed: 'reset',
+  nothingToReset: 'nothing_to_reset',
+  noCredit: 'none_left',
 }
 
 export default defineHarness({
@@ -507,5 +527,12 @@ export default defineHarness({
   },
   async usage({ ctx, env }: HarnessUsageInput): Promise<HarnessUsageResult> {
     return codexUsageFromProbe(await codexProbe(ctx, env))
+  },
+  async useReset({ ctx, env, attempt }: HarnessUseResetInput): Promise<HarnessUseResetOutcome> {
+    const [reply] = await codexCalls(ctx, env, [['account/rateLimitResetCredit/consume', { idempotencyKey: attempt }]])
+    if (reply?.error) throw new Error(rpcErrorMessage(reply.error))
+    const outcome = RESET_OUTCOMES[reply?.result?.outcome]
+    if (!outcome) throw new Error(`codex answered the reset with ${reply?.result?.outcome}`)
+    return outcome
   },
 })

@@ -1727,6 +1727,8 @@ export interface components {
             credits_balance?: number | null;
             /** Format: int64 */
             available_usage_resets?: number | null;
+            /** Format: int64 */
+            usage_reset_expires_at_ms?: number | null;
             /**
              * @description explicit codex permission to use included quota, with nonempty windows
              *     and no independent limit. percentages alone cannot answer a refusal.

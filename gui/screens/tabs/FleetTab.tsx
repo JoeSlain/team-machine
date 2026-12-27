@@ -17,7 +17,7 @@ import {
   SidebarRow,
   SidebarSectionLabel,
 } from '~/interface/tm/sidebarParts'
-import { accountReason, ACCOUNTS_HINT, AGENT_ACCESS, defaultTitle, useAccountChanges } from '~/features/dashboard/accountActions'
+import { accountReason, ACCOUNTS_HINT, AGENT_ACCESS, defaultTitle, ENABLED_HINT, resetsLine, useAccountChanges } from '~/features/dashboard/accountActions'
 import { ADD_MACHINE, useAddMachine, useMachineChanges, versionText } from '~/features/dashboard/machineActions'
 import { useSignInFlow } from '~/features/dashboard/accountSignIn'
 import { AccountSignIn } from '~/interface/tm/AccountSignIn'
@@ -34,7 +34,9 @@ import {
   bytes,
   dashboardAgentOptions,
   disabledAgentsSummary,
+  evenLeft,
   hourLine,
+  paceLine,
   loadTint,
   machineHarnessVersions,
   machineSessionCountLabel,
@@ -242,6 +244,8 @@ const accountFigure = style(textSize[2], {
 })
 const meterFigure = style(accountFigure, { minWidth: 34 })
 const barFill = style(column, { height: '100%', borderRadius: 2 })
+const barRoot = style(column, { position: 'relative' })
+const barMark = style(column, { position: 'absolute', top: -2, width: 2, height: 8, marginLeft: -1, backgroundColor: 'var(--color12)' })
 
 const shareScreenButton = style(smallButton, { alignSelf: 'flex-start', marginBottom: 'var(--c-space-2)' })
 
@@ -437,7 +441,7 @@ export function FleetDetail({ selection }: Pick<SectionProps, 'selection'>) {
             {quota ? `${Math.round(quota.left)}%` : '–'}
           </span>
         </div>
-        <Bar label={`${label} usage left`} value={quota?.left ?? null} tint={status.color} />
+        <Bar label={`${label} usage left`} value={quota?.left ?? null} tint={status.color} mark={quota && evenLeft(quota, now)} />
         <div {...accountMetaRow}>
           {!reset ? (
             <span {...tileDetail} style={status !== STATUS.active ? { color: `var(--${TINT[status.color]})` } : undefined}>
@@ -483,6 +487,7 @@ export function FleetDetail({ selection }: Pick<SectionProps, 'selection'>) {
         onSignIn={() => signIn.begin(account.provider, account.account)}
         isDefault={changes.isDefault(account)}
         onMakeDefault={() => changes.makeDefault(account)}
+        onSpendReset={() => changes.spendReset(account, now)}
         onRemove={() => changes.remove(account, onClose)}
         onClose={onClose}
       />
@@ -654,6 +659,7 @@ function AccountDetail({
   onSignIn,
   isDefault,
   onMakeDefault,
+  onSpendReset,
   onRemove,
   onClose,
 }: {
@@ -671,12 +677,15 @@ function AccountDetail({
   onSignIn: () => void
   isDefault: boolean
   onMakeDefault: () => void
+  onSpendReset: () => void
   onRemove: () => void
   onClose: () => void
 }) {
   const status = STATUS[paused ? 'paused' : account.status] ?? STATUS.unknown
   const reason = accountReason(account, paused, now)
   const quota = usage(account)
+  const pace = quota && paceLine(quota, now)
+  const resets = resetsLine(account, now)
   const disabledSet = new Set(disabledAgents.map(normalizeAgentId))
   return (
     <div {...accountDetailPanel} data-testid="account-detail-panel">
@@ -707,11 +716,11 @@ function AccountDetail({
       ) : null}
       <div {...machineDetailItem}>
         <div {...accountDetails}>
-          <span {...textSize[3]}>Let agents pick it</span>
-          {reason ? <span {...accountDetailHint}>{reason}</span> : null}
+          <span {...textSize[3]}>Enable</span>
+          <span {...accountDetailHint}>{reason ?? ENABLED_HINT}</span>
         </div>
         <Switch
-          label={paused ? `Resume ${accountLabel(account)}` : `Pause ${accountLabel(account)}`}
+          label={`Enable ${accountLabel(account)}`}
           on={!paused}
           disabled={onlineCount === 0}
           onChange={(on) => onTogglePaused(!on)}
@@ -728,10 +737,20 @@ function AccountDetail({
         <div {...accountDetails}>
           <span {...textSize[3]}>Usage</span>
           <span {...accountDetailHint}>{quota ? usageLine(quota.label, quota, now) : 'Not reported yet'}</span>
+          {pace ? <span {...accountDetailHint}>{pace}</span> : null}
           {quota?.hour ? <span {...accountDetailHint}>{hourLine(quota.hour, now)}</span> : null}
         </div>
         <ActionButton label={refreshing ? 'Refreshing…' : 'Refresh'} disabled={refreshing} onPress={onRefresh} />
       </div>
+      {resets ? (
+        <div {...machineDetailItem}>
+          <div {...accountDetails}>
+            <span {...textSize[3]}>Unused resets</span>
+            <span {...accountDetailHint}>{resets}</span>
+          </div>
+          <ActionButton label="Use a reset" onPress={onSpendReset} />
+        </div>
+      ) : null}
 
       <span {...accountDetailSubhead}>Agents</span>
       <span {...accountDetailHint}>
@@ -887,12 +906,14 @@ function Meter({ value, tint, figure, label }: { value: number | null; tint: Tin
   )
 }
 
-function Bar({ value, tint, label }: { value: number | null; tint: Tint; label: string }) {
+// mark is a tick at that percent: where even use would be.
+function Bar({ value, tint, label, mark }: { value: number | null; tint: Tint; label: string; mark?: number }) {
   return (
-    <UI.Progress.Root value={value} aria-label={label}>
+    <UI.Progress.Root {...barRoot} value={value} aria-label={label}>
       <UI.Progress.Track {...barBox}>
         <UI.Progress.Indicator {...barFill} style={{ ...(value == null ? { width: 0 } : {}), backgroundColor: `var(--${TINT[tint]})` }} />
       </UI.Progress.Track>
+      {mark === undefined ? null : <span {...barMark} style={{ left: `${mark}%` }} />}
     </UI.Progress.Root>
   )
 }

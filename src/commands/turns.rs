@@ -147,14 +147,21 @@ fn fetch_remote_turns(
         id,
         std::time::Duration::from_secs(17),
     )?;
-    let view = if request.json && !request.final_output && request.machine.is_none() {
-        None
-    } else {
-        Some(crate::commands::federated::get_session_view_with_client(
+    let read_view = || {
+        crate::commands::federated::get_session_view_with_client(
             &client,
             id,
             request.machine.as_deref(),
-        )?)
+        )
+    };
+    // an alias, a named machine and a final answer need the session itself before its turns.
+    let mut view = if request.final_output
+        || request.machine.is_some()
+        || (!request.json && !crate::session_id::is_canonical(id))
+    {
+        Some(read_view()?)
+    } else {
+        None
     };
     let mut path = crate::commands::federated::session_path(id, "turns");
     let limit = turn_limit(request);
@@ -172,6 +179,13 @@ fn fetch_remote_turns(
     let turns: Vec<Turn> = client.get_json(&path)?;
     // an older owner ignores `last` and answers the whole list, so the total is known.
     let trimmed = limit.is_some_and(|limit| turns.len() == limit);
+    if view.is_none() && !request.json {
+        view = read_view()
+            .inspect_err(|error| {
+                eprintln!("[team-machine] could not read how {id} ended: {error:#}");
+            })
+            .ok();
+    }
     let record_id = view
         .as_ref()
         .and_then(|view| view.get("id"))

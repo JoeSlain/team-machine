@@ -765,74 +765,30 @@ pub fn unread_empty_or_stale(
         .all(|message| now_ms.saturating_sub(message.ts_ms) >= stale_after_ms))
 }
 
-/// leading-edge debounce deadline over already-read pending mail; joins the open window if within interval_ms.
-pub fn window_deadline(
+pub(crate) fn window_deadline(
+    scope: &str,
+    agent_id: &str,
     pending: &[Message],
     now_ms: u64,
     interval_ms: u64,
-    last_delivery_ms: Option<u64>,
-) -> Option<u64> {
-    let scheduled = || {
-        pending
-            .iter()
-            .filter_map(|message| message.deliver_after_ms)
-            .filter(|deadline| *deadline != NEXT_WAKE)
-    };
-    scheduled()
-        .filter(|deadline| *deadline > now_ms)
+    matches_sender: fn(&str) -> bool,
+) -> Result<Option<u64>> {
+    // even an expired deadline joins the pending batch so mail drains in sequence.
+    if let Some(deadline) = pending
+        .iter()
+        .filter_map(|message| message.deliver_after_ms)
+        .filter(|deadline| *deadline != NEXT_WAKE)
         .max()
-        // join an expired-but-unconsumed earlier deadline so messages drain in seq order.
-        .or_else(|| scheduled().max())
-        .or_else(|| {
-            last_delivery_ms
-                .map(|last| last.saturating_add(interval_ms))
-                .filter(|deadline| *deadline > now_ms)
-        })
-}
-
-/// consume mtime of the newest agent row within horizon_ms (stats first, json read only inside horizon).
-pub fn last_agent_delivery_ms(
-    scope: &str,
-    agent_id: &str,
-    now_ms: u64,
-    horizon_ms: u64,
-) -> Result<Option<u64>> {
-    last_matching_delivery_ms(
-        scope,
-        agent_id,
-        now_ms,
-        horizon_ms,
-        crate::delivery::is_agent_mail_sender,
-    )
-}
-
-/// Like [`last_agent_delivery_ms`], but also includes non-agent automated
-/// senders (`cli@`, `team-machine`, service wakes) for explicit chat throttles.
-pub fn last_automated_delivery_ms(
-    scope: &str,
-    agent_id: &str,
-    now_ms: u64,
-    horizon_ms: u64,
-) -> Result<Option<u64>> {
-    last_matching_delivery_ms(
-        scope,
-        agent_id,
-        now_ms,
-        horizon_ms,
-        crate::delivery::is_automated_mail_sender,
-    )
-}
-
-fn last_matching_delivery_ms(
-    scope: &str,
-    agent_id: &str,
-    now_ms: u64,
-    horizon_ms: u64,
-    matches_sender: impl Fn(&str) -> bool,
-) -> Result<Option<u64>> {
-    let mut recent = consumed_paths_since(scope, agent_id, now_ms.saturating_sub(horizon_ms))?;
+    {
+        return Ok(Some(deadline));
+    }
+    let mut recent = consumed_paths_since(scope, agent_id, now_ms.saturating_sub(interval_ms))?;
     recent.sort_by_key(|(consumed_at, _)| std::cmp::Reverse(*consumed_at));
     for (consumed_at, path) in recent {
+        let deadline = consumed_at.saturating_add(interval_ms);
+        if deadline <= now_ms {
+            break;
+        }
         let Ok(bytes) = fs::read(&path) else {
             continue;
         };
@@ -840,7 +796,7 @@ fn last_matching_delivery_ms(
             continue;
         };
         if matches_sender(&message.from) {
-            return Ok(Some(consumed_at));
+            return Ok(Some(deadline));
         }
     }
     Ok(None)

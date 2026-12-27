@@ -324,7 +324,7 @@ fn run_with_children(
             .collect()
     };
     let self_id = authorization::current_session();
-    records.retain(|record| display_record(record, &request));
+    records.retain(|record| record.visible_in_list(request.internal));
     let scope_notice = if request.json {
         None
     } else if machine_wide {
@@ -349,7 +349,7 @@ fn run_with_children(
             let mut hidden_scopes = std::collections::HashSet::new();
             let hidden_sessions = all_records
                 .iter()
-                .filter(|record| display_record(record, &request))
+                .filter(|record| record.visible_in_list(request.internal))
                 .filter(|record| {
                     let selected = local_record_selected(
                         record,
@@ -1480,12 +1480,6 @@ fn short_model(model: &str) -> String {
     model.strip_prefix("claude-").unwrap_or(model).to_string()
 }
 
-/// roster-hidden jobs (peer `tm exec` shells, canaries) are machinery, shown only with
-/// `--internal`.
-fn display_record(record: &SessionRecord, request: &ListRequest) -> bool {
-    request.internal || record.roster_hidden != Some(true)
-}
-
 fn label_with_summary_tags(label: String, summary: Option<&SummaryPreview>) -> String {
     let Some(summary) = summary else {
         return label;
@@ -1860,7 +1854,7 @@ fn run_cloud_fleet_list(
     let mut entries = Vec::new();
     for value in response.sessions {
         let record: SessionRecord = serde_json::from_value(value.clone())?;
-        if !display_record(&record, request) {
+        if !record.visible_in_list(request.internal) {
             continue;
         }
         let wire_live = value.get("live").and_then(Value::as_bool);
@@ -2215,9 +2209,13 @@ fn list_entry(
 
 const COORDINATOR_UNREACHABLE: &str = "the coordinator is unreachable, so only this machine is shown; other machines were not asked and their sessions are unknown";
 
-pub(crate) fn census_path(machine_id: &str, since_ms: Option<u64>) -> Result<String> {
+pub(crate) fn census_path(
+    machine_id: &str,
+    since_ms: Option<u64>,
+    internal: bool,
+) -> Result<String> {
     // share the archive read within a minute. retain_requested_window trims the extra rows.
-    let path = crate::commands::federated::machine_sessions_path(
+    let mut path = crate::commands::federated::machine_sessions_path(
         crate::commands::federated::MachineSessionsQuery {
             machine_id,
             ended: false,
@@ -2231,6 +2229,9 @@ pub(crate) fn census_path(machine_id: &str, since_ms: Option<u64>) -> Result<Str
             closed_only: false,
         },
     )?;
+    if !internal {
+        path.push_str("&roster_only=true");
+    }
     Ok(path.replacen("/sessions?", "/sessions-complete?", 1))
 }
 
@@ -2238,13 +2239,14 @@ fn complete_machine_session_rows(
     client: &crate::commands::federated::DaemonClient,
     machines: &[DaemonMachine],
     recent_exited_since_ms: Option<u64>,
+    internal: bool,
 ) -> Vec<Result<Vec<Value>>> {
     std::thread::scope(|scope| {
         let handles: Vec<_> = machines
             .iter()
             .map(|machine| {
                 scope.spawn(move || {
-                    let path = census_path(&machine.machine_id, recent_exited_since_ms)?;
+                    let path = census_path(&machine.machine_id, recent_exited_since_ms, internal)?;
                     client
                         .get_json_with_timeout::<CompleteMachineSessions>(
                             &path,
@@ -2398,13 +2400,20 @@ fn run_daemon_list(
             },
             _ => Ok((client.get_json(&path)?, true)),
         },
-        |machines| complete_machine_session_rows(&client, machines, recent_exited_since_ms),
+        |machines| {
+            complete_machine_session_rows(
+                &client,
+                machines,
+                recent_exited_since_ms,
+                request.internal,
+            )
+        },
     )?;
     let self_id = authorization::current_session();
     let mut entries = Vec::new();
     for value in values {
         let record: SessionRecord = serde_json::from_value(value.clone())?;
-        if !display_record(&record, request) {
+        if !record.visible_in_list(request.internal) {
             continue;
         }
         if let Some(machine) = machine

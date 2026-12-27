@@ -723,6 +723,8 @@ pub struct AccountStatusSnapshot {
     pub credits_balance: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub available_usage_resets: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_reset_expires_at_ms: Option<u64>,
     /// explicit codex permission to use included quota, with nonempty windows
     /// and no independent limit. percentages alone cannot answer a refusal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -759,6 +761,7 @@ impl AccountStatusSnapshot {
             available_model_week_percent: BTreeMap::new(),
             credits_balance: None,
             available_usage_resets: None,
+            usage_reset_expires_at_ms: None,
             subscription_usage_allowed: None,
             primary_reset_at_ms: None,
             secondary_reset_at_ms: None,
@@ -3585,6 +3588,7 @@ pub(crate) fn set_account_status<C: AccountConfiguration + ?Sized>(
             available_model_week_percent: BTreeMap::new(),
             credits_balance: None,
             available_usage_resets: None,
+            usage_reset_expires_at_ms: None,
             primary_reset_at_ms: None,
             secondary_reset_at_ms: None,
             secondary_window_ms: None,
@@ -3625,6 +3629,7 @@ pub(crate) fn invalidate_restored_account_status(
         reset.available_model_week_percent = BTreeMap::new();
         reset.credits_balance = None;
         reset.available_usage_resets = None;
+        reset.usage_reset_expires_at_ms = None;
         reset.subscription_usage_allowed = None;
         reset.primary_reset_at_ms = None;
         reset.secondary_reset_at_ms = None;
@@ -3859,6 +3864,7 @@ struct AccountStatusDetails {
     available_model_week_percent: BTreeMap<String, f64>,
     credits_balance: Option<f64>,
     available_usage_resets: Option<u64>,
+    usage_reset_expires_at_ms: Option<u64>,
     subscription_usage_allowed: Option<bool>,
     primary_reset_at_ms: Option<u64>,
     secondary_reset_at_ms: Option<u64>,
@@ -3886,6 +3892,7 @@ fn account_snapshot(
         available_model_week_percent: details.available_model_week_percent,
         credits_balance: details.credits_balance,
         available_usage_resets: details.available_usage_resets,
+        usage_reset_expires_at_ms: details.usage_reset_expires_at_ms,
         subscription_usage_allowed: details.subscription_usage_allowed,
         primary_reset_at_ms: details.primary_reset_at_ms,
         secondary_reset_at_ms: details.secondary_reset_at_ms,
@@ -5007,6 +5014,7 @@ fn refresh_by_harness(
             available_model_week_percent: usage.available_model_week_percent,
             credits_balance: usage.credits_balance,
             available_usage_resets: usage.available_usage_resets,
+            usage_reset_expires_at_ms: usage.usage_reset_expires_at_ms,
             subscription_usage_allowed: usage.subscription_usage_allowed,
             primary_reset_at_ms: usage.primary_reset_at_ms,
             secondary_reset_at_ms: usage.secondary_reset_at_ms,

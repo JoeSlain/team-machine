@@ -461,12 +461,14 @@ export type ApiAccountStatusSnapshot = {
   } | null
   credits_balance?: number | null
   available_usage_resets?: number | null
+  usage_reset_expires_at_ms?: number | null
   available_primary_percent?: number | null
   available_secondary_percent?: number | null
   primary_used_percent?: number | null
   secondary_used_percent?: number | null
   primary_reset_at_ms?: number | null
   secondary_reset_at_ms?: number | null
+  secondary_window_ms?: number | null
   reset_at_ms?: number | null
   last_checked_ms?: number | null
   last_success_ms?: number | null

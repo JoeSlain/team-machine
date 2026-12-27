@@ -221,6 +221,8 @@ export interface HarnessUsageResult {
   availableModelWeekPercent?: Record<string, number>
   creditsBalance?: number
   availableUsageResets?: number
+  /** When the first of those resets expires. */
+  usageResetExpiresAtMs?: number
   subscriptionUsageAllowed?: boolean
   primaryResetAtMs?: number
   secondaryResetAtMs?: number
@@ -230,6 +232,16 @@ export interface HarnessUsageResult {
   /** Evidence source label for the status snapshot. */
   source: string
 }
+
+export interface HarnessUseResetInput {
+  ctx: ScriptContext
+  account: string
+  env: Record<string, string>
+  /** One id per tap, repeated on a retry so it can never spend two resets. */
+  attempt: string
+}
+
+export type HarnessUseResetOutcome = 'reset' | 'nothing_to_reset' | 'none_left'
 
 /**
  * Contract for per-harness scripts under `config/scripts/harness/<name>.ts`.
@@ -303,6 +315,8 @@ export interface HarnessScript extends HarnessMaintenance {
   conversation?(input: HarnessConversationInput): MaybePromise<HarnessConversationResult>
   /** Measure the account's subscription usage; absent when the provider has no probe. */
   usage?(input: HarnessUsageInput): MaybePromise<HarnessUsageResult>
+  /** Spend one unused reset to refill the account's limits; absent when the provider has none. */
+  useReset?(input: HarnessUseResetInput): MaybePromise<HarnessUseResetOutcome>
 }
 
 export interface HookSession {

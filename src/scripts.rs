@@ -245,6 +245,7 @@ pub(crate) struct HarnessUsageResult {
     pub available_model_week_percent: BTreeMap<String, f64>,
     pub credits_balance: Option<f64>,
     pub available_usage_resets: Option<u64>,
+    pub usage_reset_expires_at_ms: Option<u64>,
     pub subscription_usage_allowed: Option<bool>,
     pub primary_reset_at_ms: Option<u64>,
     pub secondary_reset_at_ms: Option<u64>,
@@ -841,6 +842,38 @@ pub(crate) fn harness_usage(
         HARNESS_USAGE_TIMEOUT,
     )?;
     decode_harness_output(name, "usage", value).map(Some)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ResetOutcome {
+    Reset,
+    NothingToReset,
+    NoneLeft,
+}
+
+pub(crate) fn harness_use_reset(
+    name: &str,
+    account: &str,
+    env: &BTreeMap<String, String>,
+    attempt: &str,
+) -> Result<ResetOutcome> {
+    let resolved =
+        resolve_account_harness(name)?.with_context(|| format!("{name} has no account harness"))?;
+    let cwd = default_cwd();
+    let value = run_harness_raw(
+        &resolved,
+        "useReset",
+        serde_json::json!({
+            "ctx": script_context(&cwd),
+            "account": account,
+            "env": env,
+            "attempt": attempt,
+        }),
+        &cwd,
+        Duration::from_secs(45),
+    )?;
+    decode_harness_output(name, "useReset", value)
 }
 
 pub(crate) fn harness_prepare_home(

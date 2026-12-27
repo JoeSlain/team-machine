@@ -30,7 +30,7 @@ pub(super) struct SessionsQuery {
     pub(super) lineage: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct FederatedSessionListRequest {
     pub(super) scope: Option<String>,
     pub(super) all: bool,
@@ -44,6 +44,8 @@ pub(super) struct FederatedSessionListRequest {
     pub(super) model: Option<String>,
     pub(super) session: Option<String>,
     pub(super) closed_only: bool,
+    #[serde(default)]
+    pub(super) roster_only: bool,
     #[serde(default)]
     pub(super) complete: bool,
     #[serde(default)]
@@ -66,9 +68,8 @@ impl From<SessionsQuery> for FederatedSessionListRequest {
             model: query.model,
             session: query.session,
             closed_only: query.closed_only,
-            complete: false,
             lineage: query.lineage,
-            history_page: None,
+            ..Default::default()
         }
     }
 }
@@ -143,7 +144,8 @@ pub(super) fn load_local_session_records(
     }
     cap_recent_exited_records(&mut records, query.recent_exited, query.ended);
     records.retain(|record| {
-        SessionQueryValues::from_record(record).matches(query)
+        record.visible_in_list(!query.roster_only)
+            && SessionQueryValues::from_record(record).matches(query)
             && (!query.closed_only || !session::is_record_live(record))
     });
     records.sort_by_cached_key(|record| {
@@ -1171,11 +1173,18 @@ pub(super) async fn machine_sessions_handler(
     redact_json_response(&views)
 }
 
+#[derive(Deserialize)]
+pub(super) struct CensusOptions {
+    #[serde(default)]
+    roster_only: bool,
+}
+
 pub(super) async fn machine_complete_sessions_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<crate::authorization::Actor>,
     Path(machine_id): Path<String>,
     Query(q): Query<SessionsQuery>,
+    Query(options): Query<CensusOptions>,
 ) -> Result<RedactedJsonResponse, ApiError> {
     paths::validate_machine_id(&machine_id)
         .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
@@ -1184,8 +1193,11 @@ pub(super) async fn machine_complete_sessions_handler(
         crate::authorization::Action::FleetObserve,
         &crate::authorization::Resource::machine(&machine_id),
     )?;
-    let mut query = FederatedSessionListRequest::from(q);
-    query.complete = true;
+    let query = FederatedSessionListRequest {
+        complete: true,
+        roster_only: options.roster_only,
+        ..q.into()
+    };
     let mut views = if machine_id == state.machine_id.as_ref() {
         local_session_views(&state, query).await?
     } else {

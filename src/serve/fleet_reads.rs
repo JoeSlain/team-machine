@@ -352,14 +352,7 @@ pub(super) async fn cloud_fleet_snapshot(
         recent_exited,
         recent_exited_since_ms,
         kind: query.kind,
-        since_ms: None,
-        limit: None,
-        model: None,
-        session: None,
-        closed_only: false,
-        complete: false,
-        lineage: false,
-        history_page: None,
+        ..Default::default()
     };
     let local_views = local_session_views(state, local_query).await?;
     let local_sessions = local_views
@@ -596,14 +589,7 @@ async fn degraded_local_fleet_snapshot(
                 recent_exited: query.recent_exited,
                 recent_exited_since_ms: query.recent_exited_since_ms,
                 kind: query.kind,
-                since_ms: None,
-                limit: None,
-                model: None,
-                session: None,
-                closed_only: false,
-                complete: false,
-                lineage: false,
-                history_page: None,
+                ..Default::default()
             },
         )
         .await?

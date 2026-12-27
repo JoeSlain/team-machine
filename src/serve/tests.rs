@@ -6685,7 +6685,7 @@ async fn a_slow_link_reads_a_session_list_once_for_everyone_waiting() {
 
     let now = crate::session::now_ms();
     let cutoff = now / 60_000 * 60_000 - 1_800_000;
-    let ask = |age: u64, scoped| {
+    let ask = |age: u64, scoped, internal| {
         let mut actor = test_actor();
         actor.issued_at_ms = now - age;
         actor.expires_at_ms = actor.issued_at_ms + 300_000;
@@ -6694,27 +6694,27 @@ async fn a_slow_link_reads_a_session_list_once_for_everyone_waiting() {
                 .grants
                 .retain(|g| g.action == crate::authorization::Action::FleetObserve.as_str());
         }
-        let path = crate::commands::list::census_path(id, Some(cutoff - age)).unwrap();
+        let path = crate::commands::list::census_path(id, Some(cutoff - age), internal).unwrap();
+        let uri = path.parse().unwrap();
         Box::pin(super::machine_complete_sessions_handler(
             State(state.clone()),
             Extension(actor),
             Path(id.clone()),
-            Query::try_from_uri(&path.parse().unwrap()).unwrap(),
+            Query::try_from_uri(&uri).unwrap(),
+            Query::try_from_uri(&uri).unwrap(),
         ))
     };
-    let mut first = ask(4, false);
-    let mut left = ask(3, false);
-    let mut second = ask(2, false);
-    let mut third = ask(1, false);
-    for read in [&mut first, &mut left, &mut second, &mut third] {
+    let mut readers = [4, 3, 2, 1].map(|age| ask(age, false, false));
+    for read in &mut readers {
         assert!(poll!(read).is_pending());
     }
+    let [first, left, mut second, third] = readers;
     drop(left);
     assert_eq!(requests.len(), 1);
-    let mut scoped = ask(1, true);
-    assert!(poll!(&mut scoped).is_pending());
-    assert_eq!(requests.len(), 2);
-    drop(scoped);
+    for mut separate in [ask(1, true, false), ask(1, false, true)] {
+        assert!(poll!(&mut separate).is_pending());
+    }
+    assert_eq!(requests.len(), 3);
     drop(first);
     assert!(poll!(&mut second).is_pending());
 
@@ -6733,6 +6733,7 @@ async fn a_slow_link_reads_a_session_list_once_for_everyone_waiting() {
     assert_eq!(sent.len(), 1);
     let frame: serde_json::Value = serde_json::from_str(sent[0].to_text().unwrap()).unwrap();
     assert_eq!(frame["actor"]["issued_at_ms"], now - 3);
+    assert_eq!(frame["params"]["roster_only"], true);
     let request_id = frame["request_id"].as_str().unwrap().to_owned();
     let reply = peer.pending.lock().await.remove(&request_id).unwrap();
     reply

@@ -601,13 +601,18 @@ fn compute_interval_window(
     pending: &[crate::mailbox::Message],
     include_all_automated: bool,
 ) -> anyhow::Result<Option<ThrottleWindow>> {
-    let now_ms = crate::events::now_ms();
-    let last_delivery_ms = if include_all_automated {
-        crate::mailbox::last_automated_delivery_ms(&record.scope, &record.id, now_ms, interval_ms)?
-    } else {
-        crate::mailbox::last_agent_delivery_ms(&record.scope, &record.id, now_ms, interval_ms)?
-    };
-    let deadline = crate::mailbox::window_deadline(pending, now_ms, interval_ms, last_delivery_ms);
+    let deadline = crate::mailbox::window_deadline(
+        &record.scope,
+        &record.id,
+        pending,
+        crate::events::now_ms(),
+        interval_ms,
+        if include_all_automated {
+            is_automated_mail_sender
+        } else {
+            is_agent_mail_sender
+        },
+    )?;
     let Some(deliver_at_ms) = deadline else {
         // leave next-wake rows held so they ride this live injection instead of waking twice
         return Ok(None);
