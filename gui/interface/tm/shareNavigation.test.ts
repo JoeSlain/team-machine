@@ -1,6 +1,6 @@
 import { strict as assert } from 'node:assert'
 import { parseShareFolderRouteParams, shareFolderHref, shareWorkspaceItemsUrl } from './shareNavigation'
-import { shareFileViewUrl, shareFolderBrowseUrl } from './shareUrls'
+import { shareFileViewUrl, shareFolderBrowseUrl, withDocumentImages } from './shareUrls'
 import { fetchShareFolderItems } from './shareFolderItems'
 import type { TeamMachineConnection, ShareItem } from '~/features/tm/types'
 
@@ -130,6 +130,17 @@ try {
   )
 } finally {
   globalThis.fetch = originalFetch
+}
+
+const documentUrl = 'http://coordinator.test:7777/api/share/item/share-1/view/docs/README.md?token=t'
+const beside = (name: string) => `http://coordinator.test:7777/api/share/item/share-1/view/docs/${name}?token=t`
+assert.equal(
+  withDocumentImages('![a](./a.webp) and ![b](<my b.png> "B")\n`![c](c.png)`', documentUrl),
+  `![a](${beside('a.webp')}) and ![b](${beside('my%20b.png')} "B")\n\`![c](c.png)\``,
+  'a document shows the pictures beside it'
+)
+for (const target of ['//evil.test/x.png', '\\\\\\\\evil.test/x.png', 'https://evil.test/x.png', '../../x.png', 'tm-share://share-2', 'x.png?y=1']) {
+  assert.equal(withDocumentImages(`![x](${target})`, documentUrl), `![x](${target})`, 'only a file beside the document gets its token')
 }
 
 console.log('shareNavigation.test passed')

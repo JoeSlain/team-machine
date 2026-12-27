@@ -16,6 +16,7 @@ import { downloadOrShareItem } from '~/features/share/shareDownload'
 import { useMentionMarkdown } from './MentionText'
 import { markdownToPlainText } from './markdownText'
 import { MarkdownPreview } from './MarkdownPreview'
+import { withDocumentImages } from './shareUrls'
 import { ShareFormProvider, useShareForm } from './interactiveMarkdown/ShareFormContext'
 import { ShareSubmitFooter } from './interactiveMarkdown/ShareSubmitFooter'
 import { shareContentDigest } from './interactiveMarkdown/digest'
@@ -472,7 +473,10 @@ export const ShareFileViewer = memo(function ShareFileViewer({
   useLayoutEffect(() => {
     onChromeChange?.(chrome)
   }, [chrome, onChromeChange])
-  const markdown = useMentionMarkdown(isMarkdown ? heading?.body ?? text ?? '' : '')
+  const mentioned = useMentionMarkdown(isMarkdown ? heading?.body ?? text ?? '' : '')
+  // sharing a single document captures its pictures. a folder's document names files beside it.
+  const imageBase = item.sourceShareId ? viewUrl : undefined
+  const markdown = useMemo(() => withDocumentImages(mentioned, imageBase), [mentioned, imageBase])
   const hasInteractiveMarkdown =
     isMarkdown && !!content && INTERACTIVE_MARKDOWN_TAG_RE.test(content)
   // an image opens into the conversation's whole image set, at itself. resolved

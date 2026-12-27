@@ -75,3 +75,19 @@ export function shareWorkspaceItemsUrl(baseUrl: string, projectId: string, folde
   const qs = path ? `?path=${encodeURIComponent(path)}` : ''
   return `${base}/api/share/workspace/${encodeURIComponent(projectId)}${qs}`
 }
+
+const documentImage = /\\.|(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)|(!\[(?:\\.|[^\]\\])*\]\()(?:<([^<>\n]+)>|([^\s()<>]+))(?=[\s)])/g
+
+/** points a document's pictures at the files beside it, which carry the document's own access token. */
+export function withDocumentImages(markdown: string, viewUrl: string | undefined): string {
+  if (!viewUrl || !markdown.includes('![')) return markdown
+  const query = viewUrl.indexOf('?')
+  const path = query < 0 ? viewUrl : viewUrl.slice(0, query)
+  const folder = path.slice(0, path.lastIndexOf('/') + 1)
+  return markdown.replace(documentImage, (match, _code, open?: string, spaced?: string, plain?: string) => {
+    const target = (spaced ?? plain)?.replace(/^(?:\.\/)+/, '')
+    // only a file under this folder: an address elsewhere must never receive the token
+    if (!open || !target || /^[/#]|[:?#\\]|(?:^|\/)\.\.(?:\/|$)/.test(target)) return match
+    return `${open}${folder}${target.replaceAll(' ', '%20')}${query < 0 ? '' : viewUrl.slice(query)}`
+  })
+}
