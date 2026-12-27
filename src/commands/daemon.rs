@@ -3697,9 +3697,16 @@ pub(crate) fn relaunch_pending() -> bool {
             return false;
         };
         let target = config.map_or_else(service_target, |config| config.target);
-        launchctl(&["print", &target])
-            .ok()
-            .is_some_and(|job| job.status.success())
+        let Ok(job) = launchctl(&["print", &target]) else {
+            return false;
+        };
+        // a loaded job with the published pid is the serving daemon, even when a read stalls.
+        job.status.success()
+            && !crate::serve::ServeInfo::load().is_ok_and(|info| {
+                grep_launchctl_value(&String::from_utf8_lossy(&job.stdout), "pid")
+                    .and_then(|pid| pid.parse().ok())
+                    == Some(info.pid)
+            })
     }
     #[cfg(target_os = "linux")]
     {

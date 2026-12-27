@@ -12,7 +12,8 @@ const surface = style(column, {
 
 export function Glass({ children, radius = 0, tintColor, style: callerStyle }: GlassProps) {
   return (
-    <div {...surface} style={{ borderRadius: radius, backgroundColor: tintColor, ...callerStyle }}>
+    <div {...surface} style={{ borderRadius: radius, ...callerStyle }}>
+      {tintColor ? <div style={{ position: 'absolute', inset: 0, backgroundColor: tintColor, pointerEvents: 'none' }} /> : null}
       {children}
     </div>
   )

@@ -195,14 +195,19 @@ pub(crate) struct TaskNote {
     pub text: String,
 }
 
+fn note_time(id: &str) -> u64 {
+    id.split(':')
+        .next()
+        .and_then(|part| part.parse().ok())
+        .unwrap_or(0)
+}
+
 impl TaskNote {
     pub(crate) fn new(id: &str, text: String) -> Self {
-        let at = id
-            .split(':')
-            .next()
-            .and_then(|part| part.parse().ok())
-            .unwrap_or(0);
-        Self { at, text }
+        Self {
+            at: note_time(id),
+            text,
+        }
     }
 }
 
@@ -287,34 +292,20 @@ pub(super) fn machine_tag() -> String {
         .unwrap_or_default()
 }
 
-fn eligible(id: &str, machine: &str, now: u64) -> bool {
-    let mut parts = id.split(':');
-    let timestamp = parts
-        .next()
-        .and_then(|part| part.parse::<u64>().ok())
-        .unwrap_or(0);
-    let _nonce = parts.next();
-    let writer = parts.next().unwrap_or("");
-    if !machine.is_empty() && writer == machine {
+fn own_note(id: &str, machine: &str) -> bool {
+    !machine.is_empty() && id.split(':').nth(2) == Some(machine)
+}
+
+fn eligible(id: &str, machine: &str, now: u64, delay: u64) -> bool {
+    let Some(age) = now.saturating_sub(note_time(id)).checked_sub(delay) else {
+        return false;
+    };
+    if own_note(id, machine) {
         return true;
     }
     let digest = crate::crypto::sha256(format!("{machine}:{id}").as_bytes());
     let stagger = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) as u64 % 300_000;
-    now.saturating_sub(timestamp) >= 600_000 + stagger
-}
-
-fn write_git(
-    lane: &GitTaskLane,
-    record: &TaskRecord,
-    machine: &str,
-) -> Result<BTreeMap<String, String>> {
-    let log = log_at(lane, NOTES_REF, &record.id)?;
-    let entries: BTreeMap<_, _> = pending(record)
-        .into_iter()
-        .filter(|(id, _)| log.contains_key(id) || eligible(id, machine, now_ms()))
-        .collect();
-    append_git(lane, &record.id, &entries)?;
-    Ok(entries)
+    age >= 600_000 + stagger
 }
 
 fn archived_ids(record: &TaskRecord) -> impl Iterator<Item = &str> {
@@ -397,6 +388,7 @@ pub(super) fn append_git(
     lane: &GitTaskLane,
     task_id: &str,
     entries: &BTreeMap<String, String>,
+    writer: Option<&str>,
 ) -> Result<()> {
     if entries.is_empty() {
         return Ok(());
@@ -423,6 +415,9 @@ pub(super) fn append_git(
                         existing == text,
                         "conflicting task note {id} on task {task_id}"
                     );
+                    continue;
+                }
+                if writer.is_some_and(|machine| !eligible(id, machine, now_ms(), 0)) {
                     continue;
                 }
                 lines.push_str(&serde_json::to_string(&Entry {
@@ -555,7 +550,7 @@ pub(super) fn flush(
     remote: &str,
     inputs: Option<&LaneInputs>,
 ) -> Result<bool> {
-    let mut snapshot = match inputs {
+    let snapshot = match inputs {
         Some(inputs) => {
             scan_inputs_files(dir, inputs, &CachedTask::has_pending_notes, &has_pending)?
         }
@@ -571,53 +566,47 @@ pub(super) fn flush(
         .map(Arc::unwrap_or_clone)
         .collect(),
     };
-    snapshot.sort_by_cached_key(|record| {
-        std::cmp::Reverse(
-            record
-                .extra
-                .iter()
-                .filter(|(key, _)| key.starts_with(TASK_NOTE_PREFIX))
-                .filter_map(|(_, value)| value.as_str())
-                .map(str::len)
-                .sum::<usize>(),
-        )
-    });
     let machine = machine_tag();
-    let records: Vec<_> = snapshot
-        .into_iter()
-        .filter(|record| {
-            pending(record)
-                .keys()
-                .any(|id| eligible(id, &machine, now_ms()))
-        })
-        .take(16)
-        .collect();
+    let cloud = cloud_key(lane).is_some();
+    let now = now_ms();
+    let mut records = Vec::new();
+    for record in snapshot {
+        let entries = pending(&record);
+        let bytes = entries
+            .iter()
+            .map(|(id, text)| id.len() + text.len())
+            .sum::<usize>();
+        // a git append rewrites the whole log. long-running tasks already publish each note in the shared row.
+        let batch = cloud
+            && !record.status.is_terminal()
+            && bytes < 16 * 1024
+            && archived_ids(&record).nth(FLUSHED_MARKS_KEPT - 1).is_some();
+        let delay = if batch { 3_600_000 } else { 0 };
+        if entries.keys().any(|id| eligible(id, &machine, now, delay)) {
+            records.push((bytes, record, entries));
+        }
+    }
     if records.is_empty() {
         return Ok(false);
     }
+    records.sort_by_key(|(bytes, ..)| std::cmp::Reverse(*bytes));
+    records.truncate(16);
     if records
         .iter()
-        .flat_map(pending)
-        .any(|(id, _)| eligible(&id, &machine, now_ms()) && !id.ends_with(&format!(":{machine}")))
+        .flat_map(|(_, _, entries)| entries.keys())
+        .any(|id| !own_note(id, &machine) && eligible(id, &machine, now, 0))
     {
         fetch_notes_oneshot(lane, remote)?;
         sync_notes_for_lane(lane, remote)?;
     }
-    let mut saved = Vec::new();
-    for record in records {
-        let entries = write_git(lane, &record, &machine)?;
-        if !entries.is_empty() {
-            saved.push((record, entries));
-        }
-    }
-    if saved.is_empty() {
-        return Ok(false);
+    for (_, record, entries) in &records {
+        append_git(lane, &record.id, entries, Some(&machine))?;
     }
     let Some(confirmed) = sync_notes_for_lane(lane, remote)? else {
         return Ok(true);
     };
     // the checkout and its tracking refs can move after the push returns.
-    for (record, entries) in saved {
+    for (_, record, entries) in records {
         let log = log_at(lane, &confirmed, &record.id)?;
         let kept: BTreeMap<_, _> = entries
             .into_iter()
@@ -631,7 +620,7 @@ pub(super) fn flush(
 }
 
 pub(super) fn flush_file(dir: &Path, record: &TaskRecord) -> Result<()> {
-    if pending(record).is_empty() {
+    if !has_pending(record) {
         return Ok(());
     }
     let _lock = lock_task_file(dir, "task-log-sync")?;

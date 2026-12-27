@@ -310,7 +310,7 @@ pub(super) struct ContextQuery {
     pub(super) tail_lines: usize,
     #[serde(default)]
     pub(super) since_seq: Option<u64>,
-    consumer: Option<String>,
+    pub(super) consumer: Option<String>,
     #[serde(default)]
     pub(super) advance: bool,
     /// Cap the response to the most-recent N summary chunks. The GUI summary
@@ -420,79 +420,57 @@ pub(super) async fn context_handler(
         return Ok(axum::Json(redact_response(body)?));
     }
     let machine_id = state.machine_id.to_string();
-    let body = tokio::task::spawn_blocking(move || -> Result<ContextResponse, anyhow::Error> {
-        let mut record = session::load_record(&id)?;
-        record.machine_id = Some(machine_id);
-        let live = session::is_record_live(&record);
-        let events = events::read_all(&record.events_path).unwrap_or_default();
-        session::enrich_session_detail(&mut record, &events);
-        drop(events);
-        let since_seq = match q.consumer.as_deref() {
-            Some(consumer) => crate::cursors::get(&record.scope, consumer, &record.id)?,
-            None => q.since_seq.unwrap_or(0),
-        };
-        let chunks_path = chunks::chunks_path(&record.scope, &record.id)?;
-        let log = ChunkLog::open(chunks_path)?;
-        let chunks = log.read_since_event_seq(since_seq)?;
-        let next_seq = condensed_next_seq(&record, &chunks, since_seq)?;
-        // never bound a consumer cursor: it must see every chunk since its position.
-        let chunks = if q.consumer.is_none() {
-            keep_last_n(chunks, q.chunk_limit)
-        } else {
-            chunks
-        };
-        let advanced = q.advance && q.consumer.is_some();
-        if advanced && let Some(consumer) = q.consumer.as_deref() {
-            crate::cursors::set(&record.scope, consumer, &record.id, next_seq)?;
-        }
-
-        let tail_text = context_tail_text(q.tail_lines, record.harness, || {
-            crate::transcript::read_retained(&record.pty_log_path)
-                .map(|range| range.bytes)
-                .map_err(std::io::Error::other)
-        });
-        Ok(ContextResponse {
-            summary_disabled_reason: summary_disabled_reason(&record, &chunks, since_seq),
-            session: session_view(record, live, true, None),
-            since_seq,
-            chunks,
-            next_seq,
-            tail_text,
-            live,
-            consumer: q.consumer,
-            advanced,
-        })
-    })
-    .await
-    .map_err(|e| ApiError::internal(format!("blocking task join: {e}")))?
-    .map_err(|e| ApiError::not_found(format!("{e:#}")))?;
+    let body =
+        tokio::task::spawn_blocking(move || build_context_response(&id, Some(machine_id), q))
+            .await
+            .map_err(|e| ApiError::internal(format!("blocking task join: {e}")))?
+            .map_err(|e| ApiError::not_found(format!("{e:#}")))?;
     Ok(axum::Json(redact_response(body)?))
 }
 
 pub(super) fn build_context_response(
     id: &str,
-    tail_lines: usize,
-    since_seq: u64,
-    chunk_limit: Option<usize>,
+    machine_id: Option<String>,
+    ContextQuery {
+        tail_lines,
+        since_seq,
+        consumer,
+        advance,
+        chunk_limit,
+    }: ContextQuery,
 ) -> Result<ContextResponse, anyhow::Error> {
     let total_started = Instant::now();
     let stage_started = Instant::now();
     let mut record = session::load_record(id)?;
+    let federated = machine_id.is_none();
+    record.machine_id = machine_id.or(record.machine_id);
     let load_record_us = stage_started.elapsed().as_micros();
     let stage_started = Instant::now();
     let live = session::is_record_live(&record);
     let liveness_us = stage_started.elapsed().as_micros();
     let stage_started = Instant::now();
-    let events = crate::events::read_all(&record.events_path).unwrap_or_default();
+    let events = events::read_all_shared(&record.events_path).unwrap_or_default();
     session::enrich_session_detail(&mut record, &events);
     drop(events);
     let enrich_us = stage_started.elapsed().as_micros();
     let stage_started = Instant::now();
+    let since_seq = match consumer.as_deref() {
+        Some(name) => crate::cursors::get(&record.scope, name, &record.id)?,
+        None => since_seq.unwrap_or(0),
+    };
     let chunks_path = chunks::chunks_path(&record.scope, &record.id)?;
     let log = ChunkLog::open(chunks_path)?;
     let chunks = log.read_since_event_seq(since_seq)?;
     let next_seq = condensed_next_seq(&record, &chunks, since_seq)?;
-    let chunks = keep_last_n(chunks, chunk_limit);
+    // a consumer must receive every chunk up to the cursor it advances.
+    let chunks = if let Some(name) = consumer.as_deref() {
+        if advance {
+            crate::cursors::set(&record.scope, name, &record.id, next_seq)?;
+        }
+        chunks
+    } else {
+        keep_last_n(chunks, chunk_limit)
+    };
     let chunks_us = stage_started.elapsed().as_micros();
     let stage_started = Instant::now();
     let tail_text = context_tail_text(tail_lines, record.harness, || {
@@ -505,18 +483,20 @@ pub(super) fn build_context_response(
     let summary_disabled_reason = summary_disabled_reason(&record, &chunks, since_seq);
     let session = session_view(record, live, true, None);
     let session_view_us = stage_started.elapsed().as_micros();
-    tracing::info!(
-        session_id = id,
-        tail_lines,
-        load_record_us,
-        liveness_us,
-        enrich_us,
-        chunks_us,
-        tail_us,
-        session_view_us,
-        total_us = total_started.elapsed().as_micros(),
-        "federation data trace: owner context projection built"
-    );
+    if federated {
+        tracing::info!(
+            session_id = id,
+            tail_lines,
+            load_record_us,
+            liveness_us,
+            enrich_us,
+            chunks_us,
+            tail_us,
+            session_view_us,
+            total_us = total_started.elapsed().as_micros(),
+            "federation data trace: owner context projection built"
+        );
+    }
     Ok(ContextResponse {
         session,
         since_seq,
@@ -524,8 +504,8 @@ pub(super) fn build_context_response(
         next_seq,
         tail_text,
         live,
-        consumer: None,
-        advanced: false,
+        advanced: advance && consumer.is_some(),
+        consumer,
         summary_disabled_reason,
     })
 }

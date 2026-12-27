@@ -3135,7 +3135,14 @@ pub(super) fn apply_local_data_request(
                 .get("chunk_limit")
                 .and_then(Json::as_u64)
                 .map(|n| n as usize);
-            let response = build_context_response(session_id, tail_lines, since_seq, chunk_limit)?;
+            let query = ContextQuery {
+                tail_lines,
+                since_seq: Some(since_seq),
+                consumer: None,
+                advance: false,
+                chunk_limit,
+            };
+            let response = build_context_response(session_id, None, query)?;
             serde_json::to_value(response).context("serialize context response")
         }
         DataRequestKind::SessionView => {

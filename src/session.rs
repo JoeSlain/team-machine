@@ -2563,7 +2563,6 @@ pub fn enrich_derived_from_events(record: &mut SessionRecord) {
 /// everything a single-session detail read derives from one events read the caller already holds; separate `enrich_*_from_events` calls each re-decoded the whole log.
 pub fn enrich_session_detail(record: &mut SessionRecord, events: &[Event]) {
     enrich_pending_question_from_rows(record, events);
-    enrich_provider_limit_from_rows(record, events);
     enrich_latest_summary(record);
     let had_identity = record.title.is_some();
     enrich_derived_from_rows(record, events);

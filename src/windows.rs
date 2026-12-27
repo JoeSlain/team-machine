@@ -376,8 +376,15 @@ pub struct IdleSample {
 const MAX_RECENT_QUIET_RUNS: usize = 16;
 
 impl WindowState {
+    // admission lets unrelated work pass a request waiting for a scope.
+    fn capacity_queue(&self) -> impl Iterator<Item = &WindowEntry> {
+        self.pending
+            .iter()
+            .filter(|entry| scope_wait(self, entry, &[]).is_none())
+    }
+
     pub(crate) fn heavy_queue(&self) -> impl Iterator<Item = &WindowEntry> {
-        self.pending.iter().filter(|entry| entry.heavy_barrier())
+        self.capacity_queue().filter(|entry| entry.heavy_barrier())
     }
 
     fn track_quiet_idle(&mut self, now_ms: u64) {
@@ -1800,7 +1807,7 @@ pub fn heavy_free_memory_mib(state: &WindowState, policy: &MachinePolicy) -> Opt
     let reserved = state
         .grants
         .iter()
-        .chain(state.pending.iter().filter(|entry| !entry.unavailable))
+        .chain(state.capacity_queue().filter(|entry| !entry.unavailable))
         .map(|entry| memory_reservation(entry, budget, policy))
         .fold(0u64, u64::saturating_add);
     Some(budget.saturating_sub(reserved))
@@ -2791,6 +2798,7 @@ pub fn summarize(
         .grants
         .iter()
         .find(|grant| grant.kind == WindowKind::Quiet);
+    let waiting: Vec<_> = state.heavy_queue().collect();
     WindowSummary {
         governor_paused_jobs,
         heavy_hold: None,
@@ -2800,15 +2808,13 @@ pub fn summarize(
         ) as u32
             + emulator_heavy,
         heavy_reserved_cores: reserved_heavy_cores(state, now_ms, settings, cpu_idle_percent),
-        heavy_waiting: state.heavy_queue().count() as u32,
-        // work a scope keeps out cannot start here yet, so admission lets others pass it and placement must not reserve for it.
-        heavy_waiting_cores: state
-            .heavy_queue()
-            .filter(|entry| scope_wait(state, entry, &[]).is_none())
+        heavy_waiting: waiting.len() as u32,
+        heavy_waiting_cores: waiting
+            .iter()
             .map(|entry| entry.cores)
-            .fold(0u32, u32::saturating_add),
-        heavy_waiting_priority: state
-            .heavy_queue()
+            .fold(0, u32::saturating_add),
+        heavy_waiting_priority: waiting
+            .iter()
             .map(|entry| effective_priority(entry, policy, now_ms))
             .max(),
         quiet: quiet_grant.is_some(),

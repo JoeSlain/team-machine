@@ -329,6 +329,7 @@ impl DaemonClient {
                 if self.addr.is_some()
                     && idempotent
                     && response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE
+                    && started.elapsed() < request_timeout
                     && crate::daemon_restart::launches_closed()
                 {
                     return self.resend_after_restart(again, started, request_timeout, true);
@@ -361,6 +362,7 @@ impl DaemonClient {
         }
         if self.addr.is_none()
             || !(error.is_connect() || idempotent)
+            || started.elapsed() >= request_timeout
             || !crate::commands::daemon::restart_in_progress()
         {
             return Err(error.into());
@@ -1782,6 +1784,7 @@ fn resolve_machine_id_using(
             hits.push((id, label));
         }
     }
+    let mut unread = None;
     let projected_machines = if hits.is_empty() {
         let machines = load_client(timeout).and_then(|client| {
             let timeout = timeout.map(|timeout| timeout.saturating_sub(started.elapsed()));
@@ -1791,10 +1794,13 @@ fn resolve_machine_id_using(
                 crate::commands::list::known_machines_with_timeout(&client, timeout)
             }
         });
-        let machines = if timeout.is_some() {
-            machines?
-        } else {
-            machines.unwrap_or_default()
+        let machines = match machines {
+            Ok(machines) => machines,
+            Err(error) if timeout.is_some() => return Err(error),
+            Err(error) => {
+                unread = Some(error);
+                Vec::new()
+            }
         };
         machines
             .into_iter()
@@ -1837,7 +1843,12 @@ fn resolve_machine_id_using(
     hits.dedup_by(|left, right| left.0 == right.0);
     match hits.as_slice() {
         [(id, _label)] => Ok(Some(id.clone())),
-        [] => Ok(None),
+        [] => match unread {
+            Some(error) => Err(error.context(format!(
+                "no machine known here matches `--machine {q}`, and the fleet's list could not be read"
+            ))),
+            None => Ok(None),
+        },
         many => {
             let labels = many
                 .iter()

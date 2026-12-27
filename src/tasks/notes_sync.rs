@@ -47,7 +47,7 @@ pub(super) fn sync_notes_with_archive(
         .transpose()?;
     let archive = archive.as_ref().map(|(id, entries)| (*id, entries));
     if let Some((id, entries)) = archive {
-        notes::append_git(lane, id, entries)?;
+        notes::append_git(lane, id, entries, None)?;
     }
     push_notes_converging(lane, remote, &shard, &tracking, archive)
 }

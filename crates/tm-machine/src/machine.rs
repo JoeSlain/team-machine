@@ -385,9 +385,9 @@ pub struct WindowSummary {
     /// cores promised to held windows, also seen by fleet placement.
     #[serde(default)]
     pub heavy_reserved_cores: u32,
+    /// full-size requests waiting on capacity. the raw queue also includes scope conflicts.
     pub heavy_waiting: u32,
-    /// cores the queued heavy requests ask for. a new request waits behind
-    /// them, so placement charges them like held cores.
+    /// cores requested by those waiters.
     #[serde(default)]
     pub heavy_waiting_cores: u32,
     /// the highest aged priority among queued heavy requests: a new request

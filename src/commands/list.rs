@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use unicode_width::UnicodeWidthStr;
@@ -588,93 +588,13 @@ struct MachineFilter {
     /// true when the query resolved to this machine, so records predating machine stamping
     /// (`machine_id == None`) still match.
     is_self: bool,
-    label: String,
 }
 
-/// errors listing the known machines when the query matches nothing or is ambiguous, so a typo
-/// fails loudly.
 fn resolve_machine_filter(query: &str) -> Result<MachineFilter> {
-    let q = query.trim();
-    let ql = q.to_ascii_lowercase();
-
-    let mut candidates: Vec<(String, bool, String, Vec<String>)> = Vec::new();
-    if let Ok(m) = crate::machine::Machine::load_or_init() {
-        candidates.push((
-            m.id().to_string(),
-            true,
-            m.label().to_string(),
-            vec![
-                m.label().to_ascii_lowercase(),
-                m.hostname.to_ascii_lowercase(),
-                "self".into(),
-                "local".into(),
-                "me".into(),
-            ],
-        ));
-    }
-    for peer in crate::federation::PeerRecord::load_all().unwrap_or_default() {
-        candidates.push((
-            peer.machine_id.clone(),
-            false,
-            peer.label.clone(),
-            vec![peer.label.to_ascii_lowercase()],
-        ));
-    }
-    if candidates.len() <= 1
-        && let Ok(client) = crate::commands::federated::DaemonClient::load_fleet()
-        && let Ok(machines) = known_machines(&client)
-    {
-        for machine in machines {
-            if candidates
-                .iter()
-                .all(|candidate| candidate.0 != machine.machine_id)
-            {
-                candidates.push((
-                    machine.machine_id,
-                    machine.role == "self",
-                    machine.label.clone(),
-                    vec![machine.label.to_ascii_lowercase()],
-                ));
-            }
-        }
-    }
-
-    let pick = |c: &(String, bool, String, Vec<String>)| MachineFilter {
-        id: c.0.clone(),
-        is_self: c.1,
-        label: c.2.clone(),
-    };
-    let describe = |list: &[&(String, bool, String, Vec<String>)]| {
-        list.iter()
-            .map(|c| format!("{} ({})", c.2, c.0))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-
-    if let Some(c) = candidates.iter().find(|c| c.0 == q) {
-        return Ok(pick(c));
-    }
-    let exact: Vec<_> = candidates
-        .iter()
-        .filter(|c| c.3.iter().any(|a| a == &ql))
-        .collect();
-    match exact.as_slice() {
-        [only] => return Ok(pick(only)),
-        [] => {}
-        many => anyhow::bail!("`--machine {q}` is ambiguous; matches: {}", describe(many)),
-    }
-    let fuzzy: Vec<_> = candidates
-        .iter()
-        .filter(|c| c.0.to_ascii_lowercase().contains(&ql) || c.3.iter().any(|a| a.contains(&ql)))
-        .collect();
-    match fuzzy.as_slice() {
-        [only] => Ok(pick(only)),
-        [] => anyhow::bail!(
-            "no federated machine matches `--machine {q}`; known: {}",
-            describe(&candidates.iter().collect::<Vec<_>>())
-        ),
-        many => anyhow::bail!("`--machine {q}` is ambiguous; matches: {}", describe(many)),
-    }
+    let id = crate::commands::federated::resolve_machine_id(query)?
+        .with_context(|| format!("no federated machine matches `--machine {query}`"))?;
+    let is_self = crate::machine::Machine::load_or_init().is_ok_and(|local| local.id() == id);
+    Ok(MachineFilter { id, is_self })
 }
 
 fn machine_matches(record_machine_id: Option<&str>, filter: &MachineFilter) -> bool {
@@ -2507,8 +2427,7 @@ fn run_daemon_list(
         && machines.is_empty()
     {
         anyhow::bail!(
-            "machine `{}` ({}) is known on disk but missing from the running daemon's machine list",
-            machine.label,
+            "machine {} is known on disk but missing from the running daemon's machine list",
             machine.id
         );
     }
@@ -2587,25 +2506,13 @@ fn run_daemon_list(
 
     if entries.is_empty() {
         println!();
-        match machine {
-            Some(machine)
-                if machines
-                    .iter()
-                    .any(|status| status.machine_id == machine.id && status.status != "online") =>
-            {
-                let status = machines
-                    .iter()
-                    .find(|status| status.machine_id == machine.id)
-                    .expect("selected machine status");
-                println!(
-                    "sessions unavailable: machine `{}`: {}",
-                    machine.label,
-                    status.error.as_deref().unwrap_or("unknown error")
-                )
-            }
-            Some(machine) => {
-                println!("no Team Machine sessions on machine `{}`", machine.label)
-            }
+        match machine.and(machines.first()) {
+            Some(status) if status.status != "online" => println!(
+                "sessions unavailable: machine `{}`: {}",
+                status.label,
+                status.error.as_deref().unwrap_or("unknown error")
+            ),
+            Some(status) => println!("no Team Machine sessions on machine `{}`", status.label),
             None => println!("no Team Machine sessions"),
         }
         return Ok(());

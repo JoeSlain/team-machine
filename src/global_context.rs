@@ -4031,28 +4031,18 @@ fn store_bundle(bundle: &ContextBundle) -> Result<PathBuf> {
 /// applied, desired or pending state still names its machine and commit.
 const BUNDLE_RETENTION: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
 
+#[derive(Deserialize, PartialEq, Eq)]
+struct BundleIdentity {
+    machine_id: String,
+    commit: String,
+}
+
 fn prune_bundles(directory: &Path, now: std::time::SystemTime) -> Result<()> {
     let state = directory
         .parent()
         .context("context bundle directory has no parent")?;
-    let mut named = BTreeSet::new();
-    for kind in ["applied", "desired", "pending"] {
-        let records = state.join(kind);
-        if !records.is_dir() {
-            continue;
-        }
-        for entry in fs::read_dir(&records)? {
-            let path = entry?.path();
-            if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
-                continue;
-            }
-            // an unreadable record could name any bundle, so nothing is pruned.
-            let value: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)
-                .with_context(|| format!("parse context record {}", path.display()))?;
-            named.insert(bundle_identity(&value));
-        }
-    }
     let cutoff = now - BUNDLE_RETENTION;
+    let mut expired = Vec::new();
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
         let path = entry.path();
@@ -4061,31 +4051,40 @@ fn prune_bundles(directory: &Path, now: std::time::SystemTime) -> Result<()> {
         {
             continue;
         }
-        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&fs::read(&path)?) else {
-            continue;
-        };
-        let identity = bundle_identity(&value);
-        if identity.0.is_none() || identity.1.is_none() || named.contains(&identity) {
+        let bytes = fs::read(&path)?;
+        if bytes.trim_ascii_start().starts_with(b"{")
+            && let Ok(identity) = serde_json::from_slice::<BundleIdentity>(&bytes)
+        {
+            expired.push((path, identity));
+        }
+    }
+    // a single applied record often accounts for the entire expired set.
+    for kind in ["applied", "desired", "pending"] {
+        let records = state.join(kind);
+        if expired.is_empty() || !records.is_dir() {
             continue;
         }
-        match fs::remove_file(&path) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                return Err(error).with_context(|| format!("remove {}", path.display()));
+        for entry in fs::read_dir(&records)? {
+            let path = entry?.path();
+            if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+                continue;
             }
-            _ => {}
+            let named: BundleIdentity = serde_json::from_slice(&fs::read(&path)?)
+                .with_context(|| format!("parse context record {}", path.display()))?;
+            expired.retain(|(_, identity)| *identity != named);
+            if expired.is_empty() {
+                return Ok(());
+            }
+        }
+    }
+    for (path, _) in expired {
+        if let Err(error) = fs::remove_file(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(error).with_context(|| format!("remove {}", path.display()));
         }
     }
     Ok(())
-}
-
-fn bundle_identity(value: &serde_json::Value) -> (Option<String>, Option<String>) {
-    let field = |name: &str| {
-        value
-            .get(name)
-            .and_then(|field| field.as_str())
-            .map(str::to_owned)
-    };
-    (field("machine_id"), field("commit"))
 }
 
 pub fn stored_bundle_for(machine: &str, commit: &str) -> Result<ContextBundle> {
