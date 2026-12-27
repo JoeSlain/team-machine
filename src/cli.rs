@@ -1923,6 +1923,14 @@ struct GuiArgs {
     args: Vec<OsString>,
 }
 
+fn parse_usage_limit(value: &str) -> std::result::Result<String, String> {
+    let limit = value.strip_suffix('%').unwrap_or(value);
+    if limit == "pace" || limit.parse::<u8>().is_ok_and(|percent| percent < 100) {
+        return Ok(limit.to_owned());
+    }
+    Err("use a percent left from 0 to 99, or `pace`".into())
+}
+
 #[derive(Args, Debug)]
 struct WaitArgs {
     #[arg(
@@ -1971,6 +1979,23 @@ struct WaitArgs {
         help = "Wait for a task to be done or blocked, or for its unfinished claim to be released"
     )]
     task: Option<String>,
+    #[arg(
+        long,
+        value_name = "PULL_REQUEST",
+        num_args = 0..=1,
+        default_missing_value = "",
+        conflicts_with_all = ["job", "target", "list", "supervise", "cancel", "exec", "reply", "task", "board", "file_contains", "pid", "transfer", "open", "process_exit"],
+        help = "Wait for news on a GitHub pull request: a failed check, all checks passing, a comment or review from someone else, a conflict, a merge or a close. Takes a number, URL or branch, or this branch's pull request when left out. Run it again after each wake: it remembers what it told you, so nothing in between is lost"
+    )]
+    pr: Option<String>,
+    #[arg(
+        long,
+        value_name = "PERCENT|pace",
+        value_parser = parse_usage_limit,
+        conflicts_with_all = ["job", "target", "list", "supervise", "cancel", "exec", "reply", "task", "board", "pr", "file_contains", "pid", "transfer", "open", "process_exit"],
+        help = "Wake when this session's account is down to this much: a percent left, such as 30, or `pace`, when even use has caught up and nothing is left to spare. For working until a usage limit. Also wakes if the window resets first"
+    )]
+    usage: Option<String>,
     #[arg(
         long,
         value_name = "LANE",
@@ -7759,6 +7784,8 @@ fn command_invocation(command: Command) -> Result<Invocation> {
             let own_command = args.pid.is_none()
                 && args.task.is_none()
                 && args.board.is_none()
+                && args.pr.is_none()
+                && args.usage.is_none()
                 && !reply
                 && !file_watch;
             let route_execution_target = if args.exec.is_some() || file_watch {
@@ -7777,6 +7804,16 @@ fn command_invocation(command: Command) -> Result<Invocation> {
                 ))
             } else if let Some(task) = &args.task {
                 Some(crate::commands::wait::task_watcher_command(task)?)
+            } else if let Some(until) = &args.usage {
+                Some(crate::commands::wait::usage_watcher_command(
+                    until,
+                    &mut timeout,
+                )?)
+            } else if let Some(target) = &args.pr {
+                Some(crate::commands::wait::pull_request_watcher_command(
+                    target,
+                    &mut timeout,
+                ))
             } else if let Some(lane) = &args.board {
                 Some(crate::commands::wait::board_watcher_command(
                     lane,
@@ -7801,6 +7838,14 @@ fn command_invocation(command: Command) -> Result<Invocation> {
                         Some(format!("File match {file}"))
                     } else if let Some(task) = args.task {
                         Some(format!("Task {task}"))
+                    } else if let Some(until) = args.usage {
+                        Some(if until == "pace" {
+                            "Account on pace".into()
+                        } else {
+                            format!("Account at {until}% left")
+                        })
+                    } else if let Some(target) = args.pr {
+                        Some(format!("Pull request {target}").trim_end().to_string())
                     } else if args.board.is_some() {
                         Some("Task board update".into())
                     } else {

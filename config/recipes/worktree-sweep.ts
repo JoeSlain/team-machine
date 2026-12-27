@@ -1,5 +1,5 @@
 import type { StandingScript } from 'team-machine'
-import { lstatSync, readdirSync, readFileSync, statfsSync } from 'node:fs'
+import { lstatSync, readdirSync, readFileSync, statfsSync, statSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 
 // pressure gives one serial pass more time.
@@ -85,6 +85,16 @@ export function roomy(root: string) {
   }
 }
 
+// when cleanup's drain last deleted anything on the root's drive.
+export function drainedAt(stateDir: string, root: string): number {
+  try {
+    const report = JSON.parse(readFileSync(join(stateDir, `disk-cleanup-drain-${statSync(root).dev}.json`), 'utf8'))
+    return report.removed_entries ? report.at_ms : 0
+  } catch {
+    return 0
+  }
+}
+
 const salvageFailed = (entry: Entry) => {
   try {
     return lstatSync(join(entry.path, '.tm-salvage-failed')).isFile()
@@ -158,8 +168,9 @@ export default (async ({ ctx, args, state, events }) => {
         delete crowded[root]
         continue
       }
-      // entries may wait while the drive has room, so the drain gets the alert window from when it stops.
-      if (now - (crowded[root] ??= now) < alertMs) continue
+      // entries may wait while the drive has room, or for days behind a drain that is still deleting
+      // on a paced drive, so the alert window starts when both stop.
+      if (now - Math.max((crowded[root] ??= now), drainedAt(ctx.stateDir, root)) < alertMs) continue
       for (const bin of bins) {
         const found = await breach(join(root, bin), retiredEntries(join(root, bin)), alertMs, now, true)
         if (found) breaches.push(found)

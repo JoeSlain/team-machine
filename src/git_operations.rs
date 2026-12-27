@@ -745,6 +745,7 @@ impl GitOperations {
         };
         Self::authorize_adoption(&source, verify_owner(&source)?)?;
         crate::worktree_lifecycle::ensure_adoption_cleanup_supported(&source)?;
+        let _attachments = self.lock_attachments(path)?;
         let _lock = self.lock()?;
         let mut managed = self.existing_worktree_source(path)?;
         let owner = Self::authorize_adoption(&managed, verify_owner(&managed)?)?;
@@ -2909,6 +2910,17 @@ impl GitOperations {
         worktree_id: &str,
     ) -> Result<Option<crate::disk_cache::MaintenanceLock>> {
         crate::disk_cache::MaintenanceLock::try_acquire(&self.setup_lock_path(worktree_id))
+    }
+
+    pub(crate) fn attachment_lock_path(&self, path: &Path) -> Result<PathBuf> {
+        let key = digest(canonical_existing(path)?.as_os_str().as_encoded_bytes());
+        Ok(self.store.join("locks").join(format!("holders-{key}.lock")))
+    }
+
+    // take this before the ledger lock. the execution adapter can spend minutes on another host.
+    #[track_caller]
+    pub(crate) fn lock_attachments(&self, path: &Path) -> Result<RepoLock> {
+        RepoLock::acquire(&self.attachment_lock_path(path)?)
     }
 
     fn setup_lock_path(&self, worktree_id: &str) -> PathBuf {

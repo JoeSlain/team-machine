@@ -3949,6 +3949,7 @@ pub fn attach_session(path: &Path, session_id: &str) -> Result<()> {
     if attachment_record(&service, path)?.is_none() {
         return Ok(());
     }
+    let _attachments = service.lock_attachments(path)?;
     let _lock = service.lock()?;
     let Some(mut managed) = attachment_record(&service, path)? else {
         return Ok(());
@@ -4302,7 +4303,7 @@ pub(crate) fn registered_holders(path: &Path, except: Option<&str>) -> Result<Wo
     let mut holders = WorktreeHolders {
         in_use: false,
         holder: None,
-        _lock: Some(service.lock()?),
+        _lock: Some(service.lock_attachments(path)?),
     };
     let Some(managed) = service.find_managed_by_path(path)? else {
         return Ok(holders);
@@ -11257,9 +11258,15 @@ mod tests {
 
         let holders = registered_holders(&path, Some(&finisher.id)).unwrap();
         assert!(holders.in_use);
-        assert!(service.try_lock().unwrap().is_none());
+        let attachment = service.attachment_lock_path(&path).unwrap();
+        let can_join = || {
+            crate::disk_cache::MaintenanceLock::try_acquire(&attachment)
+                .unwrap()
+                .is_some()
+        };
+        assert!(service.try_lock().unwrap().is_some() && !can_join());
         drop(holders);
-        assert!(service.try_lock().unwrap().is_some());
+        assert!(can_join());
 
         drop(finisher_guard);
         finisher.state = crate::state::State::Exited;

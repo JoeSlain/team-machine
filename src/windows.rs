@@ -2276,6 +2276,11 @@ pub(crate) fn quiet_launch_blocker(owners: &[String]) -> Option<String> {
                 .as_ref()
                 .is_some_and(|session| owners.contains(session))
     })?;
+    // try_restart closes admission only under its own quiet grant. that grant
+    // cannot end until commands already accepted by the daemon have drained.
+    if crate::daemon_restart::launches_closed() {
+        return None;
+    }
     let holder = match grant.session {
         Some(session) => format!("session {session}"),
         None => format!("pid {}", grant.holder_pid),

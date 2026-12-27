@@ -257,18 +257,48 @@ const REPLY_WATCHER_SCRIPT: &str = "agent-reply.ts";
 const LEGACY_REPLY_WATCHER_SCRIPT: &str = "watch-agent-reply.sh";
 const TASK_WATCHER_SCRIPT: &str = "git-task.ts";
 
-pub(crate) fn file_contains_watcher_command(file: &str, pattern: &str) -> String {
-    let script = include_str!("../../scripts/watch/file.ts");
-    let (_, body) = script.split_once('\n').expect("file watcher shebang");
-    crate::commands::spawn::shell_words(&[
+/// a watcher that ships inside the binary, so it runs where no checkout is present.
+fn embedded_watcher_command(name: &str, script: &str, args: &[&str]) -> String {
+    let (_, body) = script.split_once('\n').expect("watcher shebang");
+    let mut words = vec![
         "bun".into(),
         "--no-env-file".into(),
         "-e".into(),
-        format!("process.argv.splice(1, 0, 'file.ts');\n{body}"),
+        format!("process.argv.splice(1, 0, '{name}');\n{body}"),
         "--".into(),
-        file.into(),
-        pattern.into(),
-    ])
+    ];
+    words.extend(args.iter().map(|arg| arg.to_string()));
+    crate::commands::spawn::shell_words(&words)
+}
+
+pub(crate) fn file_contains_watcher_command(file: &str, pattern: &str) -> String {
+    embedded_watcher_command(
+        "file.ts",
+        include_str!("../../scripts/watch/file.ts"),
+        &[file, pattern],
+    )
+}
+
+pub(crate) fn usage_watcher_command(until: &str, timeout: &mut Option<String>) -> Result<String> {
+    timeout.get_or_insert_with(|| format!("{}s", MAX_TIMEOUT_MS / 1_000));
+    let exe = std::env::current_exe()?;
+    Ok(embedded_watcher_command(
+        "usage.ts",
+        include_str!("../../scripts/watch/usage.ts"),
+        &[&exe.to_string_lossy(), until],
+    ))
+}
+
+/// an empty `target` is the current branch's pull request.
+pub(crate) fn pull_request_watcher_command(target: &str, timeout: &mut Option<String>) -> String {
+    timeout.get_or_insert_with(|| format!("{}s", MAX_TIMEOUT_MS / 1_000));
+    let target = [target];
+    let args = if target[0].is_empty() {
+        &[][..]
+    } else {
+        &target[..]
+    };
+    embedded_watcher_command("pr.ts", include_str!("../../scripts/watch/pr.ts"), args)
 }
 
 pub(crate) fn reply_watcher_command(sessions: &[String]) -> Result<String> {

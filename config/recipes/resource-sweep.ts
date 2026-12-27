@@ -10,6 +10,7 @@ const uuid = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 const deviceId = new RegExp(`^${uuid}$`, 'i')
 const deviceArgument = new RegExp(uuid, 'gi')
 const launchd = new RegExp(`^launchd_sim +/.+/Devices/(${uuid})/data/var/run/launchd_bootstrap\\.plist$`, 'i')
+const missingArgs = /^\([^)]*\)$/
 const loginEnv = { ...process.env, LC_ALL: 'C' }
 const simctlTimeout = 60_000
 
@@ -219,13 +220,13 @@ function processInventory(): Processes {
   for (const row of rows) {
     const match = row.match(/^\s*(\d+)\s+(\d+)\s+(\S+)\s+(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)\s+(.+)$/)
     if (!match) throw new Error('unreadable process inventory')
-    const [, pid, parent, state, days, hours, minutes, seconds, command] = match
+    const [, pid, parent, state, days, hours, minutes, seconds, args] = match
     if (state?.startsWith('Z')) continue
     const executable = executables.get(Number(pid))
-    if (!command || /^\([^)]*\)$/.test(command)) {
-      if (executable === undefined || !pidClaimLive(`pid:${pid}`)) continue
-      throw new Error(`unreadable command for live process ${pid}`)
-    }
+    // ps can catch a simulator service mid-exec. read its arguments with the liveness check.
+    const command = args && !missingArgs.test(args) ? args : executable && liveCommand(pid!)
+    if (command === undefined) continue
+    if (!command || missingArgs.test(command)) throw new Error(`unreadable command for live process ${pid}`)
     parentByPid.set(Number(pid), Number(parent))
     const boot = (executable === 'launchd_sim' || executable?.endsWith('/launchd_sim'))
       ? launchd.exec(command)?.[1]?.toUpperCase() : undefined
@@ -322,12 +323,16 @@ const retryMs = 10 * 60_000
 
 function pidClaimLive(owner: string) {
   const match = /^pid:([1-9]\d*)$/.exec(owner)
-  if (!match || Number(match[1]) <= 1) return true
-  const stat = spawnSync('/bin/ps', ['-p', match[1]!, '-o', 'stat='], { encoding: 'utf8', timeout: 2000 })
+  return !match || Number(match[1]) <= 1 || liveCommand(match[1]!) !== undefined
+}
+
+function liveCommand(pid: string) {
+  const stat = spawnSync('/bin/ps', ['-ww', '-p', pid, '-o', 'stat=,args='], { encoding: 'utf8', timeout: 2000 })
   if (stat.error) throw stat.error
-  if (stat.status === 1 && !stat.stdout.trim()) return false
-  if (stat.status !== 0 || !stat.stdout.trim()) throw new Error(`cannot verify ${owner}`)
-  return !stat.stdout.trim().startsWith('Z')
+  const row = stat.stdout.trim()
+  if (stat.status === 1 && !row) return
+  if (stat.status !== 0 || !row) throw new Error(`cannot verify pid:${pid}`)
+  if (!row.startsWith('Z')) return row.replace(/^\S+\s*/, '')
 }
 
 export class ClaimedResources {
