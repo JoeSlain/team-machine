@@ -14,39 +14,16 @@
     "id": "activity:after:phone-1",
     "kind": "activity",
     "items": [
-     "phone-2 tool done",
-     "phone-3 tool done"
-    ],
-    "disclosureIds": [
-     "activity:before:phone-4",
-     "activity:after:phone-1"
-    ],
-    "totalCount": 2,
-    "hiddenCount": 0,
-    "anyRunning": false,
-    "anyError": false
-   },
-   {
-    "type": "user",
-    "id": "phone-4",
-    "sender": null,
-    "status": null,
-    "text": "<task-notification>\n<task-id>b0no2d17u</task-id>\n<status>completed</status>\n<summary>Background command \"Start the server\" completed (exit code 0)</summary>\n</task-notification>"
-   },
-   {
-    "type": "eventGroup",
-    "id": "activity:after:phone-4",
-    "kind": "activity",
-    "items": [
+     "phone-4 tool done",
      "phone-5 tool done",
      "wait-wake:w-1 tool done"
     ],
     "disclosureIds": [
      "activity:before:phone-7",
-     "activity:after:phone-4"
+     "activity:after:phone-1"
     ],
-    "totalCount": 2,
-    "hiddenCount": 0,
+    "totalCount": 5,
+    "hiddenCount": 2,
     "anyRunning": false,
     "anyError": false
    },
@@ -105,23 +82,17 @@
     "id": "activity:after:phone-13",
     "kind": "activity",
     "items": [
-     "phone-14 tool failed"
+     "phone-14 tool failed",
+     "phone-15 tool failed"
     ],
     "disclosureIds": [
-     "activity:before:phone-15",
+     "activity:before:phone-16",
      "activity:after:phone-13"
     ],
-    "totalCount": 1,
+    "totalCount": 2,
     "hiddenCount": 0,
     "anyRunning": false,
     "anyError": true
-   },
-   {
-    "type": "user",
-    "id": "phone-15",
-    "sender": null,
-    "status": null,
-    "text": "<task-notification>\n<task-id>b1x9</task-id>\n<status>failed</status>\n<summary>Background command \"Run the checks\" failed with exit code 1</summary>\n</task-notification>"
    },
    {
     "type": "assistant",
@@ -143,40 +114,43 @@
     "text": "Go ahead and land it."
    },
    {
-    "type": "eventGroup",
-    "id": "activity:after:phone-18",
-    "kind": "activity",
-    "items": [
-     "phone-19 tool done"
-    ],
-    "disclosureIds": [
-     "activity:before:phone-20",
-     "activity:after:phone-18"
-    ],
-    "totalCount": 1,
-    "hiddenCount": 0,
-    "anyRunning": false,
-    "anyError": false
+    "type": "assistant",
+    "id": "phone-land-1",
+    "text": "Landing it now."
    },
    {
     "type": "user",
-    "id": "phone-20",
+    "id": "phone-land-2",
     "sender": null,
-    "status": null,
-    "text": "<task-notification>\n<task-id>b2k7</task-id>\n<status>completed</status>\n<summary>Background command \"Watch the build\" completed (exit code 0)</summary>\n</task-notification>"
+    "status": "done",
+    "text": "Does the Mac need the same change?"
+   },
+   {
+    "type": "assistant",
+    "id": "phone-land-3",
+    "text": "No, the Mac already does this."
+   },
+   {
+    "type": "user",
+    "id": "phone-land-4",
+    "sender": null,
+    "status": "done",
+    "text": "Then keep going."
    },
    {
     "type": "eventGroup",
-    "id": "activity:after:phone-20",
+    "id": "activity:after:phone-land-4",
     "kind": "activity",
     "items": [
+     "phone-19 tool done",
+     "phone-20 tool done",
      "phone-21 tool done",
      "phone-22 tool running"
     ],
     "disclosureIds": [
-     "activity:after:phone-20"
+     "activity:after:phone-land-4"
     ],
-    "totalCount": 2,
+    "totalCount": 4,
     "hiddenCount": 0,
     "anyRunning": true,
     "anyError": false
@@ -214,39 +188,16 @@
     "id": "activity:after:phone-1",
     "kind": "activity",
     "items": [
-     "phone-2 tool done",
-     "phone-3 tool done"
-    ],
-    "disclosureIds": [
-     "activity:before:phone-4",
-     "activity:after:phone-1"
-    ],
-    "totalCount": 2,
-    "hiddenCount": 0,
-    "anyRunning": false,
-    "anyError": false
-   },
-   {
-    "type": "user",
-    "id": "phone-4",
-    "sender": null,
-    "status": null,
-    "text": "<task-notification>\n<task-id>b0no2d17u</task-id>\n<status>completed</status>\n<summary>Background command \"Start the server\" completed (exit code 0)</summary>\n</task-notification>"
-   },
-   {
-    "type": "eventGroup",
-    "id": "activity:after:phone-4",
-    "kind": "activity",
-    "items": [
+     "phone-4 tool done",
      "phone-5 tool done",
      "wait-wake:w-1 tool done"
     ],
     "disclosureIds": [
      "activity:before:phone-7",
-     "activity:after:phone-4"
+     "activity:after:phone-1"
     ],
-    "totalCount": 2,
-    "hiddenCount": 0,
+    "totalCount": 5,
+    "hiddenCount": 2,
     "anyRunning": false,
     "anyError": false
    },
@@ -305,23 +256,17 @@
     "id": "activity:after:phone-13",
     "kind": "activity",
     "items": [
-     "phone-14 tool failed"
+     "phone-14 tool failed",
+     "phone-15 tool failed"
     ],
     "disclosureIds": [
-     "activity:before:phone-15",
+     "activity:before:phone-16",
      "activity:after:phone-13"
     ],
-    "totalCount": 1,
+    "totalCount": 2,
     "hiddenCount": 0,
     "anyRunning": false,
     "anyError": true
-   },
-   {
-    "type": "user",
-    "id": "phone-15",
-    "sender": null,
-    "status": null,
-    "text": "<task-notification>\n<task-id>b1x9</task-id>\n<status>failed</status>\n<summary>Background command \"Run the checks\" failed with exit code 1</summary>\n</task-notification>"
    },
    {
     "type": "assistant",
@@ -343,40 +288,43 @@
     "text": "Go ahead and land it."
    },
    {
-    "type": "eventGroup",
-    "id": "activity:after:phone-18",
-    "kind": "activity",
-    "items": [
-     "phone-19 tool done"
-    ],
-    "disclosureIds": [
-     "activity:before:phone-20",
-     "activity:after:phone-18"
-    ],
-    "totalCount": 1,
-    "hiddenCount": 0,
-    "anyRunning": false,
-    "anyError": false
+    "type": "assistant",
+    "id": "phone-land-1",
+    "text": "Landing it now."
    },
    {
     "type": "user",
-    "id": "phone-20",
+    "id": "phone-land-2",
     "sender": null,
-    "status": null,
-    "text": "<task-notification>\n<task-id>b2k7</task-id>\n<status>completed</status>\n<summary>Background command \"Watch the build\" completed (exit code 0)</summary>\n</task-notification>"
+    "status": "done",
+    "text": "Does the Mac need the same change?"
+   },
+   {
+    "type": "assistant",
+    "id": "phone-land-3",
+    "text": "No, the Mac already does this."
+   },
+   {
+    "type": "user",
+    "id": "phone-land-4",
+    "sender": null,
+    "status": "done",
+    "text": "Then keep going."
    },
    {
     "type": "eventGroup",
-    "id": "activity:after:phone-20",
+    "id": "activity:after:phone-land-4",
     "kind": "activity",
     "items": [
+     "phone-19 tool done",
+     "phone-20 tool done",
      "phone-21 tool done",
      "phone-22 tool interrupted"
     ],
     "disclosureIds": [
-     "activity:after:phone-20"
+     "activity:after:phone-land-4"
     ],
-    "totalCount": 2,
+    "totalCount": 4,
     "hiddenCount": 0,
     "anyRunning": false,
     "anyError": false

@@ -727,12 +727,17 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
   // agent with a live session shows that row, never its parked history.
   const parkedAgentIds = useMemo(() => parkedAgents(machineConfigCatalogs.rows), [machineConfigCatalogs.rows])
   const [parkedRoster, parkedResult] = useQuery(mobileParkedSessionRoster, { agents: parkedAgentIds }, { enabled: boardActive && parkedAgentIds.length > 0 })
-  // coming back to the board asks again, and no answer yet is not an empty one
-  const parkedAsking = parkedAgentIds.length > 0 && !parkedRoster?.length && parkedResult.type === 'unknown'
+  // coming back to the board asks again. until the whole answer is in, the last one stands:
+  // a partial one drops a closed agent's row and sends the chats under it to another group.
+  const parkedAsking = parkedAgentIds.length > 0 && parkedResult.type === 'unknown'
+  const parkedAnswer = useHeldValue<typeof parkedRoster>(
+    (previous) => previous?.length && parkedAsking ? previous : parkedRoster,
+    [parkedAsking, parkedRoster],
+  )
   const parkedRows = useHeldValue<readonly SessionRow[]>(
     (previous) => {
-      if (previous && (!boardActive || parkedAsking)) return previous
-      if (!parkedRoster?.length) return NO_SESSION_ROWS
+      if (previous && !boardActive) return previous
+      if (!parkedAnswer?.length) return NO_SESSION_ROWS
       const liveAgents = new Set<string>()
       for (const session of sessions.liveRows) {
         const agent = session.agent?.trim()
@@ -740,7 +745,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
       }
       const seen = new Set<string>()
       const rows: SessionRow[] = []
-      for (const row of parkedRoster) {
+      for (const row of parkedAnswer) {
         const session: SessionRow = row.metadata
         const agent = session.agent?.trim()
         if (!agent || seen.has(agent) || liveAgents.has(agent)) continue
@@ -753,7 +758,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
       }
       return rows
     },
-    [boardActive, parkedAsking, parkedRoster, sessions.liveRows],
+    [boardActive, parkedAnswer, sessions.liveRows],
   )
   const parkedRowIds = useMemo(() => new Set(parkedRows.map((row) => row.id)), [parkedRows])
   const builtCards = useHeldOverviewBuild(
