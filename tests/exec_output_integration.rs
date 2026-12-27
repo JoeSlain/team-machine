@@ -732,23 +732,16 @@ impl Drop for Owner {
     }
 }
 
-/// a drained remote exit closes its one-shot owner exactly once with `POST .../stop?preserve_children=true`; a plain stop would cascade into spawned descendants, so a successful wait must never send one.
+/// visible sessions need one dismissal without a cascade.
 fn assert_remote_close_once(requests: &[String]) {
+    let stops: Vec<_> = requests
+        .iter()
+        .map(String::as_str)
+        .filter(|r| r.contains("/stop"))
+        .collect();
     assert_eq!(
-        requests
-            .iter()
-            .filter(
-                |r| r.as_str() == "POST /api/sessions/p901030/stop?preserve_children=true HTTP/1.1"
-            )
-            .count(),
-        1,
-        "a drained exit closes its one-shot session exactly once: {requests:?}"
-    );
-    assert!(
-        !requests
-            .iter()
-            .any(|r| r.as_str() == "POST /api/sessions/p901030/stop HTTP/1.1"),
-        "a drained exit must not cascade-stop descendants: {requests:?}"
+        stops,
+        ["POST /api/sessions/p901030/stop?preserve_children=true HTTP/1.1"]
     );
 }
 
@@ -922,7 +915,10 @@ fn remote_command_reattaches_after_a_route_drop_without_orphaning_or_relaunching
                 .count(),
             2
         );
-        assert_remote_close_once(&requests);
+        assert!(
+            !requests.iter().any(|r| r.contains("/stop")),
+            "{requests:?}"
+        );
     }
 }
 

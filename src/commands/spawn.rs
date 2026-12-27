@@ -1892,12 +1892,7 @@ fn launch_takes_verbatim_prompt(command: &[String], runnerless: bool) -> bool {
 /// interactive shells (`tm run`) never wait and keep cooked output; agent runs always resolve a runner,
 /// agent or group.
 pub(crate) fn raw_pty_output_for(request: &SpawnRequest) -> bool {
-    request.wait
-        && request.who.is_empty()
-        && request.runner.is_none()
-        && request.agent.is_none()
-        && request.group.is_none()
-        && !request.command.is_empty()
+    request.wait && request.is_raw_command()
 }
 
 fn launch_lane_task(
@@ -3415,16 +3410,7 @@ fn run_with_receipt(mut request: SpawnRequest, retain_receipt: bool) -> Result<i
         {
             crate::tm_eprintln!("could not record waited remote session `{id}`: {error:#}");
         }
-        let result = wait_for_session_output(
-            &id,
-            remote,
-            request.wait_timeout,
-            request.quiet,
-            launched_at,
-            request
-                .env
-                .contains_key(crate::child_startup::SPLIT_OUTPUT_ENV),
-        );
+        let result = wait_for_session_output(&id, remote, &request, launched_at);
         return match request.launch_token.as_deref() {
             Some(token) => record_waited_exit(token, result),
             None => result,
@@ -4977,25 +4963,6 @@ pub(crate) fn owner_not_visible(error: &anyhow::Error) -> bool {
     })
 }
 
-pub(crate) fn wait_for_session_output(
-    id: &str,
-    machine: Option<&str>,
-    timeout: Option<Duration>,
-    quiet: bool,
-    launched_at: Instant,
-    separate_streams: bool,
-) -> Result<i32> {
-    wait_for_session_output_with_read_grace(
-        id,
-        machine,
-        timeout,
-        quiet,
-        launched_at,
-        Duration::ZERO,
-        separate_streams,
-    )
-}
-
 /// a launch already returned a session id: a later wait failure must never be read as the launch being
 /// absent and submitted again.
 #[derive(Debug)]
@@ -5027,18 +4994,16 @@ pub(crate) fn no_launch_submitted_error(error: anyhow::Error) -> anyhow::Error {
     anyhow::Error::new(NoLaunchSubmitted(error))
 }
 
-fn wait_for_session_output_with_read_grace(
+fn wait_for_session_output(
     id: &str,
     machine: Option<&str>,
-    timeout: Option<Duration>,
-    quiet: bool,
-    launched_at: Instant,
-    read_grace: Duration,
-    separate_streams: bool,
+    request: &SpawnRequest,
+    started: Instant,
 ) -> Result<i32> {
-    let run_timeout = timeout.unwrap_or(DEFAULT_EXEC_TIMEOUT);
-    let timeout = run_timeout.max(launched_at.elapsed() + read_grace);
-    let started = launched_at;
+    let timeout = request.wait_timeout.unwrap_or(DEFAULT_EXEC_TIMEOUT);
+    let separate_streams = request
+        .env
+        .contains_key(crate::child_startup::SPLIT_OUTPUT_ENV);
     let remaining = timeout.saturating_sub(started.elapsed());
     // a remote read has no time left to cross the hub; a local read needs no transport, so a launch that used
     // the whole deadline still reads once and then stops the command at the deadline instead of leaking it.
@@ -5092,15 +5057,9 @@ fn wait_for_session_output_with_read_grace(
                 let remaining = timeout.saturating_sub(started.elapsed());
                 if remaining.is_zero()
                     && owner_exit.is_none()
-                    && started.elapsed() >= run_timeout
                     && last_read_ok.is_some_and(|at| at.elapsed() < EXEC_RECENT_READ_WINDOW)
                 {
-                    return stop_at_run_deadline(
-                        id,
-                        run_timeout,
-                        Some(remote_client),
-                        &signal_guard,
-                    );
+                    return stop_at_run_deadline(id, timeout, Some(remote_client), &signal_guard);
                 }
                 if remaining.is_zero() {
                     return settle_read_deadline(id, timeout, owner_exit, last_read_error.as_ref());
@@ -5316,7 +5275,9 @@ fn wait_for_session_output_with_read_grace(
             }
             // a reason marks an abnormal end (e.g. a prompt that never reached a command which exited first), so it
             // shows even after output; its startup-output tail repeats what was just printed.
-            if !quiet && let Some(reason) = output.exit_reason {
+            if !request.quiet
+                && let Some(reason) = output.exit_reason
+            {
                 let reason = if any_output {
                     let first = reason.lines().next().unwrap_or_default();
                     first
@@ -5328,10 +5289,12 @@ fn wait_for_session_output_with_read_grace(
                 };
                 crate::tm_eprintln!("session `{id}` exited ({code}): {reason}");
             }
-            // the command is done and its output is drained: close the one-shot session now. a failed close must not
-            // rewrite a command that already succeeded, so it warns instead of failing.
-            if let Err(error) =
-                close_waited_session(id, &client, timeout.saturating_sub(started.elapsed()))
+            // the wrapper archives a hidden command itself. only visible sessions need dismissal.
+            let hidden_command =
+                request.is_raw_command() && request.env.contains_key(session::ROSTER_HIDDEN_ENV);
+            if !hidden_command
+                && let Err(error) =
+                    close_waited_session(id, &client, timeout.saturating_sub(started.elapsed()))
             {
                 crate::tm_eprintln!(
                     "warning: session `{id}` exited but could not be closed: {error:#}"
@@ -5351,7 +5314,7 @@ fn wait_for_session_output_with_read_grace(
         idle_poll = if advanced {
             EXEC_POLL_MIN
         } else {
-            std::thread::sleep(idle_poll.min(run_timeout.saturating_sub(started.elapsed())));
+            std::thread::sleep(idle_poll.min(timeout.saturating_sub(started.elapsed())));
             if started.elapsed() < EXEC_FAST_POLL_WINDOW {
                 EXEC_POLL_MIN
             } else {
@@ -5378,12 +5341,12 @@ fn wait_for_session_output_with_read_grace(
                     eprintln!("[tm exec] `{id}` has exited; reading its output");
                 }
             }
-            if started.elapsed() >= run_timeout && owner_exit.is_some() {
+            if started.elapsed() >= timeout && owner_exit.is_some() {
                 return settle_read_deadline(id, timeout, owner_exit, None);
             }
         }
-        if started.elapsed() >= run_timeout {
-            return stop_at_run_deadline(id, run_timeout, client.as_ref(), &signal_guard);
+        if started.elapsed() >= timeout {
+            return stop_at_run_deadline(id, timeout, client.as_ref(), &signal_guard);
         }
     }
 }
@@ -10062,6 +10025,16 @@ mod tests {
         }
     }
 
+    fn split_wait_error(timeout: Duration, started: Instant) -> anyhow::Error {
+        let wait = SpawnRequest {
+            wait_timeout: Some(timeout),
+            quiet: true,
+            env: BTreeMap::from([(crate::child_startup::SPLIT_OUTPUT_ENV.into(), "1".into())]),
+            ..request()
+        };
+        wait_for_session_output("p901030", Some("mc-fixture"), &wait, started).unwrap_err()
+    }
+
     fn waited_route_listener() -> std::net::TcpListener {
         // create and sync the fixture identity before timing transcript reads.
         crate::machine::Machine::load_or_init().unwrap();
@@ -10111,15 +10084,7 @@ mod tests {
             let _ = stream.read(&mut [0; 1]);
         });
         let started = Instant::now();
-        let error = wait_for_session_output(
-            "p901030",
-            Some("mc-fixture"),
-            Some(Duration::from_millis(300)),
-            true,
-            started,
-            true,
-        )
-        .unwrap_err();
+        let error = split_wait_error(Duration::from_millis(300), started);
         assert!(started.elapsed() < Duration::from_millis(900));
         let message = format!("{error:#}");
         assert!(message.contains("timed out"), "{message}");
@@ -10176,15 +10141,7 @@ mod tests {
             });
             let started = Instant::now();
             let timeout = Duration::from_millis(500);
-            let error = wait_for_session_output(
-                "p901030",
-                Some("mc-fixture"),
-                Some(timeout),
-                true,
-                started,
-                true,
-            )
-            .unwrap_err();
+            let error = split_wait_error(timeout, started);
             let message = format!("{error:#}");
             assert!(message.contains("exited with code 7"), "{message}");
             assert!(message.contains("output was not read"), "{message}");
@@ -10509,10 +10466,12 @@ mod tests {
             let error = wait_for_session_output(
                 "p901031",
                 Some("unreachable-machine"),
-                Some(Duration::from_secs(1)),
-                true,
+                &SpawnRequest {
+                    wait_timeout: Some(Duration::from_secs(1)),
+                    quiet: true,
+                    ..request()
+                },
                 launched_at,
-                false,
             )
             .unwrap_err()
             .to_string();

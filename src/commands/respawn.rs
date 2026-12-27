@@ -3638,8 +3638,7 @@ pub(crate) fn staged_candidate_pending(record: &SessionRecord) -> Result<bool> {
     let path = crate::paths::state_dir()?
         .join("respawn-operations")
         .join(format!("{identity}.json"));
-    let operation: RespawnOperation =
-        serde_json::from_slice(&std::fs::read(path).context("read staged successor receipt")?)?;
+    let operation = read_respawn_operation(&path).context("read staged successor receipt")?;
     Ok(operation.predecessor != record.id
         && operation.custody_confirmed_at_ms.is_none()
         && !crate::succession::is_committed(&operation.predecessor, &record.id))
@@ -3657,8 +3656,7 @@ pub(crate) fn staged_settlement_hint(record: &SessionRecord) -> Option<(String, 
         .ok()?
         .join("respawn-operations")
         .join(format!("{identity}.json"));
-    let bytes = std::fs::read(path).ok()?;
-    let operation: RespawnOperation = serde_json::from_slice(&bytes).ok()?;
+    let operation = read_respawn_operation(&path).ok()?;
     if operation.predecessor == record.id
         || operation.custody_confirmed_at_ms.is_some()
         || operation.abandoned.is_some()
@@ -3852,22 +3850,29 @@ pub(crate) fn recover_published_launches() -> Result<()> {
             continue;
         }
         let recover = || -> Result<()> {
-            let operation: RespawnOperation = serde_json::from_slice(&std::fs::read(&path)?)?;
+            let operation = read_respawn_operation(&path)?;
             if operation.abandoned.is_some()
                 || operation.error.is_some()
                 || operation.custody_confirmed_at_ms.is_some()
             {
                 return Ok(());
             }
+            let (identity, expected) =
+                operation_key(&operation.predecessor, &operation.request_id)?;
+            anyhow::ensure!(
+                path == expected,
+                "respawn receipt does not match its request"
+            );
+            // only a published child missing its result can need an archived predecessor.
+            if !crate::paths::record_path(&operation.predecessor)?.try_exists()?
+                && (operation.result.is_some()
+                    || session::find_published_live_launch(&format!("respawn-{identity}"))?
+                        .is_none())
+            {
+                return Ok(());
+            }
             let record = session::load_record(&operation.predecessor)?;
             ensure_local(&record)?;
-            let identity = crate::federation::sha256_hex(&serde_json::to_vec(&(
-                &operation.predecessor,
-                &operation.request_id,
-            ))?);
-            if path.file_stem().and_then(|stem| stem.to_str()) != Some(identity.as_str()) {
-                bail!("respawn receipt does not match its request");
-            }
             let predecessor = crate::federation::sha256_hex(record.id.as_bytes());
             let Some(predecessor_lock) = crate::session_id::FileLock::try_acquire(
                 &dir.join(format!("predecessor-{predecessor}.lock")),
@@ -3880,17 +3885,12 @@ pub(crate) fn recover_published_launches() -> Result<()> {
             else {
                 return Ok(());
             };
-            let mut operation: RespawnOperation = serde_json::from_slice(&std::fs::read(&path)?)?;
+            let mut operation = read_respawn_operation(&path)?;
             if operation.result.is_none() {
                 operation.recover_launch(&record, &identity)?;
                 write_respawn_operation(&path, &operation)?;
             }
-            let successor = operation
-                .result
-                .as_ref()
-                .context("missing respawn result")?
-                .new_id
-                .clone();
+            let successor = operation.result.context("missing respawn result")?.new_id;
             drop(request_lock);
             drop(predecessor_lock);
             if session::is_record_live_fresh(&record) {
