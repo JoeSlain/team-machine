@@ -2,13 +2,14 @@ import { style, systemColor, useRouter, type Href, type SFSymbolName } from 'one
 import { iOS } from 'one/ios'
 import { Children, Fragment, useState, type ReactNode } from 'react'
 import type { WidgetFreshness } from '~/features/widgets/widgetDisplay'
-import { STACK_TINTS, type WidgetChartData, type WidgetMetricData, type WidgetRowData, type WidgetTone } from '~/features/widgets/widgetModel'
+import { STACK_TINTS, widgetPageHref, type WidgetChartData, type WidgetMetricData, type WidgetRowData, type WidgetTone } from '~/features/widgets/widgetModel'
 import { useSession } from '~/features/session/useSession'
 import { openExternalUrl } from '~/interface/platform/siteActions'
 import { column, fill, row, singleLine } from '~/interface/layout'
 import { InsetListRow } from '../mobile/next/InsetListRow.native'
 import { OverviewChart, OverviewStat, OverviewStats } from '../mobile/next/OverviewStats.native'
 import { useWidgetInstance } from '../widgets/widgetData'
+import { PageChart, PageRows } from './trendBlocks'
 import { openDockRoute } from '../mobile/next/DockSheet'
 import { rowTitleText, statusDetail, useWidgetAction, useWidgetOpen } from '../widgets/widgetTargets'
 
@@ -33,9 +34,11 @@ export function Widget({ size, title, symbol, to, children }: { size?: string; t
   const parts = Children.toArray(children).filter((child) => typeof child !== 'string')
   const freshness = instance?.freshness
   const openTarget = useWidgetOpen()
-  const target = instance?.definition.to
-  const open = to
-    ? () => (to.startsWith('https:') ? void openExternalUrl(to) : openDockRoute(to) || router.navigate(to as Href))
+  const definition = instance?.definition
+  const target = definition?.to
+  const href = to ?? (definition?.pages?.page && !target ? widgetPageHref(definition) : undefined)
+  const open = href
+    ? () => (href.startsWith('https:') ? void openExternalUrl(href) : openDockRoute(href) || router.push(href as Href))
     : target ? () => openTarget(target) : undefined
   if (frame === 'ground') {
     // a page's own summary sits on its ground, a hairline between its parts
@@ -51,6 +54,14 @@ export function Widget({ size, title, symbol, to, children }: { size?: string; t
     )
   }
   const figures = freshness?.dim ? <div {...dimmed}>{parts}</div> : parts
+  if (frame === 'page') {
+    return (
+      <div {...page}>
+        {figures}
+        {freshness ? <FreshnessLine freshness={freshness} /> : null}
+      </div>
+    )
+  }
   const compactHeight = size ? COMPACT_MIN_HEIGHT[size] : undefined
   if (compactHeight !== undefined && frame === 'titled') {
     // tiny and small carry their title inside the card, with a non-fresh state marking it
@@ -129,6 +140,7 @@ export function WidgetChart({ value, legend }: { value: WidgetChartData; legend?
       </div>
     )
   }
+  if (instance?.frame === 'page') return <PageChart value={value} />
   return (
     <div {...chartBlock}>
       <OverviewChart
@@ -202,6 +214,7 @@ export function WidgetRows({ rows, title, collapsed, empty }: { rows: readonly W
       </div>
     )
   }
+  if (instance?.frame === 'page') return <PageRows rows={rows} title={title} empty={empty} />
   if (!rows.length) {
     if (!empty || size !== 'large') return null
     return (
@@ -326,6 +339,7 @@ const divider = style({ height: 0.5, backgroundColor: systemColor.separator })
 const dimmed = style(column, { gap: 12, opacity: 0.4 })
 const cardWrap = style(column, { marginBottom: 14 })
 const cardBody = style(column, { gap: 12, width: '100%' })
+const page = style(column, { gap: 28 })
 const titled = style(column, { gap: 6 })
 const heading = style(row, {
   alignItems: 'center',

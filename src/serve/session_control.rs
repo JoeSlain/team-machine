@@ -739,7 +739,24 @@ pub(super) async fn pause_handler(
     Path(id): Path<String>,
     axum::Json(body): axum::Json<PauseBody>,
 ) -> Result<axum::Json<crate::pause::PauseResult>, ApiError> {
-    let id = resolve_operational_ref(&state, &id).await?;
+    let resolved = resolve_operational_ref(&state, &id).await;
+    let unheld = match &resolved {
+        Ok(found) => *found == id && !session_ref_exists(&state, found).await,
+        Err(error) => error.status == StatusCode::NOT_FOUND,
+    };
+    if unheld {
+        let name = id.clone();
+        let agent = tokio::task::spawn_blocking(move || crate::agents::network_lane_host(&name))
+            .await
+            .map_err(|error| ApiError::internal(format!("blocking task join: {error}")))?
+            .map_err(|error| ApiError::internal(format!("{error:#}")))?;
+        if let Some((agent, host)) = agent {
+            return pause_unheld_agent(&state, &actor, agent, host, body.op)
+                .await
+                .map(axum::Json);
+        }
+    }
+    let id = resolved?;
     require_actor(
         &actor,
         crate::authorization::Action::SessionControl,
@@ -771,6 +788,40 @@ pub(super) async fn pause_handler(
     };
     serde_json::from_value(payload)
         .map(axum::Json)
+        .map_err(|error| ApiError::internal(format!("invalid remote pause response: {error}")))
+}
+
+/// a network agent launches only on its host, so the host knows whether a session holds it
+/// even while this machine's view of the fleet is incomplete.
+pub(super) async fn pause_unheld_agent(
+    state: &AppState,
+    actor: &crate::authorization::Actor,
+    agent: String,
+    host: String,
+    op: crate::pause::PauseOp,
+) -> Result<crate::pause::PauseResult, ApiError> {
+    require_actor(
+        actor,
+        crate::authorization::Action::SessionControl,
+        &crate::authorization::Resource::machine(&host),
+    )?;
+    if host == state.machine_id.as_ref() {
+        return tokio::task::spawn_blocking(move || crate::pause::apply_unheld(&agent, op))
+            .await
+            .map_err(|error| ApiError::internal(format!("blocking task join: {error}")))?
+            .map_err(|error| ApiError::bad_request(format!("{error:#}")));
+    }
+    let payload = cloud_command(
+        state,
+        host,
+        Some(agent),
+        crate::fleet::CommandKind::Pause,
+        serde_json::json!({ "op": op }),
+        None,
+    )
+    .await
+    .map_err(fleet_error_to_api)?;
+    serde_json::from_value(payload)
         .map_err(|error| ApiError::internal(format!("invalid remote pause response: {error}")))
 }
 

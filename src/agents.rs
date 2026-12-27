@@ -214,14 +214,22 @@ pub(crate) fn network_lane_host(name: &str) -> Result<Option<(String, String)>> 
         .map(|host| (agent.qualified_id.clone(), host)))
 }
 
-/// a joined participant addresses the network host named by its signed membership through its local daemon. with no named host or acknowledgement it records nothing: the host would keep launching the agent.
-fn stop_on_owner(qualified_id: &str, cwd: &Path) -> Result<Vec<String>> {
+/// the network host when it, not this machine, keeps the agent's desired state.
+pub(crate) fn remote_owner(qualified_id: &str, cwd: &Path) -> Result<Option<String>> {
     if !is_network_identity(qualified_id, cwd)? || crate::federation::Network::load()?.is_none() {
-        return stop_agent(qualified_id);
+        return Ok(None);
     }
     let host = crate::cloud_fleet::network_host_machine_id()?.with_context(|| {
         format!("`{qualified_id}` runs on the network host and no signed fleet membership names it; nothing was recorded")
     })?;
+    Ok(Some(host))
+}
+
+/// a joined participant addresses the network host named by its signed membership through its local daemon. with no named host or acknowledgement it records nothing: the host would keep launching the agent.
+fn stop_on_owner(qualified_id: &str, cwd: &Path) -> Result<Vec<String>> {
+    let Some(host) = remote_owner(qualified_id, cwd)? else {
+        return stop_agent(qualified_id);
+    };
     let response: serde_json::Value = crate::commands::federated::DaemonClient::load()?
         .post_json(
             &format!("/api/machines/{host}/agent-stop"),

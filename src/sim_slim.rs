@@ -1,5 +1,5 @@
-//! fleet-wide iOS simulator slimming: keeps launchd_sim's per-device disabled.plist
-//! pre-seeded for every local simulator and live-slims any booted simulator that
+//! fleet-wide iOS simulator slimming: seeds launchd_sim's per-device disabled.plist
+//! as each local simulator is created, and live-slims any booted simulator that
 //! spawns a heavy background daemon (mediaanalysisd, PosterBoard, chronod, photoanalysisd).
 
 use crate::process_hygiene::ProcRow;
@@ -50,6 +50,8 @@ pub(crate) struct SimSlim {
     plist_cache: HashMap<String, (SystemTime, u64)>,
     #[cfg(target_os = "macos")]
     live_cooldown: HashMap<String, u64>,
+    #[cfg(target_os = "macos")]
+    created: Option<notify::RecommendedWatcher>,
 }
 
 impl SimSlim {
@@ -57,6 +59,9 @@ impl SimSlim {
     pub(crate) fn tick(&mut self, rows: &[ProcRow], now_ms: u64) {
         if std::env::var("IOS_SIM_SLIM").ok().as_deref() == Some("0") {
             return;
+        }
+        if self.created.is_none() {
+            self.created = seed_as_created();
         }
         let booted = booted_udids(rows);
         let seeded = preseed_all_devices(&booted, &mut self.plist_cache, now_ms);
@@ -114,11 +119,7 @@ fn preseed_all_devices(
     cache: &mut HashMap<String, (SystemTime, u64)>,
     now_ms: u64,
 ) -> usize {
-    let Ok(home) = std::env::var("HOME") else {
-        return 0;
-    };
-    let devices_dir = Path::new(&home).join("Library/Developer/CoreSimulator/Devices");
-    let Ok(entries) = fs::read_dir(devices_dir) else {
+    let Some(entries) = devices_dir().and_then(|dir| fs::read_dir(dir).ok()) else {
         return 0;
     };
     let mut present = HashSet::new();
@@ -144,6 +145,42 @@ fn preseed_all_devices(
     }
     cache.retain(|udid, _| present.contains(udid));
     seeded
+}
+
+#[cfg(target_os = "macos")]
+fn devices_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(Path::new(&home).join("Library/Developer/CoreSimulator/Devices"))
+}
+
+// a device created and booted at once beats the tick, and slimming it live
+// takes a simctl spawn per service.
+#[cfg(target_os = "macos")]
+fn seed_as_created() -> Option<notify::RecommendedWatcher> {
+    use notify::Watcher;
+    let mut watcher = notify::recommended_watcher(|changed: notify::Result<notify::Event>| {
+        let Ok(event) = changed else { return };
+        for path in event.paths {
+            let Some(udid) = path
+                .file_name()
+                .and_then(OsStr::to_str)
+                .filter(|name| is_uuid(name))
+                .map(str::to_ascii_uppercase)
+            else {
+                continue;
+            };
+            // the launchd folder appears at first boot, so a device with one is not new.
+            let dir = launchd_dir(&udid);
+            if path.is_dir() && !dir.exists() {
+                ensure_disabled_plist(&dir, &udid, &mut HashMap::new(), crate::session::now_ms());
+            }
+        }
+    })
+    .ok()?;
+    watcher
+        .watch(&devices_dir()?, notify::RecursiveMode::NonRecursive)
+        .ok()?;
+    Some(watcher)
 }
 
 #[cfg(target_os = "macos")]
@@ -415,13 +452,16 @@ fn apply_live_slim(set: &Path, udid: &str, only_media: bool) -> Option<usize> {
         }
     }
 
+    // each call is a process in the device, so leave the services that are not running.
     let list_text = String::from_utf8_lossy(&list_out);
-    let mut loaded = HashSet::new();
-    for line in list_text.lines() {
-        if let Some(label) = line.split_whitespace().nth(2) {
-            loaded.insert(label.to_string());
-        }
-    }
+    let running: HashSet<&str> = list_text
+        .lines()
+        .filter_map(|line| {
+            let mut columns = line.split_whitespace();
+            columns.next()?.parse::<u32>().ok()?;
+            columns.nth(1)
+        })
+        .collect();
 
     let mut calls = Vec::new();
     let targets: Vec<&str> = if only_media {
@@ -434,12 +474,13 @@ fn apply_live_slim(set: &Path, udid: &str, only_media: bool) -> Option<usize> {
         slim_labels().collect()
     };
     for label in targets {
+        if !running.contains(label) {
+            continue;
+        }
         if !disabled.contains(label) {
             calls.push(format!("disable {domain}/{label}"));
         }
-        if loaded.contains(label) {
-            calls.push(format!("bootout {domain}/{label}"));
-        }
+        calls.push(format!("bootout {domain}/{label}"));
     }
     if calls.is_empty() {
         return Some(0);

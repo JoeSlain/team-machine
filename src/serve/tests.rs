@@ -6133,6 +6133,68 @@ async fn serve_fleet_fixture(
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn pausing_an_agent_without_a_session_is_recorded_only_by_its_host() {
+    use crate::agent_desired_state::{self as desired, DesiredRuntimeState};
+    use crate::pause::PauseOp;
+
+    let (_env, home) = crate::test_env::EnvGuard::temp_state_home();
+    let state = coordinator_state();
+    let here = state.machine_id.to_string();
+    let agent = "global:disposable";
+    let instance = "pause-sidecar";
+    let sidecar = axum::Router::new().route(
+        "/v1/command.enqueue",
+        axum::routing::post(
+            move |axum::Json(request): axum::Json<serde_json::Value>| async move {
+                assert_eq!(request["kind"], "pause");
+                assert_eq!(request["machine_id"], "mc-host");
+                assert_eq!(request["session_id"], agent);
+                assert_eq!(request["payload"], json!({"op": "pause"}));
+                axum::Json(json!({
+                    "version": 1, "instance_id": instance,
+                    "command_id": request["command_id"], "state": "acked-applied",
+                    "result": {"session": agent, "paused": true, "delivered": 0, "backlog": 0},
+                }))
+            },
+        ),
+    );
+    let (_writer, task) = serve_fleet_fixture(&state, &home, instance, sidecar).await;
+    let pause = |host: &str, op| {
+        let (state, host) = (state.clone(), host.to_string());
+        async move {
+            super::pause_unheld_agent(&state, &test_actor(), agent.into(), host, op)
+                .await
+                .map_err(|error| error.client_message())
+        }
+    };
+
+    assert!(pause("mc-host", PauseOp::Pause).await.unwrap().paused);
+    assert_eq!(
+        desired::get(agent, &here).unwrap(),
+        DesiredRuntimeState::Running,
+        "another machine's agent leaves no state here"
+    );
+
+    assert!(pause(&here, PauseOp::Pause).await.unwrap().paused);
+    assert_eq!(
+        desired::get(agent, &here).unwrap(),
+        DesiredRuntimeState::Paused
+    );
+    assert!(!pause(&here, PauseOp::Resume).await.unwrap().paused);
+
+    desired::set(agent, &here, DesiredRuntimeState::Stopped).unwrap();
+    for op in [PauseOp::Pause, PauseOp::Resume] {
+        let refused = pause(&here, op).await.unwrap_err();
+        assert!(refused.contains("is stopped"), "{refused}");
+    }
+    assert_eq!(
+        desired::get(agent, &here).unwrap(),
+        DesiredRuntimeState::Stopped
+    );
+    task.abort();
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn project_only_share_preview_routes_to_inventory_owner() {
     use tower::ServiceExt as _;
 

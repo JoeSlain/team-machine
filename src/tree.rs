@@ -591,6 +591,7 @@ fn last_staged(bundle: &Path) -> Result<Option<Document>> {
         })
         .max();
     Ok(newest.and_then(|(_, path)| {
+        hold(&path).ok()?;
         let mut document = read_staged(&path)?;
         document.stamp = path.file_name()?.to_string_lossy().into_owned();
         document.origin = roots;
@@ -731,6 +732,26 @@ pub(crate) fn forget() {
     crate::config_engine::forget_project_bundle_cache();
 }
 
+// each validation has a unique root, so no later revision can replace its entries.
+pub(crate) fn discard_candidate(candidate: &tempfile::TempDir) {
+    let other = |roots: &[PathBuf]| roots.last().is_none_or(|root| root != candidate.path());
+    CACHE
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(roots, _), _| other(roots));
+    ADOPTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|roots, _| other(roots));
+    LAST_GOOD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|roots, _| other(roots));
+    HELD.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|held| !held.stage.starts_with(candidate.path()));
+}
+
 fn last_good(roots: &[PathBuf]) -> Option<Arc<Document>> {
     LAST_GOOD
         .lock()
@@ -819,6 +840,7 @@ fn load(
             document
         }
     };
+    hold(&stage)?;
     document.stamp = stamp.clone();
     document.inputs = watched;
     document.origin = roots.to_vec();
@@ -988,7 +1010,35 @@ fn read_staged(stage: &Path) -> Option<Document> {
     serde_json::from_slice(&fs::read(stage.join("document.json")).ok()?).ok()
 }
 
-/// keep the three newest revisions of a tree; a running module may still read an older one.
+struct Held {
+    stage: PathBuf,
+    replaced: Option<Instant>,
+    _folder: fs::File,
+}
+static HELD: Mutex<Vec<Held>> = Mutex::new(Vec::new());
+/// how long paths from a replaced revision may still be in use here
+const REPLACED_HOLD: Duration = Duration::from_secs(60 * 60);
+
+/// Keep a revision on disk while this process uses it: a document hands out plain
+/// paths, so the process holds the folder, not each caller.
+fn hold(stage: &Path) -> Result<()> {
+    let folder = fs::File::open(stage).with_context(|| format!("open {}", stage.display()))?;
+    folder.lock_shared()?;
+    let mut held = HELD.lock().unwrap_or_else(|error| error.into_inner());
+    held.retain_mut(|other| {
+        other.stage != stage
+            && (other.stage.parent() != stage.parent()
+                || other.replaced.get_or_insert_with(Instant::now).elapsed() < REPLACED_HOLD)
+    });
+    held.push(Held {
+        stage: stage.to_path_buf(),
+        replaced: None,
+        _folder: folder,
+    });
+    Ok(())
+}
+
+/// keep the three newest revisions of a tree, and any older one a process still holds.
 fn prune_stages(current: &Path) {
     let Some(parent) = current.parent() else {
         return;
@@ -1004,8 +1054,16 @@ fn prune_stages(current: &Path) {
     stages.sort();
     let excess = stages.len().saturating_sub(2);
     for (_, path) in stages.into_iter().take(excess) {
-        let _ = fs::remove_dir_all(&path);
-        let _ = fs::remove_file(path.with_extension("lock"));
+        let lock = path.with_extension("lock");
+        // nobody can stage or load it between these two locks and its removal
+        let Ok(Some(_staging)) = crate::session_id::FileLock::try_acquire(&lock) else {
+            continue;
+        };
+        if fs::File::open(&path)
+            .is_ok_and(|folder| folder.try_lock().is_ok() && fs::remove_dir_all(&path).is_ok())
+        {
+            let _ = fs::remove_file(lock);
+        }
     }
 }
 
@@ -1068,12 +1126,32 @@ mod tests {
 
     #[test]
     fn cold_load_inserts_into_rwlock_cache_without_deadlocking() {
+        let (_env, _home) = crate::test_env::EnvGuard::isolated_home();
         let dir = tempfile::tempdir().unwrap();
         forget();
         let first = project(dir.path(), None, None).expect("cold tree load succeeds");
         let second = project(dir.path(), None, None).expect("warm tree load succeeds");
         assert_eq!(first.roots, second.roots);
         assert_eq!(first.stamp, second.stamp);
+    }
+
+    #[test]
+    fn a_revision_in_use_outlives_newer_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = |name: &str| {
+            let stage = dir.path().join(name);
+            fs::create_dir_all(&stage).unwrap();
+            fs::write(stage.join("document.json"), "{}").unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+            prune_stages(&stage);
+            stage
+        };
+        let used = stage("used");
+        hold(&used).unwrap();
+        let unused = stage("unused");
+        let kept = ["a", "b", "c"].map(stage);
+        assert!(used.join("document.json").exists());
+        assert!(!unused.exists() && kept.iter().all(|path| path.exists()));
     }
 
     #[test]

@@ -986,7 +986,6 @@ fn sample_local_windows(
     windows: crate::windows::WindowState,
     policy: &crate::config_engine::MachinePolicy,
     windows_config: &crate::config_engine::WindowsSettings,
-    cpu_idle_percent: Option<f64>,
     mut load: crate::window_policy::Load,
 ) -> Option<crate::machine::WindowSummary> {
     let heavy_live_agents = policy
@@ -999,7 +998,7 @@ fn sample_local_windows(
         crate::emulators::heavy_occupants(policy),
         windows_config,
         paused_jobs,
-        cpu_idle_percent,
+        load.cpu_idle_percent,
     );
     let now = events::now_ms();
     summary.quiet_loan_until_ms = crate::windows::quiet_loan_until_ms(machine.id(), now);
@@ -1030,7 +1029,6 @@ pub(super) async fn current_local_windows(
     load: &crate::machine::MachineLoad,
 ) -> Option<crate::machine::WindowSummary> {
     let machine = state.machine.clone();
-    let cpu_idle_percent = load.cpu_idle_percent;
     let observation = crate::window_policy::Load::from(load);
     state
         .local_window_samples
@@ -1039,14 +1037,7 @@ pub(super) async fn current_local_windows(
                 let engine = crate::config_engine::runtime_global_engine().ok()?;
                 let policy = engine.machine_policy(machine.id(), &machine.current_label());
                 let windows = crate::windows::snapshot().ok()?;
-                sample_local_windows(
-                    &machine,
-                    windows,
-                    &policy,
-                    &engine.windows,
-                    cpu_idle_percent,
-                    observation,
-                )
+                sample_local_windows(&machine, windows, &policy, &engine.windows, observation)
             });
             async move { read.await.ok().flatten() }
         })
@@ -1147,14 +1138,7 @@ pub(super) fn sample_machine_load_for(
     load.windows = crate::windows::load_snapshot(&policy, &engine.windows)
         .ok()
         .and_then(|windows| {
-            sample_local_windows(
-                machine,
-                windows,
-                &policy,
-                &engine.windows,
-                load.cpu_idle_percent,
-                (&load).into(),
-            )
+            sample_local_windows(machine, windows, &policy, &engine.windows, (&load).into())
         });
     crate::hooks::observe_pressure(machine.id(), &load, &policy);
     Some(load)

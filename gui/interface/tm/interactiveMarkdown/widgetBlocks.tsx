@@ -2,7 +2,7 @@ import { style, systemColor, useRouter, type Href } from 'one'
 import * as UI from 'one/ui'
 import { Children, useState, type ReactNode } from 'react'
 import type { WidgetFreshness } from '~/features/widgets/widgetDisplay'
-import { STACK_TINTS, type WidgetChartData, type WidgetMetricData, type WidgetRowAction, type WidgetRowData, type WidgetTone } from '~/features/widgets/widgetModel'
+import { STACK_TINTS, widgetPageHref, type WidgetChartData, type WidgetMetricData, type WidgetRowAction, type WidgetRowData, type WidgetTone } from '~/features/widgets/widgetModel'
 import { useSession } from '~/features/session/useSession'
 import { CheckCircle2, ChevronDown, ChevronRight, ChevronUp, Clock, TriangleAlert, WifiOff } from '~/interface/icons/lucide'
 import { openExternalUrl } from '~/interface/platform/siteActions'
@@ -10,6 +10,7 @@ import { column, fill, row, singleLine, textSize } from '~/interface/layout'
 import { OverviewCard, OverviewStat, OverviewStats } from '../OverviewCard'
 import { Segmented } from '../shellParts'
 import { useWidgetInstance } from '../widgets/widgetData'
+import { PageChart, PageRows } from './trendBlocks'
 import { openDockRoute } from '../mobile/next/DockSheet'
 import { rowTitleText, statusDetail, useWidgetAction, useWidgetOpen } from '../widgets/widgetTargets'
 
@@ -36,12 +37,15 @@ export function Widget({ size, title, to, children }: { size?: string; title?: s
   const content = frame === 'titled' && title
     ? <div {...bare}>{figures}</div>
     : <OverviewCard stretch={compact}>{figures}</OverviewCard>
+  if (frame === 'page') return <div {...page}>{figures}</div>
   if (frame === 'card') return <div {...cardBox}>{content}</div>
   if (frame === 'ground' || !title) return content
   const openTarget = useWidgetOpen()
-  const target = instance?.definition.to
-  const open = to
-    ? () => (to.startsWith('https:') ? void openExternalUrl(to) : openDockRoute(to) || router.navigate(to as Href))
+  const definition = instance?.definition
+  const target = definition?.to
+  const href = to ?? (definition?.pages?.page && !target ? widgetPageHref(definition) : undefined)
+  const open = href
+    ? () => (href.startsWith('https:') ? void openExternalUrl(href) : openDockRoute(href) || router.push(href as Href))
     : target ? () => openTarget(target) : undefined
   // tiny and small have no room for the line, so a non-fresh state marks the title
   const mark = compact && freshness && freshness.state !== 'fresh' && freshness.state !== 'waiting' ? freshness : undefined
@@ -76,6 +80,7 @@ export function WidgetChart({ value, legend }: { value: WidgetChartData; legend?
   const instance = useWidgetInstance()
   const range = value.range
   if (instance?.redacted) return <ChartSkeleton />
+  if (instance?.frame === 'page') return <PageChart value={value} />
   const selected = range?.options.find((option) => option.value === range.selection)
   const caption = selected ? `${value.caption} ${selected.label}` : value.caption
   return (
@@ -174,6 +179,7 @@ export function WidgetRows({ rows, title, collapsed, empty }: { rows: readonly W
   // in large a list follows the chart and figures, so a hairline sets it apart
   const divided = size === 'large'
   if (instance?.redacted) return <RowsSkeleton count={Math.min(rows.length, 3)} />
+  if (instance?.frame === 'page') return <PageRows rows={rows} title={title} empty={empty} />
   if (!rows.length) {
     if (!empty || size !== 'large') return null
     return (
@@ -302,6 +308,7 @@ function RowsSkeleton({ count }: { count: number }) {
 
 // a page's summary card, inset from the list beside it
 const cardBox = style(column, { padding: 'var(--c-space-3) var(--c-space-3) var(--c-space-2)' })
+const page = style(column, { gap: 28 })
 const titled = style(column, { gap: 'var(--c-space-2)', flexGrow: 1 })
 const bare = style(column, { gap: 'var(--c-space-3)', flexGrow: 1 })
 const heading = style(textSize[2], singleLine, row, {

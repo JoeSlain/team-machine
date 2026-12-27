@@ -2094,6 +2094,7 @@ pub(crate) fn run_bun_module_persistent(
                 old.shutdown();
             }
             if let Ok(worker) = WarmBunWorker::spawn(opts, env_key.clone()) {
+                reap_on_exit(worker.child.id());
                 *slot = Some(worker);
             }
         }
@@ -2133,6 +2134,34 @@ const WARM_WORKER_MAX_AGE: Duration = Duration::from_secs(15 * 60);
 
 #[cfg(unix)]
 static WARM_MODULE_WORKER: OnceLock<Mutex<Option<WarmBunWorker>>> = OnceLock::new();
+
+/// the worker leaves when idle, and a long `tm run` may never call another rule to
+/// collect it. WNOWAIT keeps the pid reserved until the slot lets go of it, so no
+/// kill reaches a process that reused it.
+#[cfg(unix)]
+fn reap_on_exit(pid: u32) {
+    let _ = std::thread::Builder::new()
+        .name("rule-worker-exit".into())
+        .stack_size(64 * 1024)
+        .spawn(move || {
+            let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+            let options = libc::WEXITED | libc::WNOWAIT;
+            while unsafe { libc::waitid(libc::P_PID, pid, &mut info, options) } != 0 {
+                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                    return;
+                }
+            }
+            let Some(pool) = WARM_MODULE_WORKER.get() else {
+                return;
+            };
+            let mut slot = pool.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_mut().is_some_and(|worker| {
+                worker.child.id() == pid && matches!(worker.child.try_wait(), Ok(Some(_)))
+            }) {
+                *slot = None;
+            }
+        });
+}
 
 #[cfg(unix)]
 enum WarmCallOutcome {
@@ -2674,6 +2703,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn warm_module_worker_reuses_process_reloads_edits_and_recovers_after_timeout() {
+        // the worker is keyed on TM_HOME and PATH, which other tests change
+        let _env = crate::test_env::EnvGuard::new();
         let dir = tempfile::tempdir().unwrap();
         let module = dir.path().join("rule.ts");
         std::fs::write(
@@ -2759,5 +2790,17 @@ mod tests {
             recovered["pid"], first["pid"],
             "recovery after timeout must use a new worker pid"
         );
+
+        // one that leaves by itself is collected without another call
+        let pid = recovered["pid"].as_i64().unwrap() as i32;
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "the exited worker stayed defunct"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }

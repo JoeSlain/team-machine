@@ -51,6 +51,8 @@ pub(crate) struct QuietQueueFacts {
 pub(crate) struct Load {
     pub cores: u64,
     pub load_1m: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cpu_idle_percent: Option<f64>,
     pub io_stalled_processes: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quiet_loan_until_ms: Option<u64>,
@@ -63,6 +65,7 @@ impl From<&MachineLoad> for Load {
         Self {
             cores: load.cores,
             load_1m: Some(load.load_1m),
+            cpu_idle_percent: load.cpu_idle_percent,
             io_stalled_processes: load.io_stalled_processes,
             quiet_loan_until_ms: load
                 .windows

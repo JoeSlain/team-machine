@@ -15,8 +15,9 @@ import { useNowTick } from '../useNowTick'
 import { useTaskCounts } from '../useTaskCounts'
 
 // how a surface draws a widget: on the page's ground under its title, in an
-// inset card, or titled with its own heading (Dashboard and shares)
-export type WidgetFrame = 'ground' | 'card' | 'titled'
+// inset card, titled with its own heading (Dashboard and shares), or as the
+// page it opens, whose bar carries the title
+export type WidgetFrame = 'ground' | 'card' | 'titled' | 'page'
 
 export type WidgetValues = {
   values: Readonly<Record<string, unknown>>
@@ -31,7 +32,8 @@ export type WidgetValues = {
 // one placed widget: the values its tags read, and its options to change
 export type WidgetInstance = WidgetValues & {
   definition: WidgetDefinition
-  size: WidgetSize
+  // absent on its page
+  size?: WidgetSize
   active: boolean
   frame: WidgetFrame
   // the page's own way to open a session a row names
@@ -182,7 +184,7 @@ export function useWidgetValues(definition: WidgetDefinition, options: WidgetOpt
   const now = useNowTick(60_000, active && published)
   return useMemo(() => {
     const own = row?.values ?? (published ? definition.preview : undefined)
-    const values = Object.assign(own ? publishedValues(own, definition, options, now, { hour: hourLabel }) : {}, ...parts) as Record<string, unknown>
+    const values = Object.assign(own ? publishedValues(own, definition, options, now, { hour: hourLabel, time: clockTime }) : {}, ...parts) as Record<string, unknown>
     // a plugin with no collector and nothing set (a guide) shows its preview as its content
     if (!published || (!row && !definition.every)) return { values, redacted: false }
     // until the first run, the preview holds the widget's box with its figures redacted

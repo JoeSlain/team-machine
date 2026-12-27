@@ -6,7 +6,7 @@ export type ShellTabId = 'chats' | 'feed' | 'dashboard' | 'tasks' | 'code' | 'fl
 
 export function sectionForPathname(pathname: string): ShellTabId {
   if (pathname === '/feed' || pathname.startsWith('/feed/')) return 'feed'
-  if (pathname === '/dashboard') return 'dashboard'
+  if (pathname === '/dashboard' || pathname.startsWith('/widget/')) return 'dashboard'
   if (pathname === '/fleet' || pathname.startsWith('/machine/') || pathname.startsWith('/account/')) return 'fleet'
   if (pathname === '/tasks' || pathname.startsWith('/tasks/') || pathname.startsWith('/task/')) return 'tasks'
   if (pathname === '/code' || pathname.startsWith('/code/') || pathname.startsWith('/commit/')) return 'code'
@@ -15,7 +15,7 @@ export function sectionForPathname(pathname: string): ShellTabId {
 
 function matchedSectionForPathname(pathname: string): ShellTabId | undefined {
   if (pathname === '/feed' || pathname.startsWith('/feed/')) return 'feed'
-  if (pathname === '/dashboard') return 'dashboard'
+  if (pathname === '/dashboard' || pathname.startsWith('/widget/')) return 'dashboard'
   if (pathname === '/fleet' || pathname.startsWith('/machine/') || pathname.startsWith('/account/')) return 'fleet'
   if (pathname === '/tasks' || pathname.startsWith('/tasks/') || pathname.startsWith('/task/')) return 'tasks'
   if (pathname === '/code' || pathname.startsWith('/code/') || pathname.startsWith('/commit/')) return 'code'

@@ -20,6 +20,7 @@ export type WindowObservation = {
   label: string
   load: {
     cores: number
+    cpu_idle_percent?: number
     io_stalled_processes?: number
     quiet_queue?: QuietQueueFacts
   }

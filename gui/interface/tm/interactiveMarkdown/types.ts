@@ -20,6 +20,8 @@ export const SHARE_MARKDOWN_COMPONENT_NAMES = [
   'Edge',
   'MetricGrid',
   'Metric',
+  'Trends',
+  'Trend',
   'Diff',
   'EditorialShapes',
   'Widget',

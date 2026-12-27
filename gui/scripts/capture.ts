@@ -24,7 +24,7 @@ const BOARDS: Record<string, { route: string; ids: string[] }> = {
   empty: { route: '/dev/empty', ids: ['empty-chats', 'empty-feed', 'empty-search', 'empty-code'] },
   widgets: {
     route: '/dev/widgets',
-    ids: ['widget-tiny', 'widget-small', 'widget-medium', 'widget-large', 'state-fresh', 'state-partial', 'state-stale', 'state-down', 'state-failing', 'state-offline', 'state-waiting'],
+    ids: ['widget-tiny', 'widget-small', 'widget-medium', 'widget-large', 'beta-medium', 'page-releases', 'page-releases-landing', 'page-releases-runtime', 'page-beta', 'page-beta-waiting-for-an-answer', 'page-beta-crashes-in-24h', 'state-fresh', 'state-partial', 'state-stale', 'state-down', 'state-failing', 'state-offline', 'state-waiting'],
   },
 }
 

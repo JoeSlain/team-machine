@@ -1223,6 +1223,8 @@ fn run_in_window_terms(
         let mut cpu_window = tm_machine::machine::CpuIdleWindow::default();
         let one_shot = kind == WindowKind::Heavy && !wait && !me.service;
         let mut measured = windows::measure(admission_policy, one_shot.then_some(&mut cpu_window))?;
+        let confirming = confirmed_idle.is_some();
+        measured.cpu_idle_percent = confirmed_idle.take().or(measured.cpu_idle_percent);
         let quiet_queue = if kind == WindowKind::Quiet {
             let local_agents =
                 crate::session::count_live_local_agents(me.session.as_deref()).unwrap_or_default();
@@ -1242,6 +1244,7 @@ fn run_in_window_terms(
             crate::window_policy::Load {
                 cores: measured.cores,
                 load_1m: measured.load_1m,
+                cpu_idle_percent: measured.cpu_idle_percent,
                 io_stalled_processes: measured.io_stalled_processes,
                 quiet_loan_until_ms: None,
                 quiet_queue,
@@ -1292,10 +1295,6 @@ fn run_in_window_terms(
             && !windows::light_heavy(&me))
         .then(|| crate::session::count_live_agents().ok())
         .flatten();
-        let confirming = confirmed_idle.is_some();
-        if let Some(idle) = confirmed_idle.take() {
-            measured.cpu_idle_percent = Some(idle);
-        }
         // sample held heavy jobs at most every sample interval, outside the gate; the sample is recorded under the gate below, so refused heavy attempts and polling quiet requests share one idle history (a refused-at-once heavy attempt takes one sample, which can never prove sustained idleness alone).
         let mut job_cpu = std::collections::HashMap::new();
         if configured.idle_heavy_sample_ms > 0

@@ -6,8 +6,10 @@ import type { PluginValueRow } from '~/features/tm/zeroSchema'
 import type {
   WidgetChartData,
   WidgetDefinition,
+  WidgetHistoryData,
   WidgetMetricData,
   WidgetOptions,
+  WidgetRange,
   WidgetRowData,
   WidgetTone,
 } from './widgetModel'
@@ -48,14 +50,57 @@ const ago = (ms: number) => (ms < MINUTE ? 'just now' : `${ageLabel(ms)} ago`)
 function metricFigure(unit: WidgetMetric['unit'], value: number): string {
   if (unit === 'percent') return `${Math.round(value)}%`
   if (unit === 'duration' || unit === 'age') return durationLabel(value)
-  return Number.isInteger(value) ? String(value) : value.toFixed(1)
+  return Number.isInteger(value) ? value.toLocaleString() : value.toFixed(1)
 }
 
-export function metricDisplay(metric: WidgetMetric, now: number): WidgetMetricData {
+export function metricDisplay(
+  metric: WidgetMetric,
+  now: number,
+  definition: Pick<WidgetDefinition, 'options'> = {},
+  options: WidgetOptions = {},
+  labels?: Labels,
+): WidgetMetricData {
   const value = metric.unit === 'age' && metric.at_ms !== undefined ? now - metric.at_ms : metric.value
   const detail = metric.target === undefined ? undefined : `${metricFigure(metric.unit, metric.target)} target`
-  if (value === null) return { value: '–', label: metric.label, detail }
-  return { value: metricFigure(metric.unit, value), label: metric.label, detail, tone: metricTone(metric, value) }
+  const about = {
+    label: metric.label,
+    slug: metricSlug(metric.label),
+    subtitle: metric.subtitle,
+    detail,
+    history: labels && historyDisplay(metric, value, definition, options, labels),
+  }
+  if (value === null) return { value: '–', ...about }
+  return { value: metricFigure(metric.unit, value), ...about, tone: metricTone(metric, value) }
+}
+
+type Labels = { hour: (ms: number) => string; time: (ms: number) => string }
+
+function historyDisplay(
+  metric: WidgetMetric,
+  current: number | null,
+  definition: Pick<WidgetDefinition, 'options'>,
+  options: WidgetOptions,
+  labels: Labels,
+): WidgetHistoryData | undefined {
+  const picked = metric.history && pickRange(Object.keys(metric.history), definition, options)
+  if (!picked) return undefined
+  const { start_ms, bin_ms, values } = metric.history![picked.selection]!
+  // the line ends at the figure beside it, which an age keeps moving between publishes
+  const line = metric.unit === 'age' && current !== null ? [...values.slice(0, -1), current] : values
+  const daily = bin_ms >= DAY
+  const day = bin_ms * values.length > DAY ? (ms: number) => `${WEEKDAY.format(ms)} ` : () => ''
+  return {
+    values: line,
+    target: metric.target || undefined,
+    axis: axisLabels(start_ms, bin_ms, values.length, labels),
+    value: (at) => metricFigure(metric.unit, at),
+    time: (index) => {
+      const ms = start_ms + index * bin_ms
+      return index === line.length - 1 ? 'Now' : daily ? DATE.format(ms) : day(ms) + labels.time(ms)
+    },
+    ticks: (top) => scaleTicks(top, metric.unit === 'duration' || metric.unit === 'age' ? DURATION_STEPS : undefined),
+    range: picked.range,
+  }
 }
 
 // past target is a warning, past danger (twice the target by default) is danger
@@ -69,45 +114,66 @@ function metricTone(metric: WidgetMetric, value: number): WidgetTone | undefined
 }
 
 const WEEKDAY = new Intl.DateTimeFormat(undefined, { weekday: 'short' })
+const DATE = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric' })
+
+function axisLabels(start: number, bin: number, count: number, labels: Pick<Labels, 'hour'>) {
+  const span = bin * count
+  const label = span > 8 * DAY ? (ms: number) => DATE.format(ms) : span > 2 * DAY ? (ms: number) => WEEKDAY.format(ms) : labels.hour
+  return [label(start), label(start + span / 2), 'Now']
+}
+
+const DURATION_STEPS = [5, 10, 15, 30, 60, 120, 180, 360, 720, 1440, 2880, 7200, 14400].map((minutes) => minutes * MINUTE)
+
+// two to four even steps that reach the top, in clock steps for a duration
+function scaleTicks(top: number, steps?: readonly number[]): number[] {
+  const size = 10 ** Math.floor(Math.log10(Math.max(1, top)))
+  const step = (steps ?? [1, 2, 5, 10, 20, 50].map((share) => Math.max(1, (share * size) / 10)))
+    .find((entry) => top / entry <= 4) ?? top / 4
+  return Array.from({ length: Math.ceil(top / step) }, (_, index) => (index + 1) * step)
+}
+
+// the range the placement's option picked, among those the values carry
+function pickRange(keys: readonly string[], definition: Pick<WidgetDefinition, 'options'>, options: WidgetOptions) {
+  const [name, option] = Object.entries(definition.options ?? {}).find(([, entry]) =>
+    keys.every((key) => Object.hasOwn(entry.choices, key))) ?? []
+  const picked = (name && options[name]) || option?.default
+  const selection = picked && keys.includes(picked) ? picked : keys[0]
+  if (!selection) return undefined
+  const range: WidgetRange | undefined = name && option && keys.length > 1
+    ? {
+        option: name,
+        selection,
+        options: keys.map((key) => ({ value: key, label: option.choices[key]!, short: shortChoice(option.choices[key]!) })),
+      }
+    : undefined
+  return { selection, range }
+}
 
 export function chartDisplay(
   chart: WidgetChart,
   definition: Pick<WidgetDefinition, 'options'>,
   options: WidgetOptions,
-  labels: { hour: (ms: number) => string },
+  labels: Labels,
 ): WidgetChartData | undefined {
-  const keys = Object.keys(chart.ranges)
-  // the placement option whose choices name the chart's ranges
-  const [name, option] = Object.entries(definition.options ?? {}).find(([, entry]) =>
-    keys.every((key) => Object.hasOwn(entry.choices, key))) ?? []
-  const picked = (name && options[name]) || option?.default
-  const selection = picked && chart.ranges[picked] ? picked : keys[0]
-  if (!selection) return undefined
-  const range = chart.ranges[selection]!
+  const picked = pickRange(Object.keys(chart.ranges), definition, options)
+  if (!picked) return undefined
+  const range = chart.ranges[picked.selection]!
   const width = Math.max(0, ...range.counts.map((series) => series.length))
   const bins = Array.from({ length: width }, (_, x) => ({
     x,
     y: range.counts.reduce((sum, series) => sum + Math.max(0, series[x] ?? 0), 0),
   }))
-  const end = range.start_ms + width * range.bin_ms
-  const label = range.bin_ms >= DAY ? (ms: number) => WEEKDAY.format(ms) : labels.hour
   return {
     caption: chart.caption,
-    count: bins.reduce((sum, bin) => sum + bin.y, 0),
+    count: bins.reduce((sum, bin) => sum + bin.y, 0).toLocaleString(),
     unit: chart.unit,
     bins,
     stacks: chart.series.length > 1
       ? chart.series.map((series, index) => ({ color: series.color, bins: range.counts[index] ?? [] }))
       : undefined,
     legend: chart.series,
-    axis: [label(range.start_ms), label(range.start_ms + (end - range.start_ms) / 2), 'Now'],
-    range: name && option
-      ? {
-          option: name,
-          selection,
-          options: keys.map((key) => ({ value: key, label: option.choices[key]!, short: shortChoice(option.choices[key]!) })),
-        }
-      : undefined,
+    axis: axisLabels(range.start_ms, range.bin_ms, width, labels),
+    range: picked.range,
   }
 }
 
@@ -126,7 +192,8 @@ export function rowProgress(progress: WidgetRow['progress'], now: number): { val
   const value = Math.min(0.95, Math.max(0, (now - progress.started_ms) / span))
   const left = progress.eta_ms - now
   const remaining = left >= MINUTE ? `about ${durationLabel(left)} left` : undefined
-  return { value, note: [progress.step, remaining].filter(Boolean).join(', ') || undefined }
+  const note = [progress.step, remaining].filter(Boolean).join(', ')
+  return { value, note: note ? note[0]!.toUpperCase() + note.slice(1) : undefined }
 }
 
 export function rowDisplay(row: WidgetRow, definition: Pick<WidgetDefinition, 'actions'>, now: number): WidgetRowData {
@@ -157,7 +224,7 @@ export function publishedValues(
   definition: Pick<WidgetDefinition, 'options' | 'actions'>,
   options: WidgetOptions,
   now: number,
-  labels: { hour: (ms: number) => string },
+  labels: Labels,
 ): Record<string, unknown> {
   const display: Record<string, unknown> = {}
   for (const [key, value] of Object.entries(values)) {
@@ -165,10 +232,10 @@ export function publishedValues(
       const chart = chartDisplay(value, definition, options, labels)
       if (chart) display[key] = chart
     } else if (isMetrics(value)) {
-      const metrics = value.map((metric) => metricDisplay(metric, now))
+      const metrics = value.map((metric) => metricDisplay(metric, now, definition, options, labels))
       display[key] = metrics
       // <Metric data="key#slug"> picks one figure by its label
-      for (const [index, metric] of value.entries()) display[`${key}#${slug(metric.label)}`] = metrics[index]
+      for (const metric of metrics) display[`${key}#${metric.slug}`] = metric
     } else {
       display[key] = value.map((row) => rowDisplay(row, definition, now))
     }
@@ -176,7 +243,7 @@ export function publishedValues(
   return display
 }
 
-const slug = (label: string) => label.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
+export const metricSlug = (label: string) => label.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '')
 
 // what the frame says about how current the values are. every state keeps
 // the last values on screen; dim marks figures older than the stale target.

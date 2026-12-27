@@ -2,20 +2,21 @@ import { style, systemColor, useGlobalSearchParams, useSafeAreaInsets } from 'on
 import { useState } from 'react'
 import { nowMs } from '~/features/tm/now'
 import type { PluginValueRow } from '~/features/tm/zeroSchema'
-import { publishedValues, widgetFreshness } from '~/features/widgets/widgetDisplay'
-import type { WidgetDefinition, WidgetSize } from '~/features/widgets/widgetModel'
-import releases from '~/features/widgets/releasesFixture.json'
+import { metricSlug, publishedValues, widgetFreshness } from '~/features/widgets/widgetDisplay'
+import { widgetId, type WidgetDefinition, type WidgetSize } from '~/features/widgets/widgetModel'
+import fixture from '~/features/widgets/widgetsFixture.json'
 import { column, row } from '~/interface/layout'
 import { clockTime, hourLabel } from '~/interface/tm/textUtils'
 import { WidgetBody } from '~/interface/tm/widgets/PlacedWidget'
 import type { WidgetValues } from '~/interface/tm/widgets/widgetData'
 
 // a hidden design board for widgets, captured by `scripts/capture.ts widgets`:
-// the Releases widget from a live collector run, its timestamps moved so every
-// age reads as it did when collected, at each size and in each freshness state.
+// two widgets as their collectors publish them, their timestamps moved so every age
+// reads as it did when collected, at each size, in each freshness state, and as pages.
 const MINUTE = 60_000
 const HOUR = 60 * MINUTE
-const definition = releases.definition as unknown as WidgetDefinition
+const WIDGETS = Object.fromEntries((fixture.widgets as unknown as { definition: WidgetDefinition; values: PluginValueRow['values']; sources: PluginValueRow['sources'] }[])
+  .map((widget) => [widget.definition.id, widget]))
 
 // every timestamp in the snapshot, moved by `delta`
 function shifted<T>(value: T, delta: number): T {
@@ -27,15 +28,19 @@ function shifted<T>(value: T, delta: number): T {
   ])) as T
 }
 
-type Case = { id: string; caption: string; size: WidgetSize; published?: number; run?: number; error?: string; failed?: string; asleep?: boolean; offline?: boolean }
+type Case = { id: string; caption: string; widget?: string; size?: WidgetSize; page?: string; item?: string; published?: number; run?: number; error?: string; failed?: string; asleep?: boolean; offline?: boolean }
 
-const SIZES: Case[] = (['tiny', 'small', 'medium', 'large'] as const).map((size) => ({
-  id: `widget-${size}`,
-  caption: size[0]!.toUpperCase() + size.slice(1),
-  size,
-  published: 2 * MINUTE,
-  run: 2 * MINUTE,
-}))
+const LIVE = { published: 2 * MINUTE, run: 2 * MINUTE }
+const SIZES: Case[] = ['releases', 'beta'].flatMap((widget) => (['small', 'medium', 'large', 'tiny'] as const).map((size) => ({
+  id: widget === 'releases' ? `widget-${size}` : `${widget}-${size}`, caption: size[0]!.toUpperCase() + size.slice(1), widget, size, ...LIVE,
+})))
+// each widget's page, and the page of every metric with a past
+const PAGES: Case[] = Object.values(WIDGETS).flatMap(({ definition, values }) => [
+  undefined,
+  ...Object.values(values).flatMap((value) => Array.isArray(value) ? value.flatMap((entry) => 'history' in entry ? metricSlug(entry.label) : []) : []),
+].map((item) => ({
+  id: `page-${definition.id}${item ? `-${item}` : ''}`, caption: '', widget: definition.id, page: item ? `item.${item}` : 'page', item, ...LIVE,
+})))
 const STATES: Case[] = [
   { id: 'state-fresh', caption: 'Fresh', size: 'medium', published: 2 * MINUTE, run: 2 * MINUTE },
   { id: 'state-partial', caption: 'Partial: one source failed, others current', size: 'medium', published: 2 * MINUTE, run: 2 * MINUTE, failed: 'github' },
@@ -46,17 +51,16 @@ const STATES: Case[] = [
   { id: 'state-waiting', caption: 'Waiting: nothing published yet', size: 'medium' },
 ]
 
-function boardValues(entry: Case, options: Record<string, string>, now: number): WidgetValues {
+function boardValues({ definition, values: collected, sources }: (typeof WIDGETS)[string], entry: Case, options: Record<string, string>, now: number): WidgetValues {
   const age = entry.published ?? 0
-  const delta = now - age - releases.collected_at_ms
-  const values = shifted(releases.values, delta) as unknown as PluginValueRow['values']
+  const values = shifted(collected, now - age - fixture.collected_at_ms)
   const row: PluginValueRow | undefined = entry.published === undefined ? undefined : {
-    id: 'contrast:releases',
-    plugin: 'releases',
-    scope: 'contrast',
+    id: widgetId(definition),
+    plugin: definition.id,
+    scope: definition.scope,
     machine_id: 'studio-64',
     values,
-    sources: releases.sources.map((source) => ({
+    sources: sources.map((source) => ({
       ...source,
       checked_at_ms: now - entry.run!,
       ...(source.id === entry.failed ? { ok: false, error: 'HTTP 503' } : {}),
@@ -73,9 +77,8 @@ function boardValues(entry: Case, options: Record<string, string>, now: number):
     machine: { label: 'studio-64', online: !entry.asleep },
     clock: clockTime,
   })
-  const own = row?.values ?? shifted(releases.values, now - releases.collected_at_ms) as unknown as PluginValueRow['values']
   return {
-    values: publishedValues(own, definition, options, now, { hour: hourLabel }),
+    values: publishedValues(values, definition, options, now, { hour: hourLabel, time: clockTime }),
     freshness,
     redacted: !row,
     publisher: row?.machine_id,
@@ -96,23 +99,35 @@ export function WidgetsBoard({ cases }: { cases?: string }) {
   const insets = useSafeAreaInsets()
   const [options, setOptions] = useState<Record<string, string>>({})
   const setOption = (name: string, value: string) => setOptions((current) => ({ ...current, [name]: value }))
-  const draw = (entry: Case) => (
-    <div key={entry.id} {...cell} data-testid={entry.id}>
-      <div {...caption}>{entry.caption}</div>
-      <WidgetBody definition={definition} size={entry.size} values={boardValues(entry, options, now)} frame="titled" active setOption={setOption} />
-    </div>
-  )
+  const draw = (entry: Case) => {
+    const widget = WIDGETS[entry.widget ?? 'releases']!
+    const pages = widget.definition.pages!
+    return (
+      <div key={entry.id} {...cell} data-testid={entry.id}>
+        {entry.caption ? <div {...caption}>{entry.caption}</div> : null}
+        <WidgetBody
+          definition={widget.definition}
+          size={entry.size}
+          page={entry.page ? { source: pages[entry.page] ?? pages.item!, item: entry.item } : undefined}
+          values={boardValues(widget, entry, options, now)}
+          frame={entry.page ? 'page' : 'titled'}
+          active
+          setOption={setOption}
+        />
+      </div>
+    )
+  }
   return (
     <div {...scroll}>
       <div {...board} style={{ paddingTop: insets.top + 16 }}>
-        {SIZES.slice(0, 2).filter(visible).map((entry) => (
+        {SIZES.filter(visible).map((entry) => entry.size === 'tiny' || entry.size === 'small' ? (
           <div key={entry.id} {...pair}>
             <div {...half}>{draw(entry)}</div>
             <div {...half} />
           </div>
-        ))}
-        {SIZES.slice(2).filter(visible).map(draw)}
+        ) : draw(entry))}
         {STATES.filter(visible).map(draw)}
+        {PAGES.filter(visible).map(draw)}
       </div>
     </div>
   )

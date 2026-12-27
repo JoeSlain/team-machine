@@ -1099,6 +1099,13 @@ impl std::fmt::Display for DaemonNotFound {
 
 impl std::error::Error for DaemonNotFound {}
 
+pub(crate) fn names_no_session(error: &anyhow::Error) -> bool {
+    error.is::<DaemonNotFound>()
+        || error
+            .downcast_ref::<crate::fleet::FleetError>()
+            .is_some_and(|error| error.code == crate::fleet::FleetErrorCode::UnknownTarget)
+}
+
 #[derive(Debug)]
 struct DaemonHttpError {
     status: StatusCode,

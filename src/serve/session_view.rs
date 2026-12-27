@@ -1230,7 +1230,7 @@ pub(super) async fn resolve_source_session_ref(
     })
 }
 
-async fn session_ref_exists(state: &AppState, id: &str) -> bool {
+pub(super) async fn session_ref_exists(state: &AppState, id: &str) -> bool {
     if local_session_exists(id).await {
         return true;
     }

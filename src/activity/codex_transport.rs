@@ -262,7 +262,7 @@ struct CodexSessionLogState {
     /// short-yield polls made in all; most are one read after a short-yield command, which the loop steer never sees, so one hint covers them.
     short_reads: u32,
     /// steers to deliver into the running turn, drained after each batch like `pending_alerts`.
-    pending_poll_steers: Vec<(String, crate::delivery::SendPriority)>,
+    pending_poll_steer: Option<(String, crate::delivery::SendPriority)>,
     log_row_index: u64,
     recent_messages: VecDeque<RecentCodexMessage>,
 }
@@ -319,7 +319,7 @@ impl CodexSessionLogState {
             exec_polls: HashMap::new(),
             turn_sleeps: 0,
             short_reads: 0,
-            pending_poll_steers: Vec::new(),
+            pending_poll_steer: None,
             log_row_index: 0,
             recent_messages: VecDeque::new(),
         }
@@ -364,7 +364,7 @@ impl CodexSessionLogState {
                 } else {
                     crate::delivery::SendPriority::Regular
                 };
-                self.pending_poll_steers.push((
+                self.pending_poll_steer = Some((
                     format!(
                         "Team Machine: you have called sleep {count} times this turn to wait for \
                          something. Every wake resends your whole context and keeps this turn open, \
@@ -415,7 +415,7 @@ impl CodexSessionLogState {
             } else {
                 crate::delivery::SendPriority::Regular
             };
-            self.pending_poll_steers.push((
+            self.pending_poll_steer = Some((
                 format!(
                     "Team Machine: you have polled {key} {count} times in a row with a short yield. \
                      Every poll resends your whole context and keeps this turn open, so mail cannot \
@@ -455,7 +455,7 @@ impl CodexSessionLogState {
             } else {
                 crate::delivery::SendPriority::Regular
             };
-            self.pending_poll_steers.push((
+            self.pending_poll_steer = Some((
                 format!(
                     "Team Machine: you have polled exec session(s) {} {max_count} times with short yields. \
                      For a running command, use one empty write_stdin with yield_time_ms \
@@ -480,7 +480,7 @@ impl CodexSessionLogState {
             } else {
                 crate::delivery::SendPriority::Regular
             };
-            self.pending_poll_steers.push((
+            self.pending_poll_steer = Some((
                 format!(
                     "Team Machine: this session has made {count} short-yield reads of \
                      running commands, each a full model call. Start slow commands with \
@@ -527,6 +527,7 @@ impl CodexSessionLogState {
         self.short_polls.clear();
         self.exec_polls.clear();
         self.turn_sleeps = 0;
+        self.pending_poll_steer = None;
         out.push(CodexEmit::TurnStart {
             turn_id: native_turn_id.clone(),
             native_turn_id: Some(native_turn_id),
@@ -546,6 +547,7 @@ impl CodexSessionLogState {
             return Vec::new();
         }
         let turn_id = self.current_turn.take().expect("open turn checked above");
+        self.pending_poll_steer = None;
         vec![CodexEmit::TurnEnd { turn_id, status }]
     }
 }
@@ -635,8 +637,8 @@ fn code_mode_stdin_polls(code: &str) -> impl Iterator<Item = (u64, Option<u64>)>
 }
 
 /// steer a session out of a short-yield poll loop, off-thread like the downgrade alert.
-fn fire_pending_poll_steers(session_id: &str, state: &mut CodexSessionLogState) {
-    for (message, priority) in std::mem::take(&mut state.pending_poll_steers) {
+fn fire_pending_poll_steer(session_id: &str, state: &mut CodexSessionLogState) {
+    if let Some((message, priority)) = state.pending_poll_steer.take() {
         let session_id = session_id.to_string();
         thread::spawn(move || {
             let _ =
@@ -706,7 +708,7 @@ fn tail_codex_session_log(
         if let Some(path) = &selected_path {
             read_new_codex_session_rows(path, &mut offset, &mut state, &sink);
             fire_pending_downgrade_alert(&session_id, &mut state);
-            fire_pending_poll_steers(&session_id, &mut state);
+            fire_pending_poll_steer(&session_id, &mut state);
         }
         let interval = if selected_path.is_some() {
             CODEX_SESSION_TAIL_INTERVAL
@@ -721,7 +723,6 @@ fn tail_codex_session_log(
     if let Some(path) = &selected_path {
         read_new_codex_session_rows(path, &mut offset, &mut state, &sink);
         fire_pending_downgrade_alert(&session_id, &mut state);
-        fire_pending_poll_steers(&session_id, &mut state);
         release_codex_session_file_claim(path, &session_id);
     }
 }

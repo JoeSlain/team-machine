@@ -18,13 +18,13 @@ const custodyChecks = 10
 // external drives start draining at speed below this (external_used_percent.start in ops/disk.yaml).
 const roomyFraction = 0.15
 
-type Policy = { maintenance_free_disk_gib: number | null; worktree_root: string | null; storage_fallback_root: string | null }
+type Policy = { maintenance_free_disk_gib: number | null; worktree_root: string | null; storage_fallback_root: string | null; heavy_data_dir: string | null }
 type Entry = { name: string; path: string; retired_at: number; v2: boolean }
 type Breach = { key: string; over: number; total: number; oldest: string; oldestAgeMs: number }
 type Episode = { active: boolean; last_sent_ms: number }
 
-async function tm(args: string[], timeout: number): Promise<{ code: number; stdout: string; stderr: string }> {
-  const child = Bun.spawn(['tm', ...args], { stdout: 'pipe', stderr: 'pipe', timeout, killSignal: 'SIGKILL' })
+async function tm(args: string[], timeout: number, env = process.env): Promise<{ code: number; stdout: string; stderr: string }> {
+  const child = Bun.spawn(['tm', ...args], { stdout: 'pipe', stderr: 'pipe', timeout, killSignal: 'SIGKILL', env })
   const [code, stdout, stderr] = await Promise.all([child.exited, child.stdout.text(), child.stderr.text()])
   return { code, stdout, stderr }
 }
@@ -124,14 +124,14 @@ export default (async ({ ctx, args, state, events }) => {
   const expand = (path: string) => path.replace(/^~(?=\/|$)/, ctx.loginHome)
   const defaultState = join(ctx.loginHome, '.team-machine')
 
-  async function roots(): Promise<{ roots: string[]; floorGib: number | null }> {
+  async function roots() {
     const run = await tm(['machine', 'policy', '--json'], 30 * second)
     if (run.code !== 0) throw new Error(`machine policy failed (${run.code}): ${run.stderr.trim().split('\n').at(-1)}`)
     const policy = JSON.parse(run.stdout) as Policy
     const found = [ctx.stateDir === defaultState ? join(ctx.loginHome, '.worktrees') : join(ctx.stateDir, 'worktrees')]
     if (policy.worktree_root) found.push(expand(policy.worktree_root))
     if (policy.storage_fallback_root) found.push(join(expand(policy.storage_fallback_root), 'worktrees'))
-    return { roots: [...new Set(found.filter(isAbsolute))], floorGib: policy.maintenance_free_disk_gib }
+    return { roots: [...new Set(found.filter(isAbsolute))], floorGib: policy.maintenance_free_disk_gib, heavy: policy.heavy_data_dir }
   }
 
   function underPressure(found: string[], floorGib: number | null, now: number) {
@@ -191,10 +191,18 @@ export default (async ({ ctx, args, state, events }) => {
     const now = Date.now()
     const discover = now - (state.get<number>('discovered_at') ?? 0) >= discoverMs
     if (discover || !locations) locations = await roots()
-    const { roots: found, floorGib } = locations
-    const budget = underPressure(found, floorGib, now) ? '480' : '240'
+    const paused: string[] = []
+    let found = locations.roots
+    if (lstatSync(join(ctx.stateDir, 'maintenance-volume.hold'), { throwIfNoEntry: false })) {
+      const { holdStopsAll, onHeldVolume, readHold } = await import(join(ctx.stateDir, 'config/scripts/lib/held-volume.ts'))
+      if (holdStopsAll(locations.heavy)) return
+      // the checkpoint can still name a drive that has since left the machine policy.
+      paused.push(...(readHold()?.mounts ?? []), ...found.filter(onHeldVolume))
+      found = found.filter(root => !paused.includes(root))
+    }
+    const budget = underPressure(found, locations.floorGib, now) ? '480' : '240'
     const run = await tm(['git', 'worktree', 'prune', '--apply', '--scheduled', discover ? 'discover' : 'resume',
-      '--budget-secs', budget, '--json'], 10 * 60 * second)
+      '--budget-secs', budget, '--json'], 10 * 60 * second, { ...process.env, TM_PRUNE_PAUSED_ROOTS: JSON.stringify(paused) })
     if (run.code !== 0) throw new Error(`worktree prune failed (${run.code}): ${run.stderr.trim().split('\n').at(-1)}`)
     if (run.stderr.trim()) console.error('worktree sweep:', run.stderr.trim())
     if (!discover) return

@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test'
 import { join } from 'node:path'
 
 import { Zero } from 'limesync/zero'
-import { installHttpPullTransport } from 'limesync/client'
+import { createWakeTokenFetcher, installHttpPullTransport } from 'limesync/client'
 import { createEncryptedColumnCodec } from 'limesync/encryption'
 
 import { queries } from 'limesync:app/server'
@@ -45,11 +45,9 @@ test('task writes compare versions and writer restarts drop abandoned page subsc
       { token: operator, networkID, deviceID: 'operator', role: 'approver' },
     ],
   })
-  const transport = installHttpPullTransport({
-    origin: edge.origin,
-    payloadCodec: codec,
-    pullIntervalMs: 60_000,
-  })
+  const readerAuth = { headers: { authorization: `Bearer ${tokens[1]}` } }
+  const wake = { getToken: createWakeTokenFetcher(`${edge.origin}/wake-token`, readerAuth) }
+  const transport = installHttpPullTransport({ origin: edge.origin, payloadCodec: codec, wake })
   const mutators = createCloudMutators({ networkID, codecID: codec.compatibilityID })
   const openWriter = (machine: string, index: number) => new Zero({
     server: edge.origin,

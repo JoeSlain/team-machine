@@ -34,16 +34,20 @@ export function PlacedWidget({ surface, definition, placement, frame, active, op
 }
 
 // a widget's markdown drawn from given values, for a placement or a design board
-export function WidgetBody({ definition, size, values, frame, active, openSession, setOption }: {
+export function WidgetBody({ definition, size, page, values, frame, active, openSession, setOption }: {
   definition: WidgetDefinition
-  size: WidgetSize
+  size?: WidgetSize
+  // the page to draw instead of a size: `page`, or `item` for the metric named here
+  page?: { source: string; item?: string }
   values: WidgetValues
   frame: WidgetFrame
   active: boolean
   openSession?: (id: string) => void
   setOption: (name: string, value: string) => void
 }) {
-  const source = definition.sources[size] ?? Object.values(definition.sources)[0]!
+  const source = page
+    ? page.source.replaceAll('{item}', page.item ?? '')
+    : definition.sources[size!] ?? Object.values(definition.sources)[0]!
   const body = useMemo(() => renderShareMarkdownBlockSync(source), [source])
   const instance = useMemo(
     () => ({ ...values, definition, size, active, frame, openSession, setOption }),

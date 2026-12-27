@@ -517,13 +517,17 @@ impl FileLock {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .with_context(|| format!("opening {}", path.display()))?;
+        let open = || {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)
+                .with_context(|| format!("opening {}", path.display()))
+        };
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut file = open()?;
         // a chmod is an fsevent even when the mode is unchanged, and locks are taken on every poll.
         if !owner_only(&file)? {
             set_owner_only(path)?;
@@ -531,14 +535,25 @@ impl FileLock {
         #[cfg(unix)]
         {
             use std::os::fd::AsRawFd;
+            use std::os::unix::fs::MetadataExt;
             let mode = if shared { libc::LOCK_SH } else { libc::LOCK_EX };
             let operation = mode | if wait { 0 } else { libc::LOCK_NB };
-            if unsafe { libc::flock(file.as_raw_fd(), operation) } != 0 {
-                let error = std::io::Error::last_os_error();
-                if !wait && error.kind() == std::io::ErrorKind::WouldBlock {
-                    return Ok(None);
+            loop {
+                if unsafe { libc::flock(file.as_raw_fd(), operation) } != 0 {
+                    let error = std::io::Error::last_os_error();
+                    if !wait && error.kind() == std::io::ErrorKind::WouldBlock {
+                        return Ok(None);
+                    }
+                    return Err(error).with_context(|| format!("locking {}", path.display()));
                 }
-                return Err(error).with_context(|| format!("locking {}", path.display()));
+                // its last holder may have deleted the file, and the next caller locks a new one
+                let ours = file.metadata()?;
+                if fs::metadata(path)
+                    .is_ok_and(|now| (now.dev(), now.ino()) == (ours.dev(), ours.ino()))
+                {
+                    break;
+                }
+                file = open()?;
             }
         }
         Ok(Some(Self { file }))

@@ -3,6 +3,7 @@ import { Image, ImageGallery, Machine, Session, Task } from './items'
 import { Grid, List, MultiSelect, MultiSelectGrid, Option, SingleChoice, YesNo } from './pickers'
 import { Bar, Chart, Diff, Edge, Flow, Metric, MetricGrid, Node, Series } from './visuals'
 import { EditorialShapes } from './EditorialShapes'
+import { Trend, Trends } from './trendBlocks'
 import { Widget } from './widgetBlocks'
 import { Secret } from '../secrets/SecretCards'
 import type { ShareMarkdownComponentName } from './types'
@@ -32,6 +33,8 @@ export const SHARE_MARKDOWN_COMPONENTS: Readonly<
   Edge,
   MetricGrid,
   Metric,
+  Trends,
+  Trend,
   Diff,
   EditorialShapes,
   Widget,

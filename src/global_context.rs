@@ -1509,11 +1509,12 @@ fn validate_snapshot_engine(snapshot: &Snapshot, old: Option<&AppliedState>) -> 
     for (path, bytes) in &snapshot.files {
         if let Ok(relative) = Path::new(path).strip_prefix(&state_dir) {
             let staged = candidate.path().join(relative);
-            ensure_parent_dirs(&staged)?;
+            fs::create_dir_all(staged.parent().context("config path has no parent")?)?;
             fs::write(staged, bytes)?;
         }
     }
     let mut report = crate::config_engine::load_from_roots(candidate.path(), None);
+    crate::tree::discard_candidate(&candidate);
     // broken agents are isolated at runtime but must still block context delivery
     let broken_agents: Vec<_> = report
         .snapshot
@@ -2647,26 +2648,20 @@ fn ensure_not_conflicting(
 
 fn ensure_parent_dirs(path: &Path) -> Result<()> {
     let parent = path.parent().context("destination has no parent")?;
-    let protected_root = load_manifest().ok().and_then(|manifest| {
-        resolved_targets(&manifest)
-            .ok()?
-            .into_iter()
-            .map(|target| target.home)
-            .find(|home| path.starts_with(home))
-    });
     let mut current = PathBuf::new();
     for component in parent.components() {
         current.push(component.as_os_str());
         if current.exists() {
-            if protected_root
-                .as_ref()
-                .is_some_and(|root| current.starts_with(root))
-                && fs::symlink_metadata(&current)?.file_type().is_symlink()
+            let metadata = fs::symlink_metadata(&current)?;
+            if metadata.is_symlink()
+                && load_manifest()
+                    .ok()
+                    .and_then(|manifest| resolved_targets(&manifest).ok())
+                    .is_some_and(|targets| targets.iter().any(|t| current.starts_with(&t.home)))
             {
                 bail!("destination parent is a symlink: {}", current.display());
             }
-            let metadata = fs::symlink_metadata(&current)?;
-            if !metadata.is_dir() && !metadata.file_type().is_symlink() {
+            if !metadata.is_dir() && !metadata.is_symlink() {
                 bail!(
                     "destination parent is not a directory: {}",
                     current.display()

@@ -28,24 +28,31 @@ enum Unit {
 }
 
 impl Unit {
-    fn key(&self) -> String {
+    fn target(&self) -> (&'static str, Option<&Path>) {
         match self {
-            Self::Seed => "seed".into(),
-            Self::Roots => "roots".into(),
-            Self::Discover(path) => format!("discover:{}", path.display()),
-            Self::Repository(path) => format!("repository:{}", path.display()),
-            Self::Registry(path) => format!("registry:{}", path.display()),
-            Self::Tree(path) => format!("tree:{}", path.display()),
-            Self::Pending(_, path) => format!("pending:{}", path.display()),
-            Self::Root(path) => format!("root:{}", path.display()),
-            Self::Bin(path) => format!("bin:{}", path.display()),
-            Self::LooseRoot(path) => format!("loose-root:{}", path.display()),
-            Self::Entry(path) => format!("entry:{}", path.display()),
-            Self::CheckTree(path) => format!("check-tree:{}", path.display()),
-            Self::Unregistered(path) => format!("unregistered:{}", path.display()),
-            Self::Recovery(path) => format!("recovery:{}", path.display()),
-            Self::Refs(path) => format!("refs:{}", path.display()),
-            Self::Exit(path) => format!("exit:{}", path.display()),
+            Self::Seed => ("seed", None),
+            Self::Roots => ("roots", None),
+            Self::Discover(path) => ("discover", Some(path)),
+            Self::Repository(path) => ("repository", Some(path)),
+            Self::Registry(path) => ("registry", Some(path)),
+            Self::Tree(path) => ("tree", Some(path)),
+            Self::Pending(_, path) => ("pending", Some(path)),
+            Self::Root(path) => ("root", Some(path)),
+            Self::Bin(path) => ("bin", Some(path)),
+            Self::LooseRoot(path) => ("loose-root", Some(path)),
+            Self::Entry(path) => ("entry", Some(path)),
+            Self::CheckTree(path) => ("check-tree", Some(path)),
+            Self::Unregistered(path) => ("unregistered", Some(path)),
+            Self::Recovery(path) => ("recovery", Some(path)),
+            Self::Refs(path) => ("refs", Some(path)),
+            Self::Exit(path) => ("exit", Some(path)),
+        }
+    }
+
+    fn key(&self) -> String {
+        match self.target() {
+            (name, Some(path)) => format!("{name}:{}", path.display()),
+            (name, None) => name.into(),
         }
     }
 }
@@ -65,6 +72,8 @@ struct Checkpoint {
     queue: VecDeque<Work>,
     deferred: Vec<Work>,
     seen: HashSet<String>,
+    #[serde(skip)]
+    paused: Vec<PathBuf>,
 }
 
 impl Checkpoint {
@@ -114,6 +123,22 @@ impl Checkpoint {
     }
 
     fn prioritize(&mut self, config: &WorktreeConfig) {
+        // deadline sorting reads the entry. park both old and newly discovered work before that read.
+        if !self.paused.is_empty() {
+            self.queue.retain(|work| {
+                let (_, Some(path)) = work.unit.target() else {
+                    return true;
+                };
+                if !self.paused.iter().any(|root| path.starts_with(root)) {
+                    return true;
+                }
+                self.deferred.push(Work {
+                    resume_front: false,
+                    ..work.clone()
+                });
+                false
+            });
+        }
         let queue = self.queue.make_contiguous();
         queue.sort_by_key(|work| unit_priority(&work.unit));
         // wait for all roots and bins before comparing recovery deadlines across volumes.
@@ -357,6 +382,9 @@ fn run_mode(
     };
     let mut state = load(&path)?;
     let config = Config::load()?.worktree;
+    if !manual && let Ok(roots) = std::env::var("TM_PRUNE_PAUSED_ROOTS") {
+        state.paused = serde_json::from_str(&roots).context("invalid scheduled prune roots")?;
+    }
     state.start_pass(full, manual);
     if apply {
         let directory = crate::paths::state_dir()?.join("worktree-exit-releases");

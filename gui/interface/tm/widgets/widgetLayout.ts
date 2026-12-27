@@ -6,9 +6,9 @@ import {
   placeNewWidgets,
   removePlacement,
   updatePlacement,
+  widgetId,
   WIDGET_SIZES,
   type WidgetLayouts,
-  type WidgetPlacement,
   type WidgetSize,
   type WidgetSurface,
 } from '~/features/widgets/widgetModel'
@@ -36,7 +36,7 @@ function useWidgets(surface: WidgetSurface, editing = false) {
     const catalog = new Map<string, WidgetDefinition>()
     for (const row of catalogs ?? []) {
       for (const widget of row.plugin_catalog ?? []) {
-        const id = widget.scope === 'global' ? widget.id : `${widget.scope}:${widget.id}`
+        const id = widgetId(widget)
         if (!catalog.has(id)) catalog.set(id, widget)
       }
     }
@@ -62,6 +62,19 @@ export function useSurfaceWidgets(surface: WidgetSurface) {
   const { catalog, placed } = useWidgets(surface)
   usePlaceNewWidgets(catalog)
   return placed
+}
+
+// the widget a page shows, by the id its route names
+export function useWidget(id: string): WidgetDefinition | undefined {
+  const [rows] = useQuery(machineConfigCatalogs)
+  const catalogs = useFixtureRows()?.machineConfigCatalogs ?? rows
+  return useMemo(() => {
+    for (const row of catalogs ?? []) {
+      const widget = row.plugin_catalog?.find((entry) => widgetId(entry) === id)
+      if (widget) return widget
+    }
+    return undefined
+  }, [catalogs, id])
 }
 
 export const widgetActions = {
