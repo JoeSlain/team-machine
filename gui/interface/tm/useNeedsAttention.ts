@@ -20,6 +20,8 @@ import {
 } from './needsAttention'
 import type { OverviewCard } from './overviewModel'
 import { useHeldValue } from './mobile/useStableMenuActions'
+import type { SnoozeSheetProps } from './SnoozeSheet'
+import { snoozeLabel, tomorrowMorning } from './snoozeTimes'
 import { useStableCallback } from './useStableCallback'
 
 // the Needs attention rows for a board. membership holds still while `holding`
@@ -58,24 +60,23 @@ export function useNeedsAttention(
     setReleaseTick((t) => t + 1)
   }, [])
 
+  const [snoozing, setSnoozing] = useState<{ session: SessionRow; open: boolean }>()
   const attentionIds = useMemo(() => new Set(entries.map((entry) => entry.card.sessionId)), [entries])
   const getMenuActions = useStableCallback(
     (session: SessionRow): readonly MenuAction[] | undefined =>
-      attentionIds.has(session.id) ? attentionMenuActions(session, rows) : undefined,
+      attentionIds.has(session.id) ? attentionMenuActions(session, rows, () => setSnoozing({ session, open: true })) : undefined,
   )
-  return { entries, getMenuActions, flushHeld }
+  const snoozeSheet: SnoozeSheetProps = {
+    open: !!snoozing?.open,
+    onClose: () => setSnoozing((current) => current && { ...current, open: false }),
+    onSnooze: (until) => { if (snoozing) triage(snoozing.session, rows, until) },
+  }
+  return { entries, getMenuActions, flushHeld, snoozeSheet }
 }
 
 const HOUR_MS = 60 * 60_000
 
-function tomorrowMorning(now: number) {
-  const date = new Date(now)
-  date.setDate(date.getDate() + 1)
-  date.setHours(9, 0, 0, 0)
-  return date.getTime()
-}
-
-function attentionMenuActions(session: SessionRow, inbox: readonly InboxItemRow[]): MenuAction[] {
+function attentionMenuActions(session: SessionRow, inbox: readonly InboxItemRow[], chooseTime: () => void): MenuAction[] {
   return [
     { id: 'attention-done', title: 'Done', icon: 'checkmark.circle', onSelect: () => triage(session, inbox) },
     {
@@ -84,8 +85,9 @@ function attentionMenuActions(session: SessionRow, inbox: readonly InboxItemRow[
       title: 'Snooze',
       icon: 'clock',
       items: [
-        { id: 'snooze-hour', title: 'For 1 hour', onSelect: () => triage(session, inbox, nowMs() + HOUR_MS) },
+        { id: 'snooze-hour', title: 'For 1 Hour', onSelect: () => triage(session, inbox, nowMs() + HOUR_MS) },
         { id: 'snooze-tomorrow', title: 'Until Tomorrow', onSelect: () => triage(session, inbox, tomorrowMorning(nowMs())) },
+        { id: 'snooze-choose', title: 'Choose Time…', onSelect: chooseTime },
       ],
     },
   ]
@@ -118,7 +120,7 @@ function triage(session: SessionRow, inbox: readonly InboxItemRow[], snoozeUntil
   const alerts = snoozeUntil === undefined ? unreadAlerts(session.id, inbox) : []
   setTriage(session.id, nowMs(), snoozeUntil ?? 0)
   markInboxRead(alerts)
-  showFeedback(snoozeUntil === undefined ? 'Marked done' : 'Snoozed', {
+  showFeedback(snoozeUntil === undefined ? 'Marked done' : `Snoozed until ${snoozeLabel(snoozeUntil, nowMs())}`, {
     durationMs: 6000,
     action: {
       label: 'Undo',

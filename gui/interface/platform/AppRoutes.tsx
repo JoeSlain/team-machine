@@ -9,10 +9,11 @@ import { useRetroNavigationAppearance } from '~/interface/tm/useRetroUIKit'
 import { FeedProvider } from '~/features/tm/feed/useFeed'
 import { isAppInUse } from '~/features/tm/appInUse'
 import { usePendingSessionLaunch } from '~/features/tm/pendingSessionLaunch'
-import { TeamMachineProvider, useTeamMachineSpeechConfig } from '~/features/tm/store'
+import { TeamMachineProvider } from '~/features/tm/store'
 import { VoiceModeHost } from '~/features/voice/VoiceModeHost'
 import { loadModel } from '~/features/voice/fluidSpeech'
-import { isOnDeviceSttEngine, normalizeSttEngine } from '~/interface/tm/sttTypes'
+import { useSttEngine } from '~/interface/tm/sttEnginePref'
+import { isOnDeviceSttEngine } from '~/interface/tm/sttTypes'
 import { oneV3Diagnostics } from '~/features/tm/oneV3Diagnostics'
 import { recordDiagnosticEvent } from '~/features/tm/diagnostics'
 import { FloatingPipProvider } from '~/interface/tm/FloatingPip'
@@ -111,7 +112,7 @@ function MobileAppRoutes() {
 type ChatsStartupState = 'deferred' | 'warming' | 'ready'
 
 function SpeechModelWarmup() {
-  const model = normalizeSttEngine(useTeamMachineSpeechConfig().stt_engine)
+  const model = useSttEngine()
   useEffect(() => {
     if (!isOnDeviceSttEngine(model)) return
     let cause = 'launch'

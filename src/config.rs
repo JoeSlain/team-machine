@@ -732,6 +732,9 @@ pub struct SpeechConfig {
     pub language: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_dictionary: Vec<String>,
+    /// `<provider>/<model>` that fixes punctuation and filler after dictation; unset leaves it as heard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_model: Option<String>,
 }
 
 impl SpeechConfig {

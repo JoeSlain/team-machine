@@ -61,6 +61,7 @@ export const PhoneComposer = memo(function PhoneComposer({
       attachments={attachments}
       removeAttachments={removeAttachments}
       openAttachment={() => {}}
+      markUpAttachment={() => {}}
       canPreviewAttachment={() => false}
       floatingTargetContent={corner}
       sendLeadingContent={trailing || stop ? <>{trailing}{stop && <ComposerSendButton action={stop} />}</> : undefined}

@@ -66,7 +66,6 @@ type Palette = {
   edgeDim: string
   surface: string
   cardBg: string
-  cardBorder: string
   trackBg: string
   edgePillBg: string
   seriesFallback: readonly string[]
@@ -84,8 +83,7 @@ function visualPalette(dark: boolean): Palette {
       edge: 'rgba(255, 255, 255, 0.30)',
       edgeDim: 'rgba(255, 255, 255, 0.12)',
       surface: '#141417',
-      cardBg: 'rgba(255, 255, 255, 0.035)',
-      cardBorder: 'rgba(255, 255, 255, 0.09)',
+      cardBg: 'rgba(255, 255, 255, 0.05)',
       trackBg: 'rgba(255, 255, 255, 0.08)',
       edgePillBg: '#121215',
       seriesFallback: ['#4da3ff', '#34d399', '#fbbf24', '#c084fc', '#fb7185'],
@@ -101,8 +99,7 @@ function visualPalette(dark: boolean): Palette {
     edge: 'rgba(0, 0, 0, 0.24)',
     edgeDim: 'rgba(0, 0, 0, 0.09)',
     surface: '#ffffff',
-    cardBg: 'rgba(0, 0, 0, 0.018)',
-    cardBorder: 'rgba(0, 0, 0, 0.09)',
+    cardBg: 'rgba(0, 0, 0, 0.035)',
     trackBg: 'rgba(0, 0, 0, 0.06)',
     edgePillBg: '#fafafa',
     seriesFallback: ['#0070f3', '#16a34a', '#d97706', '#9333ea', '#e11d48'],
@@ -196,9 +193,6 @@ const visualCard = style(column, {
   paddingLeft: 14,
   paddingRight: 14,
   borderRadius: 12,
-  borderWidth: 'var(--hairline)',
-  borderStyle: 'solid',
-  borderColor: 'var(--color4)',
   backgroundColor: 'var(--color2)',
   gap: 10,
 })
@@ -342,8 +336,6 @@ const flowNodeCard = style(column, {
   paddingLeft: 10,
   paddingRight: 10,
   borderRadius: 9,
-  borderWidth: 1,
-  borderStyle: 'solid',
   backgroundColor: 'var(--color1)',
   gap: 2,
 })
@@ -395,9 +387,6 @@ const metricCard = style(column, {
   paddingLeft: 12,
   paddingRight: 12,
   borderRadius: 10,
-  borderWidth: 'var(--hairline)',
-  borderStyle: 'solid',
-  borderColor: 'var(--color4)',
   backgroundColor: 'var(--color2)',
   gap: 4,
   minWidth: 0,
@@ -441,9 +430,6 @@ const diffCard = style(column, {
   marginTop: 10,
   marginBottom: 14,
   borderRadius: 10,
-  borderWidth: 'var(--hairline)',
-  borderStyle: 'solid',
-  borderColor: 'var(--color4)',
   backgroundColor: 'var(--color2)',
   overflow: 'hidden',
 })
@@ -455,10 +441,6 @@ const diffFileHeader = style(row, {
   paddingBottom: 7,
   paddingLeft: 12,
   paddingRight: 12,
-  borderWidth: 0,
-  borderBottomWidth: 'var(--hairline)',
-  borderStyle: 'solid',
-  borderBottomColor: 'var(--color4)',
 })
 
 const diffFileName = style(textSize[1], singleLine, {
@@ -640,7 +622,7 @@ const MarkdownChart = memo(function MarkdownChart({
         {children}
         <div
           {...visualCard}
-          style={{ backgroundColor: palette.cardBg, borderColor: palette.cardBorder }}
+          style={{ backgroundColor: palette.cardBg }}
         >
           {(title || budget !== undefined) && (
             <div {...visualHeader}>
@@ -707,7 +689,7 @@ const MarkdownChart = memo(function MarkdownChart({
       {children}
       <div
         {...visualCard}
-        style={{ backgroundColor: palette.cardBg, borderColor: palette.cardBorder }}
+        style={{ backgroundColor: palette.cardBg }}
       >
         {(title || series.length > 0) && (
           <div {...visualHeader}>
@@ -1006,7 +988,7 @@ function computeFlowLayout(
   return { positioned, edges: validEdges, stageW, stageH, direction: effectiveDirection }
 }
 
-function statusBorderColor(palette: Palette, status: FlowStatus): string | undefined {
+function statusColor(palette: Palette, status: FlowStatus): string | undefined {
   switch (status) {
     case 'active':
       return palette.accent
@@ -1167,7 +1149,7 @@ export const Flow = memo(function MarkdownFlow({ direction = 'lr', title, childr
       {children}
       <div
         {...visualCard}
-        style={{ backgroundColor: palette.cardBg, borderColor: palette.cardBorder, paddingLeft: 0, paddingRight: 0 }}
+        style={{ backgroundColor: palette.cardBg, paddingLeft: 0, paddingRight: 0 }}
       >
         {(title || selectedNode) && (
           <div {...visualHeader} style={{ marginLeft: 14, marginRight: 14 }}>
@@ -1205,7 +1187,7 @@ export const Flow = memo(function MarkdownFlow({ direction = 'lr', title, childr
               ) : null,
             )}
             {layout.positioned.map((node) => {
-              const borderHex = statusBorderColor(palette, node.status)
+              const statusHex = statusColor(palette, node.status)
               const isSelected = selectedId === node.id
               const isRelated =
                 selectedId === null ||
@@ -1226,17 +1208,13 @@ export const Flow = memo(function MarkdownFlow({ direction = 'lr', title, childr
                     top: node.y,
                     width: node.w,
                     height: node.h,
-                    borderColor: isSelected
-                      ? palette.accent
-                      : borderHex
-                        ? withAlpha(borderHex, 0.55)
-                        : 'var(--color5)',
+                    backgroundColor: isSelected ? withAlpha(palette.accent, 0.2) : undefined,
                     opacity: isRelated ? 1 : 0.48,
                   }}
                 >
                   <div {...flowNodeHeader}>
-                    {borderHex ? (
-                      <div {...legendDot} style={{ backgroundColor: borderHex }} />
+                    {statusHex ? (
+                      <div {...legendDot} style={{ backgroundColor: statusHex }} />
                     ) : null}
                     <span {...flowNodeTitle}>{node.label}</span>
                   </div>
@@ -1343,7 +1321,7 @@ const MarkdownMetric = memo(function MarkdownMetric({
   }, [points])
 
   return (
-    <div {...metricCard} style={{ backgroundColor: palette.cardBg, borderColor: palette.cardBorder }} motion={fade}>
+    <div {...metricCard} style={{ backgroundColor: palette.cardBg }} motion={fade}>
       <span {...metricLabelStyle}>{label}</span>
       <div {...metricValueRow}>
         <span {...metricValueStyle}>{value}</span>
@@ -1400,9 +1378,9 @@ export const Diff = memo(function Diff({
   const path = file ?? ''
 
   return (
-    <div {...diffCard} style={{ backgroundColor: palette.cardBg, borderColor: palette.cardBorder }}>
+    <div {...diffCard} style={{ backgroundColor: palette.cardBg }}>
       {file && patch ? (
-        <div {...diffFileHeader} style={{ borderBottomColor: palette.cardBorder }}>
+        <div {...diffFileHeader}>
           <span {...diffFileName}>{file}</span>
         </div>
       ) : null}

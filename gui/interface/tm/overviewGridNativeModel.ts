@@ -43,13 +43,28 @@ const EMPTY_COLLAPSED: ReadonlySet<string> = new Set()
 export const DETACHED_SHELLS_ID = 'detached-shells'
 export const RECENTLY_CLOSED_ID = 'recently-closed'
 export const NEEDS_ATTENTION_ID = 'needs-attention'
+export const PUT_AWAY_ID = 'put-away'
 const STUCK_SESSIONS_ID = 'stuck-sessions'
 // the groups a board opens collapsed
-export const DEFAULT_COLLAPSED_GROUP_IDS: ReadonlySet<string> = new Set([DETACHED_SHELLS_ID, RECENTLY_CLOSED_ID])
+export const DEFAULT_COLLAPSED_GROUP_IDS: ReadonlySet<string> = new Set([DETACHED_SHELLS_ID, PUT_AWAY_ID, RECENTLY_CLOSED_ID])
+
+// a chat is put away with its whole tree, once nobody in it has done or needed
+// anything since `before`. new activity brings it back on its own.
+function putAwayRoots(hierarchy: readonly HierarchyEntry[], before: number): ReadonlySet<string> {
+  const quiet = new Set<string>()
+  if (!before) return quiet
+  for (const { card, root } of hierarchy) if (card === root) quiet.add(root.sessionId)
+  for (const { card, root } of hierarchy) {
+    const busy = card.status !== 'idle' || card.awaiting || card.needsAttention || card.hasUnseenMessage || card.pinned || card.isParked
+    if (busy || Math.max(card.tsMs, card.statusSinceMs, card.lastAgentMessageTsMs) >= before) quiet.delete(root.sessionId)
+  }
+  return quiet
+}
 
 export function groupedOverviewSections(
   cards: OverviewCardModel[],
   collapsedGroupIds: ReadonlySet<string> = EMPTY_COLLAPSED,
+  putAwayBefore = 0,
 ): OverviewSection[] {
   let hasWorkflow = false
   for (let i = 0; i < cards.length; i++) {
@@ -64,6 +79,8 @@ export function groupedOverviewSections(
   const sections: OverviewSection[] = []
   const groupById = new Map<string, OverviewSection>()
 
+  const quiet = putAwayRoots(hierarchy, putAwayBefore)
+  let putAway: OverviewSection | undefined
   let detached: OverviewSection | undefined
   for (let i = 0; i < hierarchy.length; i++) {
     const entry = hierarchy[i]!
@@ -78,6 +95,18 @@ export function groupedOverviewSections(
         showListHeader: true,
       }
       detached.entries.push(entry)
+      continue
+    }
+    if (quiet.has(entry.root.sessionId)) {
+      putAway ??= {
+        id: PUT_AWAY_ID,
+        name: 'Put away',
+        themeName: entry.root.themeName,
+        workspaceGroupKey: PUT_AWAY_ID,
+        entries: [],
+        showListHeader: true,
+      }
+      putAway.entries.push(entry)
       continue
     }
     const id = pinned
@@ -103,6 +132,7 @@ export function groupedOverviewSections(
 
   const out = pinnedSections.concat(sections)
   if (detached) out.push(detached)
+  if (putAway) out.push(putAway)
   return out
 }
 
@@ -111,8 +141,9 @@ export function groupedOverviewItems(
   collapsedGroupIds: ReadonlySet<string> = EMPTY_COLLAPSED,
   emptyProjects: readonly OverviewEmptyProject[] = [],
   stuckCards: readonly OverviewCardModel[] = [],
+  putAwayBefore = 0,
 ): OverviewListItem[] {
-  const sections = groupedOverviewSections(cards, collapsedGroupIds)
+  const sections = groupedOverviewSections(cards, collapsedGroupIds, putAwayBefore)
   const workflows = overviewWorkflowItems(cards)
   let workflowByOwner: Map<string, OverviewListWorkflowItem[]> | undefined
   let orphanBySection: Map<string, OverviewListWorkflowItem[]> | undefined
@@ -156,9 +187,9 @@ export function groupedOverviewItems(
   }
 
   // under the projects: configured projects with no session yet, stuck sessions,
-  // then detached shells
-  const detachedAt = sections.findIndex((section) => section.id === DETACHED_SHELLS_ID)
-  const detached = detachedAt < 0 ? undefined : sections.splice(detachedAt, 1)[0]
+  // then detached shells and the chats put away
+  const lastAt = sections.findIndex((section) => section.id === DETACHED_SHELLS_ID || section.id === PUT_AWAY_ID)
+  const last = lastAt < 0 ? [] : sections.splice(lastAt)
   if (emptyProjects.length > 0) {
     const represented = new Set<string>()
     for (const section of sections) {
@@ -187,7 +218,7 @@ export function groupedOverviewItems(
       showListHeader: true,
     })
   }
-  if (detached) sections.push(detached)
+  sections.push(...last)
 
   const out: OverviewListItem[] = []
   for (let i = 0; i < sections.length; i++) {
@@ -234,8 +265,9 @@ export function sectionedOverviewItems(
   stuckCards: readonly OverviewCardModel[] = [],
   collapsedGroupIds: ReadonlySet<string> = EMPTY_COLLAPSED,
   emptyProjects: readonly OverviewEmptyProject[] = [],
+  putAwayBefore = 0,
 ): OverviewListItem[] {
-  const out = groupedOverviewItems(activeCards, collapsedGroupIds, emptyProjects, stuckCards)
+  const out = groupedOverviewItems(activeCards, collapsedGroupIds, emptyProjects, stuckCards, putAwayBefore)
   if (recentlyClosedCards.length === 0) return out
   const collapsed = collapsedGroupIds.has(RECENTLY_CLOSED_ID)
   const closed = closedOverviewItems(recentlyClosedCards, !collapsed)

@@ -1,7 +1,9 @@
+import type { TeamMachineBoardRows } from '~/features/tm/store'
 import type { MachineRow, SessionRow } from '~/features/tm/zeroSchema'
 import { isLive } from '~/features/tm/sessionView'
 import { machineCpuIdle } from '../overviewModel'
-import { sessionDisplaySlug } from '../workspaceModel'
+import { sessionDisplaySlug, treeIsPrimary } from '../workspaceModel'
+import { isInternalConversationScopeName } from './workspacePickerModel'
 
 export type SessionPlacementTarget = {
   id: string
@@ -107,4 +109,19 @@ export function machineMoveTargets(
         title: cpu === null ? label : `${label}, ${cpu}% CPU`,
       }
     })
+}
+
+// the projects a chat outside any repository can move into: each project's own
+// checkout on the chat's machine. a target's id is that checkout's folder.
+export function projectMoveTargets(
+  { projectRows, worktreeRows }: Pick<TeamMachineBoardRows, 'projectRows' | 'worktreeRows'>,
+  machineId: string | null | undefined,
+): SessionPlacementTarget[] {
+  const names = new Map(projectRows.map((project) => [project.project_id, project.name]))
+  return worktreeRows.flatMap((tree) => {
+    const title = names.get(tree.project_id)
+    return title && tree.path && tree.machine_id === machineId && treeIsPrimary(tree) && tree.kind !== 'plain' &&
+      !tree.hidden && !tree.worktree_deleted && !isInternalConversationScopeName(title)
+      ? [{ id: tree.path, title }] : []
+  }).sort((a, b) => a.title.localeCompare(b.title))
 }

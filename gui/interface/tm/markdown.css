@@ -1,6 +1,14 @@
 /* Markdown in chat, share previews and the showcase: one stylesheet for web, macOS and iOS.
    each scale variant only sets the custom properties the shared rules read */
 
+/* every separator and quote bar in a document is this one line; surfaces are fills, never outlines */
+:is(.tm-md, .tm-md-preview, .tm-md-showcase) {
+  --md-line: light-dark(rgba(0, 0, 0, 0.08), rgba(255, 255, 255, 0.08));
+}
+:is(.tm-md, .tm-md-preview, .tm-md-showcase) blockquote { border-color: var(--md-line); color: var(--color11); }
+:is(.tm-md, .tm-md-preview, .tm-md-showcase) hr { border-top-color: var(--md-line); }
+:is(.tm-md, .tm-md-preview, .tm-md-showcase) :is(th, td) { border-bottom-color: var(--md-line); }
+
 /* chat (desktop, regular) */
 .tm-md {
   --md-body: 16px; --md-body-lh: 25px; --md-gap: 16px;
@@ -12,8 +20,7 @@
   --md-item: 6px; --md-rule-top: 8px; --md-rule-bottom: 12px;
   --md-text: light-dark(#18181b, #f4f4f5);
   --md-dim: light-dark(#52525b, #a1a1aa);
-  --md-code-bg: light-dark(#f1f1f3, #1a1a1d);
-  --md-line: light-dark(rgba(0, 0, 0, 0.1), rgba(255, 255, 255, 0.08));
+  --md-code-bg: light-dark(rgba(24, 24, 27, 0.06), rgba(235, 235, 245, 0.09));
   --md-link: light-dark(#2563eb, #60a5fa);
   /* a desktop sets code blocks on the page itself */
   --md-block-bg: transparent;
@@ -103,12 +110,10 @@
   margin-top: var(--md-item);
 }
 .tm-md blockquote {
-  border-color: var(--md-line);
   color: var(--md-dim);
 }
 .tm-md hr {
   margin: var(--md-rule-top) 0 var(--md-rule-bottom);
-  border-top-color: var(--md-line);
 }
 .tm-md .one-markdown-table {
   margin-bottom: var(--md-table-gap);
@@ -117,9 +122,6 @@
   font-family: system-ui;
   font-size: var(--md-table);
   line-height: var(--md-table-lh);
-}
-.tm-md :is(th, td) {
-  border-bottom-color: var(--md-line);
 }
 
 /* a shared document: the app palette, a calmer desktop scale beside the chat */
@@ -145,9 +147,8 @@
   line-height: 18px;
 }
 .tm-md-preview pre, .tm-md-code {
-  border: 1px solid light-dark(rgba(120, 120, 128, 0.15), rgba(120, 120, 128, 0.25));
   border-radius: 8px;
-  background: light-dark(rgba(120, 120, 128, 0.08), rgba(0, 0, 0, 0.3));
+  background: light-dark(rgba(120, 120, 128, 0.08), rgba(120, 120, 128, 0.14));
 }
 .tm-md-preview pre {
   margin: 6px 0 10px;
@@ -158,8 +159,6 @@
 }
 .tm-md-preview .one-markdown-table { margin: 6px 0 10px; }
 .tm-md-preview table { font-size: 13px; line-height: 18px; }
-.tm-md-preview th { background: light-dark(rgba(120, 120, 128, 0.06), rgba(120, 120, 128, 0.1)); }
-.tm-md-preview :is(th, td) { border-bottom-color: rgba(120, 120, 128, 0.2); }
 /* the document starts at the body's top inset whatever block opens it */
 .tm-md-preview .one-markdown-text:first-child > :first-child { margin-top: 0; }
 .tm-md-preview.tm-md-phone { font-size: 17px; line-height: 22px; }
@@ -177,7 +176,7 @@
 .tm-md-preview.tm-md-phone .one-markdown-table { margin-bottom: 12px; }
 .tm-md-preview.tm-md-phone table { font-size: 15px; line-height: 20px; }
 /* a code block with a copy button: its frame draws the block, the code scrolls inside it */
-.tm-md-code .tm-md-preview pre { margin: 0; padding-right: 0; border: 0; border-radius: 0; background: transparent; }
+.tm-md-code .tm-md-preview pre { margin: 0; padding-right: 0; border-radius: 0; background: transparent; }
 
 /* the streaming showcase */
 .tm-md-showcase {
@@ -193,14 +192,11 @@
 .tm-md-showcase pre {
   margin: 4px 0 12px;
   padding: 12px;
-  border: 1px solid light-dark(rgba(120, 120, 128, 0.18), rgba(120, 120, 128, 0.28));
-  background: light-dark(rgba(120, 120, 128, 0.08), rgba(0, 0, 0, 0.34));
+  background: light-dark(rgba(120, 120, 128, 0.08), rgba(120, 120, 128, 0.14));
   font-size: 12.5px;
   line-height: 19px;
 }
 .tm-md-showcase .one-markdown-table { margin: 4px 0 12px; }
 .tm-md-showcase table { font-size: 14px; line-height: 21px; }
-.tm-md-showcase th { background: light-dark(rgba(120, 120, 128, 0.08), rgba(120, 120, 128, 0.14)); }
-.tm-md-showcase :is(th, td) { border-bottom-color: rgba(120, 120, 128, 0.24); }
 .tm-md-showcase .one-markdown-images { margin-bottom: 10px; }
 .tm-md-showcase .one-markdown-image { height: 152px; border-radius: 10px; }

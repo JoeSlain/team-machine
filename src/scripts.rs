@@ -180,6 +180,7 @@ pub(crate) enum HarnessCredentialsAction {
     Describe,
     Read,
     Validate,
+    FromKey,
     CheckRestore,
     AfterRestore,
     CleanupKeychain,
@@ -850,6 +851,33 @@ pub(crate) enum ResetOutcome {
     Reset,
     NothingToReset,
     NoneLeft,
+}
+
+/// One answer from a model on this account, with no tools, project or saved chat.
+pub(crate) fn harness_ask(
+    name: &str,
+    env: &BTreeMap<String, String>,
+    model: &str,
+    system: &str,
+    text: &str,
+) -> Result<String> {
+    let resolved =
+        resolve_account_harness(name)?.with_context(|| format!("{name} has no account harness"))?;
+    let cwd = default_cwd();
+    let value = run_harness_raw(
+        &resolved,
+        "ask",
+        serde_json::json!({
+            "ctx": script_context(&cwd),
+            "env": env,
+            "model": model,
+            "system": system,
+            "text": text,
+        }),
+        &cwd,
+        Duration::from_secs(35),
+    )?;
+    decode_harness_output(name, "ask", value)
 }
 
 pub(crate) fn harness_use_reset(

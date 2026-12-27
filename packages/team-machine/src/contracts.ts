@@ -99,6 +99,7 @@ export type HarnessCredentialsAction =
   | 'describe'
   | 'read'
   | 'validate'
+  | 'fromKey'
   | 'checkRestore'
   | 'afterRestore'
   | 'cleanupKeychain'
@@ -110,7 +111,7 @@ export interface HarnessCredentialsInput {
   home?: string
   /** Relative credential path (for 'validate' or 'describe'). */
   file?: string
-  /** Base64-encoded plaintext bytes (for 'validate' or 'checkRestore'). */
+  /** Base64-encoded plaintext bytes (for 'validate' or 'checkRestore'), or the API key itself (for 'fromKey'). */
   contentBase64?: string
   /** Primary credential file path (for 'checkRestore' or 'afterRestore'). */
   primaryFile?: string
@@ -127,12 +128,13 @@ export interface HarnessCredentialsResult {
   companionFiles?: string[]
   /** Keychain items associated with this account home. */
   keychainItems?: HarnessKeychainItemSpec[]
-  /** Read primary credential file (for 'read'). */
+  /** The primary credential file: the one stored (for 'read') or the one an accepted API key makes (for 'fromKey'). */
   primary?: HarnessCredentialBlob
-  /** Read companion credential files (for 'read'). */
+  /** Its companion credential files (for 'read' or 'fromKey'). */
   companions?: HarnessCredentialBlob[]
   /** Plaintext validation outcome (for 'validate'). */
   valid?: boolean
+  /** Why the credential or the API key was refused (for 'validate' or 'fromKey'). */
   error?: string
   /** Non-empty when restore should be skipped cleanly (for 'checkRestore'). */
   skipReason?: string
@@ -243,6 +245,14 @@ export interface HarnessUseResetInput {
 
 export type HarnessUseResetOutcome = 'reset' | 'nothing_to_reset' | 'none_left'
 
+export interface HarnessAskInput {
+  ctx: ScriptContext
+  env: Record<string, string>
+  model: string
+  system: string
+  text: string
+}
+
 /**
  * Contract for per-harness scripts under `config/scripts/harness/<name>.ts`.
  */
@@ -317,6 +327,8 @@ export interface HarnessScript extends HarnessMaintenance {
   usage?(input: HarnessUsageInput): MaybePromise<HarnessUsageResult>
   /** Spend one unused reset to refill the account's limits; absent when the provider has none. */
   useReset?(input: HarnessUseResetInput): MaybePromise<HarnessUseResetOutcome>
+  /** One short answer from a model with no tools, project or saved chat; absent when the provider has no such call. */
+  ask?(input: HarnessAskInput): MaybePromise<string>
 }
 
 export interface HookSession {

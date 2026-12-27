@@ -35,6 +35,9 @@
 
 .tm-dialog-popup[data-presentation='card'][data-closed] {
   opacity: 0;
+}
+
+.tm-dialog-popup[data-presentation='card'][data-closed]:not([data-steady]) {
   transform: translateY(6px) scale(0.97);
 }
 
@@ -45,6 +48,9 @@
 
   .tm-dialog-popup[data-presentation='card'][data-open] {
     opacity: 0;
+  }
+
+  .tm-dialog-popup[data-presentation='card'][data-open]:not([data-steady]) {
     transform: translateY(6px) scale(0.965);
   }
 }

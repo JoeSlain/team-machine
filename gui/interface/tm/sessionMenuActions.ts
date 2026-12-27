@@ -1,7 +1,7 @@
 import { IS_MOBILE } from '~/features/tm/platform'
 import { One } from 'one'
 import { Alert } from '~/interface/platform/alert'
-import type { TeamMachineCommands } from '~/features/tm/store'
+import type { TeamMachineBoardRows, TeamMachineCommands } from '~/features/tm/store'
 import { startQuickHandoff } from '~/features/tm/pendingSessionLaunch'
 import { openPeopleSheet } from './access/PeopleSheet'
 import { isLive, sessionTitle } from '~/features/tm/sessionView'
@@ -10,9 +10,10 @@ import type { MenuAction } from './menuActions'
 import type { FloatingPipApi } from './FloatingPip'
 import { sessionDisplaySlug } from './workspaceModel'
 import { hideFeedback, showFeedback } from '~/interface/platform/toastFeedback'
+import { askAgent } from './askAgent'
 import { closeSessions } from './closeSessions'
 import { setSessionPaused } from './agentPause'
-import { machineMoveTargets } from './mobile/sessionPlacementTargets'
+import { machineMoveTargets, projectMoveTargets } from './mobile/sessionPlacementTargets'
 
 type SessionMenuCommands = Pick<
   TeamMachineCommands,
@@ -23,6 +24,7 @@ type SessionMenuCommands = Pick<
   | 'detachSession'
   | 'organizeSession'
   | 'moveSessionToMachine'
+  | 'respawnSession'
   | 'renameSession'
   | 'handoffReplaceSession'
   | 'setSessionFinalUpdates'
@@ -80,6 +82,9 @@ export type SessionMenuOptions = {
   // does not change when the fleet does.
   getSessions: () => readonly SessionRow[]
   getMachines: () => readonly MachineRow[]
+  // shows the chat when its menu was opened from somewhere else.
+  onAsked?: () => void
+  getProjects: () => Pick<TeamMachineBoardRows, 'projectRows' | 'worktreeRows'>
   onAfterClose?: () => void
   onAfterRestart?: (newSessionId: string) => void
   // Organize belongs on Home: callers that support Home selection pass onOrganize.
@@ -97,6 +102,8 @@ export function sessionMenuActions({
   relaunchAvailable = false,
   getSessions,
   getMachines,
+  onAsked,
+  getProjects,
   onAfterClose,
   onAfterRestart,
   onOrganize,
@@ -230,6 +237,23 @@ export function sessionMenuActions({
   }
 
   if (isLive(session)) {
+    const keepWorking = (id: string, title: string, goal: string, until: string) => ({
+      id: `keep-working-${id}`,
+      title,
+      onSelect: () => {
+        askAgent(sessionId, `Keep working until this account ${goal}, then stop. \`tm wait --usage ${until}\` wakes you then.`)
+        onAsked?.()
+      },
+    })
+    actions.push({
+      kind: 'submenu',
+      id: 'keep-working',
+      title: 'Keep Working',
+      items: [
+        keepWorking('pace', 'Until on Pace', 'is on pace', 'pace'),
+        ...[50, 30, 10].map((left) => keepWorking(`${left}`, `Until ${left}% Left`, `has ${left}% of its limit left`, `${left}`)),
+      ],
+    })
     actions.push({
       kind: 'submenu',
       id: 'move-to-machine',
@@ -246,6 +270,30 @@ export function sessionMenuActions({
           onSelect: () => runSessionActionWithFeedback(
             () => commands.moveSessionToMachine(sessionId, target.id),
             'Could not move session to machine',
+          ),
+        }))
+      },
+    })
+  }
+
+  // a chat with no checkout started outside any project, and can continue inside one.
+  if (session.cwd?.trim() && !session.worktree_id) {
+    actions.push({
+      kind: 'submenu',
+      id: 'move-to-project',
+      title: 'Move to Project',
+      items: [],
+      loadItems: () => {
+        const unavailable = (title: string) => [{ id: 'move-to-project-unavailable', title, disabled: true, onSelect: () => {} }]
+        if (!isClosed && session.state !== 'idle') return unavailable('Available when the agent is idle')
+        const targets = projectMoveTargets(getProjects(), session.machine_id)
+        if (!targets.length) return unavailable('No projects on this machine')
+        return targets.map((target) => ({
+          id: `move-to-project-${target.id}`,
+          title: target.title,
+          onSelect: () => runSessionActionWithFeedback(
+            () => commands.respawnSession(session, { resume: true, cwd: target.id }).then((result) => onAfterRestart?.(result.new_id)),
+            `Could not move this chat to ${target.title}`,
           ),
         }))
       },

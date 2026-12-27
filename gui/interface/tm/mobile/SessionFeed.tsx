@@ -493,12 +493,10 @@ const userMessageText = style(column, {
 const quietBubble = DESKTOP
   ? { backgroundColor: 'light-dark(rgba(26, 26, 26, 0.06), rgba(235, 235, 235, 0.08))' }
   : { border: '0.5px solid var(--color5)' }
-// mail from another agent or the daemon arrives, so it is outlined instead
-const incomingBubble = {
-  border: IS_WEB
-    ? '1px solid light-dark(rgba(0, 0, 0, 0.08), rgba(255, 255, 255, 0.09))'
-    : '0.5px solid light-dark(rgba(0, 0, 0, 0.14), rgba(255, 255, 255, 0.14))',
-}
+// mail from another agent or the daemon arrives, so its plate is half as strong
+const incomingBubble = DESKTOP
+  ? { backgroundColor: 'light-dark(rgba(26, 26, 26, 0.03), rgba(235, 235, 235, 0.04))' }
+  : { border: '0.5px solid light-dark(rgba(0, 0, 0, 0.14), rgba(255, 255, 255, 0.14))' }
 
 const userMessageMeasurer = style({
   display: 'block',

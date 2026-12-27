@@ -56,6 +56,7 @@ import { useMachineConfigCatalogGlobals } from '~/features/workspace/useWorkspac
 import {
   useSessionActivity,
   useSessionConversationLoaded,
+  useTeamMachineBoardRowReader,
   useTeamMachineCommands,
   useTeamMachineConnection,
   useTeamMachineConversation,
@@ -104,6 +105,7 @@ import { WidgetDashboard } from './widgets/WidgetDashboard.native'
 import { BoardActivity, BoardAttachments, BoardSettings } from './BoardChatPanes.native'
 import type { ChatBoardTarget } from '../RecentSharesRow'
 import { SlotsSheet } from './SlotsSheet.native'
+import { SnoozeSheet } from '../../SnoozeSheet'
 import { useStaffedLanes } from '../../useStaffedLanes'
 import { CodeView } from './CodeView.native'
 import { FeedList, type FeedFilter } from './FeedList.native'
@@ -1119,6 +1121,7 @@ const NextChat = memo(function NextChat({
   const openChildSession = useStableCallback(() => siblingSheetRef.current?.open('child', '', sessionId))
   // handoff and child sessions open in the shared sibling sheet above this chat.
   const moveMachines = machineRows
+  const readBoard = useTeamMachineBoardRowReader()
   const rawSessionActions = useMemo(
     () =>
       menusReady && session
@@ -1129,6 +1132,7 @@ const NextChat = memo(function NextChat({
             relaunchAvailable: !!spawnIntentForSession(session),
             getSessions: readRows,
             getMachines: () => moveMachines,
+            getProjects: readBoard,
             handoffSheet: {
               onReplacement: openHandoffReplacement,
               onAdditional: openHandoffAdditional,
@@ -2208,6 +2212,7 @@ const BoardSessions = memo(function BoardSessions({
         attention={attention.entries}
         getSessionMenuActions={attention.getMenuActions}
       />
+      <SnoozeSheet {...attention.snoozeSheet} />
       {slotLane && slotsEditor ? (
         <SlotsSheet
           key={slotsEditor.visit}

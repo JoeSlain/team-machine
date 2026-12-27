@@ -13,6 +13,7 @@ import {
   ComposerVoiceButton,
   useComposerFiles,
 } from './ComposerChrome'
+import { ComposerKeyNotice } from './ComposerKeyNotice'
 import { ComposerModelChip } from './ComposerModelChip'
 import { ComposerSlashCommands } from './ComposerSlashCommands'
 import {
@@ -26,7 +27,7 @@ import {
   composerTrailingActions,
   ComposerTextArea,
 } from './composerParts'
-import { COMPOSER_LINE_HEIGHT, COMPOSER_TEXT_INSET, CONVERSATION_GUTTER, CONVERSATION_MAX_WIDTH } from './style'
+import { COMPOSER_CLUSTER_INSET, COMPOSER_LINE_HEIGHT, COMPOSER_TEXT_INSET, CONVERSATION_GUTTER, CONVERSATION_MAX_WIDTH } from './style'
 import { useComposer, type ComposerButton, type ComposerModel, type ComposerProps } from './useComposer'
 import { ChatBoardOpener } from './workspace/splitState'
 
@@ -43,11 +44,14 @@ export const Composer = memo(function Composer({ instanceKey, ...props }: Compos
   )
 })
 
+const keyNoticeInset = { paddingLeft: COMPOSER_TEXT_INSET, paddingRight: COMPOSER_TEXT_INSET, paddingTop: COMPOSER_CLUSTER_INSET, marginBottom: 0 }
+const keyNoticeColors = { text: 'var(--color11)', action: 'var(--color12)', quiet: 'var(--color10)' }
+
 function ComposerContents(props: ComposerProps) {
   const { session } = props
   const openBoard = use(ChatBoardOpener)
   const composer = useComposer(props)
-  const { attachments, attachment, commands } = composer
+  const { attachments, attachment, commands, keyNotice } = composer
   useComposerFiles(attachment.addFiles)
   return (
     <ComposerFrame
@@ -56,9 +60,10 @@ function ComposerContents(props: ComposerProps) {
         <>
           {attachments.length ? (
             <div {...attachmentStrip}>
-              <ComposerAttachmentStrip attachments={attachments} onRemove={attachment.remove} />
+              <ComposerAttachmentStrip attachments={attachments} onRemove={attachment.remove} onMarkUp={attachment.markUp} />
             </div>
           ) : null}
+          {keyNotice ? <ComposerKeyNotice notice={keyNotice} style={keyNoticeInset} colors={keyNoticeColors} /> : null}
           <ComposerSlashCommands matches={commands.matches} selected={commands.selected} inset={COMPOSER_TEXT_INSET} onSelect={commands.complete} />
         </>
       }

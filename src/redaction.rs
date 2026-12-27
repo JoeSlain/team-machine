@@ -10,9 +10,10 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value as Json;
 
+#[derive(serde::Deserialize)]
 struct PatternSpec {
-    kind: &'static str,
-    regex: &'static str,
+    kind: String,
+    regex: String,
 }
 
 struct CompiledPatterns {
@@ -105,239 +106,33 @@ impl SetMatcher {
 const MIN_PATTERN_LEN: usize = 6;
 
 struct CompiledPattern {
-    kind: &'static str,
+    kind: String,
     regex: Regex,
 }
 
-// use ascii `(?-u:\b)` everywhere; unicode `\b` forces PikeVM (~2 MB/s vs ~600 MB/s DFA) and only over-redacts
-const PATTERNS: &[PatternSpec] = &[
-    PatternSpec {
-        kind: "openai-project-key",
-        regex: r"(?-u:\b)sk-proj-[A-Za-z0-9_-]{20,}(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "openai-api-key",
-        regex: r"(?-u:\b)sk-[A-Za-z0-9]{20,}(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "anthropic-api-key",
-        regex: r"(?-u:\b)sk-ant-[A-Za-z0-9_-]{20,}(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "cohere-api-key",
-        regex: r"(?-u:\b)co-[A-Za-z0-9]{40,}(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "huggingface-token",
-        regex: r"(?-u:\b)hf_[A-Za-z0-9]{34,}(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "replicate-token",
-        regex: r"(?-u:\b)r8_[A-Za-z0-9]{40}(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "github-token",
-        regex: r"(?-u:\b)github_pat_[0-9A-Za-z_]{20,}(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "github-token",
-        regex: r"(?-u:\b)(?:ghp|gho|ghu|ghs)_[0-9A-Za-z]{36,255}(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "github-refresh-token",
-        regex: r"(?-u:\b)ghr_[0-9A-Za-z]{76}(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "gitlab-token",
-        regex: r"(?-u:\b)gl(?:pat|rt)-[A-Za-z0-9_=-]{16,}(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "aws-access-key",
-        regex: r"(?-u:\b)(?:(?:A3T[A-Z0-9])|AKIA|ABIA|ACCA|AGPA|AIDA|AIPA|ANPA|ANVA|AROA|ASIA)[A-Z0-9]{16}(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "aws-appsync-key",
-        regex: r"(?-u:\b)da2-[a-z0-9]{26}(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "alibaba-access-key",
-        regex: r"(?-u:\b)LTAI[A-Za-z0-9]{17,21}(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "google-api-key",
-        regex: r"(?-u:\b)AIza[0-9A-Za-z_-]{35}(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "google-oauth-token",
-        regex: r"(?-u:\b)ya29\.[0-9A-Za-z_-]+(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "stripe-secret-key",
-        regex: r"(?-u:\b)(?:sk|rk)_(?:live|test)_[0-9A-Za-z]{24,34}(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "stripe-publishable-key",
-        regex: r"(?-u:\b)pk_(?:live|test)_[0-9A-Za-z]{24,34}(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "meta-api-key",
-        regex: r"(?-u:\b)LLM\|[A-Za-z0-9_.-]+\|[A-Za-z0-9_.-]+(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "slack-token",
-        regex: r"(?-u:\b)xox[baprs]-[0-9A-Za-z-]{10,}(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "slack-webhook",
-        regex: r"https://hooks\.slack\.com/services/[A-Za-z0-9_/-]{40,}",
-    },
-    PatternSpec {
-        kind: "discord-bot-token",
-        regex: r"(?-u:\b)[MN][A-Za-z0-9]{23}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27}(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "discord-webhook",
-        regex: r"https://discord(?:app)?\.com/api/webhooks/[0-9]+/[A-Za-z0-9_-]+",
-    },
-    PatternSpec {
-        kind: "telegram-bot-token",
-        regex: r"(?-u:\b)[0-9]{8,10}:[A-Za-z0-9_-]{35}(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "microsoft-teams-webhook",
-        regex: r#"https://[A-Za-z0-9-]+\.webhook\.office\.com/webhookb2/[^\s'"<>]+"#,
-    },
-    PatternSpec {
-        kind: "sendgrid-api-key",
-        regex: r"(?-u:\b)SG\.[A-Za-z0-9_-]{20,24}\.[A-Za-z0-9_-]{39,50}(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "mailgun-api-key",
-        regex: r"(?-u:\b)key-[0-9A-Za-z]{32}(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "mailchimp-api-key",
-        regex: r"(?-u:\b)[0-9a-f]{32}-us[0-9]{1,2}(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "shopify-token",
-        regex: r"(?-u:\b)shp(?:at|ca|pa|ss)_[0-9a-fA-F]{32}(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "dropbox-token",
-        regex: r"(?-u:\b)sl\.[A-Za-z0-9_-]{20,140}(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "linear-api-key",
-        regex: r"(?-u:\b)lin_api_[0-9A-Za-z]{40}(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "notion-token",
-        regex: r"(?-u:\b)secret_[A-Za-z0-9]{43}(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "digitalocean-token",
-        regex: r"(?-u:\b)dop_v1_[a-z0-9]{64}(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "new-relic-key",
-        regex: r"(?-u:\b)NR(?:AA|II|IQ|RA|SP)-[A-Za-z0-9_-]{20,}(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "sentry-token",
-        regex: r"(?i)(?-u:\b)sentry.{0,40}(?-u:\b)[a-f0-9]{64}(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "sentry-dsn",
-        regex: r"https://[A-Za-z0-9]+@[a-z]+\.ingest\.sentry\.io/[0-9]+",
-    },
-    PatternSpec {
-        kind: "databricks-token",
-        regex: r"(?-u:\b)dapi[a-f0-9]{32}(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "datadog-token",
-        regex: r"(?i)(?-u:\b)datadog.{0,40}(?-u:\b)[A-Za-z0-9-]{32,40}(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "cloudflare-token",
-        regex: r"(?i)(?-u:\b)cloudflare.{0,40}(?-u:\b)[A-Za-z0-9_-]{40}(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "cloudinary-url",
-        regex: r"cloudinary://[0-9]+:[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+",
-    },
-    PatternSpec {
-        kind: "square-token",
-        regex: r"(?-u:\b)sq0(?:atp|csp)-[0-9A-Za-z_-]{22,43}(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "twilio-token",
-        regex: r"(?-u:\b)(?:AC|SK)[0-9a-fA-F]{32}(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "pypi-token",
-        regex: r"(?-u:\b)pypi-AgEIcHlwaS5vcmc[A-Za-z0-9_-]{50,1000}(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "npm-token",
-        regex: r"(?-u:\b)npm_[A-Za-z0-9]{36}(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "jwt",
-        regex: r"(?-u:\b)eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_.+/=-]*(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "bearer-token",
-        regex: r"(?i)(?-u:\b)Bearer\s+[A-Za-z0-9._~+/=-]{20,}(?-u:\b)",
-    },
-    PatternSpec {
-        kind: "jdbc-url",
-        regex: r#"(?i)(?-u:\b)jdbc:[a-z0-9_]+://[^\s'"<>:@/]+:[^\s'"<>:@/]+@[^\s'"<>\\]+"#,
-    },
-    PatternSpec {
-        kind: "database-url",
-        // unbounded scheme keeps lazy DFA at ~115 MB/s instead of ~20 MB/s
-        regex: r#"(?i)(?-u:\b)[a-z][a-z0-9+.-]{2,}://[^\s'"<>:@/]{1,80}:[^\s'"<>:@/]{3,80}@[^\s'"<>\\]+"#,
-    },
-    PatternSpec {
-        kind: "private-key",
-        regex: r"(?s)-----BEGIN (?:RSA |DSA |EC |OPENSSH |PGP )?PRIVATE KEY(?: BLOCK)?-----.*?-----END (?:RSA |DSA |EC |OPENSSH |PGP )?PRIVATE KEY(?: BLOCK)?-----",
-    },
-    PatternSpec {
-        kind: "private-key",
-        regex: r"-----BEGIN (?:RSA |DSA |EC |OPENSSH |PGP )?PRIVATE KEY(?: BLOCK)?-----",
-    },
-    PatternSpec {
-        kind: "docker-registry-auth",
-        regex: r#"auth":\s*"(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{4}|[A-Za-z0-9+/]{3}=|[A-Za-z0-9+/]{2}==)""#,
-    },
-    PatternSpec {
-        kind: "generic-secret-assignment",
-        regex: r#"(?im)(?P<keep>(?-u:\b)[A-Z0-9_-]*(?:API[_-]?KEY|APIKEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|CLIENT[_-]?SECRET|PRIVATE[_-]?KEY|ACCESS[_-]?KEY|AUTH[_-]?TOKEN|DATABASE[_-]?URL|REDIS[_-]?URL|WEBHOOK)[A-Z0-9_-]*["']?\s*[:=]\s*["']?)(?P<value>[^\s"'{}\[\]&]{8,})"#,
-    },
-    PatternSpec {
-        // supports single/double/escaped quotes, `$'...'`, and adjacent shell quote fragments; bare KEY/PAT/DSN require uppercase
-        kind: "shell-env-assignment",
-        regex: r#"(?i)(?P<keep>(?-u:\b)(?:[A-Z0-9_]*(?:API[_-]?KEY|APIKEY|TOKEN|SECRET|PASSWORD|PASSWD|PWD|PRIVATE[_-]?KEY|ACCESS[_-]?KEY|DATABASE[_-]?URL|REDIS[_-]?URL|WEBHOOK|CREDENTIALS?|COOKIE|BEARER|PASSPHRASE|MNEMONIC|SEED_PHRASE|WALLET|CERTIFICATE)[A-Z0-9_]*|(?-i:(?:[A-Z0-9_]*_)?(?:KEY|PAT|DSN)(?:_[A-Z0-9_]*)?))=)(?P<value>(?:\$'(?:[^'\\\n]|\\{1,2}'|\\.)*'|'[^'\n]+'|"[^"\\\n,]+"|\\"[^"\\]+\\"|["']?(?:[^\s"'\\;&|)`]|\\{1,2}'){6,})(?:'[^'\n]*'|\\{1,2}'|"'"|[^\s"'\\;&|)`]+)*)"#,
-    },
-];
+// the app finds pasted keys with the same list. use ascii `(?-u:\b)` everywhere; unicode `\b` forces PikeVM
+// (~2 MB/s vs ~600 MB/s DFA) and only over-redacts. `database-url` keeps an unbounded scheme so the lazy DFA
+// stays at ~115 MB/s instead of ~20 MB/s. `shell-env-assignment` reads single, double, escaped, `$'...'` and
+// adjacent shell quote fragments, and its bare KEY/PAT/DSN require uppercase.
+const PATTERNS: &str = include_str!("../gui/features/tm/secret-patterns.json");
 
 fn compiled() -> &'static CompiledPatterns {
     static COMPILED: OnceLock<CompiledPatterns> = OnceLock::new();
     COMPILED.get_or_init(|| {
+        let specs: Vec<PatternSpec> =
+            serde_json::from_str(PATTERNS).expect("secret pattern list must parse");
         // 32 MB avoids PikeVM fallback thrash on long base64 runs; grows on demand
         let set = SetMatcher::new(
-            &PATTERNS
+            &specs
                 .iter()
-                .map(|pattern| pattern.regex)
+                .map(|pattern| pattern.regex.as_str())
                 .collect::<Vec<_>>(),
         );
-        let patterns = PATTERNS
-            .iter()
+        let patterns = specs
+            .into_iter()
             .map(|pattern| CompiledPattern {
                 kind: pattern.kind,
-                regex: Regex::new(pattern.regex).expect("secret redaction regex must compile"),
+                regex: Regex::new(&pattern.regex).expect("secret redaction regex must compile"),
             })
             .collect();
         CompiledPatterns { set, patterns }

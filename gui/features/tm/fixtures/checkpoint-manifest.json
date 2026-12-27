@@ -3,9 +3,9 @@
   "catalogCommit": "95291e3d178eafe3a6aed0eecb36f1a957c3ead7",
   "catalogIdCount": 104,
   "rowCount": 110,
-  "checkpointCount": 444,
+  "checkpointCount": 443,
   "classificationCounts": {
-    "automated": 441,
+    "automated": 440,
     "blocked": 0,
     "launchOnly": 3
   },
@@ -10807,29 +10807,8 @@
               "flowPath": "flows/conformance/checkpoints/E04--03--parakeet-editor-keyboard.yaml"
             },
             {
-              "id": "E04:04:error",
+              "id": "E04:04:dictionary-push",
               "scenarioId": "E04/E04/04",
-              "label": "error",
-              "recipe": {
-                "kind": "automated",
-                "state": "settings-e04-error",
-                "route": "/settings",
-                "actions": [
-                  {
-                    "kind": "set-scenario"
-                  }
-                ],
-                "endpoints": [
-                  {
-                    "id": "settings-speech-error"
-                  }
-                ]
-              },
-              "flowPath": "flows/conformance/checkpoints/E04--04--error.yaml"
-            },
-            {
-              "id": "E04:05:dictionary-push",
-              "scenarioId": "E04/E04/05",
               "label": "dictionary push",
               "recipe": {
                 "kind": "automated",
@@ -10846,7 +10825,7 @@
                   }
                 ]
               },
-              "flowPath": "flows/conformance/checkpoints/E04--05--dictionary-push.yaml"
+              "flowPath": "flows/conformance/checkpoints/E04--04--dictionary-push.yaml"
             }
           ]
         }
@@ -12695,9 +12674,9 @@
       },
       {
         "id": "E04",
-        "checkpointId": "E04:05:dictionary-push",
-        "scenarioId": "E04/E04/05",
-        "flowPath": "flows/conformance/checkpoints/E04--05--dictionary-push.yaml"
+        "checkpointId": "E04:04:dictionary-push",
+        "scenarioId": "E04/E04/04",
+        "flowPath": "flows/conformance/checkpoints/E04--04--dictionary-push.yaml"
       },
       {
         "id": "E05",

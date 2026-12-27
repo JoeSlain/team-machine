@@ -14,7 +14,7 @@ import { toolbarPill, toolbarStaticPill, toolbarValue } from '../../composerTool
 import { LaunchSignIn } from '../../LaunchSignIn'
 import { LaunchWhoPicker } from '../../LaunchWhoPicker'
 import { useNewChatProjectPref } from '../../mobile/launchRecipePref'
-import { checkoutChoices, checkoutSelection, chooseCheckout, shortRef } from '~/features/launch/launchCheckout'
+import { checkoutChoices, checkoutSelection, chooseCheckout, NO_PROJECT, shortRef } from '~/features/launch/launchCheckout'
 import { useLaunchForm, type LaunchSheetRequest } from '~/screens/launch/LaunchSheetHost'
 import { machineLaunchNotice } from '~/features/launch/machinePicker'
 import { MachineAdmissionNotice } from '../../mobile/MachineStatusIndicators'
@@ -150,10 +150,10 @@ export function NewChatPane() {
       ...form.workspaces.map((item) => ({ ...item, checked: checkout.folder === undefined && item.id === form.workspaceId })),
       ...recentItems,
       { id: 'folder:add', title: 'Add a Folder…' },
-      { id: 'folder:none', title: 'Start Without a Project', checked: checkout.folder === '~' },
+      { id: NO_PROJECT.id, title: 'Start Without a Project', checked: checkout.folder === NO_PROJECT.folder },
     ]
   }, [checkout.folder, form.workspaceId, form.workspaces, home, recentFolders, rows.worktreeRows])
-  const projectLabel = checkout.folder !== undefined
+  const projectLabel = checkout.folder === NO_PROJECT.folder ? NO_PROJECT.title : checkout.folder !== undefined
     ? (checkout.folder.trim() ? folderLabel(checkout.folder) : 'Choose folder')
     : (project?.title ?? 'Choose folder')
   const providerRefusal = useMemo(() => {
@@ -169,9 +169,9 @@ export function NewChatPane() {
       setEditingFolder(true)
       return
     }
-    if (id === 'folder:none') {
+    if (id === NO_PROJECT.id) {
       setEditingFolder(false)
-      checkout.useFolder('~')
+      checkout.useFolder(NO_PROJECT.folder)
       return
     }
     if (id.startsWith('folder:')) {
@@ -241,7 +241,7 @@ export function NewChatPane() {
                   items={projectItems}
                   onSelect={handleProjectSelect}
                 />
-                {project || checkout.folder !== undefined ? (
+                {project || (checkout.folder !== undefined && checkout.folder !== NO_PROJECT.folder) ? (
                   <ChoiceChip
                     icon={<GitBranch size={COMPOSER_GLYPH} strokeWidth={COMPOSER_GLYPH_STROKE} color="color10" />}
                     label={checkoutChoice === 'current' ? 'This checkout' : checkoutChoice === 'new' ? 'New worktree'

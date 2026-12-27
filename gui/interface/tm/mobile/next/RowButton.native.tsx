@@ -8,6 +8,13 @@ const Swift = iOS
 // SwiftUI's own colors: primary and secondary are UIKit's label and
 // secondaryLabel, and half of secondary is tertiaryLabel.
 export type RowSymbolColor = 'secondary' | 'blue' | 'green' | 'orange'
+// a button's label fills its list row and takes taps across it; android sizes a label to its content.
+export const FULL_ROW = {
+  frameWithMinWidthAndIdealWidthAndMaxWidthAndMinHeightAndIdealHeightAndMaxHeightAndAlignment: {
+    minWidth: null, idealWidth: null, maxWidth: Infinity, minHeight: null, idealHeight: null, maxHeight: null, alignment: 'leading',
+  },
+  contentShape: 'rect',
+} as const
 const TERTIARY = { kind: 'secondary', opacity: 0.5 } as const
 const PLAIN_SYMBOL_COLOR: Record<RowSymbolColor, (typeof systemColor)[keyof typeof systemColor]> = {
   secondary: systemColor.secondaryLabel,
@@ -60,6 +67,7 @@ function SwiftRowLabel({
       alignment="center"
       spacing={LABEL_SPACING}
       swiftStyle={{
+        ...FULL_ROW,
         paddingLeading: indent,
         opacity: dim ? 0.5 : 1,
       }}

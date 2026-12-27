@@ -14,6 +14,10 @@ import { IS_ANDROID } from '~/features/tm/platform'
 import { useZeroListScroll } from '~/features/tm/zero/scrollUpdates'
 import { useConformanceScenario } from '~/features/tm/conformanceScenarioContext'
 import { TeamMachineClient, type ApiChangeSet, type ApiWorktreeGitOverview } from '~/features/tm/api'
+import { askAboutCheck, askToWatch, readPullRequest, type PullRequest } from '~/features/tm/pullRequest'
+import { useReviewRead } from '~/features/tm/useReviewRead'
+import { openExternalUrl } from '~/interface/platform/siteActions'
+import { askAgent } from '../../askAgent'
 import { cloudConnectionMode, fetchActiveCloudWorktreeJSON } from '~/features/tm/cloud/cloudConnectionRuntime'
 import { changeSetFilesToFiles, changeSetToFiles } from '~/features/workspace/changeModel'
 import {
@@ -55,6 +59,7 @@ import { WidgetSurfaceView } from '../../widgets/WidgetSurfaceView'
 import { useZeroReadState } from '~/features/tm/zero/zeroReadState'
 import type { WorkspaceEntry } from '~/features/workspace/workspaceFiles'
 import { useHeldValue } from '../useStableMenuActions'
+import { DOCK_SHEET_MIN, setDockSheetDetent } from './DockSheet.native'
 import { InsetListRow } from './InsetListRow.native'
 import { SheetStack, useSheetEdges, useSheetPageTop, useSheetPush, useSheetSelection } from './SheetStack.native'
 import { batchesChangeSet, createWorktreeDiffLoader, fileSignature, type WorktreeDiffLoader } from './worktreeDiffLoader'
@@ -453,6 +458,14 @@ const CodeViewContent = memo(function CodeViewContent({
       swiftStyle={{ fontSize: 15, foregroundStyle: readError ? systemColor.systemRed : systemColor.secondaryLabel }}
     />
   )
+  const reviewId = active && sessionId && connection.status === 'live' ? dirtyWorktree?.worktree_id : undefined
+  const review = useReviewRead(useCallback(
+    (signal: AbortSignal) => reviewId
+      ? new TeamMachineClient({ baseUrl: connection.url, token: connection.token, pin: connection.pin }).worktreeReview(reviewId, { forge: true, signal })
+      : undefined,
+    [connection.pin, connection.token, connection.url, reviewId],
+  ), changesRefresh)
+  const pullRequest = review.data?.pull_request
   const hasDirty = showDirtyChanges && dirtyFiles.length > 0
   const hasBranches = showRecentBranches && recentBranches.length > 0
   const hasTopSection = hasDirty || hasBranches
@@ -537,6 +550,7 @@ const CodeViewContent = memo(function CodeViewContent({
               <Swift.Text text={readError} swiftStyle={CODE_ERROR_TEXT} />
             ) : null}
           </div>
+          {sessionId && pullRequest ? <PullRequestRow pr={pullRequest} sessionId={sessionId} /> : null}
           {hasDirty ? (
             <DirtyFiles files={dirtyFiles} plain={!titled} onOpen={openChangesDiff} />
           ) : null}
@@ -612,6 +626,43 @@ function fileStatusLabel(status: FileStatus): string | undefined {
     default:
       return undefined
   }
+}
+
+// a chat's pull request: its state in one line, and what can be done about it in a menu.
+function PullRequestRow({ pr, sessionId }: { pr: PullRequest; sessionId: string }) {
+  const pull = readPullRequest(pr)
+  const ask = (request: string) => {
+    setDockSheetDetent(DOCK_SHEET_MIN)
+    askAgent(sessionId, request)
+  }
+  return (
+    <div {...pullRequestSection}>
+      <Swift.Menu
+        testID="code-pull-request"
+        accessibilityLabel={`Pull request ${pull.title}, ${pull.status}`}
+        items={[
+          ...(pull.open ? [{ type: 'action' as const, id: 'watch', title: 'Ask Agent to Watch', systemImage: 'eye' as const }] : []),
+          ...pull.failed.map((check, index) => ({
+            type: 'action' as const, id: `check:${index}`, title: `Ask About ${check.name}`, systemImage: 'exclamationmark.bubble' as const,
+          })),
+          ...(pull.url ? [{ type: 'action' as const, id: 'open', title: 'Open on GitHub', systemImage: 'safari' as const }] : []),
+        ]}
+        onAction={(id) => {
+          if (id === 'open') void openExternalUrl(pull.url!)
+          else ask(id === 'watch' ? askToWatch(pr) : askAboutCheck(pr, pull.failed[Number(id.slice('check:'.length))]!))
+        }}
+      >
+        <div {...codeRow}>
+          <HostedSymbol name="arrow.triangle.branch" size={17} color={systemColor.secondaryLabel} alignment="leading" box={22} />
+          <div {...codeRowLines}>
+            <div {...codeRowTitle}>{pull.title}</div>
+            <div {...codeRowSubtitle} style={pull.open && pull.failed.length ? { color: systemColor.systemRed } : undefined}>{pull.status}</div>
+          </div>
+          <HostedSymbol name="ellipsis" size={15} color={systemColor.tertiaryLabel} />
+        </div>
+      </Swift.Menu>
+    </div>
+  )
 }
 
 function DirtyFileStats({ file }: { file: ChangedFile }) {
@@ -1071,6 +1122,7 @@ const tabControls = style(column, { gap: 8, marginBottom: 12 })
 const tabControlsBeforeDirty = style(column, { gap: 8, marginBottom: 18 })
 const drawerControls = style(column, { gap: 8, marginBottom: 10 })
 const drawerControlsBeforeDirty = style(column, { gap: 8, marginBottom: 16 })
+const pullRequestSection = style(column, { marginBottom: 16 })
 const tabDirtyHeading = style({ paddingInline: 16, paddingBottom: 6 })
 const drawerDirtyHeading = style({ paddingBottom: 4 })
 const tabSectionHeading = style({ paddingTop: 18, paddingInline: 16, paddingBottom: 6 })

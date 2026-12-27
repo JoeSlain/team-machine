@@ -12,13 +12,14 @@ const FILL = {
   },
 } as const
 
-export function FlowSheet({ open, step, provider, onClose, title = '', children }: FlowSheetProps) {
+export function FlowSheet({ open, step, provider, onClose, title = '', confirm, children }: FlowSheetProps) {
   return (
     <NativeFormSheet
       open={open}
       title={step ? '' : title}
       dismiss={step?.done ? 'done' : 'cancel'}
       closeLabel={step?.done ? 'Done' : 'Cancel'}
+      confirm={!step && confirm ? { label: confirm.label, disabled: !confirm.run, onPress: () => confirm.run?.() } : undefined}
       onOpenChange={(next) => { if (!next) onClose() }}
     >
       {step ? (

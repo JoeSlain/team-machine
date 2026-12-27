@@ -5,7 +5,7 @@ import { accountKey, accountLabel, providerTitle, resetClock, type Account } fro
 
 // why an account isn't being picked, in a sentence; nothing when it is fine
 export function accountReason(account: Account, paused: boolean, now: number): string | undefined {
-  if (paused) return 'Agents skip it. You can still choose it yourself.'
+  if (paused) return `Agents skip it${account.api_key ? ', because its key bills per use' : ''}. You can still choose it yourself.`
   const reset = account.reset_at_ms ?? account.primary_reset_at_ms
   const until = reset && reset > now ? ` until ${resetClock(reset, now)}` : ' for now'
   switch (account.status) {
@@ -14,9 +14,16 @@ export function accountReason(account: Account, paused: boolean, now: number): s
     case 'low': return 'Running low. Agents pick a fuller account first.'
     case 'credits': return 'Past its included usage and spending credits.'
     case 'unknown': return account.last_error ? `Couldn’t check it: ${account.last_error}` : 'Not checked yet.'
-    default: return undefined
+    default: return account.api_key ? 'Agents can pick it on their own, and its key bills each use.' : undefined
   }
 }
+
+export const signInPrompt = (account: Account) => account.api_key
+  ? { title: 'Key refused', detail: 'Enter a new key to use it on all your Macs.', action: 'Replace key' }
+  : { title: 'Signed out', detail: 'Sign in again to use it on all your Macs.', action: 'Sign in' }
+
+// how the account signs in: the email, or that it runs on a key
+export const accountIdentity = (account: Account) => account.api_key ? 'API key, bills per use' : account.identity?.email
 
 // one id per account until its reset answers, so trying again never spends a second one
 const resetAttempts = new Map<string, string>()

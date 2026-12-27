@@ -97,6 +97,7 @@ export function DialogSurface({
   role,
   shaking = false,
   closeLabel = 'Close',
+  steady = false,
   children,
 }: {
   open: boolean
@@ -111,16 +112,19 @@ export function DialogSurface({
   shaking?: boolean
   // false: the content draws its own close
   closeLabel?: string | false
+  // for content that takes drags itself: always a card, and it fades in without moving
+  steady?: boolean
   children: ReactNode
 }) {
   return (
-    <UI.Dialog.Root open={open} onOpenChange={onOpenChange} onOpenChangeComplete={onOpenChangeComplete} presentation="adaptive">
+    <UI.Dialog.Root open={open} onOpenChange={onOpenChange} onOpenChangeComplete={onOpenChangeComplete} presentation={steady ? 'card' : 'adaptive'}>
       <UI.Dialog.Viewport className="tm-dialog" role={role}>
         <UI.Dialog.Backdrop className="tm-dialog-backdrop" />
         <UI.Dialog.Popup
           className="tm-dialog-popup"
           data-size={size}
           data-shake={shaking ? '' : undefined}
+          data-steady={steady ? '' : undefined}
           aria-label={label}
           style={{ width: size === 'small' ? width : undefined, ...panelStyle }}
         >

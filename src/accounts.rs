@@ -40,6 +40,9 @@ pub(crate) trait AccountConfiguration {
     fn default_routing_strategy(&self) -> Option<AccountRoutingStrategy> {
         None
     }
+    fn uses_api_key(&self, _provider: &AccountProvider, _account: &str) -> bool {
+        false
+    }
     /// probing spends provider turns (muse spends one per account), so only production launches opt in.
     fn refresh_stale_pool_on_launch(&self) -> bool {
         false
@@ -47,6 +50,14 @@ pub(crate) trait AccountConfiguration {
 }
 
 impl AccountConfiguration for crate::config_engine::EffectiveConfigSnapshot {
+    fn uses_api_key(&self, provider: &AccountProvider, account: &str) -> bool {
+        self.engine
+            .as_ref()
+            .and_then(|engine| engine.value.accounts.providers.get(provider.as_str()))
+            .and_then(|settings| settings.accounts.get(account))
+            .is_some_and(|account| account.api_key)
+    }
+
     fn configured_models(&self, provider: &AccountProvider) -> Option<Vec<Option<String>>> {
         use crate::config_engine::{OptionValue, RunnerOptionKind};
 
@@ -795,6 +806,9 @@ pub struct AccountStatusView {
     pub model_quota_refusals: Vec<AccountModelQuotaRefusal>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled_agents: Vec<String>,
+    /// signs in with an API key, so it bills per use and has no plan limits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub api_key: bool,
 }
 
 impl From<AccountStatusSnapshot> for AccountStatusView {
@@ -808,6 +822,7 @@ impl From<AccountStatusSnapshot> for AccountStatusView {
             signed_in,
             model_quota_refusals: Vec::new(),
             disabled_agents: Vec::new(),
+            api_key: false,
             snapshot,
         }
     }
@@ -1197,7 +1212,7 @@ fn direct_env_account<C: AccountConfiguration + ?Sized>(
     // child/automatic launches route around operator exclusions; a person launch
     // keeps its own home.
     if !allow_paused {
-        let state = AccountState::load()?;
+        let state = AccountState::load_for(cfg)?;
         for account in configured_account_names(cfg, provider) {
             if is_operator_excluded(&state, provider, &account, agent)
                 && cfg
@@ -1365,7 +1380,7 @@ fn resolve_policy<C: AccountConfiguration + ?Sized + Sync>(
             )
         }));
     }
-    let mut state = AccountState::load()?;
+    let mut state = AccountState::load_for(cfg)?;
     // retarget the sticky preference at the first resolvable member if the preferred account was dropped.
     if !pool.iter().any(|account| account == policy.account.trim())
         && let Some(first) = pool
@@ -1399,8 +1414,8 @@ fn resolve_policy<C: AccountConfiguration + ?Sized + Sync>(
             && let Ok(statuses) = refresh_account_list(cfg, provider, stale, true)
         {
             crate::commands::account::share_measurements_background(statuses);
-            state =
-                AccountState::load().context("reload account state after stale-pool refresh")?;
+            state = AccountState::load_for(cfg)
+                .context("reload account state after stale-pool refresh")?;
         }
     }
     // a quota refusal deprioritizes but must never make a launch impossible, which is why it is not a status. prefer members neither refused, paused nor signed out; when all are refused, refused accounts stay as last resort. paused members stay dropped, so an all-paused pool still fails closed.
@@ -1513,7 +1528,7 @@ fn resolve_policy<C: AccountConfiguration + ?Sized + Sync>(
             )
         })?
     } else {
-        let mut state = AccountState::load()?;
+        let mut state = AccountState::load_for(cfg)?;
         choose_account(
             &mut state,
             provider,
@@ -1979,7 +1994,7 @@ pub(crate) fn pool_pace_now<C: AccountConfiguration + ?Sized>(
     cfg: &C,
     provider: &AccountProvider,
 ) -> PoolPace {
-    let state = AccountState::load().unwrap_or_default();
+    let state = AccountState::load_for(cfg).unwrap_or_default();
     pool_pace(cfg, provider, &state, crate::events::now_ms())
 }
 
@@ -2323,7 +2338,8 @@ enum AccountStatusEvidence {
 fn status_evidence(snapshot: &AccountStatusSnapshot) -> AccountStatusEvidence {
     match snapshot.source.as_deref() {
         Some("manual") => AccountStatusEvidence::Manual,
-        Some("agy_auth_file" | "agy_credential" | LOCAL_SIGN_IN_SOURCE)
+        // a free listing proves the key, never that its balance can pay for work.
+        Some("agy_auth_file" | "agy_credential" | "api_key" | LOCAL_SIGN_IN_SOURCE)
             if snapshot.last_success_ms.is_some() =>
         {
             AccountStatusEvidence::LocalCredential
@@ -2335,7 +2351,7 @@ fn status_evidence(snapshot: &AccountStatusSnapshot) -> AccountStatusEvidence {
         Some(
             "refresh" | "claude_auth_status" | "claude_statusline" | "claude_usage_ax"
             | "codex_app_server" | "codex_refresh" | "muse_subscription" | LOCAL_SIGN_IN_SOURCE
-            | "agy_auth_file" | "agy_usage" | "grok_billing",
+            | "agy_auth_file" | "agy_usage" | "api_key" | "grok_billing",
         ) => AccountStatusEvidence::ProbeFailure,
         Some("session_output") => AccountStatusEvidence::SessionOutput,
         Some("claude_oauth_token") => AccountStatusEvidence::InstalledCredential,
@@ -2540,7 +2556,8 @@ fn status_for(
 pub(crate) fn cached_statuses_for_providers<C: AccountConfiguration + ?Sized>(
     cfg: &C,
 ) -> BTreeMap<String, Vec<AccountStatusSnapshot>> {
-    let state = AccountState::load_cached().unwrap_or_default();
+    let mut state = AccountState::load_cached().unwrap_or_default();
+    std::sync::Arc::make_mut(&mut state).pause_undecided_keys(cfg);
     let mut out = BTreeMap::new();
     for provider_name in cfg.configured_provider_names() {
         let Ok(provider) = AccountProvider::parse(&provider_name) else {
@@ -2558,11 +2575,9 @@ pub(crate) fn cached_statuses_for_provider<C: AccountConfiguration + ?Sized>(
     cfg: &C,
     provider: &AccountProvider,
 ) -> Vec<AccountStatusSnapshot> {
-    cached_provider_statuses(
-        cfg,
-        provider,
-        &AccountState::load_cached().unwrap_or_default(),
-    )
+    let mut state = AccountState::load_cached().unwrap_or_default();
+    std::sync::Arc::make_mut(&mut state).pause_undecided_keys(cfg);
+    cached_provider_statuses(cfg, provider, &state)
 }
 
 fn cached_provider_statuses<C: AccountConfiguration + ?Sized>(
@@ -2696,6 +2711,45 @@ impl AccountState {
         {
             *guard = Some((path, post_stamp, std::sync::Arc::clone(&state)));
         }
+        Ok(state)
+    }
+
+    /// an API key bills per use, so its account counts as paused until someone unpauses it.
+    fn pause_undecided_keys<C: AccountConfiguration + ?Sized>(&mut self, cfg: &C) {
+        for provider in cfg.configured_provider_names() {
+            let Ok(provider) = AccountProvider::parse(&provider) else {
+                continue;
+            };
+            for account in cfg.configured_account_names(&provider) {
+                let decided = self
+                    .pause_decisions
+                    .get(&status_key(&provider, &account))
+                    .is_some_and(|decision| decision.at_ms > 0);
+                if decided || !cfg.uses_api_key(&provider, &account) {
+                    continue;
+                }
+                adopt_pause_decision(
+                    self,
+                    &provider,
+                    PauseDecision {
+                        provider: provider.as_str().to_string(),
+                        account,
+                        paused: true,
+                        // any real decision is newer, and this one never leaves the machine.
+                        at_ms: 1,
+                        local: true,
+                        disabled_agents: Vec::new(),
+                        disabled_agents_at_ms: 0,
+                    },
+                    true,
+                );
+            }
+        }
+    }
+
+    fn load_for<C: AccountConfiguration + ?Sized>(cfg: &C) -> Result<Self> {
+        let mut state = Self::load()?;
+        state.pause_undecided_keys(cfg);
         Ok(state)
     }
 
@@ -3169,7 +3223,7 @@ fn account_has_measured_capacity<C: AccountConfiguration + ?Sized>(
 }
 
 pub(crate) fn pools_have_routing_capacity<C: AccountConfiguration + ?Sized>(cfg: &C) -> bool {
-    let Ok(state) = AccountState::load() else {
+    let Ok(state) = AccountState::load_for(cfg) else {
         return false;
     };
     let now_ms = crate::events::now_ms();
@@ -3343,7 +3397,7 @@ fn account_statuses_inner<C: AccountConfiguration + ?Sized>(
     account: Option<&str>,
     continuation: bool,
 ) -> Result<Vec<AccountStatusSnapshot>> {
-    let state = AccountState::load().unwrap_or_default();
+    let state = AccountState::load_for(cfg).unwrap_or_default();
     let names = match account {
         Some(account) => vec![configured_account(cfg, provider, account)?],
         None => configured_account_names(cfg, provider),
@@ -5469,9 +5523,14 @@ mod tests {
         active_account_file: Option<PathBuf>,
         default_account: Option<String>,
         usage_credits_enabled: Option<bool>,
+        api_key_account: Option<String>,
     }
 
     impl AccountConfiguration for TestAccountConfig {
+        fn uses_api_key(&self, _provider: &AccountProvider, account: &str) -> bool {
+            self.api_key_account.as_deref() == Some(account)
+        }
+
         fn usage_bias(&self) -> Option<&AccountUsageBiasSettings> {
             Some(&TEST_USAGE_BIAS)
         }
@@ -6611,6 +6670,66 @@ done
             "schema: 1\naccounts: {quota_refusal_ttl_ms: 60000}\n",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn agents_never_spend_an_api_key_until_someone_enables_its_account() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut env = crate::test_env::EnvGuard::new();
+        env.set_var("TM_HOME", tmp.path().join("abhome"));
+        for key in [
+            "TM_CODEX_ACCOUNT",
+            "TM_CODEX_HOME",
+            "CODEX_HOME",
+            "CODEX_ACTIVE_ACCOUNT",
+        ] {
+            env.remove_var(key);
+        }
+        let home = tmp.path().join("employer");
+        std::fs::create_dir_all(&home).unwrap();
+        let mut cfg = codex_cfg(&[("employer", home.as_path())]);
+        cfg.default_account = Some("employer".to_string());
+        cfg.api_key_account = Some("employer".to_string());
+        let provider = AccountProvider::named("codex");
+        let launch = |person: bool| {
+            resolve_launch_account(
+                &cfg,
+                &provider,
+                None,
+                &BTreeMap::new(),
+                &LaunchAccountRequest::default(),
+                person,
+                false,
+            )
+        };
+        let shown = || cached_statuses_for_provider(&cfg, &provider)[0].status;
+
+        // nobody has decided, on a machine that has never saved account state.
+        launch(false).expect_err("an agent must not start on the key");
+        assert_eq!(shown(), AccountStatus::Paused);
+        launch(true).expect("a person always can");
+
+        // choosing which agents may use it is not a decision to spend.
+        change_account_disabled_agents(
+            &cfg,
+            &provider,
+            "employer",
+            &["worker".into()],
+            None,
+            false,
+        )
+        .unwrap();
+        launch(false).expect_err("still undecided");
+        assert!(
+            pause_decision_table()
+                .unwrap()
+                .iter()
+                .all(|row| !row.paused)
+        );
+
+        change_account_pause(&cfg, &provider, "employer", false, None, false).unwrap();
+        launch(false).expect("enabled");
+        assert_ne!(shown(), AccountStatus::Paused);
     }
 
     #[test]

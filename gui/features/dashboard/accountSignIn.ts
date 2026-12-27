@@ -1,4 +1,5 @@
 import { useState } from 'react'
+import { useAccountKey } from '~/features/tm/useAccountKey'
 import { useAccountSignIn, type AccountSignInState } from '~/features/tm/useAccountSignIn'
 import { providerTitle } from './dashboardModel'
 import type { FlowStep } from './flowStep'
@@ -25,15 +26,42 @@ function signInStep({ phase, provider = '', email, refreshed, message }: Account
   }
 }
 
+// the providers whose tools run on a key
+export const KEY_PROVIDERS = ['claude', 'codex', 'agy'] as const
+export const KEY_HINT = 'A key bills per use, so agents skip the account until you enable it. You can always choose it yourself.'
+
+export type KeyForm = { provider: string; account: string; key: string; replace?: boolean; error?: string }
+
 export function useSignInFlow() {
   const signIn = useAccountSignIn()
+  const saveKey = useAccountKey()
   const [open, setOpen] = useState(false)
+  const [form, setForm] = useState<KeyForm>()
+  const [keyStep, setKeyStep] = useState<FlowStep>()
   const { state } = signIn
+  const useKey = (next?: KeyForm) => {
+    setForm(next)
+    setKeyStep(undefined)
+  }
   const close = () => {
     if (state.phase === 'starting' || state.phase === 'ready') signIn.cancel()
+    useKey()
     setOpen(false)
   }
-  const step = signInStep(state, {
+  const submitKey = async () => {
+    if (!form) return
+    setKeyStep({ title: 'Checking your key', detail: 'Then sharing it with your Macs.', busy: true })
+    const error = await saveKey(form)
+    if (error) return useKey({ ...form, error })
+    setForm(undefined)
+    setKeyStep({
+      title: form.replace ? 'Key replaced' : 'Account added',
+      detail: form.replace ? 'Ready to use on all your Macs.' : 'Choose it when you start a chat, or enable it so agents pick it too.',
+      done: true,
+      action: { label: 'Done', run: close },
+    })
+  }
+  const step = keyStep ?? signInStep(state, {
     reopen: signIn.reopen,
     again: () => { if (state.provider) signIn.start(state.provider, state.account) },
     close,
@@ -41,13 +69,17 @@ export function useSignInFlow() {
   return {
     open,
     step,
-    provider: state.provider,
+    provider: form?.provider ?? state.provider,
     choose: (provider: string) => signIn.start(provider),
+    form,
+    editKey: (change: Partial<KeyForm> = {}) => setForm({ provider: 'claude', account: '', key: '', ...form, error: undefined, ...change }),
+    submitKey: form?.account.trim() && form.key.trim() ? submitKey : undefined,
     // with an account, signs that one in again
-    begin(provider?: string, account?: string) {
+    begin(provider?: string, account?: string, usesKey?: boolean) {
       signIn.reset()
+      useKey(provider && account && usesKey ? { provider, account, key: '', replace: true } : undefined)
       setOpen(true)
-      if (provider) signIn.start(provider, account)
+      if (provider && !usesKey) signIn.start(provider, account)
     },
     close,
   }

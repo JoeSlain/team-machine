@@ -6,7 +6,8 @@ import { recordDiagnosticEvent, recordPacedDiagnosticEvent } from '~/features/tm
 import { useTeamMachineSpeechConfig } from '~/features/tm/store'
 import { registerMobileVoiceRecorderFinish, setMobileVoiceRecorderActive } from './mobileVoiceActivity'
 import { createSystemSpeechEngine } from './systemSpeechEngine'
-import { isOnDeviceSttEngine, normalizeSttEngine, type OnDeviceSttEngineId, type SttEngineId } from './sttTypes'
+import { useSttEngine } from './sttEnginePref'
+import { isOnDeviceSttEngine, type OnDeviceSttEngineId, type SttEngineId } from './sttTypes'
 import { micIsLive, type UseVoiceTranscriptionOptions, type VoicePhase, type VoiceTranscription } from './voiceCaptureTypes'
 
 // a stop whose engine never calls back (a native promise dropped while the
@@ -52,7 +53,8 @@ export function useVoiceTranscription({
   onError,
 }: UseVoiceTranscriptionOptions = {}): VoiceTranscription {
   const speechConfig = useTeamMachineSpeechConfig()
-  const resolvedSttEngine = sttEngine ?? normalizeSttEngine(speechConfig.stt_engine)
+  const deviceSttEngine = useSttEngine()
+  const resolvedSttEngine = sttEngine ?? deviceSttEngine
   const resolvedCustomDictionary = customDictionary ?? speechConfig.custom_dictionary ?? []
 
   const [phase, setPhaseState] = useState<VoicePhase>('idle')

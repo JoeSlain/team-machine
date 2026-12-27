@@ -14,6 +14,7 @@ import { ComposerActionMenu } from '~/one-ui/ComposerActionMenu'
 import type { VoicePhase } from './voiceCaptureTypes'
 import type { MenuAction } from './menuActions'
 import { ComposerReactionsMenu } from '~/one-ui/ComposerReactionsMenu'
+import { ComposerKeyNotice } from './ComposerKeyNotice'
 import { ComposerModelChip } from './ComposerModelChip'
 import { useSession } from '~/features/session/useSession'
 import { useVoiceMode } from '~/features/voice/voiceMode'
@@ -25,7 +26,9 @@ import { Chip, ChipStrip } from './ChipStrip'
 import { useSessionMentionRows } from '~/features/tm/store'
 import type { ComposerInputHandle } from './composerInputContract'
 import { settle } from './ease'
-import { TEXTAREA_FONT_SIZE, TEXTAREA_LINE_HEIGHT, attachmentMarker, slashCommandMatches, type AgentCommand, type Attachment } from './composerModel'
+import { TEXTAREA_FONT_SIZE, TEXTAREA_LINE_HEIGHT, attachmentMarker, canMarkUp, slashCommandMatches, type AgentCommand, type Attachment } from './composerModel'
+import type { Markup } from './markup/marks'
+import { useAttachmentMarkup } from './markup/useAttachmentMarkup'
 import { ComposerSlashCommands } from './ComposerSlashCommands'
 import type { ComposerReactions } from './composerReactions'
 import { useDraftMenu, useRecentMessages } from './draftLibrary'
@@ -33,6 +36,7 @@ import { RotateCcw } from '~/interface/icons/lucide/icons/RotateCcw'
 import { Image as MediaIcon } from '~/interface/icons/lucide'
 import { useSize } from '~/interface/useSize'
 import { OverflowStrip } from '~/interface/OverflowStrip'
+import type { KeyNotice } from './useKeyNotice'
 import { useLatestRef } from './useStableCallback'
 import { RETRO_CONTROL_SIZE, RetroBarTitle, retroBarButton } from './RetroTimelineChrome'
 import { dismissMobileKeyboard } from './mobile/keyboardControl'
@@ -125,8 +129,10 @@ export const MobileComposerChrome = memo(function MobileComposerChrome({
   onChromeOverhangChange,
   attachments,
   heldMailNotice,
+  keyNotice,
   removeAttachments,
   openAttachment,
+  markUpAttachment,
   canPreviewAttachment,
   floatingTargetContent,
   floatingCenterContent,
@@ -206,9 +212,11 @@ export const MobileComposerChrome = memo(function MobileComposerChrome({
   // how far the corner chrome reaches above the sticky content
   onChromeOverhangChange: (overhang: number) => void
   attachments: Attachment[]
+  keyNotice?: KeyNotice
   heldMailNotice?: { count: number; onSend: () => void; onClear: () => void }
   removeAttachments: (attachments: readonly Attachment[]) => void
   openAttachment: (attachment: Attachment) => void
+  markUpAttachment: (attachment: Attachment, markup: Markup | undefined) => void
   canPreviewAttachment: (attachment: Attachment) => boolean
   floatingTargetContent?: ReactNode
   floatingCenterContent?: ReactNode
@@ -301,6 +309,7 @@ export const MobileComposerChrome = memo(function MobileComposerChrome({
   const card: Record<RampColor, string> = glass || hardwareSkin || One.platform === 'android'
     ? app
     : generatedThemes[scheme === 'dark' ? 'light_white' : 'light_black']
+  const markup = useAttachmentMarkup(markUpAttachment)
   const composerDragRef = useGesture(composerDragGesture)
   const sendSwipeRef = useGesture(sendSwipeGesture)
   const expanded = glass && !collapsed ? 1 : 0
@@ -543,6 +552,9 @@ export const MobileComposerChrome = memo(function MobileComposerChrome({
                 ...(canPreviewAttachment(attachment)
                   ? [{ id: `preview-${index}`, title: 'Preview', onSelect: () => openAttachment(attachment) }]
                   : []),
+                ...(canMarkUp(attachment)
+                  ? [{ id: `markup-${index}`, title: attachment.markup ? 'Edit Markup' : 'Mark Up', onSelect: () => markup.open(attachment) }]
+                  : []),
                 { id: `remove-${index}`, title: 'Remove', destructive: true, onSelect: () => removeAttachments([attachment]) },
               ],
             })),
@@ -674,199 +686,203 @@ export const MobileComposerChrome = memo(function MobileComposerChrome({
   )
 
   return (
-    <div className="tm-composer" data-one-id="mobile-composer" motion={composerMotion}>
-      <Skinned
-        skin="composer.content"
-        render={
-          <div
-            ref={glass ? composerDragRef : undefined}
-            className="tm-composer-content"
-            data-glass={glass || undefined}
-            motion={glassMotion?.content}
-            style={flush ? { marginInline: 0 } : !glass && sideInset !== undefined ? { paddingInline: sideInset } : undefined}
-          />
-        }
-      >
+    <>
+      {markup.editor}
+      <div className="tm-composer" data-one-id="mobile-composer" motion={composerMotion}>
         <Skinned
-          skin="composer.card"
-          state={{ glass, focused: !collapsed, recording: voiceVisuallyActive }}
+          skin="composer.content"
           render={
             <div
-              ref={glass ? undefined : composerDragRef}
-              className="tm-composer-card"
-              data-testid="mobile-composer-card"
+              ref={glass ? composerDragRef : undefined}
+              className="tm-composer-content"
               data-glass={glass || undefined}
-              data-retro-reply={retroReply || undefined}
-              motion={glassMotion?.card}
-              // the reply's tools sit under its text, resting or editing
-              style={retroReply ? { paddingBottom: RETRO_REPLY_CONTROLS_HEIGHT } : undefined}
+              motion={glassMotion?.content}
+              style={flush ? { marginInline: 0 } : !glass && sideInset !== undefined ? { paddingInline: sideInset } : undefined}
             />
           }
         >
           <Skinned
-            skin={retro ? 'retro.bar' : 'composer.surface'}
+            skin="composer.card"
             state={{ glass, focused: !collapsed, recording: voiceVisuallyActive }}
-            className="tm-composer-background"
-            data-glass={glass || undefined}
-            style={retro || flush ? { borderRadius: 0 } : undefined}
-          >
-            {retro || glass ? null : (
-              <Skinned
-                skin="composer.fill"
-                className="tm-composer-fill"
-                style={{ background: HAS_GLASS ? card.color1 : 'var(--pageBg)' }}
-              />
-            )}
-            {/* the fill sits under a clear glass rather than replacing the
-                material, so the specular edge and blur survive. */}
-            {(glass || HAS_GLASS) && !retro ? (
-              <SkinnedGlass
-                radius={28}
-                variant={glass ? 'regular' : 'clear'}
-                skin="composer.glass"
-                skinState={{
-                  dark: scheme === 'dark' ? 1 : 0,
-                  focused: !collapsed ? 1 : 0,
-                  flush,
-                  recording: voiceVisuallyActive ? 1 : 0,
-                  dpr: globalThis.devicePixelRatio || 3,
-                  tiltX: composerTilt.tiltX,
-                  tiltY: composerTilt.tiltY,
-                }}
-              />
-            ) : null}
-          </Skinned>
-          {glass ? null : (
-            // two slots hang off the card's top edge: identity on the left
-            // (the overview's pill, or the chat's model and effort pills),
-            // the control strip on the right, and the center between them.
-            <div className="tm-composer-corners">
-              {reactionsMenu || targetNode ? (
-                <div className="tm-composer-row">
-                  {reactionsMenu}
-                  {targetNode}
-                  {draftTarget}
-                </div>
-              ) : null}
-              <div className="tm-composer-corner-center" style={reactionsMenu || targetNode ? undefined : { marginLeft: 44 }}>
-                {draftLabel ? null : floatingCenterContent}
-              </div>
-              <CornerPill>{controlStripButtons}</CornerPill>
-            </div>
-          )}
-          <div ref={bodyRef} className="tm-composer-body" style={hardwareSkin ? { paddingLeft: 11, paddingRight: 11 } : undefined}>
-            <ComposerMentionSuggestions query={mentionQuery} color={card.color12} onSelect={onCompleteMention} />
-            {commandDraft === null ? null : (
-              <ComposerSlashCommands matches={slashCommandMatches(commandDraft, agentCommands)} inset={COMMAND_INSET} onSelect={onCompleteCommand} />
-            )}
-            {heldMailNotice ? (
-              <div className="tm-composer-notice" data-testid="mobile-composer-held-mail" style={{ color: card.color11 }}>
-                <span>
-                  {heldMailNotice.count === 1
-                    ? '1 message arrived while paused'
-                    : `${heldMailNotice.count} messages arrived while paused`}
-                </span>
-                <button type="button" className="tm-composer-text-button" aria-label="Send held messages" style={{ color: card.color12 }} onClick={heldMailNotice.onSend}>
-                  Send
-                </button>
-                <button type="button" className="tm-composer-text-button" aria-label="Clear held messages" style={{ color: card.color10 }} onClick={heldMailNotice.onClear}>
-                  Clear
-                </button>
-              </div>
-            ) : null}
-            {glass ? (
-              // one piece of glass: at rest the corner content, input and
-              // controls share a line; focus or a draft gives the input the
-              // full width and drops the buttons to a row under it. the input
-              // keeps its place in the tree either way, so focus survives.
+            render={
               <div
-                className="tm-composer-glass-body"
-                style={hardwareSkin
-                  ? { paddingLeft: 0, paddingRight: 0, paddingBottom: GLASS_HARDWARE_BODY_BOTTOM }
-                  : { paddingBottom: retroReply ? 0 : GLASS_BODY_BOTTOM }}
-              >
-                {retroReplySheet ? (
-                  <div className="tm-composer-retro-header" data-testid="retro-reply-bar">
-                    <Skinned as="button" type="button" skin="retro.bar.button" {...retroBarButton} style={retroReplyButtonStyle} onClick={dismissMobileKeyboard}>
-                      {hasDraft ? 'Done' : 'Cancel'}
-                    </Skinned>
-                    <div style={{ flex: 1 }}><RetroBarTitle>Reply</RetroBarTitle></div>
-                    {sendControl}
+                ref={glass ? undefined : composerDragRef}
+                className="tm-composer-card"
+                data-testid="mobile-composer-card"
+                data-glass={glass || undefined}
+                data-retro-reply={retroReply || undefined}
+                motion={glassMotion?.card}
+                // the reply's tools sit under its text, resting or editing
+                style={retroReply ? { paddingBottom: RETRO_REPLY_CONTROLS_HEIGHT } : undefined}
+              />
+            }
+          >
+            <Skinned
+              skin={retro ? 'retro.bar' : 'composer.surface'}
+              state={{ glass, focused: !collapsed, recording: voiceVisuallyActive }}
+              className="tm-composer-background"
+              data-glass={glass || undefined}
+              style={retro || flush ? { borderRadius: 0 } : undefined}
+            >
+              {retro || glass ? null : (
+                <Skinned
+                  skin="composer.fill"
+                  className="tm-composer-fill"
+                  style={{ background: HAS_GLASS ? card.color1 : 'var(--pageBg)' }}
+                />
+              )}
+              {/* the fill sits under a clear glass rather than replacing the
+                  material, so the specular edge and blur survive. */}
+              {(glass || HAS_GLASS) && !retro ? (
+                <SkinnedGlass
+                  radius={28}
+                  variant={glass ? 'regular' : 'clear'}
+                  skin="composer.glass"
+                  skinState={{
+                    dark: scheme === 'dark' ? 1 : 0,
+                    focused: !collapsed ? 1 : 0,
+                    flush,
+                    recording: voiceVisuallyActive ? 1 : 0,
+                    dpr: globalThis.devicePixelRatio || 3,
+                    tiltX: composerTilt.tiltX,
+                    tiltY: composerTilt.tiltY,
+                  }}
+                />
+              ) : null}
+            </Skinned>
+            {glass ? null : (
+              // two slots hang off the card's top edge: identity on the left
+              // (the overview's pill, or the chat's model and effort pills),
+              // the control strip on the right, and the center between them.
+              <div className="tm-composer-corners">
+                {reactionsMenu || targetNode ? (
+                  <div className="tm-composer-row">
+                    {reactionsMenu}
+                    {targetNode}
+                    {draftTarget}
                   </div>
                 ) : null}
-                {retroReply ? (
-                  <div className="tm-composer-retro-input-row">
-                    {glassInputShell}
-                    {collapsed ? sendControl : null}
-                  </div>
-                ) : glassInputShell}
-              </div>
-            ) : (
-              <div className="tm-composer-input-row">
-                <div className="tm-composer-input-shell">{inputField}</div>
-                {/* send stays centred on the row as the input grows */}
-                <div className="tm-composer-row" style={{ gap: 2 }}>
-                  {sendLeadingContent}
-                  {sendControl}
+                <div className="tm-composer-corner-center" style={reactionsMenu || targetNode ? undefined : { marginLeft: 44 }}>
+                  {draftLabel ? null : floatingCenterContent}
                 </div>
+                <CornerPill>{controlStripButtons}</CornerPill>
               </div>
             )}
-          </div>
-        </Skinned>
-        {glass ? (
-          <div
-            className="tm-composer-glass-controls"
-            data-testid="mobile-composer-controls"
-            data-retro-reply={retroReply || undefined}
-            motion={glassMotion?.controls}
-            style={hardwareSkin ? { height: 37, bottom: 9, left: 11, right: 11 } : undefined}
-          >
-            <div ref={glassLeftRef} className="tm-composer-row" data-even={iconBar || undefined} style={iconBar ? { flex: 2 } : undefined}>
-              {hardwareSkin ? (
-                <Skinned skin="composer.keywell">
-                  {reactions ? <HardwareKeycap as="div">{reactionsMenu}</HardwareKeycap> : reactionsMenu}
-                  {targetNode ? <HardwareKeycap as="div">{targetNode}</HardwareKeycap> : null}
-                  {draftTarget}
-                  {collapsed ? null : attachmentsButton ? <HardwareKeycap as="div">{attachmentsButton}</HardwareKeycap> : null}
-                  {undoClearButton ? <HardwareKeycap as="div">{undoClearButton}</HardwareKeycap> : null}
-                </Skinned>
-              ) : (
-                <>
-                  {reactionsMenu}
-                  {targetNode}
-                  {draftTarget}
-                  {collapsed ? null : attachmentsButton}
-                  {undoClearButton}
-                  {iconBar && restActions ? (
-                    <button type="button" className="tm-composer-icon-button" aria-label="Write a reply" data-testid="mobile-composer-write" onClick={() => inputRef.current?.focus()}>
-                      {restActions.write}
-                    </button>
+            <div ref={bodyRef} className="tm-composer-body" style={hardwareSkin ? { paddingLeft: 11, paddingRight: 11 } : undefined}>
+              <ComposerMentionSuggestions query={mentionQuery} color={card.color12} onSelect={onCompleteMention} />
+              {commandDraft === null ? null : (
+                <ComposerSlashCommands matches={slashCommandMatches(commandDraft, agentCommands)} inset={COMMAND_INSET} onSelect={onCompleteCommand} />
+              )}
+              {keyNotice ? <ComposerKeyNotice notice={keyNotice} colors={{ text: card.color11, action: card.color12, quiet: card.color10 }} /> : null}
+              {heldMailNotice ? (
+                <div className="tm-composer-notice" data-testid="mobile-composer-held-mail" style={{ color: card.color11 }}>
+                  <span>
+                    {heldMailNotice.count === 1
+                      ? '1 message arrived while paused'
+                      : `${heldMailNotice.count} messages arrived while paused`}
+                  </span>
+                  <button type="button" className="tm-composer-text-button" aria-label="Send held messages" style={{ color: card.color12 }} onClick={heldMailNotice.onSend}>
+                    Send
+                  </button>
+                  <button type="button" className="tm-composer-text-button" aria-label="Clear held messages" style={{ color: card.color10 }} onClick={heldMailNotice.onClear}>
+                    Clear
+                  </button>
+                </div>
+              ) : null}
+              {glass ? (
+                // one piece of glass: at rest the corner content, input and
+                // controls share a line; focus or a draft gives the input the
+                // full width and drops the buttons to a row under it. the input
+                // keeps its place in the tree either way, so focus survives.
+                <div
+                  className="tm-composer-glass-body"
+                  style={hardwareSkin
+                    ? { paddingLeft: 0, paddingRight: 0, paddingBottom: GLASS_HARDWARE_BODY_BOTTOM }
+                    : { paddingBottom: retroReply ? 0 : GLASS_BODY_BOTTOM }}
+                >
+                  {retroReplySheet ? (
+                    <div className="tm-composer-retro-header" data-testid="retro-reply-bar">
+                      <Skinned as="button" type="button" skin="retro.bar.button" {...retroBarButton} style={retroReplyButtonStyle} onClick={dismissMobileKeyboard}>
+                        {hasDraft ? 'Done' : 'Cancel'}
+                      </Skinned>
+                      <div style={{ flex: 1 }}><RetroBarTitle>Reply</RetroBarTitle></div>
+                      {sendControl}
+                    </div>
                   ) : null}
-                </>
-              )}
-            </div>
-            {iconBar && restActions ? <div className="tm-composer-rest-actions">{restActions.content}</div> : <div className="tm-composer-spacer" />}
-            <div ref={glassRightRef} className="tm-composer-row" data-even={iconBar || undefined} style={iconBar ? { flex: 1 } : undefined}>
-              {hardwareSkin ? (
-                <Skinned skin="composer.keywell">
-                  {controlsLeadingContent}
-                  {controlStripButtons}
-                  {sendLeadingContent ? <HardwareKeycap as="div">{sendLeadingContent}</HardwareKeycap> : null}
-                  {collapsed && !showSendWhenCollapsed ? null : sendControl}
-                </Skinned>
+                  {retroReply ? (
+                    <div className="tm-composer-retro-input-row">
+                      {glassInputShell}
+                      {collapsed ? sendControl : null}
+                    </div>
+                  ) : glassInputShell}
+                </div>
               ) : (
-                <>
-                  {controlsLeadingContent}
-                  {controlStripButtons}
-                  {sendLeadingContent}
-                  {retroReply || (collapsed && !showSendWhenCollapsed) ? null : sendControl}
-                </>
+                <div className="tm-composer-input-row">
+                  <div className="tm-composer-input-shell">{inputField}</div>
+                  {/* send stays centred on the row as the input grows */}
+                  <div className="tm-composer-row" style={{ gap: 2 }}>
+                    {sendLeadingContent}
+                    {sendControl}
+                  </div>
+                </div>
               )}
             </div>
-          </div>
-        ) : null}
-      </Skinned>
-    </div>
+          </Skinned>
+          {glass ? (
+            <div
+              className="tm-composer-glass-controls"
+              data-testid="mobile-composer-controls"
+              data-retro-reply={retroReply || undefined}
+              motion={glassMotion?.controls}
+              style={hardwareSkin ? { height: 37, bottom: 9, left: 11, right: 11 } : undefined}
+            >
+              <div ref={glassLeftRef} className="tm-composer-row" data-even={iconBar || undefined} style={iconBar ? { flex: 2 } : undefined}>
+                {hardwareSkin ? (
+                  <Skinned skin="composer.keywell">
+                    {reactions ? <HardwareKeycap as="div">{reactionsMenu}</HardwareKeycap> : reactionsMenu}
+                    {targetNode ? <HardwareKeycap as="div">{targetNode}</HardwareKeycap> : null}
+                    {draftTarget}
+                    {collapsed ? null : attachmentsButton ? <HardwareKeycap as="div">{attachmentsButton}</HardwareKeycap> : null}
+                    {undoClearButton ? <HardwareKeycap as="div">{undoClearButton}</HardwareKeycap> : null}
+                  </Skinned>
+                ) : (
+                  <>
+                    {reactionsMenu}
+                    {targetNode}
+                    {draftTarget}
+                    {collapsed ? null : attachmentsButton}
+                    {undoClearButton}
+                    {iconBar && restActions ? (
+                      <button type="button" className="tm-composer-icon-button" aria-label="Write a reply" data-testid="mobile-composer-write" onClick={() => inputRef.current?.focus()}>
+                        {restActions.write}
+                      </button>
+                    ) : null}
+                  </>
+                )}
+              </div>
+              {iconBar && restActions ? <div className="tm-composer-rest-actions">{restActions.content}</div> : <div className="tm-composer-spacer" />}
+              <div ref={glassRightRef} className="tm-composer-row" data-even={iconBar || undefined} style={iconBar ? { flex: 1 } : undefined}>
+                {hardwareSkin ? (
+                  <Skinned skin="composer.keywell">
+                    {controlsLeadingContent}
+                    {controlStripButtons}
+                    {sendLeadingContent ? <HardwareKeycap as="div">{sendLeadingContent}</HardwareKeycap> : null}
+                    {collapsed && !showSendWhenCollapsed ? null : sendControl}
+                  </Skinned>
+                ) : (
+                  <>
+                    {controlsLeadingContent}
+                    {controlStripButtons}
+                    {sendLeadingContent}
+                    {retroReply || (collapsed && !showSendWhenCollapsed) ? null : sendControl}
+                  </>
+                )}
+              </div>
+            </div>
+          ) : null}
+        </Skinned>
+      </div>
+    </>
   )
 })
 

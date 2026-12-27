@@ -3,7 +3,8 @@ export const TEXTAREA_LINE_HEIGHT = 20
 export const TEXTAREA_FONT_SIZE = 15
 
 export type Attachment = {
-  kind: 'file' | 'image'
+  // a key is a pasted secret the session's machine keeps in a private file
+  kind: 'file' | 'image' | 'key'
   id?: string
   shareId?: string
   name?: string
@@ -15,6 +16,8 @@ export type Attachment = {
   marker?: string
   snippet?: string
   pendingUpload?: import('~/features/tm/api').StoreAttachmentInput
+  // drawn into the picture when it is sent
+  markup?: import('./markup/marks').Markup
 }
 
 export type ComposerSubmitState = {
@@ -47,13 +50,20 @@ export function appendVoiceDictationNote(text: string) {
   return `${trimmed}\n\n${VOICE_DICTATION_NOTE}`
 }
 
+const KEY_NOTE = '(private file, deleted after 24 hours; never print it)'
+
+// the chat shows a hidden key as its marker; only the agent needs the path.
+export function hideKeyPaths(text: string) {
+  return text.includes(KEY_NOTE) ? text.replace(/(\[key [^\]\n]+\]) [^\n]*?\(private file, deleted after 24 hours; never print it\)/g, '$1') : text
+}
+
 export function messageWithAttachments(text: string, attachments: Attachment[]) {
   if (!attachments.length) return text
   const unresolved: string[] = []
   let resolvedText = text
   attachments.forEach((attachment, index) => {
     const marker = attachmentMarker(attachment, index)
-    const resolved = `${marker} ${attachment.path}`
+    const resolved = `${marker} ${attachment.path}${attachment.kind === 'key' ? ` ${KEY_NOTE}` : ''}`
     if (resolvedText.includes(marker)) {
       resolvedText = resolvedText.split(marker).join(resolved)
     } else {
@@ -157,6 +167,12 @@ export function extractInsertedImagePaths(previous: string, next: string): { dra
   if (!paths.length) return null
   const draft = previous.slice(0, edit.start) + previous.slice(edit.end)
   return { draft, paths }
+}
+
+const MARKABLE_TYPES = new Set(['image/png', 'image/jpeg', 'image/webp'])
+
+export function canMarkUp(attachment: Attachment) {
+  return !!attachment.previewUri && !!attachment.mimeType && MARKABLE_TYPES.has(attachment.mimeType)
 }
 
 export function attachmentKey(attachment: Attachment) {

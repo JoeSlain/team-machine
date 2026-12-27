@@ -5,6 +5,7 @@ import { Values, useValue } from 'one/values'
 import { Gestures } from 'one/gestures'
 import { ease } from './ease'
 import { memo, useCallback, useEffect, useInsertionEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { useKeyNotice } from './useKeyNotice'
 import { useLatestRef, useStableCallback } from './useStableCallback'
 import { finishMobileVoiceRecording } from './mobileVoiceActivity'
 import { hideToast, showToast } from '~/interface/platform/toast'
@@ -69,7 +70,7 @@ import {
   mobileComposerTextInputBehavior,
   type AttachSource,
 } from './mobileComposerModel'
-import { normalizeSttEngine } from './sttTypes'
+import { useSttEngine } from './sttEnginePref'
 import { MobileComposerChrome } from './MobileComposerChrome'
 import { mentionAtCaret } from './sessionMentions'
 import {
@@ -316,7 +317,7 @@ export const MobileComposer = memo(function MobileComposer({
 }: MobileComposerProps) {
   const conformanceScenario = useConformanceScenario()
   const speechConfig = useTeamMachineSpeechConfig()
-  const sttEngine = normalizeSttEngine(speechConfig.stt_engine)
+  const sttEngine = useSttEngine()
   const customDictionary = speechConfig.custom_dictionary
   const sessionId = explicitSessionId ?? session?.id ?? ''
   const router = useRouter()
@@ -776,7 +777,7 @@ export const MobileComposer = memo(function MobileComposer({
   async function copyAttachment(attachment: Attachment, source: SessionRow | undefined, sourceId: string, targetId: string) {
     if (attachment.pendingUpload) {
       const uploaded = await stageComposerAttachment({ ...attachment.pendingUpload, sessionId: targetId })
-      return { ...uploaded, marker: attachment.marker }
+      return { ...uploaded, marker: attachment.marker, markup: attachment.markup }
     }
     const item = attachmentShare(attachment, source, sourceId)
     if (!item) throw new Error('Attachment is unavailable. Add it again and resend.')
@@ -816,7 +817,7 @@ export const MobileComposer = memo(function MobileComposer({
     }
     await One.FileSystem.delete(temporary.uri).catch(() => {})
     if (copyFailure) throw copyFailure.error
-    return { ...uploaded!, marker: attachment.marker }
+    return { ...uploaded!, marker: attachment.marker, markup: attachment.markup }
   }
 
   function removeAttachments(removed: readonly Attachment[]) {
@@ -1711,6 +1712,20 @@ export const MobileComposer = memo(function MobileComposer({
     })
   })
 
+  const keyNotice = useKeyNotice({
+    sessionId: sessionId || undefined,
+    apply: (target, next) => {
+      if (sessionIdRef.current !== target) return stashComposerDraft(target, next)
+      inputRef.current?.replaceDraft(next.draft)
+      updateAttachments(next.attachments, next.draft)
+    },
+    hold: (work, target) => {
+      attachmentUploads.current.set(work, target)
+      void work.finally(() => attachmentUploads.current.delete(work))
+    },
+    onError: setControlError,
+  })
+
   const heldMailNotice =
     heldMailNoticeCount > 0 && heldNotice
       ? {
@@ -1741,9 +1756,11 @@ export const MobileComposer = memo(function MobileComposer({
       onRestingLayout={onRestingLayout}
       onChromeOverhangChange={handleChromeOverhangChange}
       attachments={attachments}
+      keyNotice={keyNotice}
       heldMailNotice={heldMailNotice}
       removeAttachments={removeAttachments}
       openAttachment={openAttachment}
+      markUpAttachment={(marked, markup) => updateAttachments(attachmentsRef.current.map((item) => attachmentKey(item) === attachmentKey(marked) ? { ...item, markup } : item))}
       canPreviewAttachment={(attachment) => !!attachment.shareId || sessionShares.some((share) => share.id === attachment.shareId || share.path === attachment.path)}
       floatingTargetContent={floatingTargetContent}
       floatingCenterContent={floatingCenterContent}

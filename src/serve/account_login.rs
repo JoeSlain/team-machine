@@ -24,6 +24,12 @@ pub(super) enum Request {
         account: String,
         attempt: String,
     },
+    Ask {
+        provider: String,
+        model: String,
+        system: String,
+        text: String,
+    },
     Install {
         provider: String,
     },
@@ -41,6 +47,30 @@ pub(super) enum Request {
     Cancel {
         id: String,
     },
+    /// the key an API key is sealed to, so nothing between the app and this machine can read it.
+    SealingKey,
+    SaveKey {
+        provider: String,
+        account: String,
+        #[serde(default)]
+        replace: bool,
+        sealed: String,
+    },
+}
+
+static SEALING_KEYS: std::sync::LazyLock<(zeroize::Zeroizing<[u8; 32]>, [u8; 32])> =
+    std::sync::LazyLock::new(|| {
+        crate::commands::secret::sealing_keys().expect("derive a public key")
+    });
+
+fn save_key(provider: &str, account: &str, replace: bool, sealed: &str) -> Result<()> {
+    let (private_key, public_key) = &*SEALING_KEYS;
+    let sealed = sealed.strip_prefix("sealed:").context("unsealed key")?;
+    let context = format!("{provider}/{account}");
+    let key = crate::commands::secret::open(private_key, public_key, &context, sealed)
+        .map_err(|_| anyhow::anyhow!("The machine restarted. Try again."))?;
+    let provider = crate::accounts::AccountProvider::parse(provider)?;
+    LoginTarget::from_key(&provider, account, replace, &key)
 }
 
 struct Pending {
@@ -318,6 +348,23 @@ pub(super) async fn handle(
             mirror_accounts_to_sync(&state).await;
             Ok(reply(serde_json::json!({ "outcome": outcome })))
         }
+        Request::Ask {
+            provider,
+            model,
+            system,
+            text,
+        } => {
+            let text = tokio::task::spawn_blocking(move || {
+                crate::commands::account::ask(&provider, &model, &system, &text)
+            })
+            .await
+            .map_err(|_| ApiError::internal("The model did not answer."))?
+            .map_err(|error| {
+                tracing::warn!("ask a small model: {error:#}");
+                ApiError::bad_request("The model did not answer.")
+            })?;
+            Ok(reply(serde_json::json!({ "text": text })))
+        }
         Request::Install { provider } => {
             if !actor.has_operator_tier_authority() {
                 require_actor(
@@ -446,6 +493,27 @@ pub(super) async fn handle(
                 .wait_for(|done| *done)
                 .await
                 .map_err(|_| failed())?;
+            Ok(reply(Json::Null))
+        }
+        Request::SealingKey => {
+            use base64::Engine;
+            let public_key =
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(SEALING_KEYS.1);
+            Ok(reply(serde_json::json!({ "public_key": public_key })))
+        }
+        Request::SaveKey {
+            provider,
+            account,
+            replace,
+            sealed,
+        } => {
+            tokio::task::spawn_blocking(move || save_key(&provider, &account, replace, &sealed))
+                .await
+                .map_err(|_| failed())?
+                // the outermost message only: it says why the provider or the name was refused.
+                .map_err(|error| ApiError::bad_request(error.to_string()))?;
+            *state.reference_projection_next_reconcile.lock().await = Instant::now();
+            mirror_accounts_to_sync(&state).await;
             Ok(reply(Json::Null))
         }
         Request::Cancel { id } => {

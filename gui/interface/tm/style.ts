@@ -116,18 +116,16 @@ export function useShadowScheme(): ShadowScheme {
 // ONE layer: this is a very wide element (~1100px), so a second wide-blur layer
 // would be paid on every transcript scroll frame for no visible gain at this weight.
 const COMPOSER_PILL: Record<ShadowScheme, string> = {
-  light: '0 0 0 0.5px rgba(128,128,128,0.3), 0 4px 10px -5px rgba(15,18,28,0.1)',
-  // No dark reference capture exists to measure. A near-black drop on the dark
-  // page would barely register, so this keeps the same geometry at the depth the
-  // other dark surfaces use.
-  dark: '0 0 0 0.5px rgba(128,128,128,0.3), 0 4px 10px -5px rgba(0,0,0,0.4)',
+  light: '0 0 0 0.5px rgba(128,128,128,0.18), 0 4px 10px -5px rgba(15,18,28,0.1)',
+  // in the dark its fill already sets it apart from the page
+  dark: '0 4px 10px -5px rgba(0,0,0,0.4)',
 }
 export function composerPillShadow(scheme: ShadowScheme) {
   return COMPOSER_PILL[scheme]
 }
 // frosted, so the transcript scrolling under a composer or its notices stays behind the text
 export function composerSurface(scheme: ShadowScheme) {
-  return scheme === 'dark' ? 'color-mix(in srgb, var(--color3) 80%, transparent)' : 'rgba(255, 255, 255, 0.8)'
+  return scheme === 'dark' ? 'color-mix(in srgb, var(--color4) 80%, transparent)' : 'rgba(255, 255, 255, 0.8)'
 }
 
 // the info chip's marks set in SF Rounded where the platform has it. the app engine's

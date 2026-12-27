@@ -6,6 +6,7 @@ import {
   combineActivityGroupSummaryCounts,
   toolChip,
 } from '~/features/tm/activityGroup'
+import { hideKeyPaths } from '../composerModel'
 import { attachmentGroupItems, buildAttachmentFeedGroups, isUserAttachmentGroup, type AttachmentGroup } from '../sessionAttachments'
 import { isImagePath } from '../shareMedia'
 import { normalizeConversation, type ConversationQuestionState } from '../conversationNormalization'
@@ -512,7 +513,7 @@ function userMessageRow(item: ActivityItem, text: string): UserRow {
       display = shareReply.body
     }
   }
-  display = stripLaunchWrapper(display)
+  display = hideKeyPaths(stripLaunchWrapper(display))
   const launched = sender ? launchTask(display) : undefined
   if (launched) display = launched.body
   const row: UserRow = {

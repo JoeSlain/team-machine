@@ -44,7 +44,9 @@ import {
 } from 'team-machine'
 import { inUse, pruneRetainedExecutables, publishNativeVersion, shellInstall } from './lib/native'
 import {
+  checkApiKey,
   collectConversationFiles,
+  filesFromKey,
   normalizeHome,
   validateConversationId,
   withConfigLock,
@@ -52,6 +54,7 @@ import {
 } from './lib/credentials'
 
 const AUTH_FILE = 'antigravity-oauth-token'
+const API_KEY_FILE = 'gemini-api-key'
 const ONBOARDING_FILE = 'cache/onboarding.json'
 const MAX_CREDENTIAL_BYTES = 1024 * 1024
 
@@ -127,7 +130,9 @@ function profileHome(home: string, loginHome: string): string | null {
 function profileEnvironment(home: string, ctx: ScriptContext): Record<string, string> {
   const profile = profileHome(home, ctx.loginHome)
   if (!profile) return {}
+  const key = readApiKey(home)
   return {
+    ...(key ? { GEMINI_API_KEY: key } : {}),
     HOME: profile,
     AGY_CLI_FORCE_FILE_TOKEN_STORAGE: '1',
     TM_HOME: ctx.stateDir,
@@ -235,6 +240,13 @@ function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
+const checkGeminiKey = (key: string) =>
+  checkApiKey('https://generativelanguage.googleapis.com/v1beta/models?pageSize=1', { 'x-goog-api-key': key })
+
+function readApiKey(home: string): string | undefined {
+  return readRegularFile(join(home, API_KEY_FILE))?.toString('utf8')
+}
+
 function fileHasToken(value: unknown): boolean {
   if (!isObject(value) || !isObject(value.token)) return false
   const token = value.token
@@ -273,7 +285,7 @@ function defaultAgyHome(ctx: ScriptContext): string {
 function inspectSignedIn(home: string, ctx: ScriptContext): HarnessSignedInResult {
   const onboardingPath = join(home, ONBOARDING_FILE)
   const tokenPath = join(home, AUTH_FILE)
-  const cacheFiles = [onboardingPath, tokenPath]
+  const cacheFiles = [onboardingPath, tokenPath, join(home, API_KEY_FILE)]
   const keychainChecked = usesKeychain(home, ctx)
   const hasKeychain = keychainLogin(home, ctx)
   const tokenValue = !hasKeychain ? readJsonFile(tokenPath) : null
@@ -301,6 +313,7 @@ function inspectSignedIn(home: string, ctx: ScriptContext): HarnessSignedInResul
     }
   }
   const hasFileCredential =
+    readApiKey(home) !== undefined ||
     fileHasToken(tokenValue) ||
     (isObject(tokenValue) &&
       typeof tokenValue.id_token === 'string' &&
@@ -414,7 +427,9 @@ export function agyUsageFromAnswer(answer: { command?: { data?: { groups?: { buc
 
 // /usage answers as a local command (no turn, no tokens), so the timed
 // health refresh may run it.
-function agyUsage({ ctx, env }: HarnessUsageInput): HarnessUsageResult {
+async function agyUsage({ ctx, env }: HarnessUsageInput): Promise<HarnessUsageResult> {
+  const key = env.AGY_HOME && readApiKey(env.AGY_HOME)
+  if (key) return checkGeminiKey(key)
   const bin = resolveAgyBinary(ctx)
   if (!bin) throw new Error('agy is not installed')
   const result = spawnSync(bin, ['--print', '/usage', '--output-format', 'json'], {
@@ -433,9 +448,11 @@ function agyUsage({ ctx, env }: HarnessUsageInput): HarnessUsageResult {
 
 export async function ensureAgyFirstRunSettings(configDir: string): Promise<void> {
   const onboardingPath = join(configDir, ONBOARDING_FILE)
+  // agy ignores a key until its settings name the provider
+  const usesKey = readApiKey(configDir) !== undefined
   try {
     const onboarding = JSON.parse(readFileSync(onboardingPath, 'utf8'))
-    if (isObject(onboarding) && onboarding.onboardingComplete === true) return
+    if (!usesKey && isObject(onboarding) && onboarding.onboardingComplete === true) return
   } catch {
     // onboarding missing or unreadable -> ensure first-run TUI defaults
   }
@@ -454,6 +471,10 @@ export async function ensureAgyFirstRunSettings(configDir: string): Promise<void
       throw new Error(`agy settings at ${settingsPath} must contain a JSON object`)
     }
     let changed = false
+    if (usesKey && settings.modelProvider !== 'gemini') {
+      settings.modelProvider = 'gemini'
+      changed = true
+    }
     if (!Object.hasOwn(settings, 'colorScheme')) {
       settings.colorScheme = 'terminal'
       changed = true
@@ -517,16 +538,17 @@ export default defineHarness({
         const profile = home ? profileHome(home, ctx.loginHome) : null
         return {
           profileHome: account ? `~/.agy-profiles/${account}/.gemini/antigravity-cli` : undefined,
-          primaryFiles: [AUTH_FILE],
+          primaryFiles: [AUTH_FILE, API_KEY_FILE],
           companionFiles: [ONBOARDING_FILE],
           keychainItems: profile ? [] : [{ service: 'gemini', account: 'antigravity' }],
         }
       }
       case 'read': {
         if (!home) throw new Error('agy credential read requires an account home')
+        const key = readRegularFile(join(home, API_KEY_FILE))
         const tokenPath = join(home, AUTH_FILE)
-        const keychain = keychainLogin(home, ctx, true)
-        const token = Buffer.isBuffer(keychain) ? keychain : readRegularFile(tokenPath)
+        const keychain = !key && keychainLogin(home, ctx, true)
+        const token = key ?? (Buffer.isBuffer(keychain) ? keychain : readRegularFile(tokenPath))
         if (!token) {
           throw new Error(`read ${tokenPath}; log in to this account first`)
         }
@@ -536,14 +558,22 @@ export default defineHarness({
           throw new Error(`read ${onboardingPath}; finish first-run onboarding first`)
         }
         return {
-          primary: { path: AUTH_FILE, contentBase64: token.toString('base64') },
+          primary: { path: key ? API_KEY_FILE : AUTH_FILE, contentBase64: token.toString('base64') },
           companions: [
             { path: ONBOARDING_FILE, contentBase64: onboarding.toString('base64') },
           ],
         }
       }
+      case 'fromKey':
+        return filesFromKey(contentBase64, checkGeminiKey, (key) => [
+          [API_KEY_FILE, key],
+          [ONBOARDING_FILE, JSON.stringify({ onboardingComplete: true })],
+        ])
       case 'validate': {
         const raw = Buffer.from(contentBase64 ?? '', 'base64')
+        if (file === API_KEY_FILE) {
+          return /^[\w.-]+$/.test(raw.toString('utf8')) ? { valid: true } : { valid: false, error: 'API key must be one line' }
+        }
         let parsed: unknown
         try {
           parsed = JSON.parse(raw.toString('utf8'))

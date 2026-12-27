@@ -3049,6 +3049,12 @@ enum AccountCommand {
         config_dir: Option<String>,
         #[arg(long = "default", help = "Make this the provider default account")]
         make_default: bool,
+        #[arg(
+            long,
+            conflicts_with_all = ["home", "config_dir", "make_default"],
+            help = "Use an API key from stdin instead of signing in; it bills per use, so the account starts paused"
+        )]
+        api_key_stdin: bool,
     },
     #[command(about = "Remove an account and its encrypted fleet snapshot")]
     Remove { provider: String, account: String },
@@ -3060,6 +3066,12 @@ enum AccountCommand {
         account: String,
         #[arg(long, help = "Read a Claude setup token from stdin")]
         oauth_token_stdin: bool,
+        #[arg(
+            long,
+            conflicts_with = "oauth_token_stdin",
+            help = "Read a new API key from stdin"
+        )]
+        api_key_stdin: bool,
     },
     #[command(about = "Persist the active provider account for daemon-spawned agents")]
     Use {
@@ -3431,7 +3443,7 @@ struct RespawnArgs {
     #[arg(
         long,
         value_name = "PATH",
-        help = "Workspace for the replacement. With --resume, this must be an active managed worktree of the same repository on the owning machine"
+        help = "Workspace for the replacement. With --resume, this must be an active managed worktree of the same repository on the owning machine. A chat from outside any repository can also move into a repository's main checkout"
     )]
     cwd: Option<String>,
     #[arg(long, value_name = "MACHINE", help = "Replace on another machine")]
@@ -8724,21 +8736,25 @@ fn command_invocation(command: Command) -> Result<Invocation> {
                     home,
                     config_dir,
                     make_default,
+                    api_key_stdin,
                 } => AccountRequest::Add {
                     provider,
                     account,
                     home,
                     config_dir,
                     make_default,
+                    api_key_stdin,
                 },
                 AccountCommand::Login {
                     provider,
                     account,
                     oauth_token_stdin,
+                    api_key_stdin,
                 } => AccountRequest::Login {
                     provider,
                     account,
                     oauth_token_stdin,
+                    api_key_stdin,
                 },
                 AccountCommand::Use { provider, account } => {
                     AccountRequest::Use { provider, account }

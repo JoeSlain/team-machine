@@ -17,6 +17,8 @@ import { useHeldOverviewCards } from './useHeldOverviewCards'
 import { searchOverview } from './overviewSearchModel'
 import { useHeldValue } from './mobile/useStableMenuActions'
 import { useAttentionPlacement } from './attentionPref'
+import { putAwayBefore, usePutAwayDays } from './putAwayPref'
+import { nowMs } from '~/features/tm/now'
 import { useSharedLinks } from '~/features/tm/access/links'
 import { sharedOverviewItems } from './sharedOverviewItems'
 
@@ -206,6 +208,7 @@ export function useOverviewGridData({
   // a search shows every group open
   const effectiveCollapsed = searchQuery.trim() ? undefined : collapsedGroupIds
   const attentionPlacement = useAttentionPlacement()
+  const putAwayDays = usePutAwayDays()
   const sharedLinks = useSharedLinks()
   const visibleAttention = useMemo(() => {
     if (!attention?.length || searchQuery.trim()) return undefined
@@ -219,6 +222,7 @@ export function useOverviewGridData({
       visibleStuckCards,
       effectiveCollapsed,
       visibleEmptyProjects,
+      putAwayBefore(putAwayDays, nowMs()),
     )
     let nextItems = items
     if (activeFilter === OVERVIEW_ALL_ID && !searchQuery.trim() && !selectedMachineIds?.length) {
@@ -274,7 +278,7 @@ export function useOverviewGridData({
       // this change opened or closed a group, so the list animates it
       toggled: !!previous && previous.collapsed !== effectiveCollapsed,
     }
-  }, [activeFilter, attentionPlacement, effectiveCollapsed, sharedLinks, visibleAttention, visibleRecentlyClosed, visible, visibleStuckCards, searchQuery, selectedMachineIds, slotLanes, visibleEmptyProjects])
+  }, [activeFilter, attentionPlacement, effectiveCollapsed, putAwayDays, sharedLinks, visibleAttention, visibleRecentlyClosed, visible, visibleStuckCards, searchQuery, selectedMachineIds, slotLanes, visibleEmptyProjects])
   const listItems = held.items
 
   return {

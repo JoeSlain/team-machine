@@ -165,6 +165,7 @@ import { BarInsets } from './overview/BarInsets.native'
 import { setStoredDemoLaunch, storedDemoLaunch } from '~/features/tm/demoLaunchFlag'
 import { AwayFromHomeSheet, awayFromHomeOffered, markAwayFromHomeOffered } from './overview/AwayFromHomeSheet.native'
 import { classifyEndpoint } from '../endpointDisplay'
+import { SnoozeSheet } from '../SnoozeSheet'
 import { useNeedsAttention } from '../useNeedsAttention'
 import { IS_ANDROID } from '~/features/tm/platform'
 const boardBars = style(column, fill)
@@ -1474,6 +1475,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
         relaunchAvailable: !!spawnIntentForSession(session),
         getSessions,
         getMachines,
+        getProjects: readBoardRows,
         onOrganize: () => startReparentSession(session.id),
         // The selected wide overview chat owns the terminal surface. A shell has
         // no chat to swap to, and regular rows already open on tap.
@@ -1494,6 +1496,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
           title: 'New Child Session',
           onSelect: () => onAddSession(id),
         },
+        onAsked: chatTarget ? undefined : () => void openMobileChat(id),
         onAfterRestart: (newSessionId) => {
           void openMobileChat(newSessionId, { waitForSession: true })
         },
@@ -1504,7 +1507,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
         },
       })
     },
-    [commands, effectiveTargetIdRef, mainSurface, onAddSession, openCloseReason, openSiblingSheet, startReparentSession, toggleMainSurfaceFromMenu]
+    [commands, effectiveTargetIdRef, mainSurface, onAddSession, openCloseReason, openSiblingSheet, readBoardRows, startReparentSession, toggleMainSurfaceFromMenu]
   )
   const getSessionMenuActions = useCallback(
     (session: SessionRow, chatTarget: boolean) => buildSessionMenuActions(session, chatTarget, readMenuSessionRows, readMenuMachines),
@@ -2493,6 +2496,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
             onOpenSession={onOpenSession}
           />
         ) : null}
+        <SnoozeSheet {...attention.snoozeSheet} />
         {slotLane && slotsEditor ? (
           <SlotsSheet
             key={slotsEditor.visit}

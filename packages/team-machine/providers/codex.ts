@@ -17,12 +17,15 @@ import {
   type HarnessSignedInResult,
   type HarnessUsageInput,
   type HarnessUsageResult,
+  type HarnessAskInput,
   type HarnessUseResetInput,
   type HarnessUseResetOutcome,
   type ScriptContext,
 } from 'team-machine'
 import {
+  checkApiKey,
   checkFileRestoreConflict,
+  filesFromKey,
   isObject,
   normalizeHome,
   readRegularCredential,
@@ -35,7 +38,7 @@ import {
   writeAtomicPrivate,
 } from './lib/credentials'
 import {
-  checked, findBinary, inUse, pathBinary, pointLink, pruneRetainedExecutables, reportedVersion, run,
+  askCli, checked, findBinary, inUse, pathBinary, pointLink, pruneRetainedExecutables, reportedVersion, run,
 } from './lib/native'
 
 const release = /^\d+\.\d+\.\d+$/
@@ -158,6 +161,8 @@ function decodeCodexIdentity(authPath: string): HarnessAccountIdentity | null {
     return null
   }
 }
+
+const checkCodexKey = (key: string) => checkApiKey('https://api.openai.com/v1/models', { authorization: `Bearer ${key}` })
 
 function codexHomeDir(home: string | null, ctx: ScriptContext): string {
   return home ?? (process.env.CODEX_HOME?.trim() || join(ctx.home, '.codex'))
@@ -414,14 +419,14 @@ export default defineHarness({
     mkdirSync(home, { recursive: true })
     return { browserOrigin: 'https://auth.openai.com', command: 'codex', args: ['login'] }
   },
-  credentials({
+  async credentials({
     action,
     account,
     home: rawHome,
     contentBase64,
     primaryFile,
     force,
-  }: HarnessCredentialsInput): HarnessCredentialsResult {
+  }: HarnessCredentialsInput): Promise<HarnessCredentialsResult> {
     const home = normalizeHome(rawHome)
     switch (action) {
       case 'describe':
@@ -437,6 +442,10 @@ export default defineHarness({
         if (!bytes) return {}
         return { primary: toBlob('auth.json', bytes), companions: [] }
       }
+      case 'fromKey':
+        return filesFromKey(contentBase64, checkCodexKey, (key) => [
+          ['auth.json', JSON.stringify({ auth_mode: 'apikey', OPENAI_API_KEY: key })],
+        ])
       case 'validate':
         return validateJsonObject(contentBase64)
       case 'checkRestore':
@@ -526,7 +535,17 @@ export default defineHarness({
     }
   },
   async usage({ ctx, env }: HarnessUsageInput): Promise<HarnessUsageResult> {
+    const saved = readRegularCredential(codexHomeDir(env.CODEX_HOME ?? null, ctx), 'auth.json')
+    const auth = saved && JSON.parse(saved.toString('utf8'))
+    if (auth?.auth_mode === 'apikey') return checkCodexKey(auth.OPENAI_API_KEY)
     return codexUsageFromProbe(await codexProbe(ctx, env))
+  },
+  ask({ ctx, env, model, system, text }: HarnessAskInput): Promise<string> {
+    const bin = pathBinary(ctx, 'codex', join(ctx.loginHome, '.local/bin/codex')) ?? 'codex'
+    return askCli(ctx, [
+      bin, 'exec', '--ephemeral', '--skip-git-repo-check', '--ignore-user-config', '--ignore-rules', '-s', 'read-only',
+      '-m', model, '-c', 'model_reasoning_effort="low"', '-',
+    ], env, `${system}\n\n${text}`)
   },
   async useReset({ ctx, env, attempt }: HarnessUseResetInput): Promise<HarnessUseResetOutcome> {
     const [reply] = await codexCalls(ctx, env, [['account/rateLimitResetCredit/consume', { idempotencyKey: attempt }]])

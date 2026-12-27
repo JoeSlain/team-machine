@@ -25,6 +25,7 @@ import {
   useTeamMachineSessionsReader,
   useTeamMachineSessionsSelector,
   useTeamMachineMachineRowsSelector,
+  useTeamMachineBoardRowReader,
   useTeamMachineCommands,
   useTeamMachineConnection,
   useTeamMachineConversation,
@@ -130,6 +131,7 @@ export function useFocusedChatController(
       sameMachineMoveTargets(prev, next, sessionMachineId),
     [sessionMachineId],
   )
+  const readBoard = useTeamMachineBoardRowReader()
   const stableMenuMachines = useTeamMachineMachineRowsSelector(selectMachineRows, sameMoveTargets)
   const readRows = useTeamMachineSessionsReader()
   const goBack = useCallback(() => {
@@ -191,6 +193,7 @@ export function useFocusedChatController(
       relaunchAvailable: !!spawnIntentForSession(session),
       getSessions: readRows,
       getMachines: () => stableMenuMachines,
+      getProjects: readBoard,
       topAction:
         diffFileCount > 0
           ? {

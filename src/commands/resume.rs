@@ -2659,6 +2659,7 @@ mod tests {
                     crate::config_engine::AccountSettings {
                         home: dir.join(format!("claude-{name}")),
                         display_email: None,
+                        api_key: false,
                         sign_in: None,
                         unsupported_models: Vec::new(),
                     },
@@ -2833,6 +2834,7 @@ mod tests {
                         crate::config_engine::AccountSettings {
                             home: muse_home,
                             display_email: None,
+                            api_key: false,
                             sign_in: None,
                             unsupported_models: Vec::new(),
                         },

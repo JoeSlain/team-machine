@@ -74,10 +74,10 @@ fn processes() -> Result<(bool, String)> {
         .iter()
         .filter(|row| row.uid == user && row.zombie)
         .count();
-    let detail = format!(
-        "{count} unreaped {}",
-        if count == 1 { "process" } else { "processes" }
-    );
+    let detail = match count {
+        0 => "none stuck".to_string(),
+        count => format!("{count} stuck"),
+    };
     Ok((count == 0, detail))
 }
 

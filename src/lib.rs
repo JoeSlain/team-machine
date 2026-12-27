@@ -85,6 +85,7 @@ pub(crate) use tm_machine::{admission, log_rotation, machine, paths, session_id}
 mod http;
 mod mail_nudge;
 mod mailbox;
+mod markup;
 mod measurement_guard;
 pub(crate) mod model_selection;
 mod names;

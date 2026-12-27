@@ -23,6 +23,9 @@ type CheckoutForm = {
   onCreateTreeChange?: (next: boolean) => void
 }
 
+// a chat that belongs to no project starts in the machine's home folder.
+export const NO_PROJECT = { id: 'folder:none', folder: '~', title: 'No Project' } as const
+
 export function shortRef(ref: string) {
   return ref.replace(/^refs\/(heads|remotes)\//, '')
 }

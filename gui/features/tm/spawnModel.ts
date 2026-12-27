@@ -21,7 +21,6 @@ export {
 import {
   DEFAULT_STT_ENGINE,
   normalizeCustomDictionary,
-  type SttEngineId,
 } from '~/interface/tm/sttTypes'
 import {
   EFFORT_LEVELS,
@@ -41,13 +40,6 @@ export type TeamMachineSpeechConfig = ApiSpeechConfig
 export const DEFAULT_SPEECH_CONFIG: TeamMachineSpeechConfig = {
   stt_engine: DEFAULT_STT_ENGINE,
   custom_dictionary: [],
-}
-
-export function speechConfigWithSttEngine(
-  previous: TeamMachineSpeechConfig,
-  sttEngine: SttEngineId,
-): TeamMachineSpeechConfig {
-  return { ...previous, stt_engine: sttEngine }
 }
 
 export function speechConfigWithCustomDictionary(

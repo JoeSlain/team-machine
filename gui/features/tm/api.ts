@@ -435,6 +435,8 @@ export type ApiSpeechConfig = {
   whisper_model_base_url?: string | null
   language?: string | null
   custom_dictionary: string[]
+  // `<provider>/<model>` that tidies dictation; unset leaves it as heard
+  cleanup_model?: string | null
 }
 export type ApiAccountProviderName = 'claude' | 'codex'
 // mirrors AccountStatus in src/accounts.rs. `low` means usable but under the
@@ -481,6 +483,8 @@ export type ApiAccountStatusSnapshot = {
     reset_at_ms: number | null
   }[]
   disabled_agents?: string[]
+  // signs in with an API key: it bills per use and has no plan limits
+  api_key?: boolean
 }
 export type ApiAccountProvider = {
   provider: ApiAccountProviderName | string

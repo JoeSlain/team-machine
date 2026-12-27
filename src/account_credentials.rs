@@ -44,6 +44,8 @@ pub(crate) struct AccountRegistration {
     pub display_email: Option<String>,
     pub home: String,
     pub make_default: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub api_key: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,6 +86,8 @@ struct RegistryProfile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_email: Option<String>,
     home: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    api_key: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -203,6 +207,32 @@ pub(crate) fn read_setup_token(
     crate::paths::atomic_write_private(&home.join(".oauth-token"), token)
 }
 
+/// signs `home` in with an API key once its provider accepts the key.
+pub(crate) fn write_key(provider: &AccountProvider, home: &Path, key: &str) -> Result<()> {
+    let provider = supported_provider(provider.as_str())?;
+    let encoded = Zeroizing::new(BASE64.encode(key.trim()));
+    let result = crate::scripts::harness_credentials(
+        provider.as_str(),
+        &crate::scripts::HarnessCredentialsRequest {
+            action: Some(crate::scripts::HarnessCredentialsAction::FromKey),
+            content_base64: Some(&encoded),
+            ..Default::default()
+        },
+    )?
+    .unwrap_or_default();
+    if let Some(error) = result.error {
+        bail!("{error}");
+    }
+    let primary = result
+        .primary
+        .with_context(|| format!("{} accounts cannot use an API key", provider.as_str()))?;
+    for file in std::iter::once(primary).chain(result.companions) {
+        let bytes = Zeroizing::new(BASE64.decode(&file.content_base64)?);
+        crate::paths::atomic_write_private(&home.join(file.path), &bytes)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn save(
     provider: &AccountProvider,
     account: &str,
@@ -302,6 +332,7 @@ pub(crate) fn apply_change(change: CredentialChange) -> Result<String> {
                     Some(RegistryProfile {
                         home: registration.home,
                         display_email: registration.display_email,
+                        api_key: registration.api_key,
                     }),
                 );
                 if registration.make_default {
@@ -429,6 +460,14 @@ fn store_snapshot(envelope: &CredentialFile) -> Result<()> {
     })
 }
 
+/// an API key has no refresh token, so it never starts a refresh chain.
+fn codex_uses_key(envelope: &CredentialFile) -> Result<bool> {
+    let auth = open_codex_snapshot(envelope, &envelope.account)?;
+    let auth: serde_json::Value =
+        serde_json::from_slice(&auth).map_err(|_| anyhow!("parse codex auth.json"))?;
+    Ok(auth["auth_mode"] == "apikey")
+}
+
 fn store_snapshot_with<T>(
     envelope: &CredentialFile,
     write: impl FnOnce(&CredentialFile) -> Result<T>,
@@ -450,7 +489,7 @@ fn store_snapshot_with<T>(
             &file.credential_file,
         )?;
     }
-    if provider.adapter() == AccountAdapter::Codex {
+    if provider.adapter() == AccountAdapter::Codex && !codex_uses_key(envelope)? {
         return crate::codex_refresh::adopt_saved_login_with(envelope, write);
     }
     write(envelope)

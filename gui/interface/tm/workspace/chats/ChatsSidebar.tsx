@@ -13,6 +13,7 @@ import { ChatNoticeCard, ConnectionNoticeRow, useConnectionNotice } from '../../
 import { TaskSlotsSheet } from '../../TaskSlotsSheet'
 import { useShellOverviewCards } from '../../useShellOverviewCards'
 import { useStaffedLanes } from '../../useStaffedLanes'
+import { SnoozeSheet } from '~/interface/tm/SnoozeSheet'
 import { useNeedsAttention } from '../../useNeedsAttention'
 import { MessageSearchResults } from '../../MessageSearchResults'
 import { useWorkspaceWindow } from '~/interface/tm/useWorkspaceWindow'
@@ -154,6 +155,7 @@ export const ChatsSidebar = memo(function ChatsSidebar({ onOpenSession: onSelect
           publishMainOrder
         />
       </div>
+      <SnoozeSheet {...attention.snoozeSheet} />
       {slotLane && slotsEditor ? (
         <TaskSlotsSheet
           lane={slotLane}

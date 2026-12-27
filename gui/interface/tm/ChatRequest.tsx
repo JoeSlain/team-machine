@@ -149,7 +149,7 @@ const button = style(column, {
   alignItems: 'flex-start',
   justifyContent: 'center',
   borderRadius: 8,
-  backgroundColor: { default: 'var(--color4)', hover: 'var(--color5)', active: 'var(--color6)' },
+  backgroundColor: { default: 'var(--stageTileBg)', hover: 'color-mix(in srgb, var(--color12) 9%, transparent)', active: 'color-mix(in srgb, var(--color12) 13%, transparent)' },
 })
 // the one filled control, drawn like the composer's send disc
 const primaryButton = style(button, {
@@ -163,7 +163,7 @@ const choice = style(row, {
   gap: 10,
   padding: '8px 10px',
   borderRadius: 8,
-  backgroundColor: { default: 'var(--color4)', hover: 'var(--color5)', active: 'var(--color6)' },
+  backgroundColor: { default: 'var(--stageTileBg)', hover: 'color-mix(in srgb, var(--color12) 9%, transparent)', active: 'color-mix(in srgb, var(--color12) 13%, transparent)' },
 })
 const choiceIndex = style({ fontSize: CHAT_TEXT.detail, lineHeight: '20px', color: 'var(--color10)', minWidth: 10 })
 const choiceText = style(column, { flex: 1, minWidth: 0, gap: 2 })

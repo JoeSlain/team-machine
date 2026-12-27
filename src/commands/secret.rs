@@ -9,6 +9,9 @@
 //! Showing keeps the value in an owner-only file on this machine, named by the
 //! inbox item that announces it, until it expires. Apps fetch it on demand from
 //! `/api/sessions/{session}/secrets/{item}`; no row, message or log holds it.
+//!
+//! A key the owner hides from a message they are writing is kept the same way,
+//! as a plain owner-only file the message names, so the agent can read it.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -114,11 +117,7 @@ pub fn run(request: SecretGetRequest) -> Result<i32> {
 }
 
 fn ask(name: String, reason: String, url: Option<String>, timeout_seconds: u64) -> Result<i32> {
-    let mut private_key = Zeroizing::new([0u8; 32]);
-    rand::rngs::OsRng
-        .try_fill_bytes(private_key.as_mut())
-        .expect("operating-system CSPRNG failed");
-    let public_key = tm_machine::crypto::x25519_public(&private_key)?;
+    let (private_key, public_key) = sealing_keys()?;
 
     let item = inbox::post(NewInboxItem {
         kind: Some(InboxKind::Question),
@@ -205,6 +204,57 @@ fn announce(item: &InboxItem) -> Result<()> {
     deliver(item)
 }
 
+/// the attachment type the app gives a key it is hiding (gui/interface/tm/useKeyNotice.ts).
+pub(crate) const HIDDEN_KEY_MIME: &str = "application/vnd.team-machine.key";
+
+fn hidden_keys_dir() -> Result<PathBuf> {
+    Ok(crate::paths::state_dir()?.join("private-keys"))
+}
+
+/// keeps a key out of the message it was pasted into: only this file holds it, until it expires.
+pub(crate) fn hide_key(session_id: &str, name: Option<&str>, value: &[u8]) -> Result<PathBuf> {
+    crate::session::load_record(session_id)
+        .with_context(|| format!("session `{session_id}` is not local"))?;
+    let name: String = name
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .take(64)
+        .collect();
+    let mut token = [0u8; 8];
+    rand::rngs::OsRng
+        .try_fill_bytes(&mut token)
+        .context("generate a name for the private file")?;
+    let dir = hidden_keys_dir()?.join(crate::crypto::hex(&token));
+    std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    let path = dir.join(if name.is_empty() { "KEY" } else { &name });
+    tm_machine::paths::atomic_write_private(&path, value)?;
+    Ok(path)
+}
+
+pub(crate) fn expire_hidden_keys() {
+    if let Ok(dir) = hidden_keys_dir() {
+        expire_keys_in(&dir, std::time::SystemTime::now());
+    }
+}
+
+fn expire_keys_in(dir: &Path, now: std::time::SystemTime) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let kept = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            // one hidden after `now` was read has no age yet
+            .map(|created| now.duration_since(created).unwrap_or_default())
+            .is_ok_and(|age| age.as_millis() < u128::from(MAX_TTL_MS));
+        if !kept {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Shown {
     session_id: String,
@@ -276,7 +326,16 @@ fn read_shown_in(
     Ok((shown.session_id == session_id).then_some(value))
 }
 
-fn open(
+pub(crate) fn sealing_keys() -> Result<(Zeroizing<[u8; 32]>, [u8; 32])> {
+    let mut private_key = Zeroizing::new([0u8; 32]);
+    rand::rngs::OsRng
+        .try_fill_bytes(private_key.as_mut())
+        .expect("operating-system CSPRNG failed");
+    let public_key = tm_machine::crypto::x25519_public(&private_key)?;
+    Ok((private_key, public_key))
+}
+
+pub(crate) fn open(
     private_key: &[u8; 32],
     public_key: &[u8; 32],
     item_id: &str,
@@ -352,5 +411,21 @@ mod tests {
         assert!(read("s-1", "../i-7", 999).is_err());
         assert!(read("s-1", "i-7", 1_000).unwrap().is_none());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_hidden_key_is_deleted_a_day_later() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = dir.path().join("a1b2/OPENAI_API_KEY");
+        std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+        tm_machine::paths::atomic_write_private(&key, b"sk-made-up").unwrap();
+
+        let now = std::time::SystemTime::now();
+        let hours = |hours: u64| std::time::Duration::from_secs(hours * 60 * 60);
+        expire_keys_in(dir.path(), now - hours(1));
+        expire_keys_in(dir.path(), now + hours(23));
+        assert!(key.exists());
+        expire_keys_in(dir.path(), now + hours(25));
+        assert!(!key.parent().unwrap().exists());
     }
 }

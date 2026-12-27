@@ -3067,6 +3067,7 @@ pub(super) async fn share_reconcile_loop(state: AppState) {
         {
             match tokio::task::spawn_blocking(|| {
                 expire_partial_attachments();
+                crate::commands::secret::expire_hidden_keys();
                 let shares = share::reconcile_explicit()?;
                 Ok::<_, anyhow::Error>((shares, share::explicit_store_generation()))
             })

@@ -1,8 +1,9 @@
 import { spawnSync } from 'node:child_process'
 import {
-  accessSync, chmodSync, constants, linkSync, lstatSync, mkdirSync, readdirSync, readlinkSync, renameSync, rmSync,
+  accessSync, chmodSync, constants, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, renameSync, rmSync,
   statSync, symlinkSync,
 } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, join, resolve } from 'node:path'
 import {
   defineHarness,
@@ -59,6 +60,23 @@ export function run(
     stdio: ['ignore', 'pipe', 'pipe'],
     timeout,
   })
+}
+
+/** Hands a cli one prompt on stdin, away from any project, and returns what it answered. */
+export async function askCli(ctx: ScriptContext, command: string[], env: Record<string, string | undefined>, prompt: string): Promise<string> {
+  const cwd = mkdtempSync(join(tmpdir(), 'tm-ask-'))
+  try {
+    const child = Bun.spawn(command, {
+      cwd,
+      env: { ...process.env, HOME: ctx.loginHome, TM_NO_WRAP: '1', ...env },
+      stdin: new Blob([prompt]), stdout: 'pipe', stderr: 'pipe', timeout: 30_000,
+    })
+    const [answer, problem, status] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
+    if (status !== 0 || !answer.trim()) throw new Error((answer.trim() || problem.trim()).slice(-300) || `${basename(command[0]!)} gave no answer`)
+    return answer.trim()
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
 }
 
 export function checked(result: ReturnType<typeof run>, operation: string): string {

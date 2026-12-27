@@ -363,31 +363,45 @@ const preferenceRow = style(settingsRow, { gap: 12 })
 const preferencePopup = style(row, { justifyContent: 'flex-end', flexShrink: 0 })
 const choiceTiles = style(column, { gap: 2, backgroundColor: 'var(--color2)' })
 
-// desktop picks one option from a trailing popup, as macOS settings do; phones list every option
+// one option picked from a trailing popup, as macOS settings do
+export function MenuChoice({ testID, label, subtitle, options, value, onChange }: {
+  testID?: string
+  label: string
+  subtitle?: string
+  options: { value: string; label: string }[]
+  value?: string
+  onChange: (value: string) => void
+}) {
+  const chrome = useAppSkinId() === 'chrome' ? CHROME_UI_TEXT_STYLE : undefined
+  const longest = options.reduce((max, option) => Math.max(max, option.label.length), 8)
+  return (
+    <div {...preferenceRow}>
+      <div {...choiceCopy}>
+        <span {...settingsRowTitle} style={chrome}>{label}</span>
+        {subtitle ? <span {...choiceSubtitle} style={chrome}>{subtitle}</span> : null}
+      </div>
+      {options.length < 2 ? (
+        <span {...settingsRowDetail} data-testid={testID}>{options[0]?.label}</span>
+      ) : <div {...preferencePopup} style={{ width: Math.min(220, Math.max(126, longest * 7.5 + 46)) }}>
+        <Select label={label} testID={testID} options={options} value={value ?? ''} onChange={onChange} />
+      </div>}
+    </div>
+  )
+}
+
+// desktop picks from a popup; phones list every option
 export function PreferenceChoices({ label, options }: PreferenceChoicesProps) {
-  const isChrome = useAppSkinId() === 'chrome'
   if (compact) {
     const selectedIndex = Math.max(0, options.findIndex((option) => option.selected))
-    const subtitle = options[selectedIndex]?.subtitle
-    const longest = options.reduce((max, option) => Math.max(max, option.title.length), 8)
     return (
-      <div {...preferenceRow}>
-        <div {...choiceCopy}>
-          <span {...settingsRowTitle} style={isChrome ? CHROME_UI_TEXT_STYLE : undefined}>{label}</span>
-          {subtitle ? <span {...choiceSubtitle} style={isChrome ? CHROME_UI_TEXT_STYLE : undefined}>{subtitle}</span> : null}
-        </div>
-        {options.length < 2 ? (
-          <span {...settingsRowDetail} data-testid={options[0]?.testID}>{options[0]?.title}</span>
-        ) : <div {...preferencePopup} style={{ width: Math.min(220, Math.max(126, longest * 7.5 + 46)) }}>
-          <Select
-            label={label}
-            testID={options[selectedIndex]?.testID}
-            options={options.map((option, index) => ({ value: String(index), label: option.title }))}
-            value={String(selectedIndex)}
-            onChange={(index) => options[Number(index)]?.onPress()}
-          />
-        </div>}
-      </div>
+      <MenuChoice
+        testID={options[selectedIndex]?.testID}
+        label={label}
+        subtitle={options[selectedIndex]?.subtitle}
+        options={options.map((option, index) => ({ value: String(index), label: option.title }))}
+        value={String(selectedIndex)}
+        onChange={(index) => options[Number(index)]?.onPress()}
+      />
     )
   }
   const rows = childrenWithSeparators(options.map((option) => <ChoiceRow key={option.testID ?? option.title} {...option} />))

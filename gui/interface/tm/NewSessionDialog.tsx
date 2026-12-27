@@ -62,7 +62,7 @@ import { IS_MACOS } from "~/features/tm/platform";
 import type { ApiAgent, ApiAgentCatalog, ApiExecutionTarget, ApiHandoffFidelity } from "~/features/tm/api";
 import type { HandoffMode } from "./mobile/overview/constants";
 import { confirmSessionSpeed } from './SessionSpeedMark'
-import { checkoutChoices, checkoutSelection, chooseCheckout, shortRef, type LaunchCheckout } from '~/features/launch/launchCheckout'
+import { checkoutChoices, checkoutSelection, chooseCheckout, NO_PROJECT, shortRef, type LaunchCheckout } from '~/features/launch/launchCheckout'
 
 const COMPACT_AT_STEP_TOKENS = 50_000;
 const COMPACT_AT_MIN_TOKENS = 100_000;
@@ -510,9 +510,17 @@ const NewSessionDialogView = memo(function NewSessionDialog({
 
   const branchMissing = createTree && !branch.trim();
   const workspaceChoices = useMemo(
-    () => workspaces?.map((item) => ({ value: item.id, label: item.title, disabled: item.disabled })) ?? [],
-    [workspaces],
+    () => [
+      ...(workspaces ?? []).map((item) => ({ value: item.id, label: item.title, disabled: item.disabled })),
+      ...(checkout && !child && !hasHandoff ? [{ value: NO_PROJECT.id, label: NO_PROJECT.title, disabled: false }] : []),
+    ],
+    [checkout, child, hasHandoff, workspaces],
   );
+  const workspaceChoice = checkout?.folder === NO_PROJECT.folder ? NO_PROJECT.id : workspaceId;
+  const chooseWorkspace = (id: string) => {
+    if (id === NO_PROJECT.id) checkout?.useFolder(NO_PROJECT.folder);
+    else onWorkspaceSelect?.(id);
+  };
   const shellChoices = useMemo(
     () => [
       { value: SESSION_MACHINE_TARGET, label: executionLocalLabel ?? "Local" },
@@ -651,18 +659,27 @@ const NewSessionDialogView = memo(function NewSessionDialog({
   const sheetTitle = child ? "New child session" : isHandoffSheet ? "Handoff" : "New chat";
   const sheetSubtitle = !sourceSlug ? undefined : child ? `under ${sourceSlug}` : isHandoffSheet ? `from ${sourceSlug}` : undefined;
   const workspaceLabel = MOBILE_CREATE_SHEET
-    ? workspaceChoices.find((option) => option.value === workspaceId)?.label
+    ? workspaceChoices.find((option) => option.value === workspaceChoice)?.label
     : undefined;
   const titleMenu = MOBILE_CREATE_SHEET && onWorkspaceSelect && workspaceChoices.some(
-    (option) => !option.disabled && option.value !== workspaceId,
+    (option) => !option.disabled && option.value !== workspaceChoice,
   ) ? {
-    options: workspaceChoices.filter((option) => !option.disabled || option.value === workspaceId),
-    selection: workspaceId,
+    options: workspaceChoices.filter((option) => !option.disabled || option.value === workspaceChoice),
+    selection: workspaceChoice,
     onSelect: (id: string) => {
-      if (id !== workspaceId) onWorkspaceSelect(id);
+      if (id !== workspaceChoice) chooseWorkspace(id);
     },
   } : undefined;
   const showShellRow = Boolean((executionTargets && executionTargets.length > 0) || selectedExecutionTargetId);
+  const shellRow = showShellRow ? (
+    <NativeChoice
+      label="Shell"
+      options={shellChoices}
+      selection={selectedExecutionTargetId ?? SESSION_MACHINE_TARGET}
+      onSelect={(id) => onExecutionTargetChange?.(id === SESSION_MACHINE_TARGET ? undefined : id)}
+      menu
+    />
+  ) : null;
   const worktreeToggle = (
     <NativeToggle
       label={showShellRow ? "Worktree" : "New worktree"}
@@ -675,7 +692,7 @@ const NewSessionDialogView = memo(function NewSessionDialog({
   const selfMachineId = machines?.find((machine) => machine.isSelf)?.id;
   const folderRow = checkout?.folder !== undefined ? (
     <NativeActionRow
-      label={checkout.folder === '~' ? 'Home' : checkout.folder.split('/').filter(Boolean).pop() || 'Choose Folder…'}
+      label={checkout.folder === NO_PROJECT.folder ? 'Home' : checkout.folder.split('/').filter(Boolean).pop() || 'Choose Folder…'}
       systemImage="folder"
       onPress={() => setBrowsingFolder(true)}
     />
@@ -693,15 +710,7 @@ const NewSessionDialogView = memo(function NewSessionDialog({
   ) : null;
   const whereRows = checkout?.defaultTree ? (
     <>
-      {showShellRow ? (
-        <NativeChoice
-          label="Shell"
-          options={shellChoices}
-          selection={selectedExecutionTargetId ?? SESSION_MACHINE_TARGET}
-          onSelect={(id) => onExecutionTargetChange?.(id === SESSION_MACHINE_TARGET ? undefined : id)}
-          menu
-        />
-      ) : null}
+      {shellRow}
       <NativeChoice
         label="Checkout"
         options={checkoutChoices({ checkout, canCreateTree, machines, selectedMachineId })
@@ -728,18 +737,7 @@ const NewSessionDialogView = memo(function NewSessionDialog({
     </>
   ) : (
     <>
-      {showShellRow ? (
-        <NativePair>
-          <NativeChoice
-            label="Shell"
-            options={shellChoices}
-            selection={selectedExecutionTargetId ?? SESSION_MACHINE_TARGET}
-            onSelect={(id) => onExecutionTargetChange?.(id === SESSION_MACHINE_TARGET ? undefined : id)}
-            menu
-          />
-          {worktreeToggle}
-        </NativePair>
-      ) : worktreeToggle}
+      {checkout?.folder === NO_PROJECT.folder ? shellRow : shellRow ? <NativePair>{shellRow}{worktreeToggle}</NativePair> : worktreeToggle}
       {createTree ? (
         <>
           <NativeTextField prompt="Branch" text={branch} onChange={(next) => onBranchChange?.(next)} />
@@ -967,8 +965,8 @@ const NewSessionDialogView = memo(function NewSessionDialog({
         <NativeChoice
           label="Project"
           options={workspaceChoices}
-          selection={workspaceId}
-          onSelect={(id) => onWorkspaceSelect?.(id)}
+          selection={workspaceChoice}
+          onSelect={chooseWorkspace}
           menu
         />
         {machineNotice ? <MachineAdmissionNotice notice={machineNotice} /> : null}

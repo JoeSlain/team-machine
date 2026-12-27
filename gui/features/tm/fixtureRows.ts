@@ -346,7 +346,7 @@ export function buildFixtureRows(mock: Mock, sessionScale = 0): FixtureRows {
       local_status: {
         checks: [
           { name: 'Disk', status: 'ok', detail: '412.0 GiB free' },
-          { name: 'Processes', status: 'ok', detail: '0 unreaped processes' },
+          { name: 'Processes', status: 'ok', detail: 'none stuck' },
           { name: 'Provider sign-in', status: 'ok', detail: 'claude ready, codex signed out' },
         ],
         storage: null,

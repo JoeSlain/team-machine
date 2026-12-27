@@ -53,7 +53,7 @@ import { useSession } from '~/features/session/useSession'
 import type { MachineResourceSample, SessionRow } from '~/features/tm/zeroSchema'
 import { useFloatingPip } from '../../FloatingPip'
 import { NativeChoice, NativeForm, NativeSection } from '~/ui/NativeChoice.native'
-import { accountReason, ACCOUNTS_HINT, AGENT_ACCESS, defaultTitle, ENABLED_HINT, resetsLine, useAccountChanges } from '~/features/dashboard/accountActions'
+import { accountIdentity, accountReason, ACCOUNTS_HINT, AGENT_ACCESS, defaultTitle, ENABLED_HINT, resetsLine, signInPrompt, useAccountChanges } from '~/features/dashboard/accountActions'
 import { ADD_MACHINE, useAddMachine, useMachineChanges, versionText } from '~/features/dashboard/machineActions'
 import { useSignInFlow } from '~/features/dashboard/accountSignIn'
 import { AccountSignIn } from '../../AccountSignIn'
@@ -492,7 +492,7 @@ const DashboardContent = memo(function DashboardContent({
               onRemove={() => changes.remove(sheetAccount, () => setSheetAccountKey(null))}
               onSignIn={() => {
                 setSheetAccountKey(null)
-                signIn.begin(sheetAccount.provider, sheetAccount.account)
+                signIn.begin(sheetAccount.provider, sheetAccount.account, sheetAccount.api_key)
               }}
               onTogglePaused={(paused) => togglePaused(sheetAccount, paused)}
               onToggleAgent={(agentId, disabled) => toggleAgentDisabled(sheetAccount, agentId, disabled)}
@@ -1029,7 +1029,7 @@ export function AccountScreen({ accountId }: { accountId: string }) {
           onMakeDefault={() => changes.makeDefault(selected)}
           onSpendReset={() => changes.spendReset(selected, now)}
           onRemove={() => changes.remove(selected, () => router.back())}
-          onSignIn={() => signIn.begin(selected.provider, selected.account)}
+          onSignIn={() => signIn.begin(selected.provider, selected.account, selected.api_key)}
           onTogglePaused={(paused) => togglePaused(selected, paused)}
           onToggleAgent={(agentId, disabled) => toggleAgentDisabled(selected, agentId, disabled)}
         />
@@ -1092,11 +1092,13 @@ function AccountDetail({
   const pace = quota && paceLine(quota, now)
   const resets = resetsLine(account, now)
   const disabledSet = new Set(disabledAgents.map(normalizeAgentId))
+  const identity = accountIdentity(account)
+  const prompt = signInPrompt(account)
   return (
     <Swift.List listStyle="insetGrouped" style={{ flex: 1 }} swiftStyle={swiftStyle} testID="next-account-detail">
       {accountNeedsSignIn(account, machineStatuses) ? (
-        <Swift.Section footer="Signed out. Sign in again to use it on all your Macs.">
-          <Swift.Button label="Sign in" onPress={onSignIn} />
+        <Swift.Section footer={`${prompt.title}. ${prompt.detail}`}>
+          <Swift.Button label={prompt.action} onPress={onSignIn} />
         </Swift.Section>
       ) : null}
       <Swift.Section footer={reason ?? ENABLED_HINT}>
@@ -1109,7 +1111,7 @@ function AccountDetail({
       </Swift.Section>
       <Swift.Section>
         <Swift.LabeledContent label="Status" value={status.label} />
-        {account.identity?.email ? <Swift.LabeledContent label="Email" value={account.identity.email} /> : null}
+        {identity ? <Swift.LabeledContent label={account.api_key ? 'Billing' : 'Email'} value={identity} /> : null}
         {quota ? <Swift.LabeledContent label="Quota" value={usageLine(quota.label, quota, now)} swiftStyle={{ monospacedDigit: true }} /> : null}
         {pace ? <Swift.LabeledContent label="Pace" value={pace} swiftStyle={{ monospacedDigit: true }} /> : null}
         {quota?.hour ? <Swift.LabeledContent label="5h window" value={hourLine(quota.hour, now)} swiftStyle={{ monospacedDigit: true }} /> : null}
@@ -1119,7 +1121,7 @@ function AccountDetail({
           ? <Swift.LabeledContent label={defaultTitle(account)} value="Yes" />
           : <Swift.Button label="Make default" onPress={onMakeDefault} />}
         <Swift.Button
-          label={refreshing ? 'Refreshing usage…' : 'Refresh usage'}
+          label={refreshing ? 'Refreshing…' : account.api_key ? 'Check key' : 'Refresh usage'}
           swiftStyle={refreshing ? { disabled: true } : undefined}
           onPress={onRefresh}
         />

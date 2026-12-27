@@ -1826,6 +1826,9 @@ pub struct AccountSettings {
     /// models the account's plan cannot run; automatic routing skips the account for them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unsupported_models: Vec<String>,
+    /// the account signs in with an API key, which bills per use: it stays paused until someone unpauses it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub api_key: bool,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, schemars::JsonSchema)]

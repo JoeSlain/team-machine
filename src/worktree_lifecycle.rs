@@ -10028,7 +10028,7 @@ fn inside_primary_checkout(path: &Path) -> bool {
     }
 }
 
-fn is_primary_path(path: &Path) -> bool {
+pub(crate) fn is_primary_path(path: &Path) -> bool {
     git_common_dir(path)
         .and_then(|common| primary_checkout(&common))
         .is_some_and(|primary| paths_equal(&primary, path))

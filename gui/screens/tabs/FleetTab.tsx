@@ -17,7 +17,7 @@ import {
   SidebarRow,
   SidebarSectionLabel,
 } from '~/interface/tm/sidebarParts'
-import { accountReason, ACCOUNTS_HINT, AGENT_ACCESS, defaultTitle, ENABLED_HINT, resetsLine, useAccountChanges } from '~/features/dashboard/accountActions'
+import { accountIdentity, accountReason, ACCOUNTS_HINT, AGENT_ACCESS, defaultTitle, ENABLED_HINT, resetsLine, signInPrompt, useAccountChanges } from '~/features/dashboard/accountActions'
 import { ADD_MACHINE, useAddMachine, useMachineChanges, versionText } from '~/features/dashboard/machineActions'
 import { useSignInFlow } from '~/features/dashboard/accountSignIn'
 import { AccountSignIn } from '~/interface/tm/AccountSignIn'
@@ -484,7 +484,7 @@ export function FleetDetail({ selection }: Pick<SectionProps, 'selection'>) {
         refreshing={accounts.refreshing.has(key)}
         now={now}
         onRefresh={() => void accounts.refreshAccount(account.provider, account.account)}
-        onSignIn={() => signIn.begin(account.provider, account.account)}
+        onSignIn={() => signIn.begin(account.provider, account.account, account.api_key)}
         isDefault={changes.isDefault(account)}
         onMakeDefault={() => changes.makeDefault(account)}
         onSpendReset={() => changes.spendReset(account, now)}
@@ -687,6 +687,8 @@ function AccountDetail({
   const pace = quota && paceLine(quota, now)
   const resets = resetsLine(account, now)
   const disabledSet = new Set(disabledAgents.map(normalizeAgentId))
+  const identity = accountIdentity(account)
+  const prompt = signInPrompt(account)
   return (
     <div {...accountDetailPanel} data-testid="account-detail-panel">
       <div {...accountDetailHeader}>
@@ -698,7 +700,7 @@ function AccountDetail({
             </span>
             {disabledSet.size > 0 ? <OctagonX size={13} color="red10" /> : null}
           </div>
-          {account.identity?.email ? <span {...accountEmail}>{account.identity.email}</span> : null}
+          {identity ? <span {...accountEmail}>{identity}</span> : null}
         </div>
         <UI.Button {...closeIconButton} aria-label="Close account details" onClick={onClose}>
           <X size={15} color="color10" />
@@ -708,10 +710,10 @@ function AccountDetail({
       {accountNeedsSignIn(account, machineStatuses) ? (
         <div {...machineDetailItem}>
           <div {...accountDetails}>
-            <span {...textSize[3]}>Signed out</span>
-            <span {...accountDetailHint}>Sign in again to use it on all your Macs.</span>
+            <span {...textSize[3]}>{prompt.title}</span>
+            <span {...accountDetailHint}>{prompt.detail}</span>
           </div>
-          <ActionButton label="Sign in" primary onPress={onSignIn} />
+          <ActionButton label={prompt.action} primary onPress={onSignIn} />
         </div>
       ) : null}
       <div {...machineDetailItem}>
@@ -736,7 +738,7 @@ function AccountDetail({
       <div {...machineDetailItem}>
         <div {...accountDetails}>
           <span {...textSize[3]}>Usage</span>
-          <span {...accountDetailHint}>{quota ? usageLine(quota.label, quota, now) : 'Not reported yet'}</span>
+          <span {...accountDetailHint}>{quota ? usageLine(quota.label, quota, now) : account.api_key ? 'No plan limits' : 'Not reported yet'}</span>
           {pace ? <span {...accountDetailHint}>{pace}</span> : null}
           {quota?.hour ? <span {...accountDetailHint}>{hourLine(quota.hour, now)}</span> : null}
         </div>

@@ -2466,6 +2466,43 @@ fn relocation_continues_the_same_thread_in_a_prepared_internal_tree() {
 }
 
 #[test]
+fn relocation_moves_a_chat_without_a_project_into_a_main_checkout() {
+    let fixture = relocate_fixture();
+    let home = &fixture.home;
+    let _daemon = Daemon::spawn_with_path(home, Some(&fixture.path));
+    let folder = fixture.repo.with_file_name("no-project");
+    fs::create_dir(&folder).expect("plain folder");
+    let (mut original, record) =
+        start_claude_in(&fixture, &folder, "no-project", "while :; do sleep 1; done");
+    let id = record["id"].as_str().unwrap().to_string();
+    wait_until_idle(home, &id);
+
+    let output = relocate(&fixture, &id, &fixture.repo);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    original.wait().expect("reap source wrapper");
+    let moved = read_record(home, &id);
+    assert_eq!(moved["cwd"].as_str(), fixture.repo.to_str());
+    wait_for_socket(Path::new(moved["socket_path"].as_str().unwrap()));
+    let log = PathBuf::from(moved["pty_log_path"].as_str().unwrap());
+    let started = Instant::now();
+    while !fs::read_to_string(&log)
+        .unwrap_or_default()
+        .contains("RELOCATE_THREAD=thread-turn-one")
+    {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the moved chat did not find its conversation"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    stop_worker(home, &id);
+}
+
+#[test]
 fn relocation_refuses_a_session_with_work_in_flight() {
     let fixture = relocate_fixture();
     let home = &fixture.home;

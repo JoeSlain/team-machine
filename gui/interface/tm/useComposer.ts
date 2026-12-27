@@ -25,6 +25,7 @@ import {
   textFromSubmitEvent,
   type Attachment,
 } from './composerModel'
+import type { Markup } from './markup/marks'
 import { rememberRecentMessage, updateLibraryDraftBody } from './draftLibrary'
 import type { MenuAction } from './menuActions'
 import { useSendLaterMinutes } from './mobile/sendLaterPref'
@@ -32,6 +33,7 @@ import { sendDeliveryChoices, type SendDelivery } from './sendDeliveries'
 import { mobileComposerControlAvailable, mobileComposerMode, mobileComposerPlaceholder, type MobileComposerMode } from './mobileComposerModel'
 import { DEFAULT_STT_ENGINE } from './sttTypes'
 import { useComposerVoice } from './useComposerVoice'
+import { useKeyNotice } from './useKeyNotice'
 import { useLatestRef, useStableCallback } from './useStableCallback'
 import { sessionDisplaySlug } from './workspaceModel'
 import type { VoiceAudio, VoicePhase } from './voiceCaptureTypes'
@@ -253,6 +255,14 @@ export function useComposer({
     focusComposerInput()
   }
 
+  function markUpAttachment(marked: Attachment, markup: Markup | undefined) {
+    const current = getComposerDraft(sessionId)
+    stashComposerDraft(sessionId, {
+      ...current,
+      attachments: current.attachments.map((item) => attachmentKey(item) === attachmentKey(marked) ? { ...item, markup } : item),
+    })
+  }
+
   function removeAttachment(removed: Attachment) {
     const current = getComposerDraft(sessionId)
     const next = current.attachments.filter((item) => item !== removed)
@@ -335,6 +345,19 @@ export function useComposer({
   })
 
   useComposerFileDrop(inputRef, addNativePaths, true)
+
+  const keyNotice = useKeyNotice({
+    sessionId: session?.id,
+    apply: (target, next) => {
+      stashComposerDraft(target, next)
+      if (next.libraryDraftId) updateLibraryDraftBody(next.libraryDraftId, next.draft)
+    },
+    hold: (work, target) => {
+      fileUploads.current.set(work, target)
+      void work.then(() => fileUploads.current.delete(work))
+    },
+    onError: setControlError,
+  })
 
   async function promptNativePath() {
     const path = (await __peachCall('linuxPromptAttachmentPath')).trim()
@@ -528,6 +551,7 @@ export function useComposer({
     updateDraft,
     onDraftKeyDown: onDraftKeyPress,
     commands: { matches: commandMatches, selected: selectedCommand, complete: completeCommand },
+    keyNotice,
     stop: showStop ? {
       available: true,
       enabled: generating,
@@ -577,6 +601,7 @@ export function useComposer({
       setPath: setAttachmentPath,
       add: addAttachment,
       remove: removeAttachment,
+      markUp: markUpAttachment,
       pickFiles,
       addFiles: addFileAttachments,
       pickNativeFiles: () => void pickNativeFiles(),

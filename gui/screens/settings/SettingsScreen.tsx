@@ -6,10 +6,8 @@ import * as UI from 'one/ui'
 import { useCallback, useContext, useEffect, useState, useSyncExternalStore } from 'react'
 import { SettingsInDialog, useOpenSettingsPage } from './settingsPanes'
 import {
-  speechConfigWithSttEngine,
 } from '~/features/tm/spawnModel'
 import {
-  normalizeSttEngine,
   STT_ENGINE_OPTIONS,
   isOnDeviceSttEngine,
 } from '~/interface/tm/sttTypes'
@@ -45,7 +43,7 @@ import type { ReleaseNote } from '~/interface/platform/ota-whats-new'
 import { OtaWhatsNewSheet } from '~/interface/tm/mobile/OtaWhatsNewSheet'
 import { TeamMachineClient } from '~/features/tm/api'
 import { isLoopbackDaemonUrl } from '~/features/tm/localDaemonToken'
-import { useTeamMachineConnection, useTeamMachineSpeech, useTeamMachineDefaultChat, useTeamMachineSessionsRead } from '~/features/tm/store'
+import { useTeamMachineConnection, useTeamMachineDefaultChat, useTeamMachineSessionsRead } from '~/features/tm/store'
 import type { ConnectionStatus } from '~/features/tm/types'
 import { ConnectForm } from '~/interface/tm/mobile/ConnectForm'
 import { MOBILE_CONNECTION_DOT_SIZE } from '~/interface/tm/mobile/mobileVisualTokens'
@@ -73,9 +71,12 @@ import { useConformanceScenario } from '~/features/tm/conformanceScenarioContext
 import { SEND_LATER_CHOICES, setSendLaterMinutes, useSendLaterMinutes } from '~/interface/tm/mobile/sendLaterPref'
 import { FEED_HISTORY_OPTIONS, setFeedHistoryLoad, useFeedHistoryLoad } from '~/interface/tm/mobile/feedHistoryPref'
 import { MAIN_SURFACE_OPTIONS, setDefaultMainSurface, useDefaultMainSurface } from '~/features/session/mainSurfacePref'
+import { PUT_AWAY_CHOICES, setPutAwayDays, usePutAwayDays } from '~/interface/tm/putAwayPref'
+import { setSttEngine, useSttEngine } from '~/interface/tm/sttEnginePref'
 import { ATTENTION_PLACEMENT_OPTIONS, setAttentionPlacement, useAttentionPlacement } from '~/interface/tm/attentionPref'
 import { ModelsPane } from './ModelsSettings'
 import { SettingsPane, SettingsScreenChrome, isMacSettings, settingsGround } from './SettingsScreenChrome'
+import { DictationCleanupSection } from './DictationCleanupSection'
 import { MachineHealthSection } from './SettingsMachine'
 import { MacChatsPreviewCard, MacShortcutsSettingsPane, MacWindowSettingsPane } from './MacSettingsPreviews'
 import { NativeChoice } from '~/ui/NativeChoice'
@@ -184,7 +185,6 @@ const SUBPAGE_TITLE: Record<MobileSettingsSubpage, string> = {
 
 export function SettingsScreen({ subpage }: { subpage?: MobileSettingsSubpage } = {}) {
   const conformanceScenario = useConformanceScenario()
-  const speech = useTeamMachineSpeech()
   const readSessions = useSessionsReader()
   const defaultChat = useTeamMachineDefaultChat()
   const sessionsRead = useTeamMachineSessionsRead()
@@ -197,11 +197,11 @@ export function SettingsScreen({ subpage }: { subpage?: MobileSettingsSubpage } 
   const feedHistoryLoad = useFeedHistoryLoad()
   const defaultMainSurface = useDefaultMainSurface()
   const attentionPlacement = useAttentionPlacement()
+  const putAwayDays = usePutAwayDays()
   const sendLaterMinutes = useSendLaterMinutes()
   const appearance = useAppearancePreference()
   const density = useDensity()
   const [editing, setEditing] = useState(false)
-  const [speechError, setSpeechError] = useState('')
   const [tunnelHostToStart, setTunnelHostToStart] = useState('')
   const [routeError, setRouteError] = useState('')
   const [refreshingConnectionInfo, setRefreshingConnectionInfo] = useState(false)
@@ -242,11 +242,6 @@ export function SettingsScreen({ subpage }: { subpage?: MobileSettingsSubpage } 
     setRouteError(
       conformanceState === 'settings-e03-each-route-error'
         ? 'The selected deterministic route is unavailable.'
-        : '',
-    )
-    setSpeechError(
-      conformanceState === 'settings-e04-error'
-        ? 'The deterministic speech configuration was rejected.'
         : '',
     )
     if (!conformanceState?.startsWith('settings-e07-')) return
@@ -294,8 +289,7 @@ export function SettingsScreen({ subpage }: { subpage?: MobileSettingsSubpage } 
 
   const perksUnlocked = usePerksUnlocked()
   const supporter = useIsSupporter()
-  const speechConfig = speech.speechConfig
-  const sttEngine = normalizeSttEngine(speechConfig.stt_engine)
+  const sttEngine = useSttEngine()
   const [sttEngineOptions, setSttEngineOptions] = useState(() =>
     STT_ENGINE_OPTIONS.filter((item) => !isOnDeviceSttEngine(item.id)),
   )
@@ -308,15 +302,6 @@ export function SettingsScreen({ subpage }: { subpage?: MobileSettingsSubpage } 
     })
     return () => { active = false }
   }, [])
-
-  async function saveSpeech(config: typeof speechConfig) {
-    setSpeechError('')
-    try {
-      await speech.saveSpeechConfig(config)
-    } catch (error) {
-      setSpeechError(error instanceof Error ? error.message : String(error))
-    }
-  }
 
   const refreshConnectionInfo = useCallback(async () => {
     if (refreshingConnectionInfo) return
@@ -711,7 +696,7 @@ export function SettingsScreen({ subpage }: { subpage?: MobileSettingsSubpage } 
           selectedId={sttEngine}
           testIDPrefix="settings-stt"
           compact
-          onSelect={(id) => saveSpeech(speechConfigWithSttEngine(speechConfig, id))}
+          onSelect={setSttEngine}
         />
       ) : (
         <Row>
@@ -725,7 +710,7 @@ export function SettingsScreen({ subpage }: { subpage?: MobileSettingsSubpage } 
               selectedId={sttEngine}
               testIDPrefix="settings-stt"
               compact
-              onSelect={(id) => saveSpeech(speechConfigWithSttEngine(speechConfig, id))}
+              onSelect={setSttEngine}
             />
           </div>
         </Row>
@@ -736,13 +721,6 @@ export function SettingsScreen({ subpage }: { subpage?: MobileSettingsSubpage } 
         title="Custom words"
         onPress={() => openPage('custom-dictionary')}
       />
-      {speechError ? (
-        <Row testID="settings-speech-error">
-          <span {...settingsError}>
-            {speechError}
-          </span>
-        </Row>
-      ) : null}
     </Section>
   )
 
@@ -763,6 +741,18 @@ export function SettingsScreen({ subpage }: { subpage?: MobileSettingsSubpage } 
           title: option.label,
           selected: attentionPlacement === option.id,
           onPress: () => setAttentionPlacement(option.id),
+        }))} />
+      </Section>
+      <Section
+        title={compactSettings ? undefined : 'Put away old chats'}
+        footer={compactSettings ? undefined : 'Finished chats nobody has used move to Put away, at the end of the list. They stay open, and come back when something happens in them.'}
+      >
+        <PreferenceChoices label="Put away old chats" options={PUT_AWAY_CHOICES.map((choice) => ({
+          testID: `settings-put-away-${choice}`,
+          title: choice ? `After ${choice} days` : 'Never',
+          subtitle: compactSettings && choice ? 'Finished chats move to the end of the list' : undefined,
+          selected: putAwayDays === choice,
+          onPress: () => setPutAwayDays(choice),
         }))} />
       </Section>
       <Section title={compactSettings ? undefined : 'Chat history'}>
@@ -1000,6 +990,7 @@ export function SettingsScreen({ subpage }: { subpage?: MobileSettingsSubpage } 
           {subpage === 'appearance' ? appearanceSections : null}
           {subpage === 'chats' ? chatsSections : null}
           {subpage === 'voice' ? voiceSections : null}
+          {subpage === 'voice' ? <DictationCleanupSection /> : null}
           {subpage === 'about' ? aboutSections : null}
         </SettingsScreenChrome>
       </div>
@@ -1078,6 +1069,7 @@ export function SettingsScreen({ subpage }: { subpage?: MobileSettingsSubpage } 
 
             <SettingsPane id="voice">
               {voiceSections}
+              <DictationCleanupSection />
             </SettingsPane>
 
             <SettingsPane id="chats">

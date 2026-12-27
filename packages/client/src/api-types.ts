@@ -4470,6 +4470,8 @@ export interface components {
             /** @description HTTP(S) directory for uncached whisper.cpp model files. */
             whisper_model_base_url?: string | null;
             language?: string | null;
+            /** @description `<provider>/<model>` that fixes punctuation and filler after dictation; unset leaves it as heard. */
+            cleanup_model?: string | null;
             custom_dictionary?: string[];
         };
         /**

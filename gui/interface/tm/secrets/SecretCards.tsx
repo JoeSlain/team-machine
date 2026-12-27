@@ -47,10 +47,7 @@ const field = style(row, fill, {
   paddingLeft: 'var(--c-space-3)',
   paddingRight: 'var(--c-space-1)',
   borderRadius: IS_MOBILE ? 'var(--c-radius-5)' : 8,
-  backgroundColor: 'var(--color2)',
-  borderWidth: 1,
-  borderStyle: 'solid',
-  borderColor: 'var(--color5)',
+  backgroundColor: 'var(--color3)',
 })
 const fieldInput = style(fill, {
   minWidth: 0,

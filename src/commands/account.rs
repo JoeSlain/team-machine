@@ -16,11 +16,13 @@ pub enum AccountRequest {
         home: Option<String>,
         config_dir: Option<String>,
         make_default: bool,
+        api_key_stdin: bool,
     },
     Login {
         provider: String,
         account: String,
         oauth_token_stdin: bool,
+        api_key_stdin: bool,
     },
     Use {
         provider: String,
@@ -73,18 +75,35 @@ pub fn run(request: AccountRequest) -> Result<i32> {
             home,
             config_dir,
             make_default,
+            api_key_stdin,
         } => {
+            if api_key_stdin {
+                let provider = AccountProvider::parse(&provider)?;
+                LoginTarget::from_key(&provider, &account, false, &read_key()?)?;
+                println!(
+                    "Added {} {account}, paused because its key bills per use; let new agents pick it with `tm account unpause {} {account}`",
+                    provider.as_str(),
+                    provider.as_str()
+                );
+                return Ok(0);
+            }
             let target = LoginTarget::add(&provider, account, home.or(config_dir), make_default)?;
             let home = ensure_account_dir(&target.path)?;
             run_login(&target.provider, &target.account, &home)?;
-            target.finish(Path::new(&home), None)?;
+            target.finish(Path::new(&home), None, false)?;
             println!("Added {} {}", target.provider.as_str(), target.account);
         }
         AccountRequest::Login {
             provider,
             account,
             oauth_token_stdin,
+            api_key_stdin,
         } => {
+            if api_key_stdin {
+                let provider = AccountProvider::parse(&provider)?;
+                LoginTarget::from_key(&provider, &account, true, &read_key()?)?;
+                return Ok(0);
+            }
             let target = LoginTarget::existing(&provider, &account)?;
             let home = ensure_account_dir(&target.path)?;
             if oauth_token_stdin {
@@ -96,7 +115,7 @@ pub fn run(request: AccountRequest) -> Result<i32> {
             } else {
                 run_login(&target.provider, &target.account, &home)?;
             }
-            target.finish(Path::new(&home), None)?;
+            target.finish(Path::new(&home), None, false)?;
         }
         AccountRequest::Remove { provider, account } => {
             change_account(&provider, &account, true)?;
@@ -651,13 +670,36 @@ impl LoginTarget {
             }
             Self::add(provider.as_str(), account, None, names.is_empty())?
         };
-        target.finish(source, Some(email.clone()))?;
+        target.finish(source, Some(email.clone()), false)?;
         Ok(
             serde_json::json!({"account": target.account, "email": email, "refreshed": target.register.is_none()}),
         )
     }
 
-    fn finish(&self, source: &Path, display_email: Option<String>) -> Result<()> {
+    /// saves an API key as a new account, or as the replacement for the key of an existing one.
+    pub(crate) fn from_key(
+        provider: &AccountProvider,
+        account: &str,
+        replace: bool,
+        key: &str,
+    ) -> Result<()> {
+        let cfg = load_account_config(None)?;
+        let target = if replace {
+            if !crate::accounts::AccountConfiguration::uses_api_key(cfg.as_ref(), provider, account)
+            {
+                bail!("{} {account} does not use an API key", provider.as_str());
+            }
+            Self::existing(provider.as_str(), account)?
+        } else {
+            let first = account_names(&cfg, provider).is_empty();
+            Self::add(provider.as_str(), account.to_string(), None, first)?
+        };
+        let home = tempfile::tempdir()?;
+        crate::account_credentials::write_key(provider, home.path(), key)?;
+        target.finish(home.path(), None, true)
+    }
+
+    fn finish(&self, source: &Path, display_email: Option<String>, api_key: bool) -> Result<()> {
         let Self {
             provider,
             account,
@@ -675,6 +717,7 @@ impl LoginTarget {
                         home: path.clone(),
                         make_default,
                         display_email,
+                        api_key,
                     },
                 ),
             )?;
@@ -703,6 +746,7 @@ impl LoginTarget {
                                 display_email,
                                 sign_in: None,
                                 unsupported_models: Vec::new(),
+                                api_key,
                             },
                         );
                         if make_default {
@@ -718,6 +762,13 @@ impl LoginTarget {
         }
         Ok(())
     }
+}
+
+fn read_key() -> Result<zeroize::Zeroizing<String>> {
+    let mut key = zeroize::Zeroizing::new(String::new());
+    std::io::Read::read_to_string(&mut std::io::stdin(), &mut key)
+        .context("read the API key from stdin")?;
+    Ok(key)
 }
 
 fn run_login(provider: &AccountProvider, account: &str, home: &str) -> Result<()> {
@@ -1515,6 +1566,16 @@ fn identity_note(cfg: &AccountConfig, provider: &AccountProvider, account: &str)
 }
 
 /// spends one of the account's unused resets, then measures it again.
+/// Asks a model on the provider's active account.
+pub(crate) fn ask(raw: &str, model: &str, system: &str, text: &str) -> Result<String> {
+    let cfg = load_account_config(None)?;
+    let provider = crate::accounts::configured_provider(cfg.as_ref(), raw)?;
+    let account = crate::accounts::active_account_name(cfg.as_ref(), &provider)?
+        .with_context(|| format!("{} has no account", provider.as_str()))?;
+    let env = crate::accounts::account_env(cfg.as_ref(), &provider, &account)?;
+    crate::scripts::harness_ask(provider.as_str(), &env, model, system, text)
+}
+
 pub(crate) fn use_reset(
     raw: &str,
     name: &str,

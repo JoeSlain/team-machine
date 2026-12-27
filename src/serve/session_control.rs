@@ -2115,6 +2115,20 @@ pub(super) fn store_attachment_part(
     chunk: Option<&str>,
 ) -> Result<Option<AttachmentUploadResponse>> {
     let Some(chunk) = chunk else {
+        if mime == Some(crate::commands::secret::HIDDEN_KEY_MIME) {
+            let path = crate::commands::secret::hide_key(session_id, name.as_deref(), bytes)?;
+            return Ok(Some(AttachmentUploadResponse {
+                id: String::new(),
+                share_id: String::new(),
+                name,
+                mime_type: crate::commands::secret::HIDDEN_KEY_MIME.to_string(),
+                size_bytes: bytes.len() as u64,
+                path: path.to_string_lossy().to_string(),
+            }));
+        }
+        if mime == Some(crate::markup::MARKUP_MIME) {
+            return store_marked_picture(session_id, name, bytes).map(Some);
+        }
         let image_type = classify_attachment(bytes, mime, name.as_deref());
         return store_attachment(session_id, name, bytes, image_type).map(Some);
     };
@@ -2187,6 +2201,33 @@ pub(super) fn store_attachment_part(
         crate::crypto::hex(upload.hash.finish().as_ref()),
     )
     .map(Some)
+}
+
+fn store_marked_picture(
+    session_id: &str,
+    name: Option<String>,
+    marks: &[u8],
+) -> Result<AttachmentUploadResponse> {
+    let markup = crate::markup::Markup::parse(marks)?;
+    let dir = crate::paths::attachments_dir()?;
+    if !safe_attachment_id(&markup.source)
+        || !attachment_belongs_to_session(&dir, &markup.source, session_id)
+    {
+        bail!("the picture to mark up is no longer staged. Add it again.");
+    }
+    let (bytes, format) = markup.draw(&dir.join(&markup.source))?;
+    let kind = detect_attachment_type(&bytes, Some(format.to_mime_type()))
+        .context("the marked picture has no type")?;
+    let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+    file.write_all(&bytes).context("write the marked picture")?;
+    finish_attachment(
+        session_id,
+        name,
+        file,
+        kind,
+        bytes.len() as u64,
+        crate::federation::sha256_hex(&bytes),
+    )
 }
 
 pub(super) fn store_attachment(

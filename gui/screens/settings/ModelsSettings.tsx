@@ -6,20 +6,21 @@ import { useModelSetting, useModelSettings } from '~/features/tm/modelSettings'
 import { style } from 'one'
 import { row } from '~/interface/layout'
 import { SettingsScreenChrome } from './SettingsScreenChrome'
-import { NavRow, Row, Section, settingsNote, settingsRowTitle, settingsRowValue, SwitchRow } from './SettingsScreenRows'
+import { compactSettings, MenuChoice, NavRow, Row, Section, settingsNote, settingsRowTitle, settingsRowValue, SwitchRow } from './SettingsScreenRows'
 import { SettingsPaneContext, useOpenSettingsPage } from './settingsPanes'
 
 const menuRowLabel = style(settingsRowTitle, { flex: 1 })
 const menuRowValue = style(row, { alignItems: 'center', gap: 4 })
 
 // one choice from a menu, with the current one at the trailing edge
-function MenuRow({ testID, label, options, value, onChange }: {
+export function MenuRow({ testID, label, options, value, onChange }: {
   testID?: string
   label: string
   options: readonly RecipeMenuOption[]
   value?: string
   onChange: (id: string) => void
 }) {
+  if (compactSettings) return <MenuChoice testID={testID} label={label} options={options.map(({ id, label }) => ({ value: id, label }))} value={value} onChange={onChange} />
   const current = options.find((option) => option.id === value)?.label ?? 'Choose'
   return (
     <Row testID={testID}>

@@ -1,6 +1,8 @@
-import { Paperclip, X as XIcon } from '~/interface/icons/lucide'
+import { KeyRound, Paperclip, Pencil, X as XIcon } from '~/interface/icons/lucide'
 import { memo, useCallback } from 'react'
-import { attachmentKey, attachmentMarker, type Attachment } from './composerModel'
+import { attachmentKey, attachmentMarker, canMarkUp, type Attachment } from './composerModel'
+import type { Markup } from './markup/marks'
+import { useAttachmentMarkup } from './markup/useAttachmentMarkup'
 import { Dialog } from '~/ui/Dialog'
 import { DialogField } from '~/ui/DialogField'
 import { style } from 'one'
@@ -40,10 +42,13 @@ const attachmentRemoveButtonBox = style(column, {
 export const ComposerAttachmentStrip = memo(function ComposerAttachmentStrip({
   attachments,
   onRemove,
+  onMarkUp,
 }: {
   attachments: Attachment[]
   onRemove: (attachment: Attachment) => void
+  onMarkUp: (attachment: Attachment, markup: Markup | undefined) => void
 }) {
+  const markup = useAttachmentMarkup(onMarkUp)
   return (
     <div {...composerAttachmentStripRow}>
       {attachments.map((attachment, index) => (
@@ -52,8 +57,10 @@ export const ComposerAttachmentStrip = memo(function ComposerAttachmentStrip({
           attachment={attachment}
           index={index}
           onRemove={onRemove}
+          onEdit={canMarkUp(attachment) ? markup.open : undefined}
         />
       ))}
+      {markup.editor}
     </div>
   )
 })
@@ -62,10 +69,12 @@ const ComposerAttachmentChip = memo(function ComposerAttachmentChip({
   attachment,
   index,
   onRemove,
+  onEdit,
 }: {
   attachment: Attachment
   index: number
   onRemove: (attachment: Attachment) => void
+  onEdit?: (attachment: Attachment) => void
 }) {
   const handleRemove = useCallback(() => onRemove(attachment), [attachment, onRemove])
   return (
@@ -76,12 +85,19 @@ const ComposerAttachmentChip = memo(function ComposerAttachmentChip({
       {attachment.kind === 'image' ? (
         <img {...attachmentThumbnail} src={attachment.previewUri ?? attachment.path} alt="" />
       ) : null}
-      <span {...composerAttachmentChipText}>
-        {attachmentMarker(attachment, index)}
-      </span>
+      {attachment.kind === 'key' ? <KeyRound size={12} color="color10" /> : (
+        <span {...composerAttachmentChipText}>
+          {attachmentMarker(attachment, index)}
+        </span>
+      )}
       <span {...composerAttachmentChipText2}>
         {attachment.name ?? attachment.path}
       </span>
+      {onEdit ? (
+        <UI.Button {...attachmentRemoveButtonBox} aria-label={`Mark up picture ${index + 1}`} onClick={() => onEdit(attachment)}>
+          <Pencil size={12} color={attachment.markup ? 'color12' : 'color9'} />
+        </UI.Button>
+      ) : null}
       <AttachmentRemoveButton index={index} path={attachment.path} onPress={handleRemove} />
     </div>
   )

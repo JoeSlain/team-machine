@@ -15,6 +15,7 @@ export type FlowSheetProps = {
   onClose: () => void
   // the choice before the first step
   title?: string
+  confirm?: { label: string; run?: () => void }
   children?: ReactNode
 }
 
@@ -30,15 +31,17 @@ const link = style(textSize[3], {
   userSelect: 'text',
 })
 
-export function FlowSheet({ open, step, provider, onClose, title, children }: FlowSheetProps) {
+export function FlowSheet({ open, step, provider, onClose, title, confirm, children }: FlowSheetProps) {
   return (
     <Dialog
       open={open}
       onOpenChange={(next) => { if (!next) onClose() }}
       title={step?.title ?? title ?? ''}
       icon={!step ? undefined : provider ? <HarnessLogo harness={provider} size={20} color="var(--color12)" /> : <Server size={18} color="color12" />}
-      primary={step?.action && { label: step.action.label, onPress: step.action.run }}
-      secondary={step && !step.done ? { label: 'Cancel', onPress: onClose } : undefined}
+      primary={step
+        ? step.action && { label: step.action.label, onPress: step.action.run }
+        : confirm && { label: confirm.label, disabled: !confirm.run, onPress: () => confirm.run?.() }}
+      secondary={step ? (step.done ? undefined : { label: 'Cancel', onPress: onClose }) : confirm && { label: 'Cancel', onPress: onClose }}
       width={400}
     >
       {step ? (

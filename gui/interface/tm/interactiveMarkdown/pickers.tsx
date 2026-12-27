@@ -54,18 +54,6 @@ const pickerHint = style(textSize[1], {
 
 const listStack = style(column, {
   width: '100%',
-  borderWidth: 0,
-  borderTopWidth: 'var(--hairline)',
-  borderStyle: 'solid',
-  borderTopColor: 'var(--color4)',
-})
-
-const listRowDivider = style(column, {
-  width: '100%',
-  borderWidth: 0,
-  borderBottomWidth: 'var(--hairline)',
-  borderStyle: 'solid',
-  borderBottomColor: 'var(--color4)',
 })
 
 const gridContainer = style(column, {
@@ -82,12 +70,6 @@ const yesNoRow = style(row, {
   paddingBottom: 10,
   marginTop: 6,
   marginBottom: 8,
-  borderWidth: 0,
-  borderTopWidth: 'var(--hairline)',
-  borderStyle: 'solid',
-  borderTopColor: 'var(--color4)',
-  borderBottomWidth: 'var(--hairline)',
-  borderBottomColor: 'var(--color4)',
   width: '100%',
 })
 
@@ -233,7 +215,7 @@ function NativeListRows({ children }: { children?: ReactNode }) {
   return (
     <div {...listStack}>
       {items.map((child, index) => (
-        <div key={index} {...listRowDivider}>
+        <div key={index} {...listStack}>
           {child}
         </div>
       ))}
@@ -586,7 +568,6 @@ export function Option({
   const size = picker?.size ?? layout?.size ?? 'list'
   const inGrid = picker?.inGrid ?? layout?.inGrid ?? false
   const readOnly = picker?.readOnly ?? true
-  const isSingle = picker?.kind === 'single'
 
   if (inGrid) {
     return (
@@ -630,7 +611,7 @@ export function Option({
         opacity: readOnly && picker && !selected ? 0.45 : 1,
       }}
     >
-      {picker && !isSingle ? (
+      {picker ? (
         <div
           {...checkCircle}
           style={{
@@ -650,9 +631,6 @@ export function Option({
         </div>
         {detail ? <span {...optionDetail}>{detail}</span> : null}
       </div>
-      {picker && isSingle && selected ? (
-        <Check size={16} color={systemColor.systemBlue} strokeWidth={2.5} />
-      ) : null}
     </div>
   )
 }

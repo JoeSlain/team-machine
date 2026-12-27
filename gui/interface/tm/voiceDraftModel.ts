@@ -31,6 +31,13 @@ export function removeVoiceTranscript(
   return currentDraft
 }
 
+// swap one finished recording's words for their cleaned form, keeping text typed after it.
+// a draft edited anywhere else is left alone.
+export function replaceVoiceTranscript(currentDraft: string, heardDraft: string, said: string, cleaned: string) {
+  if (!said || !heardDraft.endsWith(said) || !currentDraft.startsWith(heardDraft)) return currentDraft
+  return heardDraft.slice(0, -said.length) + cleaned + currentDraft.slice(heardDraft.length)
+}
+
 const WORD_TOKEN_RE = /[^\s,.;:!?…—–-]+/g
 
 // STT engines emit cumulative transcripts for the whole recording run. When the

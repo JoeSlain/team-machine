@@ -436,6 +436,7 @@ export default nativeHarness('muse', '.local/bin/muse', {
         return checkFileRestoreConflict(home, primaryFile ?? MUSE_AUTH_FILE, contentBase64, force)
       case 'afterRestore':
       case 'cleanupKeychain':
+      case 'fromKey':
         return {}
     }
   },

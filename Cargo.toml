@@ -25,6 +25,7 @@ repository = "https://github.com/onejs/team-machine"
 workspace = true
 
 [dependencies]
+ab_glyph = "0.2"
 anyhow = "1.0.102"
 argon2 = "0.5.3"
 aws-lc-rs = { version = "1.18.2", default-features = false, features = ["non-fips"] }
@@ -43,7 +44,7 @@ futures = "0.3"
 flate2 = { version = "1.1.9", default-features = false, features = ["zlib-rs"] }
 httparse = "1"
 iana-time-zone = "0.1.64"
-image = { version = "0.25.10", default-features = false, features = ["gif", "ico", "png", "webp"] }
+image = { version = "0.25.10", default-features = false, features = ["gif", "ico", "jpeg", "png", "webp"] }
 libc = "0.2.186"
 notify = "8.2.0"
 portable-pty = "0.9.0"

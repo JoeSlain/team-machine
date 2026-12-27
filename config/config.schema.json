@@ -45,6 +45,10 @@
         "whisper_model_size": ""
       }
     },
+    "voice": {
+      "$ref": "#/$defs/VoiceConfig",
+      "default": {}
+    },
     "session": {
       "$ref": "#/$defs/SessionConfig",
       "default": {
@@ -601,6 +605,10 @@
           "items": {
             "type": "string"
           }
+        },
+        "api_key": {
+          "description": "the account signs in with an API key, which bills per use: it stays paused until someone unpauses it.",
+          "type": "boolean"
         }
       },
       "required": [
@@ -616,6 +624,13 @@
             "type": "string"
           },
           "default": {}
+        },
+        "shown_names": {
+          "description": "what the app shows for a machine, by id; labels stay the handles config, schedules and commands match",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
         },
         "heartbeat_ms": {
           "description": "time between participant heartbeats, capped by the peer liveness protocol.",
@@ -2804,6 +2819,15 @@
     "RunnerOptionChoice": {
       "type": "object",
       "properties": {
+        "starts_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "new_chat": {
+          "type": "boolean"
+        },
         "value": {
           "$ref": "#/$defs/OptionValue"
         },
@@ -5102,6 +5126,25 @@
           ]
         },
         "custom_dictionary": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "cleanup_model": {
+          "description": "`<provider>/<model>` that fixes punctuation and filler after dictation; unset leaves it as heard.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "VoiceConfig": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "description": "Program and arguments run for each voice conversation, speaking framed text\nand audio on stdin and stdout.",
           "type": "array",
           "items": {
             "type": "string"

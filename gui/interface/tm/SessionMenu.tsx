@@ -2,7 +2,7 @@ import { router, style } from 'one'
 import * as UI from 'one/ui'
 import { useCallback } from 'react'
 import { spawnIntentForSession } from '~/features/tm/spawnModel'
-import { useTeamMachineCommands, useTeamMachineMachineRows, useTeamMachineSessionsReader } from '~/features/tm/store'
+import { useTeamMachineBoardRowReader, useTeamMachineCommands, useTeamMachineMachineRows, useTeamMachineSessionsReader } from '~/features/tm/store'
 import type { SessionRow } from '~/features/tm/zeroSchema'
 import { Ellipsis } from '~/interface/icons/lucide'
 import { column } from '~/interface/layout'
@@ -47,6 +47,7 @@ export function SessionMenu({ session, side }: {
 export function useSessionMenuActionsBuilder(): (session: SessionRow) => MenuAction[] {
   const commands = useTeamMachineCommands()
   const readSessions = useTeamMachineSessionsReader()
+  const readBoard = useTeamMachineBoardRowReader()
   const machinesRef = useLatestRef(useTeamMachineMachineRows())
   const { openCloseReason } = useFloatingPip()
   const openLaunchSheet = useLaunchSheet()
@@ -59,6 +60,7 @@ export function useSessionMenuActionsBuilder(): (session: SessionRow) => MenuAct
       relaunchAvailable: !!spawnIntentForSession(session),
       getSessions: readSessions,
       getMachines: () => machinesRef.current,
+      getProjects: readBoard,
       handoffSheet: openLaunchSheet && {
         onReplacement: () => openLaunchSheet({ mode: 'handoff', sourceSessionId: sessionId, handoffMode: 'replace' }),
         onAdditional: () => openLaunchSheet({ mode: 'handoff', sourceSessionId: sessionId, handoffMode: 'additional' }),
@@ -68,9 +70,10 @@ export function useSessionMenuActionsBuilder(): (session: SessionRow) => MenuAct
         title: 'New Child Session',
         onSelect: () => openLaunchSheet({ mode: 'child', sourceSessionId: sessionId }),
       },
+      onAsked: () => void router.push(chatHref(sessionId)),
       onAfterRestart: (id) => void router.push(chatHref(id)),
     })
-  }, [commands, machinesRef, openCloseReason, openLaunchSheet, readSessions])
+  }, [commands, machinesRef, openCloseReason, openLaunchSheet, readBoard, readSessions])
 }
 
 // the chat's menu on web and the Mac, built by the same builder as the iPhone's

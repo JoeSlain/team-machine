@@ -117,6 +117,7 @@ Voice dictation transcription engine and language settings.
 
 | Key | Type | Notes |
 | --- | --- | --- |
+| `cleanup_model` | string | `<provider>/<model>` that fixes punctuation and filler after dictation; unset leaves it as heard. |
 | `custom_dictionary` | string[] |  |
 | `language` | string |  |
 | `parakeet_api_url` | string |  |
@@ -157,6 +158,12 @@ Remote phone and web access tunnel settings.
 | `direct_carrier_port` | integer | Fixed port for the direct carrier, the auth proxy that serves the LAN/tailnet route. It is deliberately stable: the port is published to the fleet as a route candidate, and a random port silently invalidates every peer's cached candidate each time it is rebound. (default: `57798`) |
 | `pin_file` | string |  |
 | `public_url` | string | A stable public HTTPS endpoint for this daemon, advertised by `tm app connect` in preference to whatever ephemeral tunnel is running. Set this when the tunnel is managed outside Team Machine (a named Cloudflare tunnel under launchd, say): Team Machine has no `tunnel.info` for those, so without it `connect` emits only LAN/tailnet candidates and the QR is useless away from home. |
+
+### `voice`
+
+| Key | Type | Notes |
+| --- | --- | --- |
+| `command` | string[] | Program and arguments run for each voice conversation, speaking framed text and audio on stdin and stdout. |
 
 ### `worktree`
 
@@ -204,7 +211,7 @@ Placement, windows, disk floors, execution targets, machine overrides and the en
 | `machines` | map<string, object> |  |
 | `model_permission_floor_groups` | string[] | Groups whose model permission can raise a launch's selected permission set. |
 | `model_permission_groups` | map<string, string> | Default: `{}` |
-| `network` | object | Fields: `peer_labels`, `heartbeat_ms`, `disconnected_share_retention_ms`, `token_rotate_ms` |
+| `network` | object | Fields: `peer_labels`, `shown_names`, `heartbeat_ms`, `disconnected_share_retention_ms`, `token_rotate_ms` |
 | `placement` | object | Fields: `strategy`, `active_window_ms`, `minimum_free_disk_gib`, `machine_runner_exclusions`, `startup_failure_block_ms` |
 | `presentation` | object | The order surfaces offer profiles, runners and groups in. Anything a list does not name keeps its existing relative order behind the named entries, so a partial list is a promotion rather than a whitelist. |
 | `projects` | object | Fields: `roots`, `trusted` |
@@ -310,6 +317,7 @@ Automatic `tm run` job routing. Empty is neutral: no dispatcher is invoked and a
 | `disconnected_share_retention_ms` | integer | Retention for the last share snapshot from a disconnected peer. |
 | `heartbeat_ms` | integer | time between participant heartbeats, capped by the peer liveness protocol. |
 | `peer_labels` | map<string, string> | Default: `{}` |
+| `shown_names` | map<string, string> | what the app shows for a machine, by id; labels stay the handles config, schedules and commands match |
 | `token_rotate_ms` | integer | age at which a peer's bearer rotates, up to the maximum credential lifetime. |
 
 #### `placement`

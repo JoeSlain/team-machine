@@ -1,11 +1,39 @@
 import { lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, statSync, unlinkSync } from 'node:fs'
 import { join, relative, resolve } from 'node:path'
-import type { HarnessConversationFile, HarnessCredentialBlob, HarnessCredentialsResult } from 'team-machine'
+import type { HarnessConversationFile, HarnessCredentialBlob, HarnessCredentialsResult, HarnessUsageResult } from 'team-machine'
 
 export { writeAtomicPrivate } from './claude-home'
 
 export const MAX_CREDENTIAL_BYTES = 1024 * 1024
 const CONFIG_LOCK_STALE_MS = 10_000
+
+/** Listing models is free, so it tells whether an API key works without spending on it. */
+export async function checkApiKey(url: string, headers: Record<string, string>): Promise<HarnessUsageResult> {
+  const source = 'api_key'
+  try {
+    const { status } = await fetch(url, { headers, redirect: 'error', signal: AbortSignal.timeout(10_000) })
+    if (status === 400 || status === 401) return { status: 'signed_out', lastError: 'The provider refused this key.', source }
+    // a key limited to some endpoints may not list models, but the provider knows it
+    if (status === 200 || status === 403) return { status: 'active', source }
+    return { status: 'unknown', lastError: `The provider answered ${status}.`, source }
+  } catch {
+    return { status: 'unknown', lastError: `Could not reach ${new URL(url).host}.`, source }
+  }
+}
+
+/** The files an API key becomes once its provider accepts it. */
+export async function filesFromKey(
+  contentBase64: string | undefined,
+  check: (key: string) => Promise<HarnessUsageResult>,
+  files: (key: string) => [string, string][],
+): Promise<HarnessCredentialsResult> {
+  const key = Buffer.from(contentBase64 ?? '', 'base64').toString('utf8').trim()
+  if (!/^[\x21-\x7e]{16,512}$/.test(key)) return { error: 'That does not look like an API key.' }
+  const { status, lastError } = await check(key)
+  if (status !== 'active') return { error: lastError }
+  const [primary, ...companions] = files(key).map(([path, text]) => ({ path, contentBase64: Buffer.from(text).toString('base64') }))
+  return { primary, companions }
+}
 
 export function trustKey(cwd: string): string {
   try {

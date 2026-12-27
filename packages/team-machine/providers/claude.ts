@@ -1,5 +1,7 @@
 import {
+  checkApiKey,
   collectConversationFiles,
+  filesFromKey,
   isObject,
   normalizeHome,
   trustKey,
@@ -7,6 +9,7 @@ import {
   withConfigLock,
   writeAtomicPrivate,
 } from './lib/credentials'
+import { askCli } from './lib/native'
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
@@ -27,6 +30,7 @@ import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:pa
 import {
   defineHarness,
   type HarnessAccountIdentity,
+  type HarnessAskInput,
   type HarnessConversationForkBefore,
   type HarnessConversationInput,
   type HarnessConversationResult,
@@ -50,6 +54,9 @@ import {
 } from 'team-machine'
 
 const OAUTH_TOKEN_FILE = '.oauth-token'
+const API_KEY_FILE = '.api-key'
+// claude reads the key from its file: a variable would reach the agent's shell and its session record
+const API_KEY_HELPER = `cat "$CLAUDE_CONFIG_DIR/${API_KEY_FILE}"`
 const CREDENTIALS_FILE = '.credentials.json'
 const KEYCHAIN_BASE = 'Claude Code-credentials'
 const MAX_CREDENTIAL_BYTES = 1024 * 1024
@@ -236,6 +243,9 @@ function readOauthToken(home: string | null): string | null {
     return null
   }
 }
+
+const checkClaudeKey = (key: string) =>
+  checkApiKey('https://api.anthropic.com/v1/models', { 'x-api-key': key, 'anthropic-version': '2023-06-01' })
 
 function decodeClaudeIdentity(path: string): HarnessAccountIdentity | null {
   let parsed: unknown
@@ -555,6 +565,8 @@ async function claudeStatuslineProbe(ctx: ScriptContext, env: Record<string, str
 async function claudeUsage({ ctx, env }: HarnessUsageInput): Promise<HarnessUsageResult> {
   const home = env.CLAUDE_CONFIG_DIR
   if (!home) throw new Error('Claude account probe has no CLAUDE_CONFIG_DIR')
+  const key = readRegularFile(join(home, API_KEY_FILE))
+  if (key) return checkClaudeKey(key.toString('utf8'))
   // a stable per-account workspace keeps the account's project history to one entry.
   const digest = createHash('sha256').update(home).digest('hex').slice(0, 12)
   const cwd = join(ctx.stateDir, 'sidecar-homes', `claude-account-probe-${digest}`, 'workspace')
@@ -632,6 +644,9 @@ export default defineHarness({
   },
 
   async login({ home }: HarnessLoginInput): Promise<HarnessLoginResult> {
+    if (existsSync(join(home, API_KEY_FILE))) {
+      throw new Error('this Claude profile uses an API key; replace it with `tm account login claude <account> --api-key-stdin`')
+    }
     const tokenPath = join(home, OAUTH_TOKEN_FILE)
     let hasSetupToken = false
     try {
@@ -668,7 +683,7 @@ export default defineHarness({
     switch (action) {
       case 'describe':
         return {
-          primaryFiles: [CREDENTIALS_FILE, OAUTH_TOKEN_FILE],
+          primaryFiles: [CREDENTIALS_FILE, OAUTH_TOKEN_FILE, API_KEY_FILE],
           companionFiles: [],
           keychainItems: [{ service: keychainService(home) }],
         }
@@ -682,11 +697,9 @@ export default defineHarness({
           }
         }
         if (!home) throw new Error('claude credential read requires an account home')
-        const token = readRegularFile(join(home, OAUTH_TOKEN_FILE))
-        if (token) {
-          return {
-            primary: { path: OAUTH_TOKEN_FILE, contentBase64: token.toString('base64') },
-          }
+        for (const path of [API_KEY_FILE, OAUTH_TOKEN_FILE]) {
+          const bytes = readRegularFile(join(home, path))
+          if (bytes) return { primary: { path, contentBase64: bytes.toString('base64') } }
         }
         const credPath = join(home, CREDENTIALS_FILE)
         const fromFile = readRegularFile(credPath)
@@ -706,8 +719,13 @@ export default defineHarness({
           primary: { path: CREDENTIALS_FILE, contentBase64: chosen.toString('base64') },
         }
       }
+      case 'fromKey':
+        return filesFromKey(contentBase64, checkClaudeKey, (key) => [[API_KEY_FILE, key]])
       case 'validate': {
         const raw = Buffer.from(contentBase64 ?? '', 'base64')
+        if (file === API_KEY_FILE) {
+          return /^sk-ant-[\w-]+$/.test(raw.toString('utf8')) ? { valid: true } : { valid: false, error: 'API key must start with sk-ant-' }
+        }
         if (file === OAUTH_TOKEN_FILE) {
           const token = raw.toString('utf8')
           const valid =
@@ -780,6 +798,10 @@ export default defineHarness({
 
     if (readonly) {
       return { env, cacheFiles }
+    }
+
+    if (home && existsSync(join(home, API_KEY_FILE))) {
+      await updateJson(settingsPath(home, ctx), (doc) => seedKeys(doc, [['apiKeyHelper', API_KEY_HELPER]], false))
     }
 
     if (purpose === 'add' && home) {
@@ -899,6 +921,13 @@ export default defineHarness({
     return { home, canSwitchAccount: true, cwdScoped: true, files }
   },
   usage: claudeUsage,
+  ask({ ctx, env, model, system, text }: HarnessAskInput): Promise<string> {
+    const identity = Object.fromEntries(CLAUDE_PARENT_IDENTITY_ENV.map((key) => [key, undefined]))
+    return askCli(ctx, [
+      resolveClaudeBinary(ctx) ?? 'claude', '-p', '--model', model, '--system-prompt', system, '--tools', '',
+      '--setting-sources', '', '--strict-mcp-config', '--disable-slash-commands', '--no-session-persistence',
+    ], { ...identity, ...env }, text)
+  },
 })
 
 const CLAUDE_SYSTEM_WRAPPERS = [

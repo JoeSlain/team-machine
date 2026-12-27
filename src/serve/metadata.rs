@@ -2406,10 +2406,16 @@ fn account_provider_response(
                 .email = Some(email.to_owned());
         }
     }
+    let mut accounts = crate::accounts::account_status_views(accounts)?;
+    for account in &mut accounts {
+        account.api_key = settings
+            .and_then(|settings| settings.accounts.get(&account.snapshot.account))
+            .is_some_and(|settings| settings.api_key);
+    }
     Ok(AccountProviderResponse {
         provider: provider.as_str().to_string(),
         active_account,
         default_account: settings.and_then(|settings| settings.default_account.clone()),
-        accounts: crate::accounts::account_status_views(accounts)?,
+        accounts,
     })
 }

@@ -9,6 +9,7 @@ import {
 } from './mobileVoiceActivity'
 import type { SttEngineId } from './sttTypes'
 import { useVoiceTranscription } from './useVoiceTranscription'
+import { useDictationCleanup } from '~/features/voice/dictationCleanup'
 import { micIsLive, type VoiceAudio, type VoicePhase } from './voiceCaptureTypes'
 import { getComposerDraft, stashComposerDraft, flushComposerDrafts } from './composerDrafts'
 import { flushDraftLibrary } from './draftLibrary'
@@ -18,6 +19,7 @@ import {
   applyVoiceCaptureManualEdit,
   applyVoiceCaptureTranscript,
   createVoiceCaptureSession,
+  replaceVoiceTranscript,
   revertVoiceCaptureDoubleTap,
   type VoiceCaptureSession,
 } from './voiceDraftModel'
@@ -147,6 +149,24 @@ export function useComposerVoice({
     if (pendingVoiceSubmitRef.current?.sessionId === from) pendingVoiceSubmitRef.current = { ...pendingVoiceSubmitRef.current, sessionId: to }
     if (pendingLocalVoiceStopRef.current?.sessionId === from) pendingLocalVoiceStopRef.current.sessionId = to
   }), [promoteVoiceRef])
+
+  const cleanDictation = useDictationCleanup()
+  // the words are already in the draft; their cleaned form replaces them when it arrives,
+  // unless they were sent, edited or followed by another recording.
+  async function tidyTranscript(said: string, voiceSessionId: string) {
+    const run = voiceRunRef.current
+    const draftNow = () => sessionIdRef.current === voiceSessionId ? draftRef.current : getComposerDraft(voiceSessionId).draft
+    const heardDraft = draftNow()
+    const cleaned = await cleanDictation(said)
+    if (!cleaned || cleaned === said || voiceRunRef.current !== run) return
+    const current = draftNow()
+    const next = replaceVoiceTranscript(current, heardDraft, said, cleaned)
+    if (next === current) return
+    if (sessionIdRef.current === voiceSessionId) updateDraft(next, true)
+    else stashComposerDraft(voiceSessionId, { ...getComposerDraft(voiceSessionId), draft: next })
+    flushComposerDrafts()
+    flushDraftLibrary()
+  }
 
   const voicePhase = voice.phase
   const voiceBusy = voice.isBusy
@@ -298,8 +318,10 @@ export function useComposerVoice({
 
   async function stopVoice({
     waitForTranscript = false,
+    sending = false,
   }: {
     waitForTranscript?: boolean
+    sending?: boolean
   } = {}) {
     if (!voiceIsRecordingNow()) return
     const voiceRun = voiceRunRef.current
@@ -328,6 +350,7 @@ export function useComposerVoice({
     await voice.cancel()
     flushComposerDrafts()
     flushDraftLibrary()
+    if (transcriptText && !sending) void tidyTranscript(transcriptText.trim(), voiceSessionId)
   }
 
   async function stopVoiceAndSubmit(request: MobileVoiceRequest) {
@@ -341,7 +364,7 @@ export function useComposerVoice({
       return
     }
     const capture = voiceCaptureRef.current
-    await stopVoice({ waitForTranscript: true })
+    await stopVoice({ waitForTranscript: true, sending: true })
     if ((capture?.sessionId ?? request.sessionId) === sessionIdRef.current) {
       await submitText(draftRef.current, attachmentsRef.current, true)
     }
@@ -462,6 +485,7 @@ export function useComposerVoice({
     const capture = voiceCaptureRef.current
     await stopVoice({
       waitForTranscript: submitAfter,
+      sending: submitAfter,
     })
     if (submitAfter && (capture?.sessionId ?? activeSessionId) === sessionIdRef.current) {
       await submitText(draftRef.current, attachmentsRef.current, true)

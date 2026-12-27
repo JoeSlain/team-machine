@@ -1159,13 +1159,14 @@ function parseLocalCommandPayload(kind: CloudCommandKind, value: CloudCommandJSO
     case 'speech-config-save':
       exactKeys(body, ['config'])
       if (!isRecord(body.config)) throw new Error('invalid speech-config payload')
-      exactKeys(body.config, ['stt_engine', 'custom_dictionary'])
+      exactKeys(body.config, ['stt_engine', 'custom_dictionary', 'cleanup_model'])
       if (
         (body.config.stt_engine !== 'system-speech' &&
           body.config.stt_engine !== 'parakeet-ultra' &&
           body.config.stt_engine !== 'phonon-2') ||
         !Array.isArray(body.config.custom_dictionary) ||
-        body.config.custom_dictionary.some((word) => typeof word !== 'string')
+        body.config.custom_dictionary.some((word) => typeof word !== 'string') ||
+        (body.config.cleanup_model != null && typeof body.config.cleanup_model !== 'string')
       ) {
         throw new Error('invalid speech-config payload')
       }
