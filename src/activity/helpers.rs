@@ -112,6 +112,7 @@ impl ActivitySink {
                 args_preview: helper.args.clone(),
                 status,
                 result,
+                description: None,
             },
             &helper.source,
             Confidence::Exact,

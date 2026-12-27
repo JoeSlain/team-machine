@@ -50,6 +50,8 @@ pub(crate) fn install_shims() -> Result<PathBuf> {
         "umount",
         "emulator",
         "xcrun",
+        "pkill",
+        "killall",
     ] {
         install(&dir.join(name), include_str!("command_guard.sh"), 0o755)?;
     }

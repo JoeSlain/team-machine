@@ -310,6 +310,9 @@ fn append_terminal_semantic_entry(out: &mut String, entry: &crate::turns::Timeli
             };
             append_terminal_block(out, role, entry.text.as_deref().unwrap_or(""));
         }
+        crate::turns::TimelineKind::Note => {
+            append_terminal_block(out, "note", entry.text.as_deref().unwrap_or(""));
+        }
         crate::turns::TimelineKind::Question => {
             append_terminal_block(out, "question", entry.text.as_deref().unwrap_or(""));
             if let Some(options) = &entry.options {
@@ -957,6 +960,22 @@ pub(super) enum WsEvent {
         status: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         result: Option<Json>,
+        /// what the agent says this call does.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+    },
+    /// an agent's progress note between its steps.
+    #[serde(rename = "activity.note")]
+    ActivityNote {
+        seq: u64,
+        session_id: String,
+        #[serde(skip_serializing)]
+        origin_machine_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
+        source: String,
+        confidence: Confidence,
+        text: String,
     },
     #[serde(rename = "activity.assistant_message")]
     ActivityAssistantMessage {
@@ -1305,6 +1324,9 @@ impl WsEvent {
                 origin_machine_id, ..
             }
             | WsEvent::ActivityToolCall {
+                origin_machine_id, ..
+            }
+            | WsEvent::ActivityNote {
                 origin_machine_id, ..
             }
             | WsEvent::ActivityAssistantMessage {
@@ -1679,6 +1701,21 @@ pub(super) fn ws_event_for_row_with_context(
                     args_preview: json_str(&row, "args_preview"),
                     status: json_str(&row, "status"),
                     result: row.get("result").cloned(),
+                    description: row
+                        .get("description")
+                        .and_then(Json::as_str)
+                        .map(str::to_string),
+                });
+            }
+            Some("note") => {
+                return Some(WsEvent::ActivityNote {
+                    seq,
+                    session_id: session_id.to_string(),
+                    origin_machine_id,
+                    turn_id: activity_meta.turn_id,
+                    source: activity_meta.source,
+                    confidence: activity_meta.confidence,
+                    text: json_str(&row, "text"),
                 });
             }
             Some("assistant_message") => {

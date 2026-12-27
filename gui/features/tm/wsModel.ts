@@ -27,6 +27,7 @@ export function applyFrames(
       case 'thinking':
       case 'summary_chunk':
       case 'activity.tool_call':
+      case 'activity.note':
       case 'activity.assistant_message':
       case 'activity.user_message':
       case 'activity.question':
@@ -210,6 +211,7 @@ function applyFrameToDraft(
       break
     }
     case 'activity.tool_call':
+    case 'activity.note':
     case 'activity.assistant_message':
     case 'activity.user_message':
     case 'activity.question':

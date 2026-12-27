@@ -108,7 +108,7 @@ import { linkifyMentions } from '../sessionMentions'
 import { openSessionMention } from '../openSessionMention'
 import { shareFileViewUrl } from '../shareUrls'
 import { MobileComposerQuickReplies } from '../MobileComposerQuickReplies'
-import { column, fill, row, singleLine, textSize } from '~/interface/layout'
+import { column, fill, lines, row, singleLine, textSize } from '~/interface/layout'
 import { clockTime } from '../textUtils'
 import { useChatAnchorReveal } from '../chatAnchor'
 
@@ -308,6 +308,9 @@ const eventItemRow = style(row, {
   alignItems: 'center',
   gap: 8,
   minHeight: ACTIVITY_ROW,
+  // a description on two lines keeps the space a single line has around it
+  paddingTop: (ACTIVITY_ROW - CHAT_TEXT.labelLineHeight) / 2,
+  paddingBottom: (ACTIVITY_ROW - CHAT_TEXT.labelLineHeight) / 2,
   userSelect: 'none',
   opacity: { default: 1, active: 0.55 },
 })
@@ -319,6 +322,10 @@ const eventItemText = style(textSize[2], fill, singleLine, {
   fontFamily: 'var(--f-family-mono)',
   minWidth: 0,
 })
+
+const eventItemNote = style(column, { paddingTop: 6, paddingBottom: 6 })
+
+const eventItemWords = style(eventItemText, lines[2], { fontFamily: 'system-ui', whiteSpace: 'normal' })
 
 const eventIcon = style(column, {
   width: 18,
@@ -1672,7 +1679,8 @@ function sameChatRow(prev: ChatRow, next: ChatRow): boolean {
   if (prev.tsMs !== next.tsMs || (prev.seq ?? null) !== (next.seq ?? null)) return false
   switch (prev.type) {
     case 'assistant':
-      return next.type === 'assistant' && prev.text === next.text
+    case 'note':
+      return next.type === prev.type && prev.text === next.text
     case 'user':
       return next.type === 'user'
         && prev.text === next.text
@@ -1715,6 +1723,7 @@ function sameChatRow(prev: ChatRow, next: ChatRow): boolean {
           && item.kind === other.kind
           && item.title === other.title
           && (item.body ?? '') === (other.body ?? '')
+          && item.description === other.description
           && (item.status ?? '') === (other.status ?? '')
           && (item.statusDetail ?? '') === (other.statusDetail ?? '')
       })
@@ -1940,6 +1949,10 @@ export function renderChatRow(
             onToggleRevealed={messageActions.onToggleDisclosure}
             streaming={messageActions.streaming === true}
           />
+        ) : item.type === 'note' ? (
+          <div {...assistantRowColumn} data-testid="session-note">
+            <AssistantMarkdown text={item.text} compact={messageActions.compactMac} note />
+          </div>
         ) : item.type === 'question' ? (
           <QuestionRow
             item={item.item}
@@ -2155,7 +2168,10 @@ const EventGroupRow = memo(function EventGroupRow({
   onRevealEarlier?: () => void
 }) {
   const spinning = DESKTOP && (expanded ? row.anyRunning : keepSpinning)
-  const { summary, failure } = (IS_WEB || IS_MACOS) && spinning ? activityGroupLabels(row.summaryCounts, true) : row
+  // closed, the line says what the agent is doing right now, or what its one call did
+  const doing = row.totalCount === 1 || (keepSpinning && !expanded) ? row.latest.description : undefined
+  const counted = (IS_WEB || IS_MACOS) && spinning ? activityGroupLabels(row.summaryCounts, true) : row
+  const { summary, failure } = doing ? { summary: doing, failure: counted.failure } : counted
   // open, the running call's own row carries the clock
   const clockSince = keepSpinning && !expanded && isRunningEvent(row.latest) ? row.latest.tsMs : undefined
   // file cards come from the full burst in first-seen order so later commands
@@ -2233,7 +2249,11 @@ const EventGroupRow = memo(function EventGroupRow({
             )
           ) : null}
           {nonFileItems.map((item) => (
-            <EventItemRow key={item.id} item={item} sessionId={sessionId} live={keepSpinning} />
+            item.kind === 'note' ? (
+              <div key={item.id} {...eventItemNote}>
+                <AssistantMarkdown text={item.body ?? ''} compact note />
+              </div>
+            ) : <EventItemRow key={item.id} item={item} sessionId={sessionId} live={keepSpinning} described={!!doing} />
           ))}
         </DisclosureDetails>
       ) : null}
@@ -2279,7 +2299,7 @@ function openEventItemDetail(item: ChatEventItem, sessionId?: string) {
   const taskId = TASK_CMD_ID_RE.exec(command)?.[1]
   openFeedEventDetail({
     kind: taskId ? 'task' : 'command',
-    title: chip.label || item.title || 'Tool',
+    title: item.description || chip.label || item.title || 'Tool',
     command,
     status: chip.status,
     statusDetail: item.statusDetail,
@@ -2293,19 +2313,23 @@ const EventItemRow = memo(function EventItemRow({
   item,
   sessionId,
   live,
+  described,
 }: {
   item: ChatEventItem
   sessionId?: string
   // the session is still working this burst, so a running call is really running
   live: boolean
+  // the burst's own line already says what this call does, so its row is the command
+  described: boolean
 }) {
-  const text = eventLineText(item)
+  const says = described ? undefined : item.description
+  const text = says ?? eventLineText(item)
   const chip = toolChip(item)
   const running = isRunningEvent(item)
   return (
     <UI.Button {...eventItemRow} aria-label={text} onClick={() => openEventItemDetail(item, sessionId)}>
       <EventIcon facet={chip.facet} running={running} error={isEventError(item)} size={12} />
-      <span {...eventItemText} aria-hidden="true">
+      <span {...(says ? eventItemWords : eventItemText)} aria-hidden="true">
         {text}
       </span>
       {live && running && item.tsMs ? <RunningElapsed since={item.tsMs} /> : null}

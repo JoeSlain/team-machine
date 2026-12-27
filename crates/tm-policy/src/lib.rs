@@ -2624,7 +2624,7 @@ fn mask_literal_message_args(raw: &str) -> String {
             continue;
         }
 
-        if cmd_name == "rm" || cmd_name == "pkill" || cmd_name == "gh" {
+        if matches!(cmd_name, "rm" | "pkill" | "killall" | "gh") {
             continue;
         }
         if cmd_name == "git" {
@@ -9873,6 +9873,19 @@ say = "example guard"
                 "sudo git checkout .",
                 "ssh h 'rm -rf /tmp/outside'",
                 "eval -- 'pkill -f x'",
+                "pkill node",
+                "pkill -P 1",
+                "pkill -P 1234 -u n8",
+                "pkill -P $p foo -u n8",
+                "cd /tmp; pkill bun; echo ok",
+                "if pgrep x; then pkill x; fi",
+                "a && /usr/bin/killall Dock",
+                "killall -u n8",
+                "sudo pkill node",
+                "sudo pkill -KILL -u 501",
+                "pkill -u \"$USER\"",
+                "/usr/bin/sudo -n /usr/bin/pkill -u n8",
+                "ssh h \"/usr/bin/pkill -u n8\"",
             ] {
                 assert!(
                     policy
@@ -9890,6 +9903,15 @@ say = "example guard"
                 "xargs echo 'pkill -f'",
                 "bash -c 'git commit -m \"pkill -f\"'",
                 "ssh h 'echo \"pkill -f\"'",
+                "pkill -P $child 2>/dev/null; true",
+                "pkill -TERM -P \"$stack\" 2>/dev/null || true",
+                "/usr/bin/pkill -9 -P 77 >/dev/null 2>&1",
+                "ssh h 'pkill -P 4321'",
+                "trap 'pkill -P $a; pkill -P $b' EXIT",
+                "sudo pkill -KILL -u 502 2>/dev/null",
+                "/usr/bin/sudo -n /usr/bin/killall -TERM -u root fseventsd",
+                "killall NotificationCenter 2>/dev/null",
+                "cat <<EOF\npkill node\nEOF",
             ] {
                 assert_eq!(
                     policy

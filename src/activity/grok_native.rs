@@ -333,6 +333,7 @@ fn emit_tool_update(state: &mut GrokNativeState, update: &Json, out: &mut Vec<Gr
             } else {
                 ToolResult::Ok { exit_code: None }
             }),
+            description: super::call_description_in(&raw_input),
         },
         turn_id: Some(turn_id.clone()),
     });

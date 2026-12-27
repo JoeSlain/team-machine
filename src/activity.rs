@@ -37,7 +37,12 @@ pub enum Activity {
         status: ToolStatus,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         result: Option<ToolResult>,
+        /// what the agent says this call does, in its own words.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
     },
+    /// a progress note the agent writes between its steps. it is not a reply: nothing waits on it and it never ends a turn.
+    Note { text: String },
     /// A block of assistant prose — the text between tool calls and
     /// thinking indicators. `model` carries the harness-reported model id
     /// that produced this turn (claude transcript `message.model`, codex
@@ -380,6 +385,7 @@ impl Activity {
     pub fn kind_str(&self) -> &'static str {
         match self {
             Activity::ToolCall { .. } => "tool_call",
+            Activity::Note { .. } => "note",
             Activity::AssistantMessage { .. } => "assistant_message",
             Activity::ModelUsage { .. } => "model_usage",
             Activity::Question { .. } => "question",
@@ -410,6 +416,18 @@ pub(crate) fn args_preview(s: &str) -> String {
     }
     let truncated: String = trimmed.chars().take(MAX - 1).collect();
     format!("{}…", truncated.trim_end())
+}
+
+/// what a tool call's arguments say it does: the `description` agents write for a person, on one line.
+pub(crate) fn call_description(input: &serde_json::Value) -> Option<String> {
+    let text = input.get("description")?.as_str()?;
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!line.is_empty()).then(|| args_preview(&line))
+}
+
+/// [`call_description`] for arguments that are still text.
+pub(crate) fn call_description_in(raw_input: &str) -> Option<String> {
+    call_description(&serde_json::from_str(raw_input).ok()?)
 }
 
 /// which activity source a harness uses, recorded in the adapter metadata.
@@ -966,6 +984,7 @@ mod tests {
                 args_preview: "ls -la".into(),
                 status: ToolStatus::Running,
                 result: None,
+                description: None,
             };
             let json = serde_json::to_value(&tc).unwrap();
             assert_eq!(json["type"], "tool_call");

@@ -1,11 +1,13 @@
-- Swipe a chat for quick actions, and hold one to pause it or select several.
-- Hold your own message for its menu, then select just the part you want.
-- Rewind a Claude chat to an earlier message, or start a new chat from there.
-- Choose a chat's mode, and change a working agent's model or effort right away.
-- Chats show an agent's thinking, command output, to-do list and goals.
-- Add, rename and update your Macs from Fleet.
-- React, write or dictate a reply right from a card in the feed.
-- On iPhone Duo, code opens beside the chat, and dragging the message bar sideways moves between chats.
-- Smoother swiping back and a smoother remote screen.
-- Fixed the tab bar covering the message bar after opening an iPhone Duo.
+- See what an agent says it is doing, and what each command is for.
+- Mark up a picture before you send it.
+- Snooze a chat until a time you pick, and fold old chats away.
+- Start a chat without a project, and move it into one later.
+- A chat shows its pull request, and its agent can watch it for you.
+- Ask an agent to keep working until it reaches a usage limit.
+- Use an API key as an account, and see how fast each account is being used.
+- Paste a key into a message and Team Machine offers to hide it.
+- Dictation can be tidied by a model you choose. It's off until you turn it on.
+- Dashboard widgets open into full pages.
+- Swiping back from a page inside a page now takes one swipe.
+- Fixed the chat list jumping when you return to it.
 - Some of these need the latest Team Machine on your Mac.

@@ -1,6 +1,7 @@
 #!/bin/sh
 # Team Machine command guard (src/git_guard.rs installs it as sudo, doas, su,
-# osascript, diskutil, umount, emulator and xcrun first on every agent session's PATH).
+# osascript, diskutil, umount, emulator, xcrun, pkill and killall first on every
+# agent session's PATH).
 #
 # root: pre-tool hooks judge the commands an agent types against the tool-call
 # guards; this catches what they cannot see: a harness with no pre-command hook
@@ -19,6 +20,9 @@
 # xcrun: an agent boots an ios simulator only on a udid its session (or a
 # process above the boot call) claimed through sim-claim.sh, so the claim cap
 # and load admission count every booted device, xcodebuildmcp's included.
+#
+# pkill, killall: a pattern inside a script reaches every process that matches it.
+# here the arguments are expanded, so an empty or wrong parent pid is refused too.
 name=${0##*/}
 simulator_work=
 refuse() {

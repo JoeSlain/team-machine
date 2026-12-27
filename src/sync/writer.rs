@@ -2838,7 +2838,7 @@ impl SyncWriter {
                    (SELECT MAX(CASE WHEN \"id\" LIKE '%:fleet:%' \
                        THEN CAST(substr(\"id\", instr(\"id\", ':fleet:') + 7) AS INTEGER) \
                        ELSE \"seq\" END) FROM \"message\" WHERE \"session_id\" = ? \
-                     AND (\"kind\" IN ('message', 'question') OR \"id\" LIKE '%:fleet:%') \
+                     AND (\"kind\" IN ('message', 'note', 'question') OR \"id\" LIKE '%:fleet:%') \
                      AND \"seq\" < ?) AS boundary_seq, \
                    (SELECT \"id\" FROM \"message\" WHERE \"session_id\" = ? \
                      AND \"kind\" = 'activity_group' AND \"id\" NOT LIKE '%:fleet:%' \
@@ -4577,7 +4577,9 @@ fn trim_local_fold_state(state: &mut LocalTimelineState, entries: &[crate::turns
                 .filter(|entry| {
                     matches!(
                         entry.kind,
-                        crate::turns::TimelineKind::Message | crate::turns::TimelineKind::Question
+                        crate::turns::TimelineKind::Message
+                            | crate::turns::TimelineKind::Note
+                            | crate::turns::TimelineKind::Question
                     )
                 })
                 .map(|entry| entry.seq)

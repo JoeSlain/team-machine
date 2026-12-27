@@ -256,6 +256,7 @@ export type Msg = {
 export type ActivityItemKind =
   | 'tool'
   | 'assistant'
+  | 'note'
   | 'user'
   | 'question'
   | 'plan'
@@ -281,6 +282,8 @@ export type ActivityGroupItem = {
   kind: 'tool' | 'file'
   title: string
   body?: string
+  // what the agent says this call does
+  description?: string
   status?: string
   output?: string
   statusDetail?: string
@@ -309,6 +312,7 @@ export type ActivityItem = {
   title: string
   share?: ShareItem
   body?: string
+  description?: string
   sender?: import('./api').ApiActionActor
   status?: string
   statusDetail?: string

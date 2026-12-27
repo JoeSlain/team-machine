@@ -1760,6 +1760,8 @@ export interface components {
             signed_in?: boolean | null;
             model_quota_refusals?: components["schemas"]["AccountModelQuotaRefusal"][];
             disabled_agents?: string[];
+            /** @description signs in with an API key, so it bills per use and has no plan limits. */
+            api_key?: boolean;
         };
         AccountsResponse: {
             providers: components["schemas"]["AccountProviderResponse"][];
@@ -1826,8 +1828,14 @@ export interface components {
             args_preview: string;
             status: components["schemas"]["ToolStatus"];
             result?: null | components["schemas"]["ToolResult"];
+            /** @description what the agent says this call does, in its own words. */
+            description?: string | null;
             /** @enum {string} */
             type: "tool_call";
+        } | {
+            text: string;
+            /** @enum {string} */
+            type: "note";
         } | {
             text: string;
             model?: string | null;
@@ -3435,6 +3443,8 @@ export interface components {
             options?: components["schemas"]["QuestionOption"][] | null;
             request_id?: string | null;
             approval?: boolean;
+            /** @description a typed message answers it too, as what to change. */
+            accepts_text?: boolean;
         };
         PermissionScope: components["schemas"]["RelationshipScope"] | {
             kind: components["schemas"]["ExplicitResourceKind"];
@@ -3700,6 +3710,13 @@ export interface components {
              *     after the successor is ready.
              */
             target_machine?: string | null;
+            /**
+             * Format: int64
+             * @description With `resume`, carry on in a new session from just before the message this
+             *     event recorded. `keep_original` leaves this one as it is; without it the
+             *     new one takes over its name, tasks, mail and children.
+             */
+            fork_before?: number | null;
         };
         RespawnResult: {
             resume_check?: null | components["schemas"]["ResumeCheck"];
@@ -3804,6 +3821,8 @@ export interface components {
         /** @enum {string} */
         RunnerMode: "control" | "terminal";
         RunnerOptionChoice: {
+            starts_at?: string | null;
+            new_chat?: boolean;
             value: components["schemas"]["OptionValue"];
             label: string;
             description?: string | null;
@@ -4470,9 +4489,9 @@ export interface components {
             /** @description HTTP(S) directory for uncached whisper.cpp model files. */
             whisper_model_base_url?: string | null;
             language?: string | null;
+            custom_dictionary?: string[];
             /** @description `<provider>/<model>` that fixes punctuation and filler after dictation; unset leaves it as heard. */
             cleanup_model?: string | null;
-            custom_dictionary?: string[];
         };
         /**
          * @description A configured storage path whose opens block while `stat` still answers,
@@ -5109,6 +5128,8 @@ export interface components {
             kind: string;
             title: string;
             body?: string | null;
+            /** @description what the agent says this call does. */
+            description?: string | null;
             status?: string | null;
             /** Format: int64 */
             ts_ms: number;
@@ -5155,7 +5176,7 @@ export interface components {
          * @description The shape of a timeline entry — how the client should render it.
          * @enum {string}
          */
-        TimelineKind: "message" | "tool_call" | "activity_group" | "share" | "notice" | "file_change" | "question" | "plan" | "session_diff" | "turn_marker";
+        TimelineKind: "message" | "note" | "tool_call" | "activity_group" | "share" | "notice" | "file_change" | "question" | "plan" | "session_diff" | "turn_marker";
         /** @enum {string} */
         TimelineRole: "assistant" | "user" | "tool" | "question" | "file" | "state";
         ToolOutput: {
@@ -5382,12 +5403,14 @@ export interface components {
              * @description cores promised to held windows, also seen by fleet placement.
              */
             heavy_reserved_cores?: number;
-            /** Format: int32 */
+            /**
+             * Format: int32
+             * @description full-size requests waiting on capacity. the raw queue also includes scope conflicts.
+             */
             heavy_waiting: number;
             /**
              * Format: int32
-             * @description cores the queued heavy requests ask for. a new request waits behind
-             *     them, so placement charges them like held cores.
+             * @description cores requested by those waiters.
              */
             heavy_waiting_cores?: number;
             /**
@@ -5642,8 +5665,20 @@ export interface components {
             args_preview: string;
             status: string;
             result?: null | components["schemas"]["Value"];
+            /** @description what the agent says this call does. */
+            description?: string | null;
             /** @enum {string} */
             type: "activity.tool_call";
+        } | {
+            /** Format: int64 */
+            seq: number;
+            session_id: string;
+            turn_id?: string | null;
+            source: string;
+            confidence: components["schemas"]["Confidence"];
+            text: string;
+            /** @enum {string} */
+            type: "activity.note";
         } | {
             /** Format: int64 */
             seq: number;
@@ -8363,12 +8398,16 @@ export interface operations {
                 assignee?: string | null;
                 /** @description JSON array of labels; every label must match. */
                 labels?: string | null;
+                /** @description Words the id, title and body must all hold between them; set `bodies` too. */
+                search?: string | null;
                 all_projects?: boolean;
                 all?: boolean;
                 global?: boolean;
                 bodies?: boolean;
                 /** @description Include each task's field_marks; left out of listings by default. */
                 field_marks?: boolean;
+                /** @description Return only this many rows, first in list order; needs `cwd` and no `title` or `open`. */
+                limit?: number | null;
                 /** @description Count other project lanes only for an empty text listing. */
                 other_project_count?: boolean;
             };

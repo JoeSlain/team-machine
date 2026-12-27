@@ -468,6 +468,8 @@ pub enum TimelineRole {
 #[serde(rename_all = "snake_case")]
 pub enum TimelineKind {
     Message,
+    /// an agent's progress note between its steps.
+    Note,
     ToolCall,
     ActivityGroup,
     Share,
@@ -488,6 +490,9 @@ pub struct TimelineActivityItem {
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
+    /// what the agent says this call does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
     pub ts_ms: u64,
@@ -875,6 +880,12 @@ fn timeline_entry_for_activity(
             model: model.clone(),
             ..base
         }),
+        Activity::Note { text } => Some(TimelineEntry {
+            role: TimelineRole::Assistant,
+            kind: TimelineKind::Note,
+            text: Some(text.clone()),
+            ..base
+        }),
         Activity::ModelUsage { .. } => None,
         Activity::UserMessage {
             text, message_id, ..
@@ -891,6 +902,7 @@ fn timeline_entry_for_activity(
             args_preview,
             status,
             result,
+            description,
         } => {
             if crate::activity::is_question_tool(tool) {
                 if let Some(question) =
@@ -912,6 +924,7 @@ fn timeline_entry_for_activity(
             Some(TimelineEntry {
                 role: TimelineRole::Tool,
                 kind: TimelineKind::ToolCall,
+                text: description.clone(),
                 tool_call_id: call_id.clone(),
                 tool: Some(tool.clone()),
                 args_preview: Some(args_preview.clone()),
@@ -2410,6 +2423,7 @@ mod tests {
                 args_preview: "ls".into(),
                 status: ToolStatus::Running,
                 result: None,
+                description: None,
             },
         }
     }

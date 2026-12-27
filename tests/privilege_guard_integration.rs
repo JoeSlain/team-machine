@@ -93,7 +93,7 @@ fn shims(home: &Path) -> String {
     std::fs::create_dir(&guard).unwrap();
     std::fs::create_dir(&real).unwrap();
     symlink(env!("CARGO_BIN_EXE_tm"), guard.join("tm")).unwrap();
-    for name in ["sudo", "doas", "su", "osascript"] {
+    for name in ["sudo", "doas", "su", "osascript", "pkill"] {
         let path = guard.join(name);
         std::fs::write(&path, include_str!("../src/command_guard.sh")).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -237,4 +237,28 @@ fn root_commands_wait_for_the_owners_one_time_or_session_approval() {
         assert_eq!(result.stdout, b"fixture executed\n", "{result:?}");
     }
     assert_eq!(hook(large(), "doas ls /var/root")["decision"], "allow");
+}
+
+#[test]
+fn pattern_kills_inside_a_script_are_refused() {
+    let fixture = tempfile::tempdir().unwrap();
+    let home = fixture.path();
+    let path = shims(home);
+    let run = |args: &[&str]| {
+        let command = isolated(home, "codex", "gpt-6.1-alpha", "high", "global:worker");
+        std::fs::write(
+            home.join("config/rules/root.guards.json"),
+            include_str!("../config/rules/tool-call.guards.json"),
+        )
+        .unwrap();
+        shim(command, home, &path, "pkill", args)
+    };
+
+    let refused = run(&["-f", "no-such-name", "-u", "n8"]);
+    assert!(
+        !refused.status.success() && refused.stdout.is_empty(),
+        "{refused:?}"
+    );
+    assert!(run(&["-P", ""]).stdout.is_empty());
+    assert_eq!(run(&["-P", "4321"]).stdout, b"fixture executed\n");
 }

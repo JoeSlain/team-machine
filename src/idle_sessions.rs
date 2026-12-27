@@ -808,6 +808,7 @@ mod tests {
                     args_preview: "sleep 100".into(),
                     status: crate::activity::ToolStatus::Running,
                     result: None,
+                    description: None,
                 },
             });
             assert!(
@@ -924,6 +925,7 @@ mod tests {
                     args_preview: "sleep 100".into(),
                     status: crate::activity::ToolStatus::Running,
                     result: None,
+                    description: None,
                 },
             })
             .unwrap();
@@ -940,6 +942,7 @@ mod tests {
                     args_preview: "sleep 100".into(),
                     status: crate::activity::ToolStatus::Done,
                     result: None,
+                    description: None,
                 },
             })
             .unwrap();
@@ -970,6 +973,7 @@ mod tests {
                     args_preview: "tm finish --handoff h.md".into(),
                     status: crate::activity::ToolStatus::Done,
                     result: None,
+                    description: None,
                 },
             };
             let rows = vec![call(1_000_500)];

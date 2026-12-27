@@ -1937,6 +1937,7 @@ pub(crate) fn enrich_live_activity(record: &mut SessionRecord, events: &[Event])
                             Activity::FileChange { .. } | Activity::SessionDiff { .. } => {
                                 Some(SessionActivityStatus::Coding)
                             }
+                            Activity::Note { .. } => Some(SessionActivityStatus::Thinking),
                             Activity::Plan { .. } | Activity::AccountQuotaRefusal { .. } => None,
                         },
                         Event::TurnStart { .. } => Some(SessionActivityStatus::Thinking),
@@ -1963,6 +1964,10 @@ pub(crate) fn enrich_live_activity(record: &mut SessionRecord, events: &[Event])
         }
         if latest_action.is_none() {
             let action = match activity {
+                Activity::ToolCall {
+                    description: Some(description),
+                    ..
+                } => Some(description.clone()),
                 Activity::ToolCall {
                     tool, args_preview, ..
                 } => Some(tool_action(tool, args_preview)),

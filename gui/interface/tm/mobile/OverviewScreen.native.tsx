@@ -27,6 +27,7 @@ import { useAppSkinGround, useAppSkinId } from '~/interface/skins/skinPref'
 import { RETRO_HEADER_OPTIONS, RETRO_NAV_CONTROL_SIZE, RetroBarTitle } from '../RetroTimelineChrome'
 import { HeaderKey, headerKeyItem, headerKeyItems } from '../HeaderKey.native'
 import { memo, startTransition, useDeferredValue, useCallback, useContext, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode, type RefObject } from 'react'
+import { useFeedLayoutReady } from '~/features/tm/feed/useFeed'
 import { hideLaunchSplash } from '~/features/tm/launchSplash'
 import { connectionConfig } from '~/features/tm/connectionConfig'
 import { connectionScopeWarning } from '~/features/tm/connectionProfile'
@@ -46,7 +47,7 @@ import {
   useTeamMachineConnection,
   useTeamMachineOnboardingSyncLoaded,
 } from '~/features/tm/store'
-import { spawnIntentForSession } from '~/features/tm/spawnModel'
+import { parkedAgents, spawnIntentForSession } from '~/features/tm/spawnModel'
 import {
   cloudSyncPresentation,
   useCloudTransportStatus,
@@ -724,19 +725,13 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
   // parked agents keep their latest ended session on the board: ids from the
   // published catalogs, rows from the windowless parked roster query. an
   // agent with a live session shows that row, never its parked history.
-  const parkedAgentIds = useMemo(() => {
-    const ids = new Set<string>()
-    for (const row of machineConfigCatalogs.rows) {
-      for (const agent of row.agent_catalog.agents) {
-        if (agent.presentation.parked) ids.add(agent.id)
-      }
-    }
-    return [...ids]
-  }, [machineConfigCatalogs.rows])
-  const [parkedRoster] = useQuery(mobileParkedSessionRoster, { agents: parkedAgentIds }, { enabled: boardActive && parkedAgentIds.length > 0 })
+  const parkedAgentIds = useMemo(() => parkedAgents(machineConfigCatalogs.rows), [machineConfigCatalogs.rows])
+  const [parkedRoster, parkedResult] = useQuery(mobileParkedSessionRoster, { agents: parkedAgentIds }, { enabled: boardActive && parkedAgentIds.length > 0 })
+  // coming back to the board asks again, and no answer yet is not an empty one
+  const parkedAsking = parkedAgentIds.length > 0 && !parkedRoster?.length && parkedResult.type === 'unknown'
   const parkedRows = useHeldValue<readonly SessionRow[]>(
     (previous) => {
-      if (previous && !boardActive) return previous
+      if (previous && (!boardActive || parkedAsking)) return previous
       if (!parkedRoster?.length) return NO_SESSION_ROWS
       const liveAgents = new Set<string>()
       for (const session of sessions.liveRows) {
@@ -758,7 +753,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
       }
       return rows
     },
-    [boardActive, parkedRoster, sessions.liveRows],
+    [boardActive, parkedAsking, parkedRoster, sessions.liveRows],
   )
   const parkedRowIds = useMemo(() => new Set(parkedRows.map((row) => row.id)), [parkedRows])
   const builtCards = useHeldOverviewBuild(
@@ -898,9 +893,14 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
           ),
   )
   const cards = useBoardCards(builtCards)
+  // a covered board pauses once seeded, so every part of it has answered first; a share
+  // open at launch would otherwise close onto the half that loaded before it.
+  const feedReady = useFeedLayoutReady()
+  const boardAnswered = feedReady && !parkedAsking && [sessions.result, tasks.result, machineConfigCatalogs.result]
+    .every((result) => result && result.type !== 'unknown')
   useEffect(() => {
-    if (isFocused && !boardSeeded && (cards.length > 0 || sessions.result?.type === 'complete')) onBoardSeeded()
-  }, [boardSeeded, cards.length, isFocused, onBoardSeeded, sessions.result?.type])
+    if (isFocused && !boardSeeded && boardAnswered) onBoardSeeded()
+  }, [boardAnswered, boardSeeded, isFocused, onBoardSeeded])
   const recentlyClosedCards = useBoardCards(builtRecentlyClosedCards)
   const stuckCards = useBoardCards(builtStuckCards)
   const parkedCards = useBoardCards(builtParkedCards)

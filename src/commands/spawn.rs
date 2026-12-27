@@ -11001,6 +11001,7 @@ mod tests {
                                     args_preview: "git status -sb".into(),
                                     status: crate::activity::ToolStatus::Running,
                                     result: None,
+                                    description: None,
                                 },
                             })
                             .unwrap();

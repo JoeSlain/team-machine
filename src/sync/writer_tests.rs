@@ -519,6 +519,7 @@ fn exchange_events(index: usize, body_bytes: usize) -> Vec<Event> {
                 args_preview: format!("file-{index}.rs"),
                 status: ToolStatus::Running,
                 result: None,
+                description: None,
             },
         ),
         activity(
@@ -530,6 +531,7 @@ fn exchange_events(index: usize, body_bytes: usize) -> Vec<Event> {
                 args_preview: format!("file-{index}.rs"),
                 status: ToolStatus::Done,
                 result: None,
+                description: None,
             },
         ),
         activity(
@@ -698,6 +700,7 @@ async fn markdown_attachments_share_captured_bytes_between_chat_and_final_reply(
                     args_preview: "pwd".into(),
                     status: crate::activity::ToolStatus::Running,
                     result: None,
+                    description: None,
                 },
             ));
         }

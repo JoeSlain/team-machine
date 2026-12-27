@@ -1304,6 +1304,7 @@ impl Event {
             | Event::Summary { .. } => true,
             Event::Activity { activity, .. } => match activity {
                 Activity::ToolCall { .. }
+                | Activity::Note { .. }
                 | Activity::AssistantMessage { .. }
                 | Activity::ModelUsage { .. }
                 | Activity::UserMessage { .. }
@@ -1948,14 +1949,18 @@ fn redact_harness_text(event: &Event) -> Option<Event> {
             Activity::ToolCall {
                 args_preview,
                 result,
+                description,
                 ..
             } => {
                 *args_preview = redact(args_preview);
+                redact_opt(description);
                 if let Some(crate::activity::ToolResult::Error { message, .. }) = result {
                     redact_opt(message);
                 }
             }
-            Activity::AssistantMessage { text, .. } => *text = redact(text),
+            Activity::AssistantMessage { text, .. } | Activity::Note { text } => {
+                *text = redact(text)
+            }
             Activity::Question {
                 prompt, options, ..
             } => redact_question(prompt, options),
@@ -3242,6 +3247,7 @@ mod tests {
                     args_preview: format!("curl -H 'Authorization: Bearer {secret}'"),
                     status,
                     result,
+                    description: None,
                 },
             };
             let events = [
@@ -3522,6 +3528,7 @@ mod tests {
                 args_preview: "preview".into(),
                 status,
                 result: None,
+                description: None,
             },
         };
         format!("{}\n", serde_json::to_string(&event).unwrap())

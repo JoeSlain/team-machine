@@ -304,6 +304,7 @@ fn process_tool(state: &mut AgyNativeState, step: &AgyStep) -> Vec<AgyEmit> {
         .map(|open| open.turn_id)
         .unwrap_or_else(|| state.ensure_turn(&mut out));
     let preview = args_preview(&raw_input);
+    let description = super::call_description_in(&raw_input);
     let result = match step.status {
         STATUS_ERROR => ToolResult::Error {
             exit_code: None,
@@ -337,6 +338,7 @@ fn process_tool(state: &mut AgyNativeState, step: &AgyStep) -> Vec<AgyEmit> {
                 ToolStatus::Running
             },
             result: done.then_some(result.clone()),
+            description: description.clone(),
         },
         turn_id: Some(turn_id.clone()),
     });
@@ -405,6 +407,7 @@ fn process_task(state: &mut AgyNativeState, payload: &[u8]) -> Vec<AgyEmit> {
             args_preview: open.args_preview,
             status: ToolStatus::Done,
             result: Some(ToolResult::Ok { exit_code: None }),
+            description: None,
         },
         turn_id: Some(open.turn_id),
     }]

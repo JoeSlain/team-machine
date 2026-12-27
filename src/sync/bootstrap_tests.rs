@@ -458,6 +458,7 @@ fn write_event_log(path: &Path, exchanges: usize, start_ms: u64) {
                 args_preview: format!("file-{index}.rs"),
                 status: ToolStatus::Running,
                 result: None,
+                description: None,
             },
         ));
         push(activity(
@@ -469,6 +470,7 @@ fn write_event_log(path: &Path, exchanges: usize, start_ms: u64) {
                 args_preview: format!("file-{index}.rs"),
                 status: ToolStatus::Done,
                 result: None,
+                description: None,
             },
         ));
         push(activity(

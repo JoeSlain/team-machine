@@ -1335,6 +1335,7 @@ fn codex_open_tool_call(
             args_preview,
             status: ToolStatus::Running,
             result: None,
+            description: None,
         },
         turn_id: Some(turn_id),
     });
@@ -1388,6 +1389,7 @@ fn codex_close_tool_call(
             args_preview: args,
             status: ToolStatus::Done,
             result: Some(ToolResult::Ok { exit_code: None }),
+            description: None,
         },
         turn_id: Some(turn_id.clone()),
     });
@@ -3842,6 +3844,7 @@ async fn run_relay(
                                             args_preview: super::args_preview(&call.arguments.to_string()),
                                             status: ToolStatus::Running,
                                             result: None,
+                                            description: None,
                                         },
                                         CODEX_DYNAMIC_TOOL_SOURCE,
                                         Confidence::Exact,
@@ -3902,6 +3905,7 @@ async fn run_relay(
                                             message: Some(request.output.clone()),
                                         }
                                     }),
+                                    description: None,
                                 },
                                 CODEX_DYNAMIC_TOOL_SOURCE,
                                 Confidence::Exact,

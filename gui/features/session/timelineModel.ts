@@ -389,6 +389,8 @@ function messageRowToTimelineEntry(row: MessageRow): ApiTimelineEntry {
         text: row.body ?? '',
         ...(row.options == null ? {} : { options: row.options }),
       }
+    case 'note':
+      return { ...base, role: 'assistant', kind: 'note', text: row.body ?? '' }
     case 'plan':
       return { ...base, role: 'tool', kind: 'plan', steps: JSON.parse(row.body ?? '[]') }
     case 'file_change':
@@ -432,6 +434,7 @@ function timelineEntryToActivityItem(entry: ApiTimelineEntry, sessionId?: string
         kind: 'tool',
         title: entry.tool || 'tool',
         body: entry.args_preview ?? '',
+        description: entry.text,
         status: entry.status || '',
         output: result,
         statusDetail: result,
@@ -444,6 +447,7 @@ function timelineEntryToActivityItem(entry: ApiTimelineEntry, sessionId?: string
         kind: item.kind,
         title: item.title,
         body: item.body,
+        description: item.description,
         status: item.status,
         output: item.output,
         statusDetail: item.status_detail,
@@ -481,6 +485,8 @@ function timelineEntryToActivityItem(entry: ApiTimelineEntry, sessionId?: string
           description: option.description,
         })),
       }
+    case 'note':
+      return { ...base, kind: 'note', title: 'note', body: entry.text }
     case 'plan':
       return { ...base, kind: 'plan', title: 'plan', steps: entry.steps }
     case 'session_diff':
@@ -529,6 +535,7 @@ function parseStoredActivityGroup(body: string | null | undefined): {
             kind,
             title: item.title,
             body: typeof item.body === 'string' ? item.body : undefined,
+            description: typeof item.description === 'string' ? item.description : undefined,
             status: typeof item.status === 'string' ? item.status : undefined,
             output: typeof item.output === 'string' ? item.output : undefined,
             status_detail: typeof item.status_detail === 'string' ? item.status_detail : undefined,
@@ -663,12 +670,15 @@ export function activityToItem(id: string, activity: { type?: string; [key: stri
         kind: 'tool',
         title: String(activity.tool || 'tool'),
         body: String(activity.args_preview ?? ''),
+        description: typeof activity.description === 'string' ? activity.description : undefined,
         status: String(activity.status || ''),
         output: result,
         statusDetail: result,
         tsMs,
       } satisfies ActivityItem
     }
+    case 'note':
+      return { id, kind: 'note', title: 'note', body: String(activity.text || ''), tsMs } satisfies ActivityItem
     case 'assistant_message':
       return {
         id,
@@ -1072,8 +1082,10 @@ export function wsFrameToTimelineEntry(
       }
       return { ...base, role: 'user', kind: 'message', text: rawText }
     }
+    case 'activity.note':
+      return { ...base, role: 'assistant', kind: 'note', text: String(typed.text ?? '') }
     case 'activity.tool_call':
-      return { ...base, role: 'tool', kind: 'tool_call', tool: String(typed.tool ?? 'tool'), args_preview: String(typed.args_preview ?? ''), status: typeof typed.status === 'string' ? typed.status : undefined }
+      return { ...base, role: 'tool', kind: 'tool_call', tool: String(typed.tool ?? 'tool'), args_preview: String(typed.args_preview ?? ''), text: typeof typed.description === 'string' ? typed.description : undefined, status: typeof typed.status === 'string' ? typed.status : undefined }
     case 'activity.question':
       return {
         ...base,

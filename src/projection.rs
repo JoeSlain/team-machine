@@ -440,6 +440,7 @@ pub(crate) fn message_fields_for_entry(entry: &crate::turns::TimelineEntry) -> M
             }
         }
         TimelineKind::Message
+        | TimelineKind::Note
         | TimelineKind::SessionDiff
         | TimelineKind::Share
         | TimelineKind::Notice => MessageFields {
@@ -709,7 +710,10 @@ pub(crate) fn message_insert_rows_for_entries_with_boundary(
                 continue;
             }
             TimelineKind::Plan | TimelineKind::Share | TimelineKind::Notice => {}
-            TimelineKind::Message | TimelineKind::Question | TimelineKind::ActivityGroup => {
+            TimelineKind::Message
+            | TimelineKind::Note
+            | TimelineKind::Question
+            | TimelineKind::ActivityGroup => {
                 active_group = None;
                 latest_chat_boundary = Some(entry.seq);
                 initial_group_available = false;
@@ -818,6 +822,7 @@ impl<'a> TurnProgress<'a> {
             matches!(
                 entry.kind,
                 crate::turns::TimelineKind::Message
+                    | crate::turns::TimelineKind::Note
                     | crate::turns::TimelineKind::Question
                     | crate::turns::TimelineKind::ActivityGroup
                     | crate::turns::TimelineKind::TurnMarker
@@ -1047,6 +1052,10 @@ pub(crate) fn logical_activity_items(
             .to_string(),
             title: fields.title,
             body: fields.body.map(|body| truncate_activity_body(&body)),
+            description: entry
+                .text
+                .clone()
+                .filter(|_| entry.kind == TimelineKind::ToolCall),
             status: fields.status,
             ts_ms: entry.ts_ms,
             seq: entry.seq,
@@ -1065,6 +1074,7 @@ pub(crate) fn logical_activity_items(
                     if item.body.as_deref().is_none_or(str::is_empty) {
                         item.body = previous.body.take();
                     }
+                    item.description = item.description.or(previous.description.take());
                     *previous = item;
                 }
             }
@@ -1107,6 +1117,9 @@ pub(crate) fn logical_activity_items(
                 if terminal.body.as_deref().is_none_or(str::is_empty) {
                     terminal.body = items[index].body.clone();
                 }
+                terminal.description = terminal
+                    .description
+                    .or_else(|| items[index].description.clone());
                 items[index] = terminal;
                 continue;
             }
@@ -1148,7 +1161,9 @@ pub(crate) fn trim_federated_timeline(
         .find(|entry| {
             matches!(
                 entry.kind,
-                crate::turns::TimelineKind::Message | crate::turns::TimelineKind::Question
+                crate::turns::TimelineKind::Message
+                    | crate::turns::TimelineKind::Note
+                    | crate::turns::TimelineKind::Question
             )
         })
         .cloned();
@@ -1187,6 +1202,7 @@ mod message_fields_tests {
                         args_preview: String::new(),
                         status,
                         result,
+                        description: None,
                     },
                 ),
             )
@@ -1248,6 +1264,7 @@ mod message_fields_tests {
             args_preview: args.into(),
             status: ToolStatus::Done,
             result: Some(ToolResult::Ok { exit_code: None }),
+            description: None,
         };
         let list = |status| Activity::Plan {
             steps: vec![crate::activity::PlanStep {
@@ -1261,6 +1278,7 @@ mod message_fields_tests {
             args_preview: String::new(),
             status: ToolStatus::Done,
             result: None,
+            description: None,
         };
         let events: Vec<_> = [
             // a session still running older wrapper code records the tool call.
@@ -1307,6 +1325,7 @@ mod message_fields_tests {
                         args_preview: r#"{"cmd":"rg activity_group src gui"}"#.into(),
                         status: ToolStatus::Running,
                         result: None,
+                        description: None,
                     },
                 ),
                 activity_event(
@@ -1317,6 +1336,7 @@ mod message_fields_tests {
                         args_preview: String::new(),
                         status: ToolStatus::Done,
                         result: Some(ToolResult::Ok { exit_code: Some(0) }),
+                        description: None,
                     },
                 ),
                 activity_event(
@@ -1327,6 +1347,7 @@ mod message_fields_tests {
                         args_preview: "src/sync/writer.rs".into(),
                         status: ToolStatus::Running,
                         result: None,
+                        description: None,
                     },
                 ),
                 activity_event(
@@ -1349,6 +1370,7 @@ mod message_fields_tests {
                         args_preview: r#"{"cmd":"cargo test --bin tm sync::writer"}"#.into(),
                         status: ToolStatus::Done,
                         result: Some(ToolResult::Ok { exit_code: Some(0) }),
+                        description: None,
                     },
                 ),
                 activity_event(
@@ -1461,6 +1483,7 @@ mod message_fields_tests {
                             args_preview: String::new(),
                             status: ToolStatus::Done,
                             result: Some(ToolResult::Ok { exit_code: Some(0) }),
+                            description: None,
                         },
                     ),
                 ),
@@ -1487,6 +1510,7 @@ mod message_fields_tests {
                             args_preview: String::new(),
                             status: ToolStatus::Done,
                             result: Some(ToolResult::Ok { exit_code: Some(0) }),
+                            description: None,
                         },
                     ),
                 ),
@@ -1501,6 +1525,7 @@ mod message_fields_tests {
                             args_preview: String::new(),
                             status: ToolStatus::Done,
                             result: Some(ToolResult::Ok { exit_code: Some(0) }),
+                            description: None,
                         },
                     ),
                 ),
@@ -1515,6 +1540,7 @@ mod message_fields_tests {
                             args_preview: String::new(),
                             status: ToolStatus::Done,
                             result: Some(ToolResult::Ok { exit_code: Some(0) }),
+                            description: None,
                         },
                     ),
                 ),
@@ -1536,6 +1562,53 @@ mod message_fields_tests {
                 .unwrap();
 
             assert_eq!(incremental_group.id, full_group.id);
+        }
+
+        {
+            // a call keeps the words it opened with, and a note stands between the bursts around it
+            let call = |id: &str, status, description: Option<&str>| Activity::ToolCall {
+                call_id: Some(id.into()),
+                tool: "Bash".into(),
+                args_preview: "log show".into(),
+                status,
+                result: None,
+                description: description.map(str::to_string),
+            };
+            let events: Vec<(u64, Event)> = [
+                call("a", ToolStatus::Running, Some("Tracing the process")),
+                call("a", ToolStatus::Done, None),
+                Activity::Note {
+                    text: "One command stopped everything.".into(),
+                },
+                call("b", ToolStatus::Running, None),
+            ]
+            .into_iter()
+            .enumerate()
+            .map(|(index, activity)| {
+                let event = Event::Activity {
+                    ts_ms: index as u64,
+                    turn_id: Some("turn".into()),
+                    source: "test".into(),
+                    confidence: Confidence::Exact,
+                    activity,
+                };
+                (index as u64 + 1, event)
+            })
+            .collect();
+            let (rows, _) =
+                message_insert_rows_for_entries("session-1", &build_timeline(&events, 0), 0);
+            let kinds: Vec<&str> = rows.iter().map(|row| row.kind.as_str()).collect();
+            assert_eq!(kinds, ["activity_group", "note", "activity_group"]);
+            assert_eq!(
+                rows[1].body.as_deref(),
+                Some("One command stopped everything.")
+            );
+            let first: StoredActivityGroup =
+                serde_json::from_str(rows[0].body.as_deref().unwrap()).unwrap();
+            assert_eq!(
+                first.items[0].description.as_deref(),
+                Some("Tracing the process")
+            );
         }
     }
 }
@@ -1593,6 +1666,7 @@ mod durable_history_contract {
                     args_preview: format!("file-{i}.rs"),
                     status: ToolStatus::Running,
                     result: None,
+                    description: None,
                 },
             ));
             events.push(activity_event(
@@ -1604,6 +1678,7 @@ mod durable_history_contract {
                     args_preview: format!("file-{i}.rs"),
                     status: ToolStatus::Done,
                     result: None,
+                    description: None,
                 },
             ));
             events.push(activity_event(

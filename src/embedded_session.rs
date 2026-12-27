@@ -2079,6 +2079,7 @@ fn emit_acp_tool_update(
             } else {
                 ToolResult::Ok { exit_code: None }
             }),
+            description: crate::activity::call_description_in(&raw_input),
         },
         source,
         Confidence::Exact,

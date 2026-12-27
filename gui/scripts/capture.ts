@@ -15,6 +15,7 @@ const BOARDS: Record<string, { route: string; ids: string[] }> = {
   chip: { route: '/dev/chip', ids: ['chip-working', 'chip-idle', 'chip-waiting', 'chip-fast', 'chip-ultrafast'] },
   rows: { route: '/dev/chat', ids: ['rows-collapsed', 'rows-open', 'rows-note'] },
   chat: { route: '/dev/chat', ids: ['chat-typical'] },
+  says: { route: '/dev/chat', ids: ['says-live', 'says-open', 'said-phone', 'said-desktop'] },
   plan: { route: '/dev/chat', ids: ['rows-plan'] },
   goal: { route: '/dev/chat', ids: ['goal-live', 'goal-done'] },
   asks: { route: '/dev/chat', ids: ['ask-plan', 'ask-command'] },

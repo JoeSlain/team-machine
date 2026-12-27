@@ -561,6 +561,7 @@ export type ApiTimelineEntry = {
     kind: 'tool' | 'file'
     title: string
     body?: string
+    description?: string
     status?: string
     output?: string
     status_detail?: string

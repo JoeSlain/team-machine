@@ -132,6 +132,7 @@ impl ClaudeNativeAdapter {
             args_preview: super::args_preview(&tool_input_preview(input)),
             status,
             result,
+            description: super::call_description(input),
         }];
 
         // a successful edit yields a `file_change` row only on `PostToolUse` (applied); without snapshots the op is best-effort (`High`, no diff), but Edit/MultiEdit/NotebookEdit refuse a missing file so success is `Modified`, and only `Write` stays `unknown`.
@@ -381,6 +382,7 @@ fn decode_goal_check(record: &Json, attachment: &Json, out: &mut Vec<Activity>) 
         ),
         status: ToolStatus::Done,
         result: Some(ToolResult::Ok { exit_code: None }),
+        description: None,
     });
 }
 

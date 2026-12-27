@@ -73,6 +73,11 @@ export function useFeed() {
   return { entries: useSlice(FeedContext, 'entries', 'useFeed must be used within FeedProvider') }
 }
 
+// the feed's first rows and the shares behind them have answered.
+export function useFeedLayoutReady() {
+  return useSlice(FeedContext, 'layoutReady', 'useFeedLayoutReady must be used within FeedProvider')
+}
+
 export function useFeedEntry(key: string) {
   const selectEntry = useCallback((entries: FeedEntry[]) =>
     entries.find((entry) => entry.key === key) ?? entries.find((entry) => entry.legacyAgentKey === key),

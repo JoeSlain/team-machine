@@ -281,6 +281,7 @@ fn external_turns(session: &ExternalCodexSession) -> Vec<Turn> {
                         args_preview: args.to_string(),
                         status: crate::activity::ToolStatus::Done,
                         result: None,
+                        description: None,
                     }
                 } else {
                     Activity::AssistantMessage {
@@ -464,6 +465,7 @@ fn summarize_activity(activity: &Activity) -> String {
             args_preview,
             status,
             result,
+            description,
         } => {
             let status = format!("{status:?}").to_ascii_lowercase();
             let outcome = match result {
@@ -471,8 +473,13 @@ fn summarize_activity(activity: &Activity) -> String {
                 Some(crate::activity::ToolResult::Error { .. }) => " (error)",
                 None => "",
             };
-            format!("• tool_call {status} {tool}: {args_preview}{outcome}")
+            let says = description
+                .as_ref()
+                .map(|description| format!(" ({description})"))
+                .unwrap_or_default();
+            format!("• tool_call {status} {tool}{says}: {args_preview}{outcome}")
         }
+        Activity::Note { text } => format!("• note: {}", truncate(text, 120)),
         Activity::AssistantMessage { text, .. } => {
             format!("• assistant: {}", truncate(text, 120))
         }

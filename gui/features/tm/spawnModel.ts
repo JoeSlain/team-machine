@@ -53,6 +53,12 @@ export function createSessionAgents(catalog: ApiAgentCatalog): ApiAgent[] {
   return catalog.agents.filter((agent) => agent.presentation.create_session)
 }
 
+// the agents whose last session stays on the board, dimmed, after it ends.
+export function parkedAgents(catalogs: readonly { agent_catalog: ApiAgentCatalog }[]): string[] {
+  return [...new Set(catalogs.flatMap((row) =>
+    row.agent_catalog.agents.filter((agent) => agent.presentation.parked).map((agent) => agent.id)))]
+}
+
 export function runnersForAgent(catalog: ApiAgentCatalog, agent: ApiAgent | undefined): ApiRunner[] {
   if (!agent) return []
   const byId = new Map(catalog.runners.runners.map((runner) => [runner.id, runner]))

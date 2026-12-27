@@ -416,7 +416,19 @@ fn process_transcript_rows(
             session_id,
         );
         if let Some(thinking) = transcript_thinking(&record) {
-            sink.thinking(&format!("{thinking}\n"));
+            // claude writes these for the person watching; other thinking is its own scratch and only shows live.
+            if record["thinkingDisplay"] == "updates" {
+                sink.emit_with(
+                    Activity::Note {
+                        text: thinking.trim().to_string(),
+                    },
+                    "claude_transcript",
+                    Confidence::Exact,
+                    turn_id.as_deref(),
+                );
+            } else {
+                sink.thinking(&format!("{thinking}\n"));
+            }
         }
         for activity in transcript_tool_calls(&record) {
             sink.emit_with(
@@ -481,6 +493,7 @@ fn transcript_tool_calls(record: &serde_json::Value) -> Vec<Activity> {
             ),
             status: ToolStatus::Running,
             result: None,
+            description: block.get("input").and_then(super::call_description),
         })
         .collect()
 }

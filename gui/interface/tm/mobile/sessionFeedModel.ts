@@ -21,7 +21,7 @@ const MOBILE_CHAT_EVENT_BODY_MAX = 2000
 const TRUNCATED_TEXT_SUFFIX = '...'
 const MIN_VISIBLE_TIMESTAMP_MS = Date.UTC(2000, 0, 1)
 
-export type ChatEventKind = 'activity' | 'tool' | 'file' | 'state' | 'control' | 'notice'
+export type ChatEventKind = 'activity' | 'tool' | 'file' | 'state' | 'control' | 'notice' | 'note'
 
 export type ChatEventItem = {
   id: string
@@ -29,6 +29,8 @@ export type ChatEventItem = {
   kind: ChatEventKind
   title: string
   body?: string
+  // what the agent says this call does
+  description?: string
   status?: string
   statusDetail?: string
   tsMs?: number
@@ -52,6 +54,8 @@ export type ShareReplyRef = {
 
 type ChatRowBody =
   | { type: 'assistant'; id: string; tsMs: number; seq?: number; text: string }
+  // what the agent says about its work between steps, quieter than a reply
+  | { type: 'note'; id: string; tsMs: number; seq?: number; text: string }
   | { type: 'user'; id: string; tsMs: number; seq?: number; text: string; rawText?: string; sender?: ActivityItem['sender']; question?: string; replyTo?: ShareReplyRef; status?: string; statusDetail?: string; task?: LaunchTask }
   | {
       type: 'question'
@@ -152,7 +156,7 @@ export function extractActiveTools(rows: readonly ChatRow[], working: boolean): 
   if (!working || rows.length === 0) return EMPTY_ACTIVE_TOOLS
   for (let i = rows.length - 1; i >= 0; i--) {
     const row = rows[i]!
-    if (row.type === 'user' || row.type === 'assistant' || row.type === 'notice' || row.type === 'work') break
+    if (row.type === 'user' || row.type === 'assistant' || row.type === 'note' || row.type === 'notice' || row.type === 'work') break
     if (row.type === 'eventGroup') {
       if (!row.anyRunning) break
       const active: ActiveToolItem[] = []
@@ -739,6 +743,8 @@ function uncachedActivityChatRows(item: ActivityItem, live: boolean): ChatRow[] 
       const text = item.body?.trim() || item.title
       return text ? [{ type: 'assistant', id, tsMs, seq, text }] : []
     }
+    case 'note':
+      return item.body ? [{ type: 'note', id, tsMs, seq, text: item.body }] : []
     case 'tool':
     case 'file':
     case 'state':
@@ -886,6 +892,7 @@ function eventRow(item: ActivityItem, sessionLive = true): ChatRow {
       kind,
       title: eventTitle(kind, item.title),
       body: eventBody(kind, item.body),
+      description: item.description,
       status,
       statusDetail: item.statusDetail,
       tsMs: item.tsMs,
@@ -915,7 +922,7 @@ function eventRow(item: ActivityItem, sessionLive = true): ChatRow {
 
 function eventBody(kind: ChatEventKind, body: string | undefined) {
   if (!body) return undefined
-  return kind === 'tool' || kind === 'control'
+  return kind === 'tool' || kind === 'control' || kind === 'note'
     ? body
     : compactText(body, MOBILE_CHAT_EVENT_BODY_MAX)
 }
@@ -1478,6 +1485,8 @@ function eventTitle(kind: ChatEventKind, title: string | undefined): string {
       return 'notice'
     case 'activity':
       return 'activity'
+    case 'note':
+      return 'note'
   }
 }
 
@@ -1512,7 +1521,8 @@ function buildChatTurns(rows: ChatRow[], fold?: { lastTurnRunning: boolean }): C
         previous.input.length === turn.length && previous.input.every((row, i) => row === turn[i])) {
       output.push(...previous.output)
     } else {
-      const grouped = groupEventRows(turn, prompt?.id, nextPromptId)
+      // without folding, an earlier turn's notes move in with its steps
+      const grouped = groupEventRows(turn, prompt?.id, nextPromptId, !fold && nextPromptId !== undefined)
       const finished = folded ? [] : grouped
       if (folded) foldTurn(grouped, prompt?.tsMs, finished)
       const result = fuseAdjacentAttachmentRows(finished)
@@ -1601,13 +1611,24 @@ function sameFleetAction(a: FleetChip | undefined, b: FleetChip | undefined) {
   return a.verb === 'task' || a.message === b.message
 }
 
-function groupEventRows(rows: ChatRow[], previousRowId?: string, nextPromptId?: string): ChatRow[] {
+// a note reads among the steps it sits between and is not counted as one
+function noteEventRow({ id, tsMs, seq, text }: Extract<ChatRow, { type: 'note' }>) {
+  const row = eventRow({ id, tsMs, seq, kind: 'note', title: 'note', body: text }) as Extract<ChatRow, { type: 'eventGroup' }>
+  return { ...row, summaryCounts: activityGroupSummaryCounts([]) }
+}
+
+function groupEventRows(rows: ChatRow[], previousRowId: string | undefined, nextPromptId: string | undefined, tuckNotes: boolean): ChatRow[] {
   const grouped: ChatRow[] = []
   let run: Extract<ChatRow, { type: 'eventGroup' }>[] = []
 
   const flush = (nextRowId?: string) => {
     if (!run.length) return
     const heldItems = run.flatMap((row) => row.allItems)
+    if (heldItems.every((item) => item.kind === 'note')) {
+      grouped.push(...heldItems.map((item): ChatRow => ({ type: 'note', id: item.id, tsMs: item.tsMs ?? 0, seq: item.seq, text: item.body ?? '' })))
+      run = []
+      return
+    }
     const meaningfulItems = heldItems.filter((item) => item.kind !== 'state')
     const totalCount = run.reduce((count, row) => count + row.totalCount, 0)
     const allItems = meaningfulItems.length ? meaningfulItems : heldItems
@@ -1643,9 +1664,9 @@ function groupEventRows(rows: ChatRow[], previousRowId?: string, nextPromptId?: 
 
   let fleet: FleetRow | undefined
   for (const row of rows) {
-    if (row.type === 'eventGroup') {
+    if (row.type === 'eventGroup' || (tuckNotes && row.type === 'note')) {
       fleet = undefined
-      run.push(row)
+      run.push(row.type === 'note' ? noteEventRow(row) : row)
       continue
     }
     if (row.type === 'fleet') {
@@ -1731,10 +1752,10 @@ function foldTurn(turn: ChatRow[], startMs: number | undefined, out: ChatRow[]) 
     }
   }
   const folds = (row: ChatRow, index: number) =>
-    index !== reply && (row.type === 'eventGroup' || row.type === 'fleet' || row.type === 'plan' || row.type === 'assistant' || (row.type === 'notice' && row.goal === 'open'))
+    index !== reply && (row.type === 'eventGroup' || row.type === 'fleet' || row.type === 'plan' || row.type === 'assistant' || row.type === 'note' || (row.type === 'notice' && row.goal === 'open'))
   const members = turn.filter(folds)
   const first = members[0]
-  if (!first || members.every((row) => row.type === 'assistant')) {
+  if (!first || members.every((row) => row.type === 'assistant' || row.type === 'note')) {
     out.push(...turn)
     return
   }

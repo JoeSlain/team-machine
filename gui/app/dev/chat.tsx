@@ -19,6 +19,7 @@ let seq = 100
 const item = (kind: ActivityItem['kind'], title: string, body: string, status?: string): ActivityItem =>
   ({ id: `rows-${++seq}`, seq, tsMs: t0 + seq * 1000, kind, title, body, status })
 const run = (cmd: string, status = 'done') => item('tool', 'exec_command', JSON.stringify({ cmd }), status)
+const bash = (command: string, description: string, status = 'done'): ActivityItem => ({ ...item('tool', 'Bash', command, status), description })
 const read = (path: string) => item('tool', 'Read', JSON.stringify({ file_path: path }), 'done')
 const say = (text: string) => item('assistant', 'assistant', text)
 const wake = (text: string) => ({ ...item('user', 'user', `[team-machine] wake: ${text}`), id: `wake:${seq}` })
@@ -66,6 +67,24 @@ const PLAN = buildSessionChatSegments([
   { ...item('plan', 'plan', ''), steps: STEPS },
   run('bun run test:map', 'running'),
 ], false, false).timelineRows
+
+// what an agent says it is doing: a note between steps, and its own words for each command
+const SAYS_ACTIVITY = [
+  item('user', 'user', 'A bunch of agents just closed. What happened?', 'done'),
+  bash('tm list --all --json | jq -r .state', 'Listing the sessions that ended'),
+  bash("log show --last 10m --predicate 'eventMessage CONTAINS \"SIGTERM\"'", 'Searching the log for what stopped them'),
+  item('note', 'note', 'A single `pkill` stopped nearly everything at 05:26:05, because its pattern matched far too much. Next I will find out who ran it.'),
+  bash('ps -axo pid,ppid,args', 'Checking which processes came back'),
+  bash("rg -l pkill ~/.scratch", 'Looking for scripts that use pkill'),
+  bash("log show --start '05:25:55' --predicate 'processIdentifier == 65457'", 'Tracing the pkill process and scripts that use pkill', 'running'),
+]
+const SAYS = buildSessionChatSegments(SAYS_ACTIVITY, true, true, { lastTurnRunning: true }).timelineRows
+// an earlier turn: a phone keeps its notes among its steps, and a desktop folds both under one line
+const SAID = [false, true].map((fold) => buildSessionChatSegments([
+  ...SAYS_ACTIVITY.map((step) => ({ ...step, status: 'done' })),
+  say('One `pkill` with too broad a pattern stopped them all. Nothing else is wrong.'),
+  item('user', 'user', 'Thanks!', 'done'),
+], false, true, fold ? { lastTurnRunning: false } : undefined).timelineRows)
 
 // an agent working towards a goal, checked after each round, then the same turn once it is over
 const goal = (met: boolean, reason: string, checks?: number) => item('tool', 'Goal', JSON.stringify({ checks, met, reason }), 'done')
@@ -139,6 +158,16 @@ export default function ChatDesignRoute() {
       <div {...column} data-testid="rows-collapsed">
         {timelineRows.map((row) => renderChatRow(row, () => {}, { compactMac: false, sessionId: 'rows' }))}
       </div>
+      {[false, true].map((open) => (
+        <div key={String(open)} {...column} data-testid={open ? 'says-open' : 'says-live'}>
+          {SAYS.map((row) => renderChatRow(row, () => {}, { compactMac: false, sessionId: 'says', disclosed: open, keepSpinning: row === SAYS.at(-1), onToggleDisclosure: () => {} }))}
+        </div>
+      ))}
+      {SAID.map((rows, index) => (
+        <div key={index} {...column} data-testid={index ? 'said-desktop' : 'said-phone'}>
+          {rows.map((row) => renderChatRow(row, () => {}, { compactMac: false, sessionId: 'said', disclosed: true, onToggleDisclosure: () => {} }))}
+        </div>
+      ))}
       <div {...column} data-testid="rows-plan">
         {PLAN.map((row) => renderChatRow(row, () => {}, { compactMac: false, sessionId: 'plan' }))}
       </div>

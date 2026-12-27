@@ -48,9 +48,11 @@
   },
   {
     "id": "pkill-pattern",
-    "match": "/(?:^|[\\n;&|`(\"']|\\$\\()\\s*(?:sudo\\s+)?pkill\\s+(?:-[a-zA-Z]+\\s+)*-[a-zA-Z]*f\\b/",
+    "match": "/(?:^|[({`\"']|\\$\\()\\s*(?:(?:\\S*/)?(?:env|command|exec|nohup|time|nice|xargs|caffeinate|timeout\\s+\\S+|sudo|if|then|elif|else|while|until|do|!)(?:\\s+-\\S+)*\\s+|[A-Za-z_][A-Za-z0-9_]*=\\S*\\s+)*(?:\\S*/)?(?:pkill|killall)(?:\\s|$|[)`\"'])/",
+    "unless": "/(?:(?:\\S*/)?pkill\\s+(?:-[A-Z0-9]+\\s+)?-P\\s*(?:\"\"|''|\"?\\$(?:\\w+|\\{\\w+\\}|!)\"?|[2-9]|[1-9][0-9]+)|(?:\\S*/)?pkill\\s+(?:-[A-Z0-9]+\\s+)?-u\\s*(?:50[2-9]|5[1-9][0-9]|[6-9][0-9][0-9])|(?:\\S*/)?killall\\s+(?:-[A-Z0-9]+\\s+)?(?:-u\\s+root\\s+)?(?:fseventsd|NotificationCenter))(?:\\s*(?:[0-9&]?>+\\s*(?:&[0-9]|\\S+)))*\\s*[)`\"'}]?\\s*$/",
     "shell_aware": true,
-    "say": "Matching a full command line can kill unrelated processes. Run `ps -eo pid,args` to find the process, then `kill <pid>`."
+    "per_command": true,
+    "say": "`pkill` and `killall` reach processes you do not own, and macOS reads every word after the first pattern as another pattern, so `pkill -f x -u me` kills everything you run. Find the process with `ps -eo pid,args`, then `kill <pid>`. `pkill -P <pid>` for children of a process you started is allowed."
   },
   {
     "id": "whole-worktree-restore",

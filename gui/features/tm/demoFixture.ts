@@ -569,9 +569,9 @@ export function buildDemoFixture() {
     }
 
     const activity: ActivityItem[] = []
-    const add = (kind: ActivityItem['kind'], itemTitle: string, body: string, tsMs: number) => {
+    const add = (kind: ActivityItem['kind'], itemTitle: string, body: string, tsMs: number, description?: string) => {
       activity.push({
-        id: String(activity.length + 1), kind, title: itemTitle, body, tsMs,
+        id: String(activity.length + 1), kind, title: itemTitle, body, tsMs, description,
         status: kind === 'tool' ? 'done' : undefined,
       })
     }
@@ -587,7 +587,9 @@ export function buildDemoFixture() {
       ][turn % 4]
       add('user', 'user', prompt, ts)
       add('tool', 'read', file, ts + 2000)
-      add('tool', 'exec_command', `${test} --run ${sample}`, ts + 6000)
+      add('note', 'note', `\`${file.split('/').at(-1)}\` handles a cold start on its own path. Next I'll run ${sample > 1 ? 'the same checks again' : 'the checks'} to see whether it holds.`, ts + 4000)
+      add('tool', 'exec_command', `git diff --stat ${file}`, ts + 5000, 'Checking what changed since the last run')
+      add('tool', 'exec_command', `${test} --run ${sample}`, ts + 6000, `Running the checks, pass ${sample}`)
       const format = turn >= turns - 2 ? turns - turn - 1 : random(4)
       add('assistant', 'assistant', demoAnswer(title, file, test, sample, ms, format), ts + 14_000)
     }

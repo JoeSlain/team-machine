@@ -295,6 +295,7 @@ fn process_run_event(state: &mut MuseNativeState, payload: &Json) -> Vec<MuseEmi
                         args_preview: args_preview(args),
                         status: ToolStatus::Running,
                         result: None,
+                        description: super::call_description_in(args),
                     },
                     turn_id: Some(turn_id.clone()),
                 });
@@ -323,6 +324,7 @@ fn process_run_event(state: &mut MuseNativeState, payload: &Json) -> Vec<MuseEmi
                         args_preview: String::new(),
                         status: ToolStatus::Done,
                         result: Some(ToolResult::Ok { exit_code: None }),
+                        description: None,
                     },
                     turn_id: Some(turn_id.clone()),
                 });

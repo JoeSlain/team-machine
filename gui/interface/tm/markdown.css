@@ -57,6 +57,10 @@
   --md-block: 12.5px; --md-block-lh: 17px; --md-block-pad: 8px; --md-block-gap: 6px;
   --md-table: 13.5px; --md-table-lh: 18px; --md-table-gap: 6px;
 }
+/* a progress note between an agent's steps reads quieter than its reply */
+.tm-md-note {
+  --md-text: var(--color10);
+}
 .tm-md-retro {
   --md-link: light-dark(#1766ad, #82bfff);
 }

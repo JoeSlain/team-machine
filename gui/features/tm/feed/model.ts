@@ -2,6 +2,8 @@ import type { ShareItem } from '../types'
 import type { InboxItemRow } from '../zeroSchema'
 
 export const FEED_INBOX_KINDS = ['share', 'question', 'update']
+export const FEED_PAGE = 80
+export const FEED_UNREAD = { kinds: FEED_INBOX_KINDS, limit: 200 }
 
 export type FeedEntry = {
   key: string
