@@ -28,6 +28,13 @@ pub fn is_paused(record: &SessionRecord) -> Result<bool> {
 /// explicit wakes, including `tm session wake --in`; they bypass mail windows but respect a pause.
 pub const WAKE_MESSAGE_ID_PREFIX: &str = "wake:";
 
+/// a wake about what one exact run is doing right now, such as polling. it ends with that run and never reaches a successor.
+pub const RUN_WAKE_MESSAGE_ID_PREFIX: &str = "wake:run:";
+
+pub fn is_run_wake(client_message_id: Option<&str>) -> bool {
+    client_message_id.is_some_and(|id| id.starts_with(RUN_WAKE_MESSAGE_ID_PREFIX))
+}
+
 /// whether a send is a person's own words. app sends arrive as the shared `daemon-client@` actor with a client-minted `local:` message id (not `local:cli:` or `local:lane-heal:`).
 pub fn is_human_send(
     actor: &crate::authorization::Actor,

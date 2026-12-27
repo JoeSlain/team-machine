@@ -641,8 +641,7 @@ fn fire_pending_poll_steer(session_id: &str, state: &mut CodexSessionLogState) {
     if let Some((message, priority)) = state.pending_poll_steer.take() {
         let session_id = session_id.to_string();
         thread::spawn(move || {
-            let _ =
-                crate::commands::wait::deliver_wake_with_priority(&session_id, &message, priority);
+            let _ = crate::commands::wait::steer_run(&session_id, &message, priority);
         });
     }
 }

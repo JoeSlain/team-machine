@@ -2569,6 +2569,16 @@ pub fn enrich_session_detail(record: &mut SessionRecord, events: &[Event]) {
     persist_first_derived_identity(record, had_identity);
 }
 
+/// a one-shot display can use the same rows for usage when every line was committed.
+pub(crate) fn enrich_session_detail_from_log(record: &mut SessionRecord) -> bool {
+    let Ok((events, complete)) = events::read_all_with(&record.events_path, false) else {
+        enrich_latest_summary(record);
+        return false;
+    };
+    enrich_session_detail(record, &events);
+    complete
+}
+
 fn enrich_derived_from_events_in_memory(record: &mut SessionRecord) {
     let Ok(events) = events::read_all(&record.events_path) else {
         return;

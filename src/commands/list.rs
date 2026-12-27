@@ -2105,16 +2105,16 @@ fn list_entry(
     include_live_cause: bool,
 ) -> ListEntry {
     let mut record = record.clone();
-    if matches!(record.state, crate::state::State::Exited) {
+    let usage_current = if matches!(record.state, crate::state::State::Exited) {
         session::enrich_session_list_from_events(&mut record);
+        session::enrich_latest_summary(&mut record);
+        false
     } else {
-        session::enrich_pending_question_from_events(&mut record);
-        session::enrich_derived_from_events(&mut record);
-    }
-    if let Err(error) = session::enrich_usage(&mut record) {
+        session::enrich_session_detail_from_log(&mut record)
+    };
+    if !usage_current && let Err(error) = session::enrich_usage(&mut record) {
         tracing::warn!(session_id = record.id, "resolve session usage: {error:#}");
     }
-    session::enrich_latest_summary(&mut record);
     session::enrich_pty_retention(&mut record);
     let live = session::is_record_live(&record);
     let mut entry = build_entry(&record, now, live, self_id);

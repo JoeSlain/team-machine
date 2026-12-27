@@ -2013,18 +2013,22 @@ pub fn now_ms() -> u64 {
 
 /// silently skips rows whose `kind` this build does not recognize (forward compat, `plans/learning-checkpoints.md`): an older reader must not crash on newer event variants.
 pub fn read_all(path: &std::path::Path) -> Result<Vec<Event>> {
-    read_all_with(path, false)
+    read_all_with(path, false).map(|(rows, _)| rows)
 }
 
 pub(crate) fn read_all_required(path: &std::path::Path) -> Result<Vec<Event>> {
-    read_all_with(path, true)
+    read_all_with(path, true).map(|(rows, _)| rows)
 }
 
-fn read_all_with(path: &Path, require_recovery_events: bool) -> Result<Vec<Event>> {
+/// also report whether the last row was newline-terminated, as required by usage cursors.
+pub(crate) fn read_all_with(
+    path: &Path,
+    require_recovery_events: bool,
+) -> Result<(Vec<Event>, bool)> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if !require_recovery_events && error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), true));
         }
         Err(error) => {
             return Err(error).with_context(|| format!("failed to read {}", path.display()));
@@ -2033,6 +2037,7 @@ fn read_all_with(path: &Path, require_recovery_events: bool) -> Result<Vec<Event
     let mut reader = std::io::BufReader::new(file);
     let mut line = Vec::new();
     let mut out = Vec::new();
+    let mut complete = true;
     loop {
         line.clear();
         if reader
@@ -2042,6 +2047,7 @@ fn read_all_with(path: &Path, require_recovery_events: bool) -> Result<Vec<Event
         {
             break;
         }
+        complete = line.last() == Some(&b'\n');
         let line = String::from_utf8_lossy(&line);
         if line.trim().is_empty() {
             continue;
@@ -2050,7 +2056,7 @@ fn read_all_with(path: &Path, require_recovery_events: bool) -> Result<Vec<Event
             out.push(event);
         }
     }
-    Ok(out)
+    Ok((out, complete))
 }
 
 pub(crate) fn decode_log_event(

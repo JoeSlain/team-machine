@@ -887,7 +887,7 @@ pub fn release_pending(scope: &str, agent_id: &str) -> Result<usize> {
     reschedule_pending(scope, agent_id, None)
 }
 
-/// move a retired session's pending mail to its successor, deriving missing ids to prevent duplicate replay.
+/// move a retired session's pending mail to its successor, deriving missing ids to prevent duplicate replay. a wake about the retired run itself ends here.
 pub(crate) fn transfer_pending(
     from_scope: &str,
     from: &str,
@@ -966,7 +966,10 @@ pub(crate) fn transfer_pending_with(
         outgoing
             .client_message_id
             .get_or_insert_with(|| format!("succession:{from}:{}", message.seq));
-        deliver(&outgoing)?;
+        let follows = !crate::pause::is_run_wake(message.client_message_id.as_deref());
+        if follows {
+            deliver(&outgoing)?;
+        }
         consume_seqs(from_scope, from, &[message.seq])?;
         if was_paused {
             // retire the matching held row too so a later resume cannot resend it.
@@ -981,7 +984,7 @@ pub(crate) fn transfer_pending_with(
         }
         moved.push(message.seq);
         crate::paths::atomic_write_private(&marker, &serde_json::to_vec(&moved)?)?;
-        count += 1;
+        count += usize::from(follows);
     }
     Ok(count)
 }
@@ -1445,6 +1448,15 @@ mod tests {
                     None,
                 )
                 .unwrap();
+                deliver(
+                    "scope",
+                    "team-machine",
+                    "ab-old",
+                    "you are polling",
+                    Some("wake:run:1"),
+                    None,
+                )
+                .unwrap();
                 let moved = transfer_pending("scope", "ab-old", "scope", "ab-new").unwrap();
                 assert_eq!(moved, 2);
                 let bodies: Vec<String> = read_unread("scope", "ab-new")
@@ -1463,6 +1475,10 @@ mod tests {
                 assert!(
                     read_paused("scope", "ab-old").unwrap().is_empty(),
                     "held row retired"
+                );
+                assert!(
+                    read_unread("scope", "ab-old").unwrap().is_empty(),
+                    "the old run's own warning is retired, not moved"
                 );
                 assert_eq!(
                     transfer_pending("scope", "ab-old", "scope", "ab-new").unwrap(),

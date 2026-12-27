@@ -3702,6 +3702,13 @@ async fn safe_send_inner(
         id.to_string()
     };
     let resolved = resolve_operational_ref(state, &requested_id).await?;
+    if resolved != requested_id && crate::pause::is_run_wake(client_message_id.as_deref()) {
+        return Ok(SendDelivery::Offline {
+            reason: format!(
+                "{requested_id} was replaced by {resolved}; its own warnings end with it"
+            ),
+        });
+    }
     let id = resolved.as_str();
     let authorization_resource = session_authorization_resource(state, id).await;
     require_actor(&actor, priority.required_action(), &authorization_resource)?;

@@ -4425,12 +4425,32 @@ fn list(json: bool, session: Option<String>, all: bool, full: bool) -> Result<i3
 
 /// the one way a sleeping session is woken, shared by the supervisor and `tm session wake`. returns the daemon's line about the delivery and the exit code, so a caller can tell a landed wake from a refused one.
 pub fn deliver_wake(session_id: &str, message: &str) -> Result<(String, i32)> {
-    deliver_wake_with_priority(session_id, message, crate::delivery::SendPriority::Regular)
+    send_wake(
+        session_id,
+        message,
+        crate::pause::WAKE_MESSAGE_ID_PREFIX,
+        crate::delivery::SendPriority::Regular,
+    )
 }
 
-pub fn deliver_wake_with_priority(
+/// steer the exact run that is misbehaving; its successor did nothing wrong and never hears it.
+pub fn steer_run(
     session_id: &str,
     message: &str,
+    priority: crate::delivery::SendPriority,
+) -> Result<(String, i32)> {
+    send_wake(
+        session_id,
+        message,
+        crate::pause::RUN_WAKE_MESSAGE_ID_PREFIX,
+        priority,
+    )
+}
+
+fn send_wake(
+    session_id: &str,
+    message: &str,
+    id_prefix: &str,
     priority: crate::delivery::SendPriority,
 ) -> Result<(String, i32)> {
     let delivery = crate::commands::federated::post_send(
@@ -4440,11 +4460,7 @@ pub fn deliver_wake_with_priority(
         true,
         // the daemon stamps the verified actor and rejects any source a session may not claim.
         None,
-        Some(&format!(
-            "{}{}",
-            crate::pause::WAKE_MESSAGE_ID_PREFIX,
-            crate::federation::random_hex(6)
-        )),
+        Some(&format!("{id_prefix}{}", crate::federation::random_hex(6))),
         priority,
     );
     match delivery {
