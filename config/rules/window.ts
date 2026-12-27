@@ -811,16 +811,15 @@ type CoreVerdict = {
 }
 
 function evaluateHeavyCore(
-  fullGrants: readonly AdmitHeavyEntry[],
-  viewGrants: readonly AdmitHeavyEntry[],
-  fullPending: readonly AdmitHeavyEntry[],
-  viewPending: readonly AdmitHeavyEntry[],
-  idleSamples: Record<string, AdmitHeavyIdleSample>,
-  cpuRepayments: readonly AdmitHeavyCpuRepayment[],
+  state: AdmitHeavyState,
   me: AdmitHeavyEntry,
-  measured: AdmitHeavyMeasured,
-  policy: AdmitHeavyPolicy,
+  viewGrants: readonly AdmitHeavyEntry[] = state.grants,
+  viewPending: readonly AdmitHeavyEntry[] = state.pending,
+  measured = state.measured,
 ): CoreVerdict {
+  const { grants: fullGrants, pending: fullPending, policy } = state
+  const idleSamples = state.idle_samples ?? {}
+  const cpuRepayments = state.cpu_repayments ?? []
   const nowMs = measured.now_ms
   const heldCores = reservedHeavyCoresMode(viewGrants, idleSamples, cpuRepayments, nowMs, true, measured.cpu_idle_percent)
   const nominalHeld = reservedHeavyCoresMode(viewGrants, idleSamples, cpuRepayments, nowMs, false)
@@ -921,6 +920,12 @@ function evaluateHeavyCore(
   let aheadMemory = 0
 
   const fitsBesideBlocked = (ahead: AdmitHeavyEntry): boolean => {
+    // a declared probe yields only if it takes an overdue build's turn. barriers are never probes.
+    if (light) {
+      return me.cores < ahead.cores || !overdue(ahead)
+        || nominalHeld + me.cores + ahead.cores <= measured.cores
+        || evaluateHeavyCore(state, ahead, viewGrants, viewPending, measured).decision !== 'allow'
+    }
     if (policy.heavy_backfill_secs === 0 || memoryWait(viewGrants, me, policy) !== undefined) {
       return false
     }
@@ -1036,7 +1041,7 @@ function evaluateHeavyCore(
     return beside
   }
 
-  if (!light) {
+  if (!me.resource_sized) {
     const heldByPolicy = (entry: AdmitHeavyEntry) =>
       hostAdmissionWaitAt(measured.host_admission, askedPriority(entry), entry.cores) !== undefined
     const mayStart = !heldByPolicy(me)
@@ -1107,7 +1112,6 @@ export function decideAdmitHeavy(
 ): AdmitHeavyDecision {
   const me = request.entry
   const idleSamples = state.idle_samples ?? {}
-  const cpuRepayments = state.cpu_repayments ?? []
   const { measured, policy } = state
   const lentIds = lentToHeavyIds(state.grants, idleSamples, measured, policy)
   const lentSet = new Set(lentIds)
@@ -1122,49 +1126,11 @@ export function decideAdmitHeavy(
       )
     : state.pending
 
-  const result = evaluateHeavyCore(
-    state.grants,
-    viewGrants,
-    state.pending,
-    viewPending,
-    idleSamples,
-    cpuRepayments,
-    me,
-    measured,
-    policy,
-  )
-
-  let lendFrom: string[] = []
-  if (result.decision === 'allow' && lentIds.length > 0) {
-    const withoutLending = evaluateHeavyCore(
-      state.grants,
-      state.grants,
-      state.pending,
-      state.pending,
-      idleSamples,
-      cpuRepayments,
-      me,
-      measured,
-      policy,
-    )
-    if (withoutLending.decision !== 'allow') lendFrom = lentIds
-  }
-
-  let waitsOnCpuIdle = false
-  if (result.decision === 'wait' && !result.heavyLimitReached && !result.scopeBlocked) {
-    const idleResult = evaluateHeavyCore(
-      state.grants,
-      viewGrants,
-      state.pending,
-      viewPending,
-      idleSamples,
-      cpuRepayments,
-      me,
-      { ...measured, cpu_idle_percent: 100 },
-      policy,
-    )
-    waitsOnCpuIdle = idleResult.decision === 'allow'
-  }
+  const result = evaluateHeavyCore(state, me, viewGrants, viewPending)
+  const lendFrom = result.decision === 'allow' && lentIds.length > 0
+    && evaluateHeavyCore(state, me).decision !== 'allow' ? lentIds : []
+  const waitsOnCpuIdle = result.decision === 'wait' && !result.heavyLimitReached && !result.scopeBlocked
+    && evaluateHeavyCore(state, me, viewGrants, viewPending, { ...measured, cpu_idle_percent: 100 }).decision === 'allow'
 
   let drainingWholeHostHead: string | null = null
   if (!waitsOnCpuIdle && result.decision === 'wait' && state.grants.length === 0) {

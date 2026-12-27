@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, test } from 'bun:test'
+import { afterEach, describe, expect, jest, test } from 'bun:test'
+import { once } from 'node:events'
 
 import type { CloudMachineRouteRow, CloudSourceCursorRow } from '../../../features/tm/zeroSchema'
 import type { HydratedCloudCommandRow as CloudCommandRow } from '../../../features/tm/cloud/commandBodies'
@@ -997,9 +998,7 @@ describe('fleet interface capabilities', () => {
     await Bun.sleep(5)
     expect(upstream.sent).toEqual([JSON.stringify({ op: 'ping' })])
 
-    const closed = new Promise<void>((resolve) => {
-      local.onclose = () => resolve()
-    })
+    const closed = once(local, 'close')
     instance.stop()
     await closed
     expect(upstream.closed).toBe(true)
@@ -1009,10 +1008,7 @@ describe('fleet interface capabilities', () => {
   test('keeps a quiet attached bridge alive while its client answers heartbeats', async () => {
     const idleTimeoutMs = 300
     const upstream = terminalSocket()
-    const instance = startCapabilityInterface(
-      capabilityRuntime({ socket: upstream.socket }),
-      idleTimeoutMs,
-    )
+    const instance = startCapabilityInterface(capabilityRuntime({ socket: upstream.socket }), idleTimeoutMs)
     const response = await post(instance, 'capability.open', {
       version: 1,
       deadline_ms: now + 1_000,
@@ -1020,22 +1016,24 @@ describe('fleet interface capabilities', () => {
       kind: 'terminal',
     })
     const opened = await response.json() as { bridge: { url: string } }
-    const local = new WebSocket(opened.bridge.url)
-    await new Promise<void>((resolve, reject) => {
-      local.onopen = () => resolve()
-      local.onerror = reject
-    })
-
-    const closed = await new Promise<{ code: number; reason: string } | null>((resolve) => {
-      const settle = setTimeout(() => resolve(null), idleTimeoutMs * 4)
-      local.onclose = (event) => {
-        clearTimeout(settle)
-        resolve({ code: event.code, reason: event.reason })
+    jest.useFakeTimers()
+    try {
+      const local = new WebSocket(opened.bridge.url) as WebSocket & Pick<Bun.WebSocket, 'ping'>
+      await once(local, 'open')
+      // a return ping follows the automatic pong on the wire. let both arrive before advancing time.
+      for (let i = 0; i < 12; i++) {
+        const ping = once(local, 'ping')
+        jest.advanceTimersByTime(idleTimeoutMs / 3)
+        expect(upstream.closed).toBe(false)
+        await ping
+        local.ping()
+        await once(local, 'pong')
       }
-    })
-    expect(closed).toBeNull()
-    expect(local.readyState).toBe(WebSocket.OPEN)
-    local.close()
+      expect(local.readyState).toBe(WebSocket.OPEN)
+      local.close()
+    } finally {
+      jest.useRealTimers()
+    }
   })
 
   test('fetches one verified body with explicit truncation and bounds failure', async () => {

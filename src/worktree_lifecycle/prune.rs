@@ -863,22 +863,12 @@ pub(crate) fn step(input: &Path, output: &Path, raw: bool) -> Result<()> {
             let Some(service) = open_for_path(&root)? else {
                 bail!("repository unavailable")
             };
-            let Some(managed) = service.find_managed_by_path(&path)? else {
-                return write_response(output, &response);
-            };
-            if managed.lifecycle != ManagedLifecycle::ArchivePending
-                || !(fs::symlink_metadata(&path).is_err()
-                    || open_for_path(&path).ok().flatten().is_none()
-                    || service.receipt_retired_at(&managed, &path))
-            {
-                return write_response(output, &response);
-            }
             let mut report = SweepReport::default();
             resume_stranded_retirements(
                 &service,
                 &LiveSessions::load()?,
                 &mut report,
-                vec![managed],
+                Some(&path),
                 request.apply,
             )?;
             if request.apply {

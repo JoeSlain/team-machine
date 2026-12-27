@@ -1287,8 +1287,15 @@ fn resume_archive_pending_locked(
     // tree left the path. whatever stands at the path now is another
     // incarnation, not the tree this receipt governs.
     let landed = retirement_entry_landed(&entry);
-    match ReleaseSource::read(service, path) {
-        Ok(source) if !landed => Some(resume_pending_source_locked(
+    let owns_path = match service.find_managed_by_path(path) {
+        Ok(Some(owner)) => owner == *managed,
+        _ => return Some(kept("cannot verify worktree ownership; kept for repair")),
+    };
+    if !landed && !owns_path {
+        return Some(kept("worktree retirement identity changed"));
+    }
+    if !landed && let Ok(source) = ReleaseSource::read(service, path) {
+        return Some(resume_pending_source_locked(
             service,
             managed,
             session_id,
@@ -1300,11 +1307,11 @@ fn resume_archive_pending_locked(
             receipt,
             &entry,
             &kept,
-        )),
-        _ => Some(resume_pending_moved_locked(
-            service, managed, live, &entry, landed, &kept,
-        )),
+        ));
     }
+    Some(resume_pending_moved_locked(
+        service, managed, live, &entry, landed, owns_path, &kept,
+    ))
 }
 
 /// Finish an interrupted retirement whose source still stands: the receipt's entry is the only destination, and only for a clean, published, unheld tree. Mirrors the tail of `commit_retirement_locked`.
@@ -1457,6 +1464,7 @@ fn resume_pending_moved_locked(
     live: &LiveSessions,
     entry: &Path,
     landed: bool,
+    owns_path: bool,
     kept: &dyn Fn(&str) -> ReleaseReport,
 ) -> ReleaseReport {
     let path = Path::new(&managed.canonical_path);
@@ -1503,13 +1511,18 @@ fn resume_pending_moved_locked(
     if let Err(error) = service.persist_managed(&done) {
         return kept(&format!("interrupted retirement resume failed: {error:#}"));
     }
-    // the interrupted finish never released git's "archive pending" lock, and
-    // prune skips locked registrations, so the record of the moved path would
-    // outlive its tree until someone ran git by hand.
-    let repository = service.repo_root();
-    let _ = git(repository, &["worktree", "unlock", &managed.canonical_path]);
-    let _ = git(repository, &["worktree", "prune"]);
-    crate::worktrees::invalidate_worktree_list_cache(repository);
+    // git unlocks by path, which can already belong to a different checkout.
+    if owns_path
+        && fs::symlink_metadata(path.join(".git"))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        && fs::read_to_string(Path::new(&managed.git_dir).join("locked"))
+            .is_ok_and(|reason| reason.trim() == "archive pending")
+    {
+        let repository = service.repo_root();
+        let _ = git(repository, &["worktree", "unlock", &managed.canonical_path]);
+        let _ = git(repository, &["worktree", "prune"]);
+        crate::worktrees::invalidate_worktree_list_cache(repository);
+    }
     // the entry keeps its archive-window receipt; the sweep drains it next pass.
     ReleaseReport {
         path: managed.canonical_path.clone(),
@@ -1526,11 +1539,24 @@ fn resume_stranded_retirements(
     service: &GitOperations,
     live: &LiveSessions,
     report: &mut SweepReport,
-    stranded: Vec<ManagedWorktree>,
+    only: Option<&Path>,
     apply: bool,
 ) -> Result<()> {
-    for candidate in stranded {
+    // a path can name several interrupted retirements as well as the current checkout.
+    for candidate in service.list_current_managed()? {
         let path = Path::new(&candidate.canonical_path);
+        if candidate.lifecycle != ManagedLifecycle::ArchivePending
+            || only.is_some_and(|target| target != path)
+            || !record_belongs_to_active_state(&candidate)
+            || (!candidate
+                .retirement
+                .as_ref()
+                .is_some_and(|receipt| retirement_entry_landed(Path::new(&receipt.entry_path)))
+                && fs::symlink_metadata(path).is_ok()
+                && open_for_path(path).ok().flatten().is_some())
+        {
+            continue;
+        }
         // a dry run only observes: resuming renames the tree and persists the
         // ledger, so it reports the pending retirement and touches nothing.
         if !apply {
@@ -1542,9 +1568,7 @@ fn resume_stranded_retirements(
         live.prepare_holders(path, Some(&candidate))?;
         let resume_marker = pre_read_resume_marker(&candidate);
         let _lock = service.lock()?;
-        let Some(managed) = service.find_managed_by_path(path)? else {
-            continue;
-        };
+        let managed = service.inspect_worktree(&candidate.managed_worktree_id)?;
         if managed != candidate {
             continue;
         }
@@ -2510,9 +2534,6 @@ fn drain_retired_entries(
         }
         let young = now_ms().saturating_sub(marker.trashed_at_ms) < expire_ms;
         let trash_young = now_ms().saturating_sub(marker.trashed_at_ms) < trash_expire_ms;
-        // the host-wide holder scan waits until an entry is about to be
-        // deleted; a held or uninspectable entry then reports why below
-        // instead of vanishing from the sweep without a row.
         let retired = (|| -> Result<_> {
             let service = open_retired_entry_repository(&marker, &path)?;
             let observed = retired_trash_record(&service, &marker, &path)?;
@@ -2542,16 +2563,22 @@ fn drain_retired_entries(
             } else {
                 None
             };
+            // inspect holders only for deletion candidates, before taking the repository lock.
+            let disposable = head.is_some();
+            let retained = blocked && !disposable;
+            let held = (!retained).then(|| pins.hold_detail(&path)).flatten();
             // a busy repository defers only this entry to a later sweep; a
             // wait here would hold the root-wide drain lock for every entry.
             let Some(registry_lock) = service.try_lock()? else {
                 bail!("trash repository is busy; a later sweep retries this entry");
             };
-            let record = retired_trash_record(&service, &marker, &path)?;
-            let disposable = head.is_some() && record == observed;
-            Ok((service, registry_lock, record, disposable))
+            anyhow::ensure!(
+                retired_trash_record(&service, &marker, &path)? == observed,
+                "retirement changed during inspection; kept for the next sweep"
+            );
+            Ok((service, registry_lock, observed, disposable, retained, held))
         })();
-        let (service, registry_lock, mut record, disposable) = match retired {
+        let (service, registry_lock, mut record, disposable, retained, held) = match retired {
             Ok(retired) => retired,
             Err(error)
                 if ((error.is::<RepositoryGone>() && !retirement_entry_landed(&path))
@@ -2666,7 +2693,7 @@ fn drain_retired_entries(
         // an older receipt can have retained a clean interrupted creation unconditionally: prove recoverability from archived bytes and fresh remote refs instead.
         if disposable
             && !dry_run
-            && pins.hold_detail(&path).is_none()
+            && held.is_none()
             && let Some(receipt) = record.retirement.as_mut()
             && receipt.retains_files
         {
@@ -2675,13 +2702,7 @@ fn drain_retired_entries(
                 continue;
             }
         }
-        let receipt_holds = record
-            .retirement
-            .as_ref()
-            .is_none_or(|receipt| receipt.retains_files);
-        if !disposable
-            && ((young && (archive_dir || receipt_holds)) || (!archive_dir && trash_young))
-        {
+        if retained {
             drop(registry_lock);
             if dry_run {
                 continue;
@@ -2710,7 +2731,7 @@ fn drain_retired_entries(
         {
             continue;
         }
-        if let Some(detail) = pins.hold_detail(&path) {
+        if let Some(detail) = held {
             report.rows.push(ReleaseReport {
                 path: path.to_string_lossy().into_owned(),
                 worktree_id: marker.worktree_id,
@@ -6235,17 +6256,6 @@ fn prune_retired_entry_with_deadline(
         .context("retirement entry is being drained elsewhere; entry preserved")?;
     let marker = trash_marker(entry).context("retirement marker changed; entry preserved")?;
     let pins = ProcessPins::load();
-    if let Ok(service) = open_retired_entry_repository(&marker, entry)
-        && let Some(row) = reconcile_superseded_marker(&service, &marker, entry, &pins, apply)?
-    {
-        if apply {
-            forget_gone_entry_fence(entry);
-        }
-        return Ok(SweepReport {
-            rows: vec![row],
-            ..SweepReport::default()
-        });
-    }
     // a deleted repository leaves nothing to observe; the drain below decides
     // that case from the expiry window alone, and a record missing from a live
     // repository also on that repository's proof of the source. an unreadable
@@ -6277,10 +6287,23 @@ fn prune_retired_entry_with_deadline(
                 }
                 Some((service, record))
             }
-            Err(error) if is_not_found_error(&error) || compact => {
-                return Ok(kept_unconfirmed(&error));
+            Err(error) => {
+                if let Some(row) =
+                    reconcile_superseded_marker(&service, &marker, entry, &pins, apply)?
+                {
+                    if apply {
+                        forget_gone_entry_fence(entry);
+                    }
+                    return Ok(SweepReport {
+                        rows: vec![row],
+                        ..SweepReport::default()
+                    });
+                }
+                if is_not_found_error(&error) || compact {
+                    return Ok(kept_unconfirmed(&error));
+                }
+                return Err(error);
             }
-            Err(error) => return Err(error),
         },
         Err(error) if error.is::<RepositoryGone>() => None,
         Err(error) if error.is::<RegistryRecordMissing>() => {
@@ -6514,6 +6537,9 @@ fn sweep_with_snapshot_scoped(
                         _ => {}
                     }
                 }
+                if maintenance {
+                    resume_stranded_retirements(&service, &live, &mut report, None, apply)?;
+                }
                 let ledger = service.managed_by_canonical_path()?;
                 for root in extra_retirement_roots_from_records(
                     ledger
@@ -6524,35 +6550,7 @@ fn sweep_with_snapshot_scoped(
                         extra_roots.push(root);
                     }
                 }
-                // a post-rename source has no row: the scan only sees live
-                // checkouts, and its row cannot open a repository. finalize
-                // stranded pending retirements once per opened repository,
-                // under the same resume and fences as any release.
-                let stranded: Vec<ManagedWorktree> = ledger
-                    .values()
-                    .filter(|managed| {
-                        if !maintenance
-                            || managed.lifecycle != ManagedLifecycle::ArchivePending
-                            || !record_belongs_to_active_state(managed)
-                        {
-                            return false;
-                        }
-                        let path = Path::new(&managed.canonical_path);
-                        fs::symlink_metadata(path).is_err()
-                            || open_for_path(path).ok().flatten().is_none()
-                            || service.receipt_retired_at(managed, path)
-                    })
-                    .cloned()
-                    .collect();
-                let may_resume = apply && !stranded.is_empty();
-                resume_stranded_retirements(&service, &live, &mut report, stranded, apply)?;
-                // a resume may persist a new receipt; do not retain its
-                // pre-mutation index for the row scan.
-                entry.insert(if may_resume {
-                    service.managed_by_canonical_path()?
-                } else {
-                    ledger
-                })
+                entry.insert(ledger)
             }
         };
         if is_primary(row) {

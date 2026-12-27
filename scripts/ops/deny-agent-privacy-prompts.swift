@@ -408,33 +408,51 @@ func unattendedSystemKeychainRequest(_ tree: String, _ processes: [String]) -> B
 }
 
 // securityagent names the tool, not its pid. allow anonymous fallback only if every live match is a managed build.
-func managedOrGone(_ processes: [String], matching match: (String) -> Bool,
-                   found: (Substring, Set<Substring>) -> Void = { _, _ in }) -> Bool {
-  let matches = processes.filter(match)
-  if matches.isEmpty { return true }
+func packageRequesters(_ processes: [String], tool: String) -> (managed: Bool, summary: String) {
+  let matches = processes.filter { $0.hasSuffix("/\(tool)") || $0.hasSuffix(" \(tool)") }
+  if matches.isEmpty { return (true, "") }
   let home = NSHomeDirectory()
+  let url = URL(fileURLWithPath: home).appendingPathComponent(".team-machine/windows/state.json")
+  let grants = readJSON(url)?["grants"] as? [[String: Any]] ?? []
   let uid = String(getuid())
   var byPID: [Substring: [Substring]] = [:]
   for line in processes {
     let row = line.split(separator: " ", maxSplits: 3)
     if row.count == 4 && row[2] == uid { byPID[row[0]] = row }
   }
-  return matches.allSatisfy { line in
+  var candidates: [String] = []
+  var managed = true
+  for line in matches {
     var row = line.split(separator: " ", maxSplits: 3)
-    guard row.count == 4, row[2] == uid else { return false }
+    guard row.count == 4, row[2] == uid else { managed = false; continue }
     let pid = row[0]
     var seen = Set<Substring>()
-    while seen.insert(row[1]).inserted, let parent = byPID[row[1]] {
+    var supervised = false
+    while let parent = byPID[row[1]], seen.insert(row[1]).inserted {
       let executable = parent[3]
       if executable == "\(home)/team-machine/.deploy/tm-agent" ||
           (executable.hasPrefix("\(home)/actions-runner") && executable.hasSuffix("/bin/Runner.Worker")) {
-        found(pid, seen)
-        return true
+        supervised = true
+        break
       }
       row = parent
     }
-    return false
+    if !supervised { managed = false }
+    // a detached wait can identify its owner without authorizing a click.
+    guard candidates.count < 3 else { continue }
+    let grant = grants.first { grant in
+      guard let holder = grant["holder_pid"] as? pid_t, seen.contains(Substring(String(holder))),
+            let started = grant["holder_started_ms"] as? UInt64 else { return false }
+      var info = proc_bsdinfo()
+      let size = Int32(MemoryLayout.size(ofValue: info))
+      return proc_pidinfo(holder, PROC_PIDTBSDINFO, 0, &info, size) == size &&
+        info.pbi_start_tvsec * 1000 + info.pbi_start_tvusec / 1000 == started
+    }
+    let session = grant?["session"] as? String ?? ""
+    let owner = session.range(of: #"^[a-z][0-9]{1,10}\z"#, options: .regularExpression) == nil ? "" : "@"+session
+    candidates.append("\(pid):\(tool)\(owner)")
   }
+  return (managed, candidates.isEmpty ? "" : " [\(candidates.joined(separator: ", "))]")
 }
 
 // a dialog helper whose windows nothing here can read or answer is ended: launchd or the next request replaces it,
@@ -557,18 +575,23 @@ for pass in 0..<4 {
         return secureStoreRequester(line)
       }
       : isAntigravity ? antigravityRequester
-      : (cancelRequester ?? githubRequester).map { name in { $0.hasSuffix("/\(name)") || $0.hasSuffix(" \(name)") } }
+      : cancelRequester.map { name in { $0.hasSuffix("/\(name)") || $0.hasSuffix(" \(name)") } }
       ?? (isChromiumSafeStorage ? chromeForTestingRequester : { _ in false })
+    var callers = githubRequester.map { packageRequesters(processes, tool: $0) }
+    func hold(_ rows: [String]) {
+      let summary = callers?.summary ?? activeProcessSummary(rows, matching: activeMatches)
+      installPrompts[id] = "Keychain request held open by active requester: \(request)\(summary)"
+      print("\(label) window \(id): inspect \(request)")
+    }
     let button: String
     if (isSecureStore && !(proofBuild.map { teamMachineProofRunning($0, processes) } ?? secureStoreRequesterRunning))
          || (isChromiumSafeStorage && processes.contains(where: chromeForTestingRequester) == false)
-         || (isSwiftPackageKeychain && managedOrGone(processes, matching: activeMatches)) {
+         || callers?.managed == true {
       button = "Deny"
     } else if assistant || systemRequest || isChromeKeychainMissing || ((isAntigravity || cancelRequester != nil) && !processes.contains(where: activeMatches)) {
       button = "Cancel"
     } else {
-      installPrompts[id] = "Keychain request held open by active requester: \(request)\(activeProcessSummary(processes, matching: activeMatches))"
-      print("\(label) window \(id): inspect \(request)")
+      hold(processes)
       continue
     }
     if state["tree_format"] as? String == "markdown", state["degraded_reason"] == nil {
@@ -587,38 +610,24 @@ for pass in 0..<4 {
     if dry { print("\(label) window \(id): would press \(button) for \(request)"); continue }
     if let proofBuild {
       guard let fresh = try processList(), !teamMachineProofRunning(proofBuild, fresh) else {
-        installPrompts[id] = "Keychain request held open by active requester: \(request)\(activeProcessSummary(processes, matching: activeMatches))"
-        print("\(label) window \(id): inspect \(request)")
+        hold(processes)
         continue
       }
     }
-    var candidates: [String] = []
     if isAntigravity || isChromiumSafeStorage || cancelRequester != nil || isSwiftPackageKeychain {
       let fresh = try processList()
       let safe = fresh.map { rows in
         guard let githubRequester else { return !rows.contains(where: activeMatches) }
-        // the package tool can exit as soon as Deny is pressed.
-        let url = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".team-machine/windows/state.json")
-        let grants = readJSON(url)?["grants"] as? [[String: Any]] ?? []
-        return managedOrGone(rows, matching: activeMatches) { pid, ancestors in
-          guard candidates.count < 3 else { return }
-          let grant = grants.first { row in
-            guard let holder = row["holder_pid"] as? Int else { return false }
-            return ancestors.contains(Substring(String(holder)))
-          }
-          let session = grant?["session"] as? String ?? ""
-          let owner = session.range(of: #"^[a-z][0-9]{1,10}$"#, options: .regularExpression) == nil ? "" : "@"+session
-          candidates.append("\(pid):\(githubRequester)\(owner)")
-        }
+        callers = packageRequesters(rows, tool: githubRequester)
+        return callers?.managed == true
       }
       if safe != true {
-        installPrompts[id] = "Keychain request held open by active requester: \(request)\(activeProcessSummary(fresh ?? processes, matching: activeMatches))"
-        print("\(label) window \(id): inspect \(request)")
+        hold(fresh ?? processes)
         continue
       }
     }
     _ = cua("click", ["pid": pid, "window_id": id, "element_token": token, "session": session])
-    let summary = candidates.isEmpty ? "" : " candidates [\(candidates.joined(separator: ", "))]"
+    let summary = callers.flatMap { $0.summary.isEmpty ? nil : " candidates" + $0.summary } ?? ""
     attempted.append((pid, id, button, request + summary, queued, isAntigravity || (isSecureStore && proofBuild == nil)))
   }
   batch = []
