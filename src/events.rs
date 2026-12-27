@@ -1489,8 +1489,12 @@ fn delivery_receipt_hashes(existing: &str) -> HashSet<String> {
     hashes
 }
 
+pub(crate) fn delivery_receipts_path(events_path: &Path) -> PathBuf {
+    events_path.with_extension("delivery-receipts")
+}
+
 pub(crate) fn recorded_delivery_hashes(events_path: &Path) -> Result<HashSet<String>> {
-    let path = events_path.with_extension("delivery-receipts");
+    let path = delivery_receipts_path(events_path);
     match std::fs::read_to_string(&path) {
         Ok(contents) => Ok(delivery_receipt_hashes(&contents)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(HashSet::new()),
@@ -1500,7 +1504,7 @@ pub(crate) fn recorded_delivery_hashes(events_path: &Path) -> Result<HashSet<Str
 
 impl DeliveryReceipts {
     fn open(events_path: &std::path::Path) -> Result<Self> {
-        let path = events_path.with_extension("delivery-receipts");
+        let path = delivery_receipts_path(events_path);
         let existing = match std::fs::read_to_string(&path) {
             Ok(contents) => contents,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),

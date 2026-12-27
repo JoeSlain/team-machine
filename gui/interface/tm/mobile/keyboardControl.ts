@@ -2,6 +2,12 @@ import { useCallback, useSyncExternalStore } from 'react'
 import { One, type Value, useKeyboardValues } from 'one'
 import { Values } from 'one/values'
 
+declare global {
+  interface WorkerNavigator {
+    readonly virtualKeyboard: { overlaysContent: boolean }
+  }
+}
+
 export const dismissKeyboard = One.Keyboard.dismiss
 export const dismissMobileKeyboard = One.Keyboard.dismiss
 export const refocusMobileKeyboard = One.Keyboard.refocus

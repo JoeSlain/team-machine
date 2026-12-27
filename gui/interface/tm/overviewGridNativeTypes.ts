@@ -60,8 +60,6 @@ export type OverviewGridProps = {
   clippedTop?: number
   filter?: string
   searchQuery?: string
-  onFilterChange?: (id: string) => void
-  hideFilterRow?: boolean
   onScrollY?: (y: number, dragging?: boolean) => void
   active?: boolean
   orderResetKey?: string | number

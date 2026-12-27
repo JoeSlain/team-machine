@@ -25,6 +25,7 @@ const linuxCore = join(contrast, 'packages/peach-engine/core-abi/linux')
 if (!existsSync(linuxCore)) {
   throw new Error(`Contrast Linux host not found at ${linuxCore}`)
 }
+await (await import(pathToFileURL(join(contrast, 'scripts/ops/one-v3-release/host-bun.ts')).href)).enterOneBun()
 
 const buildEnv = {
   ...process.env,

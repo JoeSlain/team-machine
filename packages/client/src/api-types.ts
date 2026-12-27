@@ -4190,6 +4190,8 @@ export interface components {
              */
             awaiting_since_ms?: number | null;
             latest_summary?: null | components["schemas"]["SummaryPreview"];
+            /** @description the provider's reason while the latest turn stands failed; gone once another turn starts. */
+            last_error?: string | null;
             activity_status?: null | components["schemas"]["SessionActivityStatus"];
             last_action?: string | null;
             /** Format: int64 */

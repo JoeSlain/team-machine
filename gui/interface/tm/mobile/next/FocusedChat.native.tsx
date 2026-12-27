@@ -4,6 +4,7 @@ import { deliverReply } from '../../replyDelivery'
 import { resolvedPendingSessionId, usePendingSessionLaunch, useResolvedPendingSessionId } from '~/features/tm/pendingSessionLaunch'
 import { recordChatVisit, stepChatHistory } from '../mobileChatHistory'
 import { type Href, One, type ScrollHandle, type SFSymbolName, Stack, useHeaderHeight, useIsFocused, useNavigation, useRouter, useSafeAreaCornerRadius, useSystemScheme, style, systemColor } from 'one'
+import { StatusBarShade } from '~/interface/platform/StatusBarShade'
 import { Skinned } from 'one/skin'
 import { ChromeDisplayBezel, ChromeDockShell } from '~/interface/skins/ChromeBezelOverlay'
 import { useAppSkinGround, useAppSkinId, useDeviceTiltValues } from '~/interface/skins/skinPref'
@@ -300,7 +301,7 @@ export function FocusedChatScreen({ routeId, cover = false }: { routeId: string;
   useLayoutEffect(() => {
     if (unfolded && isFocused) unfoldFocusedChat(openId)
   }, [isFocused, openId, unfolded])
-  const [dockReady, setDockReady] = useState(One.platform !== 'ios')
+  const [dockReady, setDockReady] = useState(false)
   useEffect(() => {
     markChatMilestone(routeId, 'mounted')
     const frame = requestAnimationFrame(() => {
@@ -318,7 +319,7 @@ export function FocusedChatScreen({ routeId, cover = false }: { routeId: string;
   // as focused (a cold-restored chat), so only this screen releases it.
   useLayoutEffect(() => {
     if (!isFocused) return
-    setSelectedSessionId(feedId, One.platform === 'ios')
+    setSelectedSessionId(feedId, true)
     return () => setSelectedSessionId(undefined)
   }, [feedId, isFocused, setSelectedSessionId])
   const byId = useFocusedChatSession(resolvedOpenId)
@@ -876,7 +877,7 @@ const ConnectedSessionFeed = memo(function ConnectedSessionFeed({
     }
   }, [conversation.initialWindowReady, phoneChatRead, prepared, sessionId])
   const sessionLoaded = useSessionConversationLoaded(sessionId)
-  const animateOpening = One.platform === 'ios' && !sessionId.startsWith('pending-session-')
+  const animateOpening = !sessionId.startsWith('pending-session-')
   const navigation = useNavigation()
   // keep a ready transcript in the first frame. mount late rows after the native push.
   const [entering, setEntering] = useState(
@@ -1457,6 +1458,7 @@ const NextChat = memo(function NextChat({
         </Activity>
       ) : null}
       <PortalHost name={composerHost} style={overlayAbsoluteFill} />
+      <StatusBarShade ground={ground} />
       {menusReady ? <TaskRowsBridge onRows={updateTaskRows} /> : null}
       {hardwareSkin ? (
         <>
@@ -2196,7 +2198,6 @@ const BoardSessions = memo(function BoardSessions({
         chatTargetSessionId={openId}
         onSelectSession={onOpen}
         onOpenSession={onOpen}
-        hideFilterRow
         topInset={0}
         bottomInset={24}
         emptyProjects={familyVisit ? undefined : emptyProjects}

@@ -1,4 +1,5 @@
 import { useVoiceMode } from '~/features/voice/voiceMode'
+import { BAR_FLOATS } from '~/interface/platform/pageBar'
 import {
   handleMobileVoiceAgentTap,
   revertMobileVoiceAgentDoubleTap,
@@ -82,6 +83,7 @@ import {
   useSessionViewCursors,
 } from './sessionViewCursor'
 import { OverviewWorkspaceFilterButton } from './OverviewFilterBar'
+import { overviewFilterHeaderItem, overviewFilterTitle, type OverviewFilterProps } from './overviewFilters'
 import { SavedSheet } from './SavedSheet.native'
 import {
   FocusedChatDetail,
@@ -164,6 +166,7 @@ import { setStoredDemoLaunch, storedDemoLaunch } from '~/features/tm/demoLaunchF
 import { AwayFromHomeSheet, awayFromHomeOffered, markAwayFromHomeOffered } from './overview/AwayFromHomeSheet.native'
 import { classifyEndpoint } from '../endpointDisplay'
 import { useNeedsAttention } from '../useNeedsAttention'
+import { IS_ANDROID } from '~/features/tm/platform'
 const boardBars = style(column, fill)
 
 const cloudStatusPill = style(row, {
@@ -271,10 +274,13 @@ type OverviewLiveData = NonNullable<ReturnType<typeof useTeamMachineBoardState>>
   tasks: ReturnType<typeof useTaskAssignments>
 }
 
+const LOGO_ROW_HEIGHT = IS_ANDROID ? 0 : 58
+
 export const OVERVIEW_HEADER_OPTIONS = {
+  // android's bar carries the app's name where iphone's list scrolls its logo
   headerTitle: '',
   headerLargeTitleEnabled: false,
-  headerTransparent: true,
+  headerTransparent: BAR_FLOATS,
   headerShadowVisible: false,
 } satisfies StackScreenOptions
 
@@ -341,7 +347,7 @@ export const OverviewScreen = memo(function OverviewScreen(props: OverviewScreen
   const boardActive = boardVisible || !boardSeeded
   const liveActive = boardActive || !!conformanceScenario?.drive
   useLayoutEffect(() => {
-    if (One.platform === 'ios' && isFocused && !props.detailShown && boardSeeded) {
+    if (isFocused && !props.detailShown && boardSeeded) {
       return coalesceBackgroundRosterWakes()
     }
   }, [boardSeeded, isFocused, props.detailShown])
@@ -380,8 +386,7 @@ const OverviewScreenBody = memo(function OverviewScreenBody({
   const [activeOnly, setActiveOnly] = useState(false)
   const [following, setFollowing] = useState(false)
   const sortMode = useOverviewSort()
-  const keepQueries = One.platform === 'ios' || liveActive
-  const tasks = useTaskAssignments(keepQueries, sameOverviewTaskAssignments)
+  const tasks = useTaskAssignments(true, sameOverviewTaskAssignments)
   const slotLeadSlugs = useMemo(() => {
     const slugs = new Set<string>()
     for (const task of tasks.rows) {
@@ -390,7 +395,7 @@ const OverviewScreenBody = memo(function OverviewScreenBody({
     }
     return slugs
   }, [tasks.rows])
-  const machineConfigCatalogs = useMachineConfigCatalogGlobals(keepQueries)
+  const machineConfigCatalogs = useMachineConfigCatalogGlobals(true)
   const search = !!deferredSearchText.trim()
   const sameStructure = useMemo(() => {
     const options = { activeOnly, following, search, slotLeadSlugs }
@@ -1810,7 +1815,6 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
         edgeEffects={CHATS_LIST_EDGES}
         filter={filter}
         searchQuery={deferredSearchText}
-        hideFilterRow
         // seed the list while covered, then defer focus return so a rapid
         // back-and-tap stays interruptible on phones.
         active={boardActive}
@@ -1921,11 +1925,9 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
               <UI.Menu.Item onClick={openSaved}>Saved</UI.Menu.Item>
               {!offline ? <UI.Menu.Item onClick={() => void handleRefresh()}>Refresh</UI.Menu.Item> : null}
             </> : null}
-            {One.platform === 'ios' ? (
-              <UI.Menu.Item data-testid="shell-logo-changelog" onClick={() => void presentOtaChangelog()}>
-                Changelog
-              </UI.Menu.Item>
-            ) : null}
+            <UI.Menu.Item data-testid="shell-logo-changelog" onClick={() => void presentOtaChangelog()}>
+              Changelog
+            </UI.Menu.Item>
             <UI.Menu.Item onClick={() => openSettings()}>Settings</UI.Menu.Item>
             <UI.Menu.Item data-testid="shell-logo-report-issue" onClick={reportIssue}>Report Issue</UI.Menu.Item>
             {typeof (globalThis as { __oneDevMenuOpen?: () => boolean }).__oneDevMenuOpen === 'function' ? (
@@ -1966,7 +1968,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
   const homeHeader = useMemo(
     () => (
       <div style={{ display: 'flex', flexDirection: 'column' }}>
-        <div style={{ height: 58, display: 'flex', flexDirection: 'column' }}>{inlineLogoHeader}</div>
+        {LOGO_ROW_HEIGHT ? <div style={{ height: LOGO_ROW_HEIGHT, display: 'flex', flexDirection: 'column' }}>{inlineLogoHeader}</div> : null}
         {feedCards}
       </div>
     ),
@@ -1992,12 +1994,8 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
                 }]
               : []),
             { type: 'action', id: 'settings', title: 'Settings', systemImage: 'gearshape' },
-            ...(One.platform === 'ios'
-              ? [{ type: 'action' as const, id: 'changelog', title: 'Changelog', systemImage: 'doc.text' as const }]
-              : []),
-            ...(One.platform === 'ios'
-              ? [{ type: 'action' as const, id: 'people', title: 'People', systemImage: 'person.2' as const }]
-              : []),
+            { type: 'action', id: 'changelog', title: 'Changelog', systemImage: 'doc.text' },
+            { type: 'action', id: 'people', title: 'People', systemImage: 'person.2' },
             { type: 'action', id: 'help', title: 'Help', systemImage: 'questionmark.circle' },
             {
               type: 'submenu',
@@ -2057,39 +2055,45 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
   // the hardware console's header buttons are its keycaps rather than glass
   const keyedHeader = retroHeader || (skinId === 'hardware' && compactHeader)
   const retroLogoMenu = useMemo(() => retroHeader ? buildLogoMenu(true, true) : undefined, [buildLogoMenu, retroHeader])
+  const filterProps = useMemo<OverviewFilterProps>(
+    () => ({
+      workspaces,
+      workspaceActive: filter,
+      onWorkspaceSelect: selectWorkspaceFilter,
+      workspaceTotal: displayCards.length,
+      machines: machineList,
+      selectedMachineIds,
+      onMachineSelect: toggleMachine,
+      onClearMachines: clearMachineFilter,
+      companies: modelCompanies,
+      selectedCompany,
+      onCompanySelect: selectCompanyFilter,
+      models: sessionModels,
+      selectedModel,
+      onModelSelect: selectModelFilter,
+      accounts: sessionAccounts,
+      selectedAccount,
+      onAccountSelect: selectAccountFilter,
+      sortMode,
+      onSortChange: setOverviewSort,
+      activeOnly,
+      onToggleActiveOnly: toggleActiveOnly,
+      onClearAll: clearAllFilters,
+      following,
+      onToggleFollow: toggleFollow,
+    }),
+    [activeOnly, clearAllFilters, clearMachineFilter, displayCards.length, filter, following, machineList, modelCompanies, selectedAccount, selectedCompany, selectedMachineIds, selectedModel, selectAccountFilter, selectCompanyFilter, selectModelFilter, selectWorkspaceFilter, sessionAccounts, sessionModels, sortMode, toggleActiveOnly, toggleFollow, toggleMachine, workspaces],
+  )
   const workspaceFilter = useMemo(
     () => (
       <OverviewWorkspaceFilterButton
         bare
         size={TOOLBAR_SLOT_SIZE}
         trigger={retroHeader ? <RetroBarTitle disclosure>Timeline</RetroBarTitle> : undefined}
-        workspaces={workspaces}
-        workspaceActive={filter}
-        onWorkspaceSelect={selectWorkspaceFilter}
-        workspaceTotal={displayCards.length}
-        machines={machineList}
-        selectedMachineIds={selectedMachineIds}
-        onMachineSelect={toggleMachine}
-        onClearMachines={clearMachineFilter}
-        companies={modelCompanies}
-        selectedCompany={selectedCompany}
-        onCompanySelect={selectCompanyFilter}
-        models={sessionModels}
-        selectedModel={selectedModel}
-        onModelSelect={selectModelFilter}
-        accounts={sessionAccounts}
-        selectedAccount={selectedAccount}
-        onAccountSelect={selectAccountFilter}
-        sortMode={sortMode}
-        onSortChange={setOverviewSort}
-        activeOnly={activeOnly}
-        onToggleActiveOnly={toggleActiveOnly}
-        onClearAll={clearAllFilters}
-        following={following}
-        onToggleFollow={toggleFollow}
+        {...filterProps}
       />
     ),
-    [activeOnly, clearAllFilters, clearMachineFilter, displayCards.length, filter, following, machineList, modelCompanies, retroHeader, selectedAccount, selectedCompany, selectedMachineIds, selectedModel, selectAccountFilter, selectCompanyFilter, selectModelFilter, selectWorkspaceFilter, sessionAccounts, sessionModels, sortMode, toggleActiveOnly, toggleFollow, toggleMachine, workspaces],
+    [filterProps, retroHeader],
   )
   const statusLabel = standingStatusCount > 0 ? `Status notes, ${standingStatusCount}` : 'Status notes'
   const statusSymbol = standingStatusCount > 0 ? 'megaphone.fill' : 'megaphone'
@@ -2100,6 +2104,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
   const headerOptions = useMemo<StackScreenOptions>(() => ({
     ...OVERVIEW_HEADER_OPTIONS,
     headerShown: showNativeHeader,
+    ...(IS_ANDROID && { headerTitle: overviewFilterTitle(filterProps) || 'Team Machine', headerStyle: { backgroundColor: paneBg } }),
     ...(retroHeader && {
       ...RETRO_HEADER_OPTIONS,
       headerTitle: () => workspaceFilter,
@@ -2151,7 +2156,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
         icon: { type: 'sfSymbol', name: 'bookmark' },
         onClick: openSaved,
       },
-      { type: 'custom', element: workspaceFilter },
+      IS_ANDROID ? overviewFilterHeaderItem(filterProps) : { type: 'custom', element: workspaceFilter },
     ] : undefined,
     ...(keyedHeader && !retroHeader && showNativeHeader && {
       unstable_headerRightItems: headerKeyItems('hardware', () => [
@@ -2176,7 +2181,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
       onBlur: handleHeaderSearchEnd,
       onClose: closeHeaderSearch,
     } : undefined,
-  }), [closeHeaderSearch, coverRail, handleCreateSessionShortcut, handleHeaderSearchEnd, handleHeaderSearchFocus, keyedHeader, keyedSearchOpen, openOwnerStatus, openSaved, retroHeader, retroLogoMenu, setSearchText, shellMenu, showNativeHeader, statusLabel, statusSymbol, workspaceFilter])
+  }), [closeHeaderSearch, coverRail, filterProps, handleCreateSessionShortcut, handleHeaderSearchEnd, handleHeaderSearchFocus, keyedHeader, keyedSearchOpen, openOwnerStatus, openSaved, paneBg, retroHeader, retroLogoMenu, setSearchText, shellMenu, showNativeHeader, statusLabel, statusSymbol, workspaceFilter])
 
   // held so a tick that changes no menu input does not rebuild the toolbar's
   // more-menu node and re-walk its native menu.
@@ -2345,7 +2350,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
                     bars.bottom + dockInset + (isChrome ? 74 : 0),
                     hardwareSkin ? 'transparent' : (dark ? '#000000' : '#ffffff'),
                     detailShown ? feedCards : compactHeader && !retroHeader ? homeHeader : undefined,
-                    detailShown ? FEED_CARD_ROW_HEIGHT : compactHeader && !retroHeader ? 58 + FEED_CARD_ROW_HEIGHT : 0,
+                    detailShown ? FEED_CARD_ROW_HEIGHT : compactHeader && !retroHeader ? LOGO_ROW_HEIGHT + FEED_CARD_ROW_HEIGHT : 0,
                   )}
                 </OverviewSidebarRowsContext>
               </div>

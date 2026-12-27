@@ -224,4 +224,4 @@ export function NativeActionRow({ label, systemImage, onPress }: NativeActionRow
   )
 }
 
-// the iOS sheet's navigation bar carries cancel and confirm (NativeFormSheet.ios.tsx)
+// the iOS sheet's navigation bar carries cancel and confirm (NativeFormSheet.native.tsx)

@@ -1,5 +1,6 @@
 import { PlaceholderLines } from '~/interface/Loader'
-import { type Href, One, type SFSymbolName, Stack, style, systemColor, useHeaderHeight, useRouter, useSystemScheme, type VirtualListHandle } from 'one'
+import { PageGround, usePageBarInset } from '~/interface/platform/pageBar'
+import { type Href, One, type SFSymbolName, Stack, style, systemColor, useRouter, useSystemScheme, type VirtualListHandle } from 'one'
 import { onTabReselect } from '../tabReselect'
 import { inferLanguageFromPath } from 'one/code'
 import { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from 'react'
@@ -9,6 +10,7 @@ import * as UI from 'one/ui'
 import { iOS } from 'one/ios'
 import { column, fill, lines, row, singleLine } from '~/interface/layout'
 import { useSession } from '~/features/session/useSession'
+import { IS_ANDROID } from '~/features/tm/platform'
 import { useZeroListScroll } from '~/features/tm/zero/scrollUpdates'
 import { useConformanceScenario } from '~/features/tm/conformanceScenarioContext'
 import { TeamMachineClient, type ApiChangeSet, type ApiWorktreeGitOverview } from '~/features/tm/api'
@@ -40,8 +42,8 @@ import {
   useCommitDiff,
   useRepoGitOverview,
 } from '../../codeState'
-import { NativeChoice } from '~/ui/NativeChoice.ios'
-import { NativeFormSheet } from '../../NativeFormSheet.ios'
+import { NativeChoice } from '~/ui/NativeChoice.native'
+import { NativeFormSheet } from '../../NativeFormSheet.native'
 import { buildCodeMenuItems } from './codeMenuItems'
 import { readStatusRow, useOpenWorkspaceEntry, useWorkspaceTree, WorkspaceEntryLabel } from './CodeBrowser.native'
 import { TabStack, type TabHeaderRightItems } from './TabStack.native'
@@ -356,7 +358,8 @@ const CodeViewContent = memo(function CodeViewContent({
   )] : [{
     type: 'menu',
     identifier: 'code-options',
-    label: 'Code options',
+    // android's bar writes a label out, and draws its usual three dots without one
+    label: IS_ANDROID ? '' : 'Code options',
     'aria-label': 'Code options',
     icon: { type: 'sfSymbol', name: 'ellipsis' },
     menu: {
@@ -1282,7 +1285,7 @@ export function CommitScreen({ sha, projectId }: { sha: string; projectId: strin
   return (
     <>
       <Stack.Screen options={{ title: sha.slice(0, 7) }} />
-      <CommitDiff sha={sha} projectId={projectId} top={useHeaderHeight()} />
+      <PageGround><CommitDiff sha={sha} projectId={projectId} top={usePageBarInset()} /></PageGround>
     </>
   )
 }

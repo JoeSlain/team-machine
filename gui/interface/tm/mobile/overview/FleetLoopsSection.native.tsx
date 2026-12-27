@@ -1,7 +1,7 @@
 import { runFleetLoopNow, setFleetLoopEnabled, useFleetLoops } from '~/features/tm/useFleetLoops'
 import type { FleetLoopRow } from '~/features/tm/zeroSchema'
 import { iOS } from 'one/ios'
-import { NativeSection } from '~/ui/NativeChoice.ios'
+import { NativeSection } from '~/ui/NativeChoice.native'
 import { clockTime } from '../../textUtils'
 
 const Swift = iOS

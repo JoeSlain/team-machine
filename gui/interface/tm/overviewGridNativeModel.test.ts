@@ -1,7 +1,6 @@
 import { fakeSession } from '~/features/tm/testRows'
 import { buildOverview, retainOverviewFamilies, type OverviewCard } from './overviewModel'
 import {
-  condensedOverviewCards,
   groupedOverviewItems,
   groupedOverviewSections,
   overviewListItemSize,
@@ -206,9 +205,6 @@ if (orphan[0]?.depth !== 0) throw new Error('orphan must remain a reachable root
     workflow.activeCount !== 1
   ) {
     throw new Error(`unexpected workflow row ${JSON.stringify(workflow)}`)
-  }
-  if (condensedOverviewCards([factory, first, second]).length !== 2) {
-    throw new Error('overview counts must treat a workflow as one display unit')
   }
 }
 

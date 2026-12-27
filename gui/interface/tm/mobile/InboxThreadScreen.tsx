@@ -1,4 +1,5 @@
 import { LoadingSurface } from '~/interface/Loader'
+import { usePageBarInset } from '~/interface/platform/pageBar'
 import {
   Ellipsis,
   FileText,
@@ -11,7 +12,7 @@ import {
 } from '~/interface/icons/lucide'
 import { One, Stack, useRouter, type Href, style } from 'one'
 import { useCallback, useEffect, useMemo } from 'react'
-import { useHeaderHeight, useSafeAreaInsets, useSystemScheme } from 'one'
+import { useSafeAreaInsets, useSystemScheme } from 'one'
 import * as UI from 'one/ui'
 import '../one-ui-menu.css'
 import { appThemes } from '~/theme/themes'
@@ -253,7 +254,7 @@ export default function InboxThreadScreen({
   const connection = useTeamMachineConnectionValue()
   const { sites } = useSites()
   const pip = useFloatingPip()
-  const headerHeight = useHeaderHeight()
+  const headerHeight = usePageBarInset()
   const insets = useSafeAreaInsets()
   const headerTint = appThemes[useSystemScheme() === 'dark' ? 'dark' : 'light'].color12
   const router = useRouter()

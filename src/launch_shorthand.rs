@@ -657,32 +657,24 @@ fn catalog_models(harness: &str, values: &[&str]) -> Vec<CatalogModel> {
 fn parse_effort_code(code: &str) -> Option<&'static str> {
     let lower = code.to_ascii_lowercase();
     let exact = match lower.as_str() {
-        "l" | "low" => Some("low"),
-        "m" | "med" | "md" | "medium" => Some("medium"),
-        "h" | "hi" | "high" => Some("high"),
-        "x" | "xh" | "xhigh" | "extra-high" => Some("xhigh"),
-        "max" | "mx" | "maximum" => Some("max"),
-        "ultra" | "u" => Some("ultra"),
-        _ => None,
+        "l" => Some("low"),
+        "m" | "med" | "md" => Some("medium"),
+        "h" | "hi" => Some("high"),
+        "x" | "xh" | "extra-high" => Some("xhigh"),
+        "mx" | "maximum" => Some("max"),
+        "u" => Some("ultra"),
+        level => crate::reasoning_effort::canonical(level),
     };
     if exact.is_some() || lower.len() < 3 {
         return exact;
     }
     let mut hit = None;
-    for name in ["low", "medium", "high", "xhigh", "max", "ultra"] {
+    for name in crate::reasoning_effort::LEVELS {
         if fuzzy_name(&lower, name) {
             if hit.is_some() {
                 return None;
             }
-            hit = match name {
-                "low" => Some("low"),
-                "medium" => Some("medium"),
-                "high" => Some("high"),
-                "xhigh" => Some("xhigh"),
-                "max" => Some("max"),
-                "ultra" => Some("ultra"),
-                _ => None,
-            };
+            hit = Some(name);
         }
     }
     hit
@@ -1505,6 +1497,11 @@ mod tests {
             let snap = catalog_snapshot();
             let parsed = resolve_runner_spec("muse-spark-1.3", &snap).unwrap();
             assert_spec(&parsed, "muse", Some("muse-spark-1.3"), None);
+            let parsed = resolve_runner_spec("codex-astra-persistent", &snap).unwrap();
+            assert_eq!(
+                parsed.options.get("effort"),
+                Some(&OptionValue::String("persistent".to_string()))
+            );
             let selector: LaunchSelector = "model:muse-spark-1.3".parse().unwrap();
             assert!(matches!(
                 selector.resolve(&snap).unwrap(),

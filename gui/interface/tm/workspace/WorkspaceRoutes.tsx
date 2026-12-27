@@ -1,5 +1,6 @@
 import { MacFirstRun } from '../MacFirstRun'
-import { router, routerStore, Split, Stack, Tabs, style, useCommand, useIsFocused, useParams, usePathname, useReducedMotion, useRouter, useSafeAreaInsets, useScreen } from 'one'
+import { BAR_FLOATS } from '~/interface/platform/pageBar'
+import { router, routerStore, Split, Stack, Tabs, style, useCommand, useIsFocused, useParams, usePathname, useReducedMotion, useRouter, useSafeAreaInsets, useScreen, systemColor } from 'one'
 import { useCurrent } from 'one/values'
 import { Skinned } from 'one/skin'
 import { Suspense, createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, type ComponentProps, type ReactNode } from 'react'
@@ -11,7 +12,7 @@ import { useShadowScheme } from '../style'
 import { useSession } from '~/features/session/useSession'
 import { useFeed } from '~/features/tm/feed/useFeed'
 import { useFeedCleared } from '~/features/tm/feed/cleared'
-import { IS_MACOS, IS_MOBILE, IS_NON_MAC_DESKTOP, IS_WEB } from '~/features/tm/platform'
+import { IS_ANDROID, IS_MACOS, IS_MOBILE, IS_NON_MAC_DESKTOP, IS_WEB } from '~/features/tm/platform'
 import { column, fill, row, tabBarClearance, wideOnly } from '~/interface/layout'
 import { useMacToolbarActions } from '../macToolbarActions'
 import { FeedPanel } from '../mobile/next/FeedPanel'
@@ -475,7 +476,11 @@ export function WorkspaceRouteLayout({ section }: { section: WorkspaceSection })
   const skinId = useAppSkinId()
   const retro = IS_MOBILE && skinId === 'retro'
   const retroBars = useRetroNavigationAppearance(retro)
-  const mobileHeader = retro ? RETRO_MOBILE_SECTION_HEADER : MOBILE_SECTION_HEADER
+  const mobileHeader = retro
+    ? RETRO_MOBILE_SECTION_HEADER
+    : IS_ANDROID
+      ? ANDROID_SECTION_HEADER
+      : MOBILE_SECTION_HEADER
   const overviewRoute = `(overview)/${tab}`
   const mobileScreens = (
     tab === 'code' ? <>
@@ -551,13 +556,13 @@ export function WorkspaceRouteLayout({ section }: { section: WorkspaceSection })
 
 const MOBILE_SECTION_HEADER = {
   headerShown: true,
-  headerTransparent: true,
+  headerTransparent: BAR_FLOATS,
   headerShadowVisible: false,
   headerBackButtonDisplayMode: 'minimal',
   scrollEdgeEffects: { top: 'soft', bottom: 'soft' },
   // a page the dock sheet opens is the first in its tab's stack, so the system gives it no
-  // back button. it returns to the page the sheet was over.
-  unstable_headerLeftItems: ({ canGoBack }: { canGoBack?: boolean }) => canGoBack ? [] : [{
+  // back button. it returns to the page the sheet was over. android's own back does that.
+  unstable_headerLeftItems: ({ canGoBack }: { canGoBack?: boolean }) => canGoBack || IS_ANDROID ? [] : [{
     type: 'button' as const,
     identifier: 'section-back',
     label: 'Back',
@@ -565,6 +570,11 @@ const MOBILE_SECTION_HEADER = {
     onClick: () => (router.canGoBack() ? router.back() : router.navigate('/')),
   }],
 } as const
+// android's bar takes the window's ground unless it names its page's
+const ANDROID_SECTION_HEADER = {
+  ...MOBILE_SECTION_HEADER,
+  headerStyle: { backgroundColor: systemColor.systemGroupedBackground },
+}
 const RETRO_MOBILE_SECTION_HEADER = { ...MOBILE_SECTION_HEADER, ...RETRO_HEADER_OPTIONS, scrollEdgeEffects: { top: 'hidden', bottom: 'soft' } } as const
 
 function mobileCodeOptions({ route }: { route: { params: Record<string, string | string[]> } }) {

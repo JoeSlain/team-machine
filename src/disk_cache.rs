@@ -606,11 +606,16 @@ fn measure_scoped(
         &state.join(MEASURE_LOCK),
         libc::LOCK_EX | if wait { 0 } else { libc::LOCK_NB },
     )?;
+    // measuring hosts already run scheduled children at background priority.
+    let background = std::env::var_os(crate::scheduled_commands::COMMAND_ID_ENV)
+        .is_some_and(|id| !id.is_empty())
+        && crate::windows::configured_local_policy()?.measures_only();
+    let quiet = move || !background && crate::windows::quiet_held();
     let reason = if lock.is_none() {
         Some("disk measurement lock busy")
     } else {
         scoped_phase("quiet window check")?;
-        crate::windows::quiet_held().then_some("quiet window active")
+        quiet().then_some("quiet window active")
     };
     if let Some(reason) = reason {
         report.rows.push(ScopedRow {
@@ -645,7 +650,7 @@ fn measure_scoped(
             .map(|rate| ScanPace::new(rate, shares_heavy_volume(&path, heavy_job_dev()))),
     };
     yield_while_scanning(
-        crate::windows::quiet_held,
+        quiet,
         pace.as_ref().is_some_and(|pace| pace.shares_heavy_volume),
     );
     scoped_phase("filesystem traversal")?;
@@ -995,7 +1000,7 @@ fn scan_expired(deadline: Instant) -> bool {
 static HEAVY_HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static TRANSFER_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-fn yield_while_scanning(should_yield: fn() -> bool, watch_heavy: bool) {
+fn yield_while_scanning(should_yield: impl Fn() -> bool + Send + 'static, watch_heavy: bool) {
     let sample = move || {
         YIELD_SCAN.store(should_yield(), std::sync::atomic::Ordering::Relaxed);
         if watch_heavy {

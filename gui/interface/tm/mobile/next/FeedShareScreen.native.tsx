@@ -1,4 +1,5 @@
-import { Stack, style, useHeaderHeight, useIsFocused, useSafeAreaInsets } from 'one'
+import { Stack, style, useIsFocused, useSafeAreaInsets } from 'one'
+import { usePageBarInset } from '~/interface/platform/pageBar'
 import { useEffect, useId, useMemo } from 'react'
 import { PortalHost } from '~/interface/platform/overlayPortals'
 import type { FeedEntry } from '~/features/tm/feed/model'
@@ -30,7 +31,7 @@ function FeedShare({ entry, active, onOpenChat }: { entry: FeedEntry; active: bo
   const focused = useIsFocused()
   const isFocused = active && focused
   const insets = useSafeAreaInsets()
-  const headerHeight = useHeaderHeight()
+  const headerHeight = usePageBarInset()
   const { question, markRead, reply, approvalMessage } = useFeedReply(entry)
   const sessionId = entry.sessionId
   const barSkin = barSkinOf(useAppSkinId())

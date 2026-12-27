@@ -1,3 +1,4 @@
+import { IS_MOBILE } from '~/features/tm/platform'
 import { One, style, systemColor } from 'one'
 import { iOS } from 'one/ios'
 import * as UI from 'one/ui'
@@ -234,7 +235,7 @@ export const OverviewGroupSeparator = memo(function OverviewGroupSeparator({
       ) : null}
     </Skinned>
   )
-  if (!project || One.platform !== 'ios') return header
+  if (!project || !IS_MOBILE) return header
   return (
     <UI.ContextMenu.Root>
       <UI.ContextMenu.Trigger>{header}</UI.ContextMenu.Trigger>

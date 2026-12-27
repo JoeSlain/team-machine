@@ -1,3 +1,4 @@
+import { IS_MOBILE } from '~/features/tm/platform'
 import { One } from 'one'
 import type { ComponentProps } from 'react'
 import type { Context, LogLevel, LogSink } from '@rocicorp/logger'
@@ -349,7 +350,7 @@ function createLiveRuntime(zeroInstance: ZeroMaterializer): LiveZeroRuntime {
           deferDuringScroll.has(fn),
         ),
         ttl,
-        keepWarm: process.env.ONE_PLATFORM === 'ios' && fn === messagesBySession,
+        keepWarm: IS_MOBILE && fn === messagesBySession,
       }
     },
   }

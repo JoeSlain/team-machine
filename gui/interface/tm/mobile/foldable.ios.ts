@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { getHinge, onHingeChange, type HingeState } from 'one'
+import { getHinge, onHingeChange, type HingeState, useSizeClass } from 'one'
 import { rememberedFoldable, rememberFoldable } from './rememberedFoldable'
 
 // whether the device folds. it keeps only the yes or no: the live hinge angle
@@ -18,3 +18,5 @@ export function useFoldable() {
   }, [])
   return foldable
 }
+
+export const useRegularWidth = () => useSizeClass().horizontal === 'regular'

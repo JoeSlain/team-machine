@@ -1,7 +1,7 @@
 import { iOS } from 'one/ios'
 import type { FlowSheetProps } from './FlowSheet'
 import { HarnessLogo } from './modelLogos'
-import { NativeFormSheet } from './NativeFormSheet.ios'
+import { NativeFormSheet } from './NativeFormSheet.native'
 
 const Swift = iOS
 const CENTERED = { multilineTextAlignmentWithTextAlignment: 'center' } as const

@@ -12,7 +12,7 @@ import {
   type VoiceCaptureSession,
 } from '../voiceDraftModel'
 import { showMiniToast } from './MiniToast'
-import { NativeFormSheet } from '../NativeFormSheet.ios'
+import { NativeFormSheet } from '../NativeFormSheet.native'
 
 const Swift = iOS
 const OWNER_STATUS_VOICE_ID = 'owner-status-sheet'

@@ -284,6 +284,9 @@ pub struct SessionRecord {
     pub awaiting_since_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_summary: Option<SummaryPreview>,
+    /// the provider's reason while the latest turn stands failed; gone once another turn starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity_status: Option<SessionActivityStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1094,6 +1097,7 @@ pub fn create_record_full_with_artifact_overrides_headless_and_launch_account(
         provider_limit_wedge: None,
         awaiting_since_ms: None,
         latest_summary: None,
+        last_error: None,
         activity_status: None,
         last_action: None,
         last_action_ts_ms: None,
@@ -1883,6 +1887,17 @@ fn enrich_live_sign_in_gate(record: &mut SessionRecord, events: &[Event]) {
 }
 
 pub(crate) fn enrich_live_activity(record: &mut SessionRecord, events: &[Event]) {
+    record.last_error = (record.state == State::Errored)
+        .then(|| {
+            events.iter().rev().find_map(|event| match event {
+                Event::TurnStart { .. } => Some(None),
+                Event::TurnEnd { error, .. } => Some(error.as_deref()),
+                _ => None,
+            })
+        })
+        .flatten()
+        .flatten()
+        .map(crate::redaction::redact);
     record.activity_status = Some(
         if record.provider_limit_wedge.is_some() || record.awaiting_answer {
             SessionActivityStatus::Waiting
@@ -8185,6 +8200,31 @@ mod tests {
                 "a session that is already a root reports no parent to cut"
             );
         });
+    }
+
+    #[test]
+    fn a_failed_turn_shows_its_error_until_another_starts() {
+        let mut record = protocol_record();
+        let mut events: Vec<Event> = [
+            serde_json::json!({"kind": "turn_end", "ts_ms": 1, "turn_id": "a", "status": "errored", "error": "first"}),
+            serde_json::json!({"kind": "turn_start", "ts_ms": 2, "turn_id": "b", "trigger": "user_prompt"}),
+            serde_json::json!({"kind": "turn_end", "ts_ms": 3, "turn_id": "b", "status": "errored", "error": "flagged"}),
+        ]
+        .map(|event| serde_json::from_value(event).unwrap())
+        .into();
+        record.state = State::Errored;
+        enrich_live_activity(&mut record, &events);
+        assert_eq!(record.last_error.as_deref(), Some("flagged"));
+
+        events.push(
+            serde_json::from_value(
+                serde_json::json!({"kind": "turn_start", "ts_ms": 4, "turn_id": "c", "trigger": "user_prompt"}),
+            )
+            .unwrap(),
+        );
+        record.state = State::Running;
+        enrich_live_activity(&mut record, &events);
+        assert_eq!(record.last_error, None);
     }
 
     #[test]

@@ -1,5 +1,5 @@
-import { chatHeaderOptions } from './chatHeaderOptions'
-import { One, Stack, useIsRestored, usePathname, useSegments, useSizeClass, useSystemScheme, useUnstableGlobalHref } from 'one'
+import { One, Stack, useIsRestored, usePathname, useSegments, useSystemScheme, useUnstableGlobalHref } from 'one'
+import { BAR_FLOATS } from '~/interface/platform/pageBar'
 import * as UI from 'one/ui'
 import { memo, startTransition, useEffect, useState, type ReactNode } from 'react'
 import { useAppSkinGround, useAppSkinId } from '~/interface/skins/skinPref'
@@ -26,6 +26,7 @@ import { useMaterialSurfaces } from '~/interface/platform/useMaterialSurfaces'
 import { useFeedHistoryLoad } from '~/interface/tm/mobile/feedHistoryPref'
 import { hideLaunchSplash } from '~/features/tm/launchSplash'
 import { useCoverDisplay } from '~/interface/tm/mobile/coverDisplay'
+import { useRegularWidth } from '~/interface/tm/mobile/foldable'
 import { ChatsStartup } from '~/interface/tm/mobile/next/ChatsStartup'
 import { AccessProvider } from '~/features/tm/access/access'
 import { PeopleSheetHost } from '~/interface/tm/access/PeopleSheet'
@@ -38,9 +39,9 @@ import { machineAccounts, machineTaskSlots } from '~/features/tm/data/machine/qu
 import { projectGitOverviews } from '~/features/tm/data/project/queries'
 import { preloadLiveQueryView, useZeroLiveRuntime } from '~/features/tm/zeroClient'
 import { DesktopAppRoutes, SETTINGS_PAGES } from './DesktopAppRoutes'
-import { IS_ANDROID, IS_MOBILE } from '~/features/tm/platform'
+import { IS_MOBILE } from '~/features/tm/platform'
 
-const iosTabQueries = [
+const phoneTabQueries = [
   [machineAccounts],
   [machineTaskSlots],
   [projectGitOverviews],
@@ -56,14 +57,13 @@ function MobileAppRoutes() {
   const zero = useZeroLiveRuntime()
   const globalHref = useUnstableGlobalHref()
   const sessionOnTop =
-    One.platform === 'ios' &&
     (globalHref.startsWith('/session/') || globalHref.startsWith('/duo-chat/'))
   const restoredByRouter = useIsRestored()
-  const { horizontal } = useSizeClass()
+  const regularWidth = useRegularWidth()
   const coverDisplay = useCoverDisplay()
   const [savedChat, setSavedChat] = useState(() =>
-    One.platform === 'ios' && globalHref === '/' && !restoredByRouter &&
-      (horizontal !== 'regular' || coverDisplay) ? openChat.get() : '',
+    globalHref === '/' && !restoredByRouter &&
+      (!regularWidth || coverDisplay) ? openChat.get() : '',
   )
   const [chatsStartup, setChatsStartup] = useState<ChatsStartupState>(
     () => sessionOnTop || savedChat ? 'deferred' : 'ready',
@@ -84,10 +84,10 @@ function MobileAppRoutes() {
   }, [chatsStartup, sessionOnTop])
   const tabsShown = chatsStartup === 'ready'
   useEffect(() => {
-    if (One.platform !== 'ios' || !zero || !tabsShown) return
+    if (!zero || !tabsShown) return
     // warm the tab views' persisted cache once the tabs show, never while a
     // restored chat is opening; each view is released as its result lands.
-    const subscriptions = iosTabQueries.flatMap(([query, params]) => {
+    const subscriptions = phoneTabQueries.flatMap(([query, params]) => {
       const entry = zero.getView(query, params)
       return entry ? [preloadLiveQueryView(entry)] : []
     })
@@ -143,8 +143,8 @@ const AppRouteStack = memo(function AppRouteStack({ chatsStartup }: { chatsStart
               <ShareAutoPipBridge />
               <SiteCardProvider>
                 <RootRouteStack />
-                {One.platform === 'ios' && <DockSheet />}
-                {One.platform === 'ios' && <PeopleSheetHost />}
+                <DockSheet />
+                <PeopleSheetHost />
               </SiteCardProvider>
             </FloatingPipProvider>
           </SharedMobileComposerProvider>
@@ -157,7 +157,7 @@ const AppRouteStack = memo(function AppRouteStack({ chatsStartup }: { chatsStart
   )
   return (
     <ChatsStartup.Provider value={chatsStartup}>
-      {One.platform === 'ios' ? <ChatReturnSelection>{routes}</ChatReturnSelection> : routes}
+      <ChatReturnSelection>{routes}</ChatReturnSelection>
     </ChatsStartup.Provider>
   )
 })
@@ -178,12 +178,11 @@ function RootRouteStack() {
   }
   // on the cover display the chat keeps its text out of the side column itself and runs its composer under it
   const focusedChatOptions = { ...chatOptions, contentStyle: { ...chatOptions.contentStyle, paddingRight: coverDisplay ? 0 : sides.right } }
-  const settingsStackGround =
-    One.platform === 'ios'
-      ? retro
-        ? RETRO_SETTINGS_GROUND[scheme]
-        : skinGround ?? (scheme === 'dark' ? '#000000' : '#F2F2F7')
-      : chatGround
+  const settingsStackGround = !IS_MOBILE
+    ? chatGround
+    : retro
+      ? RETRO_SETTINGS_GROUND[scheme]
+      : skinGround ?? material?.container ?? (scheme === 'dark' ? '#000000' : '#F2F2F7')
   const settingsOptions = {
     ...PUSHED_UTILITY,
     contentStyle: { paddingLeft: sides.left, paddingRight: sides.right, backgroundColor: settingsStackGround },
@@ -191,7 +190,7 @@ function RootRouteStack() {
   return (
     <Stack
       initialRouteName="(tabs)"
-      screenOptions={IS_MOBILE ? { headerShown: false, contentStyle: chatOptions.contentStyle, ...chatHeaderOptions(chatGround) } : { headerShown: false }}
+      screenOptions={IS_MOBILE ? { headerShown: false, contentStyle: chatOptions.contentStyle } : { headerShown: false }}
     >
       <Stack.Screen
         name="(tabs)"
@@ -207,29 +206,18 @@ function RootRouteStack() {
       <Stack.Screen name="settings" options={IS_MOBILE ? settingsOptions : { title: 'Team Machine Settings' }} />
       <Stack.Screen name="help" options={IS_MOBILE ? settingsOptions : { title: 'Team Machine Help' }} />
       {IS_MOBILE && [
-        <Stack.Screen key="session" name="session/[id]" options={retro && One.platform === 'ios' ? {
+        <Stack.Screen key="session" name="session/[id]" options={retro ? {
           ...focusedChatOptions,
           headerShown: true,
           headerTitle: 'Conversation',
           headerTitleAlign: 'center',
           headerTransparent: true,
           ...RETRO_HEADER_OPTIONS,
-        } : One.platform === 'ios' ? { ...focusedChatOptions, ...CHAT_BAR } : focusedChatOptions} />,
-        <Stack.Screen key="diff" name="session/[id]/diff" options={One.platform === 'ios' ? { ...chatOptions, ...PUSHED_DETAIL } : chatOptions} />,
+        } : { ...focusedChatOptions, ...CHAT_BAR }} />,
+        <Stack.Screen key="diff" name="session/[id]/diff" options={{ ...chatOptions, ...PUSHED_DETAIL }} />,
         <Stack.Screen key="terminal" name="session/[id]/terminal" options={chatOptions} />,
-        ...(One.platform === 'ios' ? [
-          <Stack.Screen key="sessionCommit" name="session/[id]/commit/[sha]" options={PUSHED_DETAIL} />,
-          <Stack.Screen key="sessionMachine" name="session/[id]/machine/[machineId]" options={PUSHED_DETAIL} />,
-        ] : []),
-      ]}
-      {IS_ANDROID && [
-        <Stack.Screen key="feed" name="feed/[key]" options={PUSHED_DETAIL} />,
-        <Stack.Screen key="machine" name="machine/[id]" options={PUSHED_DETAIL} />,
-        <Stack.Screen key="account" name="account/[id]" options={PUSHED_DETAIL} />,
-        <Stack.Screen key="task" name="task/[id]" options={PUSHED_DETAIL} />,
-        <Stack.Screen key="commit" name="commit/[sha]" options={PUSHED_DETAIL} />,
-        <Stack.Screen key="folder" name="code/folder" options={PUSHED_CODE} />,
-        <Stack.Screen key="file" name="code/file" options={PUSHED_CODE} />,
+        <Stack.Screen key="sessionCommit" name="session/[id]/commit/[sha]" options={PUSHED_DETAIL} />,
+        <Stack.Screen key="sessionMachine" name="session/[id]/machine/[machineId]" options={PUSHED_DETAIL} />,
       ]}
       {IS_MOBILE && [
         <Stack.Screen key="draft" name="draft/[id]" options={PUSHED_UTILITY} />,
@@ -281,12 +269,7 @@ const CHAT_BAR = {
 const PUSHED_DETAIL = {
   headerShown: true,
   headerBackButtonDisplayMode: 'minimal',
-  headerTransparent: true,
+  headerTransparent: BAR_FLOATS,
   headerShadowVisible: false,
   scrollEdgeEffects: { top: 'soft', bottom: 'soft' },
-} as const
-
-const PUSHED_CODE = {
-  ...PUSHED_DETAIL,
-  fullScreenGestureEnabled: true,
 } as const

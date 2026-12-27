@@ -4,6 +4,7 @@ import { runnerOptionOverridesForValues } from '~/features/tm/runnerOptions'
 import { runnerSpeedOptions, sessionServiceTier } from '~/features/tm/sessionSpeed'
 import { useTeamMachineCommands } from '~/features/tm/store'
 import { useAgentCatalog } from '~/features/tm/useAgentCatalog'
+import { useSessionCapabilities } from '~/features/tm/useSessionCapabilities'
 import type { SessionRow } from '~/features/tm/zeroSchema'
 import { confirmLiveChange } from './confirmLiveChange'
 import { confirmSessionSpeed } from './SessionSpeedMark'
@@ -11,6 +12,7 @@ import { confirmSessionSpeed } from './SessionSpeedMark'
 // a running chat's settings and how to change them, for its model chip and its speed bolt
 export function useSessionSettings(session: SessionRow, onError?: (message: string) => void) {
   const { catalog } = useAgentCatalog(session.machine_id ?? undefined, session.project_id ?? undefined)
+  const { changesRunningTurn } = useSessionCapabilities(session)
   const commands = useTeamMachineCommands()
   const [updating, setUpdating] = useState(false)
 
@@ -37,8 +39,8 @@ export function useSessionSettings(session: SessionRow, onError?: (message: stri
   }, [commands, onError, session])
 
   const applySettings = useCallback((runner: string, options: Record<string, ApiRunnerOptionValue>) => {
-    confirmLiveChange(session, (interrupt) => update({ runner, options, interrupt }))
-  }, [session, update])
+    confirmLiveChange(session, changesRunningTurn, (interrupt) => update({ runner, options, interrupt }))
+  }, [changesRunningTurn, session, update])
 
   const changeSpeed = (next: string) => {
     if (!runner || updating || next === speed) return

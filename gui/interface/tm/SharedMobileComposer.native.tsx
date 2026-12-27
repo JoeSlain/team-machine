@@ -1,7 +1,7 @@
 import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { Portal, PortalHost } from '~/interface/platform/overlayPortals'
 import { overlayAbsoluteFill } from '~/interface/platform/overlayAbsoluteFill'
-import { One, style, type Value } from 'one'
+import { style, type Value } from 'one'
 import { Values, useValue } from 'one/values'
 import { column, cover, fill } from '~/interface/layout'
 import { useAppSkinId } from '~/interface/skins/skinPref'
@@ -176,9 +176,7 @@ function sameComposerSurface(a: StoredSurface | undefined, b: SharedMobileCompos
 export function SharedMobileComposerProvider({ children }: { children: ReactNode }) {
   const orderRef = useRef(0)
   const skinId = useAppSkinId()
-  const restingHeight = One.platform === 'ios'
-    ? restingGlassComposerHeight(skinId)
-    : INITIAL_MEASUREMENTS.occupiedHeight
+  const restingHeight = restingGlassComposerHeight(skinId)
   const [measurements] = useState(() => new SliceStore({
     ...INITIAL_MEASUREMENTS,
     occupiedHeight: restingHeight,

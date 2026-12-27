@@ -1,6 +1,6 @@
 import { One, type SFSymbolName } from 'one'
 import { memo, useCallback, useMemo } from 'react'
-import { NativeFormSheet } from '../NativeFormSheet.ios'
+import { NativeFormSheet } from '../NativeFormSheet.native'
 import { savedPipEnabled, useSavedPipEnabled } from '../savedPipState'
 import { FeedList } from './next/FeedList.native'
 import { openFocusedChat } from './next/openFocusedChat'

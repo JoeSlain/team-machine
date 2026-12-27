@@ -2,7 +2,7 @@ import { systemColor } from 'one'
 import { iOS } from 'one/ios'
 import { NativeForm, NativeSection } from '~/ui/NativeChoice'
 import { RowButton } from './mobile/next/RowButton.native'
-import { NativeFormSheet } from './NativeFormSheet.ios'
+import { NativeFormSheet } from './NativeFormSheet.native'
 import { useFolderBrowser, type FolderBrowserProps } from './folderBrowserState'
 
 const Swift = iOS

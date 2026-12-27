@@ -70,6 +70,15 @@ const FIXTURE_AGENT_CATALOG: ApiAgentCatalog = {
   revision: 'fixture-agent-catalog-v1',
   effort_levels: ['light', 'standard', 'hard', 'max'],
   execution_targets: [{ id: 'fixture-builder', label: 'Builder' }],
+  provider_capabilities: {
+    schema: 1,
+    revision: 'fixture-capabilities-v1',
+    entries: [],
+    harness_descriptors: [
+      { harness: 'claude', version: 1, revision: 'fixture', launch_schema: '', history: { fork: { support: 'emulated', boundary: 'message' }, rewind: { support: 'emulated', boundary: 'message' } } },
+      { harness: 'codex', version: 1, revision: 'fixture', launch_schema: '', input: { settings: { support: 'native', boundary: 'turn' } } },
+    ],
+  },
   runners: {
     revision: 'fixture-runner-catalog-v1',
     runners: [{

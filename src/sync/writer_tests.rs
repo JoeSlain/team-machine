@@ -166,6 +166,7 @@ fn session_record(id: &str, events_path: PathBuf) -> SessionRecord {
         provider_limit_wedge: None,
         awaiting_since_ms: None,
         latest_summary: None,
+        last_error: None,
         activity_status: None,
         last_action: None,
         last_action_ts_ms: None,

@@ -1,3 +1,4 @@
+import { IS_MOBILE } from '~/features/tm/platform'
 import { One } from 'one'
 import { Alert } from '~/interface/platform/alert'
 import type { TeamMachineCommands } from '~/features/tm/store'
@@ -139,7 +140,7 @@ export function sessionMenuActions({
     })
   }
 
-  if (One.platform === 'ios' && isLive(session) && session.harness !== 'shell') {
+  if (IS_MOBILE && isLive(session) && session.harness !== 'shell') {
     actions.push({
       id: 'people',
       title: 'People…',

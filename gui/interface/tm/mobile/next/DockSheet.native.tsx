@@ -1,4 +1,4 @@
-import { style, useSafeAreaInsets } from 'one'
+import { One, style, useSafeAreaInsets } from 'one'
 import { iOS } from 'one/ios'
 import { useCallback, useLayoutEffect, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { column, fill } from '~/interface/layout'
@@ -8,6 +8,7 @@ import { useFloatingPip, usePipSheetAvoidance } from '~/interface/tm/FloatingPip
 import { dismissMobileKeyboard } from '~/interface/tm/mobile/keyboardControl'
 import { usePipOverlayModal } from '~/interface/tm/SharedMobileComposer'
 import { useStableCallback } from '~/interface/tm/useStableCallback'
+import { dismissExpandedPipCards } from '../pipDismiss'
 import { useDockBesideChat } from './dockSheetColumn'
 import { useDockSheetPlacement } from './dockSheetPlacement'
 
@@ -48,7 +49,11 @@ export function setDockSheetDetent(next: DockSheetDetent | ((current: DockSheetD
   const value = canonical(typeof next === 'function' ? next(detent) : next)
   if (value === detent) return
   // a sheet rising from rest takes over from whatever was being typed
-  if (detent === DOCK_SHEET_MIN) dismissMobileKeyboard()
+  if (detent === DOCK_SHEET_MIN) {
+    dismissMobileKeyboard()
+    // android draws an opened card over the sheet
+    if (One.platform === 'android') dismissExpandedPipCards()
+  }
   detent = value
   emit()
 }

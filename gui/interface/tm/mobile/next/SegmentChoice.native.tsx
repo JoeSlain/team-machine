@@ -3,7 +3,7 @@ import { Skinned } from 'one/skin'
 import { row } from '~/interface/layout'
 import { HardwareKeycap } from '~/interface/skins/HardwareKeycap'
 import { useAppSkinId } from '~/interface/skins/skinPref'
-import { NativeChoice } from '~/ui/NativeChoice.ios'
+import { NativeChoice } from '~/ui/NativeChoice.native'
 import type { NativeChoiceProps } from '~/interface/tm/nativeChoiceTypes'
 
 // a page's segmented filter: the system control, or on the hardware console a row of keys

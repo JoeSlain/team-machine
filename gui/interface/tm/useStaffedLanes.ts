@@ -1,4 +1,4 @@
-import { One } from 'one'
+import { IS_MACOS, IS_MOBILE } from '~/features/tm/platform'
 import { useLaunchTasks } from '~/features/tasks/useTasks'
 import type { CompactTaskRow, SessionRow } from '~/features/tm/zeroSchema'
 import { useHeldValue } from './mobile/useStableMenuActions'
@@ -16,7 +16,7 @@ const emptyStaffedLanes: StaffedLanes = { tasks: [], lanes: [] }
 export function useStaffedLanes(sessions: readonly SessionRow[], enabled = true) {
   // keep native Zero queries warm across route switches while holding derived
   // lane recomputation offscreen via useHeldValue.
-  const keepQueries = One.platform === 'ios' || One.platform === 'macos' || enabled
+  const keepQueries = IS_MOBILE || IS_MACOS || enabled
   const topology = useLiveSessionTopology(sessions)
   const { rows: tasks } = useLaunchTasks(keepQueries)
   const previews = useTaskSlotPreviews(topology, keepQueries)

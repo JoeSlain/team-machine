@@ -1883,6 +1883,17 @@ pub struct PeerFanout {
     /// the owner refuses reads past its per-key limit, and a refused census drops that machine's
     /// sessions from the list, so callers past the limit wait here instead.
     pub census: tokio::sync::Semaphore,
+    census_reads: std::sync::Mutex<HashMap<String, CensusReads>>,
+}
+
+type CensusFuture = futures::future::BoxFuture<'static, Result<Arc<serde_json::Value>, String>>;
+type CensusRead = futures::future::Shared<CensusFuture>;
+
+/// reads of one question to one machine: at most one is running, and one more waits its turn.
+#[derive(Default)]
+struct CensusReads {
+    turn: Arc<Mutex<()>>,
+    next: Option<futures::future::WeakShared<CensusFuture>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1955,6 +1966,7 @@ impl PeerFanout {
             connected: std::sync::atomic::AtomicBool::new(true),
             synced: std::sync::atomic::AtomicBool::new(false),
             census: tokio::sync::Semaphore::new(MAX_INFLIGHT_REMOTE_DATA_PER_SESSION as usize),
+            census_reads: Default::default(),
         }
     }
 
@@ -1985,6 +1997,55 @@ impl PeerFanout {
         }
         pending.insert(request_id, ack);
         true
+    }
+
+    /// whether nobody is waiting for this request's answer any more.
+    pub async fn abandoned(&self, request_id: &str) -> bool {
+        let mut pending = self.pending.lock().await;
+        let waiting = pending
+            .get(request_id)
+            .is_some_and(|answer| !answer.is_closed());
+        if !waiting {
+            pending.remove(request_id);
+        }
+        !waiting
+    }
+
+    /// callers asking the same `question` share one read. it starts after all of them asked, so
+    /// none is answered from before it asked, and it is dropped once all of them have left.
+    pub fn census_read<F>(
+        self: &Arc<Self>,
+        question: String,
+        read: impl FnOnce() -> F + Send + 'static,
+    ) -> CensusRead
+    where
+        F: std::future::Future<Output = Result<serde_json::Value, String>> + Send + 'static,
+    {
+        use futures::FutureExt as _;
+        let mut reads = self.census_reads.lock().unwrap_or_else(|e| e.into_inner());
+        reads.retain(|_, reads| Arc::strong_count(&reads.turn) > 1);
+        let entry = reads.entry(question.clone()).or_default();
+        if let Some(waiting) = entry.next.as_ref().and_then(|next| next.upgrade()) {
+            return waiting;
+        }
+        let (peer, turn) = (Arc::clone(self), Arc::clone(&entry.turn));
+        let shared = async move {
+            let _turn = turn.lock().await;
+            let _permit = peer.census.acquire().await.map_err(|e| e.to_string())?;
+            if let Some(entry) = peer
+                .census_reads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&question)
+            {
+                entry.next = None;
+            }
+            read().await.map(Arc::new)
+        }
+        .boxed()
+        .shared();
+        entry.next = shared.downgrade();
+        shared
     }
 
     pub async fn close_connection(&self) {

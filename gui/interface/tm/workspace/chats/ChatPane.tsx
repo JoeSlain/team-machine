@@ -4,13 +4,12 @@ import { EmptyState } from '../../EmptyState'
 import { router, style, useIsFocused } from 'one'
 import * as UI from 'one/ui'
 import { Skinned } from 'one/skin'
-import { Android } from 'one/android'
 import { selectSessionActivity } from '~/features/session/timelineModel'
 import { useSession } from '~/features/session/useSession'
 import { useRetainSessionDetail } from '~/features/session/sessionDetailWindow'
 import { usePendingSessionLaunch } from '~/features/tm/pendingSessionLaunch'
 import { markMacChatPainted } from '~/features/tm/macLaunchState'
-import { IS_ANDROID, IS_MACOS, IS_NON_MAC_DESKTOP } from '~/features/tm/platform'
+import { IS_MACOS, IS_NON_MAC_DESKTOP } from '~/features/tm/platform'
 import { isLive, SESSION_STOPPING, sessionStatus } from '~/features/tm/sessionView'
 import {
   useSessionActivity,
@@ -85,7 +84,6 @@ const WEB_CHAT_HEADER_HEIGHT = 52
 
 const emptyChat = style(column, fill, { alignItems: 'center', justifyContent: 'center', gap: 'var(--c-space-2)' })
 
-
 const emptyChatHint = style(textSize[3], { color: 'var(--color10)' })
 const emptyChatControls = style(row, { position: 'absolute', left: 16, top: 0, height: WEB_CHAT_HEADER_HEIGHT, alignItems: 'center' })
 
@@ -145,14 +143,6 @@ const phoneChatHeader = style(row, compactOnly, {
   paddingBlock: 6,
   paddingInline: 48,
 })
-const androidChatTopBar = style(row, compactOnly, {
-  minHeight: 56,
-  alignItems: 'center',
-  justifyContent: 'space-between',
-  padding: '4px 8px',
-})
-const androidChatTitles = style(column, { minWidth: 0, alignItems: 'center', gap: 2 })
-const ANDROID_ACTION = { width: 48, height: 48 }
 const retroPhoneBar = style(retroBarRow, compactOnly, { position: 'relative' })
 const retroPhoneIdentity = style(column, compactOnly)
 const retroBarCenteredTitle = style(column, {
@@ -165,8 +155,6 @@ const phoneBackButton = style(column, {
 const chatHeaderSide = style(row, { alignItems: 'center', gap: 'var(--c-space-2)', minWidth: 0 })
 const chatHeaderTrailing = style(chatHeaderSide, { justifyContent: 'flex-end' })
 const chatHeaderTitles = style(column, { minWidth: 0, alignItems: 'center', gap: 2, appRegion: 'drag' })
-
-const liveStatus = style(textSize[2])
 
 // a live chat opens on the surface the person chose for it, else on the default
 function useChatSurface(session: SessionRow | undefined): SessionMainSurface {
@@ -187,7 +175,7 @@ export function ChatPane({ sessionId, onBack, nativeComposerHeight, routedSurfac
   const focused = IS_MACOS ? true : useIsFocused()
   const { controls } = useWorkspaceChat()
   const { wide, top } = useWorkspaceInsets()
-  const compactComposer = collapsed ?? (IS_ANDROID || (!IS_MACOS && !IS_NON_MAC_DESKTOP && !wide))
+  const compactComposer = collapsed ?? (!IS_MACOS && !IS_NON_MAC_DESKTOP && !wide)
   // the roster omits the runner, receipt and activity columns this pane shows.
   useRetainSessionDetail(sessionId)
   useChatOnScreen(sessionId)
@@ -207,8 +195,7 @@ export function ChatPane({ sessionId, onBack, nativeComposerHeight, routedSurfac
   const stageBg = IS_MACOS || IS_NON_MAC_DESKTOP ? 'transparent' : stageBodyBackground(scheme)
   const branch = useTeamMachineWorktreeBranch(needsHeaderMeta ? (session?.worktree_id ?? undefined) : undefined)
   const pendingProjectName = useTeamMachineProjectName(needsHeaderMeta && starting ? (pending.session.project_id ?? undefined) : undefined)
-  const floatComposer = desktop || IS_ANDROID
-  const [composerHeight, setComposerHeight] = useState(floatComposer ? MIN_COMPOSER_HEIGHT : 0)
+  const [composerHeight, setComposerHeight] = useState(desktop ? MIN_COMPOSER_HEIGHT : 0)
   const surface = useChatSurface(projected)
   const glide = useSidebarGlide()
   useEffect(() => {
@@ -260,12 +247,12 @@ export function ChatPane({ sessionId, onBack, nativeComposerHeight, routedSurfac
             session={session}
             loaded={loaded}
             topInset={IS_MACOS ? top + MAC_CHAT_TOP_GAP : webHeaderInset}
-            composerHeight={nativeComposerHeight ?? (floatComposer ? composerHeight : 16)}
+            composerHeight={nativeComposerHeight ?? (desktop ? composerHeight : 16)}
           />
         </div>
       </div>
       {(projected || starting) && nativeComposerHeight === undefined && (
-        <ChatComposerDock session={session} launchId={desktop ? pending?.placeholderId : undefined} overlay={floatComposer} collapsed={compactComposer} onHeight={setComposerHeight} />
+        <ChatComposerDock session={session} launchId={desktop ? pending?.placeholderId : undefined} overlay={desktop} collapsed={compactComposer} onHeight={setComposerHeight} />
       )}
     </div>
   )
@@ -293,7 +280,7 @@ const SLOW_LOAD_MS = 800
 
 const emptyNotice = style(column, { width: '100%', maxWidth: 480, paddingInline: 'var(--c-space-4)' })
 
-export function ChatComposerDock({ session, launchId, overlay, collapsed = IS_ANDROID, onHeight }: {
+export function ChatComposerDock({ session, launchId, overlay, collapsed = false, onHeight }: {
   session: SessionRow
   launchId?: string
   overlay?: boolean
@@ -370,23 +357,7 @@ function ChatHeader({ session, subtitle, branch, onBack, starting = false, route
   )
   return (
     <>
-    {IS_ANDROID ? (
-      <div {...androidChatTopBar}>
-        {onBack ? (
-          <Android.IconButton accessibilityLabel="Back to chats" style={ANDROID_ACTION} onClick={onBack}>
-            <Android.Icon name="arrow_back" size={24} />
-          </Android.IconButton>
-        ) : <div style={ANDROID_ACTION} />}
-        <ChatHeaderGlass radius={CAPSULE_RADIUS} centered>
-          <div {...androidChatTitles}>
-            <span {...sessionHeaderTitle}>{phoneTitle}</span>
-            {branch ? <span {...sessionHeaderSubtitle}>{shortWorktreeBranch(branch)}</span> : null}
-            <ChatHeaderMetaChip session={session} title={phoneTitle} />
-          </div>
-        </ChatHeaderGlass>
-        {starting ? <div style={ANDROID_ACTION} /> : <SessionMenu session={session} />}
-      </div>
-    ) : retro ? (
+    {retro ? (
       // the iPhone's retro conversation: its bar, then the author strip across the chat
       <>
         <Skinned skin="retro.bar" {...retroPhoneBar}>
@@ -438,15 +409,10 @@ function ChatHeader({ session, subtitle, branch, onBack, starting = false, route
       <div {...chatHeaderTrailing}>
         {!starting && (
           <>
-            {!IS_ANDROID && routedSurface && (
+            {routedSurface && (
               <SplitViewButton sessionId={session.id} />
             )}
             <SessionMenu session={session} />
-            {IS_ANDROID && (
-              <span {...liveStatus} style={{ color: isLive(session) ? 'var(--green10)' : 'var(--color10)' }}>
-                {isLive(session) ? 'live' : 'closed'}
-              </span>
-            )}
           </>
         )}
       </div>

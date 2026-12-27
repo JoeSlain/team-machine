@@ -84,7 +84,7 @@ fn paused_dir(scope: &str, agent_id: &str) -> Result<PathBuf> {
     Ok(mailbox_dir(scope, agent_id)?.join("paused"))
 }
 
-fn consumed_dir(scope: &str, agent_id: &str) -> Result<PathBuf> {
+pub(crate) fn consumed_dir(scope: &str, agent_id: &str) -> Result<PathBuf> {
     Ok(mailbox_dir(scope, agent_id)?.join("consumed"))
 }
 

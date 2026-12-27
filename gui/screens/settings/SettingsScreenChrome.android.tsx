@@ -25,14 +25,15 @@ export function SettingsPane({ children }: SettingsPaneProps) {
 export function SettingsScreenChrome({ children, detailTitle, refresh, refreshing }: SettingsChromeProps) {
   usePipHidden(true)
   const insets = useSafeAreaInsets()
+  // the bar sits on the same tinted page as the setting groups
+  const ground = { backgroundColor: Android.Color.dynamic.surfaceContainer }
   return (
     <>
       <Stack.Screen
         options={{
           headerShown: true,
           title: detailTitle ?? 'Settings',
-          // the bar sits on the same tinted page as the setting groups
-          headerStyle: { backgroundColor: Android.Color.dynamic.surfaceContainer },
+          headerStyle: ground,
           unstable_headerRightItems: refresh
             ? () => [
                 {
@@ -47,7 +48,7 @@ export function SettingsScreenChrome({ children, detailTitle, refresh, refreshin
             : () => [],
         }}
       />
-      <div {...scroll}>
+      <div {...scroll} style={ground}>
         <div {...content} style={{ paddingTop: 8, paddingBottom: insets.bottom + 40 }}>
           {children}
         </div>

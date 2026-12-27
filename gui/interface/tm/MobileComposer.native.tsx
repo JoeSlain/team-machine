@@ -1,5 +1,6 @@
 import { scheduleWhenIdle } from '~/interface/platform/scheduleWhenIdle'
 import { One, type Href, routerStore, useRouter, useKeyboardValues } from 'one'
+import { IS_ANDROID } from '~/features/tm/platform'
 import { Values, useValue } from 'one/values'
 import { Gestures } from 'one/gestures'
 import { ease } from './ease'
@@ -454,6 +455,13 @@ export const MobileComposer = memo(function MobileComposer({
   // pages under it rest in place.
   const shouldAutoFocusInput = !!autoFocusOnMount && focused && !!sessionId
   const { height: keyboardHeight, visible: keyboardVisible } = useKeyboardValues()
+  // android shrinks the page for its keyboard, which would lift the composer a second time
+  useEffect(() => {
+    if (!IS_ANDROID || !focused) return
+    const { virtualKeyboard } = navigator
+    virtualKeyboard.overlaysContent = true
+    return () => { virtualKeyboard.overlaysContent = false }
+  }, [focused])
   const focusInputOnce = useCallback((targetSessionId: string) => {
     if (!targetSessionId || sessionIdRef.current !== targetSessionId || !inputRef.current) {
       return false

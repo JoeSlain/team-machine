@@ -1056,6 +1056,7 @@ where
         bulk_rx,
         ws_tx,
         protocol_version,
+        Arc::clone(peer),
     ));
     if register_peer_connection(state, Arc::clone(peer), share_digests)
         .await

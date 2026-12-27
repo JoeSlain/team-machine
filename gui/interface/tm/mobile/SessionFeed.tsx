@@ -1056,7 +1056,7 @@ const SessionFeedBody = memo(function SessionFeedBody({
     commands.discardMessage(sessionId, messageId)
   })
   const stableOnForkMessage = useStableCallback((...args: Parameters<ForkChat>) => onFork?.(...args))
-  const phone = One.platform === 'ios'
+  const phone = IS_MOBILE
   const feedViewportHeightRef = useRef(0)
   const toggleRowDisclosure = useStableCallback((row: ChatRow) => {
     setTouchedSession(sessionId)
@@ -1103,7 +1103,7 @@ const SessionFeedBody = memo(function SessionFeedBody({
       if (!loaded || preview || displayedActivity !== latestActivity || initialBackfillPagesRef.current === 0) return
       const contentHeight = feedContentHeightRef.current
       const viewportHeight = feedViewportHeightRef.current
-      const bottomInset = One.platform === 'ios' ? 0 : reserveHeight.get()
+      const bottomInset = IS_MOBILE ? 0 : reserveHeight.get()
       if (contentHeight <= 0 || viewportHeight <= 0 || contentHeight + bottomInset + feedTopPadding > viewportHeight + 1) return
       initialBackfillPagesRef.current--
     } else if (!canRequestOlderRef.current) {

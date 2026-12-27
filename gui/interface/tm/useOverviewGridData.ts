@@ -2,12 +2,10 @@ import { useCallback, useMemo, useState } from 'react'
 import {
   OVERVIEW_ALL_ID,
   filterOverview,
-  overviewWorkspaces,
   type OverviewCard,
 } from './overviewModel'
 import {
   DEFAULT_COLLAPSED_GROUP_IDS,
-  condensedOverviewCards,
   overviewListItemKey,
   sectionedOverviewItems,
   sessionChildrenCollapseId,
@@ -21,8 +19,6 @@ import { useHeldValue } from './mobile/useStableMenuActions'
 import { useAttentionPlacement } from './attentionPref'
 import { useSharedLinks } from '~/features/tm/access/links'
 import { sharedOverviewItems } from './sharedOverviewItems'
-
-const EMPTY_WORKSPACES: ReturnType<typeof overviewWorkspaces> = []
 
 function sameOverviewListItem(a: OverviewListItem, b: OverviewListItem): boolean {
   if (a === b) return true
@@ -147,33 +143,25 @@ type UseOverviewGridDataParams = Pick<
   | 'stuckCards'
   | 'filter'
   | 'searchQuery'
-  | 'onFilterChange'
   | 'orderResetKey'
   | 'selectedMachineIds'
   | 'emptyProjects'
   | 'slotLanes'
   | 'attention'
-> & {
-  needWorkspaces?: boolean
-}
+>
 
 export function useOverviewGridData({
   cards,
   recentlyClosedCards = [],
   stuckCards = [],
-  filter: filterProp,
+  filter: activeFilter = OVERVIEW_ALL_ID,
   searchQuery = '',
-  onFilterChange,
   orderResetKey,
   selectedMachineIds,
   emptyProjects = [],
   slotLanes,
   attention,
-  needWorkspaces = true,
 }: UseOverviewGridDataParams) {
-  const [internalFilter, setInternalFilter] = useState<string>(OVERVIEW_ALL_ID)
-  const filter = filterProp !== undefined ? filterProp : internalFilter
-  const setFilter = onFilterChange ?? setInternalFilter
   // one held order shared with the web grid: it holds slots in a ref, so a
   // re-sort costs one commit instead of a second pass to store the new order.
   const heldCards = useHeldOverviewCards(cards, orderResetKey)
@@ -191,22 +179,6 @@ export function useOverviewGridData({
     toggleGroupCollapsed(sessionChildrenCollapseId(id))
   }, [toggleGroupCollapsed])
 
-  const computeWorkspaces = needWorkspaces || filterProp === undefined
-  const condensedCards = useMemo(
-    () => (computeWorkspaces ? condensedOverviewCards(heldCards) : heldCards),
-    [computeWorkspaces, heldCards],
-  )
-  const workspaces = useMemo(
-    () => (computeWorkspaces ? overviewWorkspaces(condensedCards) : EMPTY_WORKSPACES),
-    [computeWorkspaces, condensedCards],
-  )
-  // the parent owns a controlled filter across machines, including empty intersections.
-  const activeFilter =
-    filterProp === undefined &&
-    filter !== OVERVIEW_ALL_ID &&
-    !workspaces.some((workspace) => workspace.id === filter)
-      ? OVERVIEW_ALL_ID
-      : filter
   const filtered = useMemo(() => filterOverview(heldCards, activeFilter), [activeFilter, heldCards])
   const allowedMachines = useMemo(
     () => selectedMachineIds?.length ? new Set(selectedMachineIds) : null,
@@ -306,14 +278,10 @@ export function useOverviewGridData({
   const listItems = held.items
 
   return {
-    activeFilter,
     heldCards,
     listItems,
     groupToggled: held.toggled,
-    rosterCount: condensedCards.length,
-    setFilter,
     toggleGroupCollapsed,
     toggleSessionChildren,
-    workspaces,
   }
 }

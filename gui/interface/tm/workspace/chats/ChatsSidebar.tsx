@@ -1,8 +1,7 @@
 import { memo, useCallback, useRef, useState } from 'react'
 import { style, useRouter } from 'one'
-import { Android } from 'one/android'
 import { useMacStartupSettled } from '~/features/tm/macLaunchState'
-import { IS_ANDROID, IS_MACOS } from '~/features/tm/platform'
+import { IS_MACOS } from '~/features/tm/platform'
 import { isLive } from '~/features/tm/sessionView'
 import { useTeamMachineConnection, useTeamMachineSessions } from '~/features/tm/store'
 import { useAppSkinId } from '~/interface/skins/skinPref'
@@ -26,7 +25,7 @@ import { openInSideSplit } from '../splitState'
 import { activeChatRouteId, activeChatSelection, setChatScrubbing } from '../workspaceSignals'
 import type { RetroRefreshHandle } from '../../RetroTimelineRefresh'
 
-// the wide layouts search from the command palette; a phone width or Android filters in place
+// the wide layouts search from the command palette; a phone width filters in place
 const chatSearchWrap = style(column, {
   padding: '0 12px 8px',
   flexShrink: 0,
@@ -46,13 +45,6 @@ const webChatSearchBox = style(chatSearchRow, {
 })
 
 // a material search bar: a full height pill with body sized text
-const androidChatSearchBox = style(chatSearchRow, {
-  height: 48,
-  borderRadius: 24,
-  gap: 12,
-  paddingInline: 16,
-  backgroundColor: 'var(--color3)',
-})
 
 const chatSearchInput = style(fill, {
   height: 24,
@@ -75,7 +67,7 @@ export const ChatsSidebar = memo(function ChatsSidebar({ onOpenSession: onSelect
   const { reconnect } = useTeamMachineConnection()
   const refreshRef = useRef<RetroRefreshHandle>(null)
   const showHeader = !wide
-  const inlineSearch = !wide || IS_ANDROID
+  const inlineSearch = !wide
   const [searchQuery, setSearchQuery] = useState('')
   const router = useRouter()
   const openWindow = useWorkspaceWindow()
@@ -152,7 +144,6 @@ export const ChatsSidebar = memo(function ChatsSidebar({ onOpenSession: onSelect
           onSelectSession={onSelect}
           onOpenSession={onSelect}
           onDoubleTapSession={IS_MACOS ? openDetachedChat : undefined}
-          hideFilterRow={!IS_ANDROID}
           searchQuery={searchQuery}
           slotLanes={slotLanes}
           onConfigureSlots={openSlotsEditor}
@@ -188,28 +179,19 @@ export const ChatsSidebar = memo(function ChatsSidebar({ onOpenSession: onSelect
 function ChatSearchField({ query, onChange }: { query: string; onChange: (query: string) => void }) {
   const label = 'Search chats'
   return (
-    <div {...(IS_ANDROID ? androidChatSearchBox : webChatSearchBox)}>
-      <Search size={IS_ANDROID ? 20 : 14} color="color10" />
+    <div {...webChatSearchBox}>
+      <Search size={14} color="color10" />
       <input
         {...chatSearchInput}
-        style={IS_ANDROID ? ANDROID_SEARCH_TEXT : undefined}
         type="search"
         aria-label={label}
         placeholder={label}
         value={query}
         onChange={(event) => onChange(event.currentTarget.value)}
       />
-      {IS_ANDROID && query ? (
-        <Android.IconButton accessibilityLabel="Clear search" style={ANDROID_CLEAR} onClick={() => onChange('')}>
-          <Android.Icon name="close" size={20} />
-        </Android.IconButton>
-      ) : null}
     </div>
   )
 }
-
-const ANDROID_SEARCH_TEXT = { height: 40, fontSize: 16 }
-const ANDROID_CLEAR = { width: 40, height: 40, marginRight: -8 }
 
 // with nothing synced, the list says why it is empty instead of staying blank
 function EmptyListNotice({ inset }: { inset: number }) {

@@ -194,6 +194,7 @@ export type ApiProviderCapabilityEntry = {
     answers?: ApiCapabilityFact
     commands?: ApiCapabilityFact
     terminal_input?: ApiCapabilityFact
+    settings?: ApiCapabilityFact
   }
   history?: {
     resume?: ApiCapabilityFact & { cursor_kind?: string; fallback?: string }

@@ -16,12 +16,14 @@ import {
   type SFSymbolName,
 } from 'one'
 import * as UI from 'one/ui'
+import { BAR_FLOATS } from '~/interface/platform/pageBar'
 import { iOS } from 'one/ios'
 import { ChromeDisplayBezel, ChromeDockShell } from '~/interface/skins/ChromeBezelOverlay'
 import { CHROME_ACID } from '~/interface/skins/skinTokens'
 import { symbolOf } from '~/interface/icons'
 import { HardwareKeycap } from '~/interface/skins/HardwareKeycap'
 import { HeaderKey } from '../../HeaderKey.native'
+import { StatusBarShade } from '~/interface/platform/StatusBarShade'
 import { Skinned } from 'one/skin'
 import { useSideInsets } from '~/interface/platform/SideSafeArea'
 import { useAppSkinGround, useAppSkinId } from '~/interface/skins/skinPref'
@@ -671,7 +673,7 @@ export const FocusedCodeTab = memo(function FocusedCodeTab() {
 
 const TAB_STACK_HEADER_OPTIONS = {
   headerShown: true,
-  headerTransparent: true,
+  headerTransparent: BAR_FLOATS,
   headerShadowVisible: false,
   scrollEdgeEffects: { top: 'soft' as const, bottom: 'soft' as const },
 } as const
@@ -707,6 +709,7 @@ function ShellPage({ active, ground, children }: {
             <ShellPageInsets>{children}</ShellPageInsets>
           </WarmTabQueries>
         </div>
+        <StatusBarShade ground={systemColor[ground]} />
       </div>
     </UI.SafeArea.Provider>
   )

@@ -1,7 +1,7 @@
 import { systemColor } from 'one'
 import { iOS } from 'one/ios'
 import type { ReleaseNote } from '~/interface/platform/ota-whats-new'
-import { NativeFormSheet } from '../NativeFormSheet.ios'
+import { NativeFormSheet } from '../NativeFormSheet.native'
 
 const Swift = iOS
 

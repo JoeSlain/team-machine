@@ -18,7 +18,7 @@ import * as UI from 'one/ui'
 import { Values, useValue, type Value } from 'one/values'
 import { settle } from './ease'
 import { messageWindowQueryLimit } from '~/features/session/selectedMessageWindowModel'
-import { IS_MACOS, IS_WEB } from '~/features/tm/platform'
+import { IS_MACOS, IS_MOBILE, IS_WEB } from '~/features/tm/platform'
 import { MESSAGE_PAGE } from '~/features/tm/storeConfig'
 import { messagesBySession } from '~/features/tm/data/message/queries'
 import { Pause } from '~/interface/icons/lucide'
@@ -35,7 +35,6 @@ import { scheduleWhenIdle } from '~/interface/platform/scheduleWhenIdle'
 import { useAppSkinId } from '~/interface/skins/skinPref'
 import { RETRO_GROUND } from '~/interface/skins/skinTokens'
 
-import { OverviewFilterRow } from './OverviewFilterRow'
 import {
   OutlineIndent,
   OverviewAdminRow,
@@ -460,10 +459,8 @@ export const OverviewGrid = memo(function OverviewGrid({
   bottomInset = 0,
   edgeEffects,
   clippedTop = 0,
-  filter: filterProp,
+  filter,
   searchQuery,
-  onFilterChange,
-  hideFilterRow,
   onScrollY,
   orderResetKey,
   onRefresh,
@@ -507,32 +504,25 @@ export const OverviewGrid = memo(function OverviewGrid({
   }, [liveGateInstance, liveSessions])
   const overscan = useMacListOverscan(MOUNT_BUFFER_VIEWPORTS)
   const oneNative = One.platform === 'ios'
-  const hasHeader = !!header && (!oneNative || (headerActive && headerHeight > 0))
-  const restingHeaderHeight = oneNative ? 0 : headerHeight
-  const topInset = frameTopInset + (hasHeader ? headerHeight : restingHeaderHeight)
+  const hasHeader = !!header && headerActive && headerHeight > 0
+  const topInset = frameTopInset + (hasHeader ? headerHeight : 0)
   const {
-    activeFilter,
     heldCards,
     listItems: modelItems,
     groupToggled,
-    rosterCount,
-    setFilter,
     toggleGroupCollapsed,
     toggleSessionChildren: toggleSessionChildrenState,
-    workspaces,
   } = useOverviewGridData({
     cards,
     recentlyClosedCards,
     stuckCards,
-    filter: filterProp,
+    filter,
     searchQuery,
-    onFilterChange,
     orderResetKey,
     selectedMachineIds,
     emptyProjects,
     slotLanes,
     attention,
-    needWorkspaces: !hideFilterRow,
   })
   // a retro timeline is one plain table: its section bars sit flush on the rows above
   const listItems = useMemo(() => retro || !GROUP_GAP ? modelItems : modelItems.map((item, index) =>
@@ -562,14 +552,14 @@ export const OverviewGrid = memo(function OverviewGrid({
     committedSignal ?? selectedSessionId,
     chatTargetSessionId,
   )
-  const scrollYRef = useRef(-clippedTop + restingHeaderHeight)
+  const scrollYRef = useRef(-clippedTop)
   const draggingRef = useRef(false)
   const mountedCount = useRef(INITIAL_WINDOW_ROWS)
   const recordRange = useCallback(({ first, end }: { first: number; end: number }) => {
     mountedCount.current = end - first
   }, [])
   const startupSettled = useMacStartupSettled()
-  const preloadPhoneChats = oneNative && active && publishMainOrder
+  const preloadPhoneChats = IS_MOBILE && active && publishMainOrder
   // a press readies the chat a tap would push. beside the list that would take the chat
   // on screen out of its conversation at the start of every scroll.
   const preparePressedChat = preloadPhoneChats && !chatBesideList
@@ -577,7 +567,7 @@ export const OverviewGrid = memo(function OverviewGrid({
   const preloadVisibleChatRows = preloadPhoneChats || ((IS_MACOS || IS_WEB) && startupSettled && active && publishMainOrder)
   const feedPage = useFeedHistoryConfig().page
   // the same first window a selected chat opens with (useSelectedMessageWindow): a full page only for a phone open
-  const preloadLimit = messageWindowQueryLimit(oneNative ? feedPage : Math.min(feedPage, MESSAGE_PAGE))
+  const preloadLimit = messageWindowQueryLimit(IS_MOBILE ? feedPage : Math.min(feedPage, MESSAGE_PAGE))
   const zeroRuntime = useZeroLiveRuntime()
   const preloads = useRef(new Map<string, { release: () => void; expires: number }>())
   const cancelPreload = useRef<(() => void) | undefined>(undefined)
@@ -797,7 +787,7 @@ export const OverviewGrid = memo(function OverviewGrid({
   const startRefresh = useStableCallback(() => refreshRef.current?.start())
   const touchStart = (event: TouchEvent) => {
     const touch = event.touches[0]
-    if (!touch || event.touches.length !== 1 || scrollYRef.current > restingHeaderHeight + 1) return
+    if (!touch || event.touches.length !== 1 || scrollYRef.current > 1) return
     webPull.current = { x: touch.clientX, y: touch.clientY, distance: 0 }
   }
   const touchMove = (event: TouchEvent) => {
@@ -821,12 +811,12 @@ export const OverviewGrid = memo(function OverviewGrid({
   }
   const contentContainerStyle = useMemo(
     () => ({
-      paddingTop: frameTopInset + restingHeaderHeight,
+      paddingTop: frameTopInset,
       paddingRight: LIST_X,
       paddingBottom: clearingTabBar(bottomInset + LIST_Y),
       paddingLeft: LIST_X,
     }),
-    [bottomInset, frameTopInset, restingHeaderHeight]
+    [bottomInset, frameTopInset]
   )
   // the list's frame can be taller than the window its parent actually shows,
   // with the excess clipped off the TOP (the overview board is laid out at its
@@ -867,8 +857,8 @@ export const OverviewGrid = memo(function OverviewGrid({
     if (boardToppedRef.current || !boardFramedRef.current || !boardFilledRef.current) return
     boardToppedRef.current = true
     toppedClippedTopRef.current = clippedTopRef.current
-    listRef.current?.scrollTo({ y: -clippedTopRef.current + restingHeaderHeight, animated: false })
-  }, [clippedTopRef, restingHeaderHeight])
+    listRef.current?.scrollTo({ y: -clippedTopRef.current, animated: false })
+  }, [clippedTopRef])
   // the board mounts on a window-height seed and the split's measured clipped top
   // commits a render later. a new inset leaves UIScrollView's offset where it was,
   // so a board still resting at its first top would open short of it, with the
@@ -878,16 +868,16 @@ export const OverviewGrid = memo(function OverviewGrid({
     const topped = toppedClippedTopRef.current
     if (topped === null || topped === clippedTop) return
     toppedClippedTopRef.current = null
-    if (Math.abs(scrollYRef.current - (-topped + restingHeaderHeight)) >= 1) return
+    if (Math.abs(scrollYRef.current + topped) >= 1) return
     toppedClippedTopRef.current = clippedTop
-    listRef.current?.scrollTo({ y: -clippedTop + restingHeaderHeight, animated: false })
-  }, [clippedTop, restingHeaderHeight])
+    listRef.current?.scrollTo({ y: -clippedTop, animated: false })
+  }, [clippedTop])
   useEffect(
     () =>
       onTabReselect('chats', () => {
-        listRef.current?.scrollTo({ y: -clippedTopRef.current + restingHeaderHeight, animated: true })
+        listRef.current?.scrollTo({ y: -clippedTopRef.current, animated: true })
       }),
-    [clippedTopRef, restingHeaderHeight],
+    [clippedTopRef],
   )
   const listHeightRef = useRef(0)
   const listHeightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -966,7 +956,7 @@ export const OverviewGrid = memo(function OverviewGrid({
     }
     return undefined
   }, [choosingParent, listItems, pickedKey, selectedSessionId])
-  const returnSessionId = oneNative && publishMainOrder ? use(MainChatReturnSelectionContext) : ''
+  const returnSessionId = IS_MOBILE && publishMainOrder ? use(MainChatReturnSelectionContext) : ''
   const navigationSelectionKey = useMemo(() => {
     if (!returnSessionId || selectedItemKey !== undefined) return undefined
     const item = listItems.find(
@@ -1086,9 +1076,9 @@ export const OverviewGrid = memo(function OverviewGrid({
   const listHeader = useMemo(
     () =>
       hasHeader ? (
-        <div {...column} style={{ height: headerHeight, marginTop: -restingHeaderHeight }}>{header}</div>
+        <div {...column} style={{ height: headerHeight }}>{header}</div>
       ) : undefined,
-    [hasHeader, header, headerHeight, restingHeaderHeight],
+    [hasHeader, header, headerHeight],
   )
   const listRefresh = useMemo(
     () => (onRefresh ? { refreshing: !!refreshing, onRefresh: retroRefresh ? startRefresh : onRefresh, offset: topInset } : undefined),
@@ -1180,9 +1170,6 @@ export const OverviewGrid = memo(function OverviewGrid({
         userSelect: scrubHandlers ? 'none' : undefined,
       }}
     >
-      {hideFilterRow ? null : (
-        <OverviewFilterRow workspaces={workspaces} total={rosterCount} active={activeFilter} onSelect={setFilter} />
-      )}
       {IS_WEB && retroRefresh && onRefresh ? (
         <RetroTimelinePullSurface ref={refreshRef} top={topInset} restingY={0} onRefresh={onRefresh}>{list}</RetroTimelinePullSurface>
       ) : <>

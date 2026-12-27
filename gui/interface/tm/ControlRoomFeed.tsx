@@ -1,8 +1,7 @@
 import { nowMs } from '~/features/tm/now'
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react'
-import { One, Stack, style, useRouter, type VirtualListHandle } from 'one'
+import { Stack, style, useRouter, type VirtualListHandle } from 'one'
 import * as UI from 'one/ui'
-import { Android } from 'one/android'
 import { macOS } from 'one/macos'
 import { downloadOrShareItem } from '~/features/share/shareDownload'
 import { useSharesByIds } from '~/features/share/useShare'
@@ -14,7 +13,7 @@ import { setFeedPinned } from '~/features/tm/feed/pins'
 import { sharedMarkdownIds } from '~/features/tm/feed/sharedMarkdown'
 import { clearFeedEntry, saveFeedEntry, useFeedState } from '~/features/tm/feed/useFeed'
 import { answerInboxItem } from '~/features/tm/inbox/inboxActions'
-import { IS_ANDROID, IS_LINUX, IS_MACOS, IS_MOBILE } from '~/features/tm/platform'
+import { IS_LINUX, IS_MACOS, IS_MOBILE } from '~/features/tm/platform'
 import { useTeamMachineConnectionValue } from '~/features/tm/store'
 import { getFixtureShareViewUrl } from '~/features/tm/storeConfig'
 import type { ShareItem } from '~/features/tm/types'
@@ -50,7 +49,6 @@ import {
 import { feedReplyMode, useFeedReply } from './feedReply'
 import { AssistantMarkdown } from './mobile/ChatMarkdown'
 import { useInboxAnswer } from './mobile/InboxThreadRow'
-import { savedPipEnabled, useSavedPipEnabled } from './savedPipState'
 import { buildAttachmentFeedGroups } from './sessionAttachments'
 import {
   buildFeedCardGridRows,
@@ -1037,10 +1035,6 @@ const feedHeader = style(row, {
   flexWrap: 'wrap',
 })
 const feedTitle = style(textSize[8], { fontWeight: '700', letterSpacing: -0.5 })
-const androidFeedHeader = style(column, { gap: 'var(--c-space-3)', paddingBottom: 'var(--c-space-3)' })
-const androidFeedTitleRow = style(row, { alignItems: 'center', justifyContent: 'space-between', paddingLeft: 16, paddingRight: 8 })
-const androidFeedTitle = style(feedTitle)
-const ANDROID_PIP_ACTION = { width: 40, height: 40 } as const
 const macFeedPane = style(column, fill, { minHeight: 0 })
 const macFeedHeader = style(row, { alignItems: 'center', justifyContent: 'flex-end', flexShrink: 0 })
 const emptyFeed = style(column, {
@@ -1089,7 +1083,7 @@ const cardBody = style(column, {
 })
 const interactiveCardBody = style(cardBody, { backgroundColor: { default: 'transparent', hover: 'var(--stageTileBg)' } })
 const cardColumn = style(column, {
-  borderRadius: IS_ANDROID ? 0 : 'var(--c-radius-5)',
+  borderRadius: 'var(--c-radius-5)',
   borderWidth: 0,
   borderBottomWidth: 1,
   borderStyle: 'solid',
@@ -1159,26 +1153,6 @@ const cardReplyBox = style(row, {
   justifyContent: 'center',
   backgroundColor: { default: 'var(--blue10)', hover: 'var(--blue9)' },
 })
-const filterChipScroller = style(row, {
-  gap: 8,
-  paddingLeft: 16,
-  paddingRight: 16,
-  overflowX: 'auto',
-  scrollbarWidth: 'none',
-})
-const filterChip = style(row, {
-  height: 36,
-  paddingInline: 14,
-  borderRadius: 999,
-  alignItems: 'center',
-  justifyContent: 'center',
-  backgroundColor: 'var(--color3)',
-})
-const filterChipSelected = style(filterChip, {
-  backgroundColor: 'var(--color12)',
-})
-const filterChipLabel = style(textSize[2], { color: 'var(--color11)' })
-const filterChipLabelSelected = style(textSize[2], { color: 'var(--color1)' })
 
 const FEED_ESTIMATED_ROW_HEIGHT = 220
 const FEED_INITIAL_ROWS = 10
@@ -1192,26 +1166,6 @@ const FEED_LIST_CONTENT_STYLE = {
   paddingBottom: clearingTabBar(24),
 } as const
 
-function FeedFilterChips({ value, onChange }: { value: FeedFilter; onChange: (value: FeedFilter) => void }) {
-  return (
-    <div {...filterChipScroller}>
-      {FILTERS.map((option) => {
-        const selected = option.value === value
-        return (
-          <UI.Button
-            key={option.value}
-            {...(selected ? filterChipSelected : filterChip)}
-            aria-pressed={selected}
-            onClick={() => onChange(option.value)}
-          >
-            <span {...(selected ? filterChipLabelSelected : filterChipLabel)}>{option.label}</span>
-          </UI.Button>
-        )
-      })}
-    </div>
-  )
-}
-
 export function FeedTab({ onOpenSession }: SectionProps) {
   const { top, wide, active: tabActive } = useWorkspaceInsets()
   const [focusKey] = useFeedFocus()
@@ -1221,9 +1175,7 @@ export function FeedTab({ onOpenSession }: SectionProps) {
   const cleared = useFeedCleared()
   const [localFilter, setLocalFilter] = useState<FeedFilter>('all')
   const sharedFilter = useWorkspaceFeedFilter()
-  const usesSharedFilter = wide || IS_ANDROID
-  const filter = usesSharedFilter ? sharedFilter : localFilter
-  const savedPipOn = useSavedPipEnabled()
+  const filter = wide ? sharedFilter : localFilter
   const [replyKey, setReplyKey] = useState<string>()
   const listRef = useRef<VirtualListHandle | null>(null)
   const overscan = useMacListOverscan(2)
@@ -1274,31 +1226,10 @@ export function FeedTab({ onOpenSession }: SectionProps) {
     setReplyKey((current) => (current === key ? undefined : key))
   }
   const changeFilter = (value: FeedFilter) => {
-    if (usesSharedFilter) workspaceFeedFilter.set(value)
+    if (wide) workspaceFeedFilter.set(value)
     else setLocalFilter(value)
   }
-  const header = showMacHeader ? undefined : IS_ANDROID ? (
-    <div {...androidFeedHeader}>
-      <div {...androidFeedTitleRow}>
-        <span {...androidFeedTitle}>{filter === 'saved' ? 'Saved' : 'Feed'}</span>
-        {filter === 'saved' ? (
-          <Android.FilledIconToggleButton
-            testID="saved-pip-toggle"
-            accessibilityLabel={savedPipOn ? 'Hide Floating PiP' : 'Show Floating PiP'}
-            style={ANDROID_PIP_ACTION}
-            checked={savedPipOn}
-            onCheckedChange={(next) => {
-              void One.Haptics.selection()
-              savedPipEnabled.set(next)
-            }}
-          >
-            <Android.Icon name="picture_in_picture_alt" size={20} />
-          </Android.FilledIconToggleButton>
-        ) : null}
-      </div>
-      <FeedFilterChips value={filter} onChange={changeFilter} />
-    </div>
-  ) : (
+  const header = showMacHeader ? undefined : (
     <div {...feedHeader}>
       <span {...feedTitle}>Feed</span>
       <Segmented options={FILTERS} value={filter} onChange={(value) => changeFilter(value as FeedFilter)} />

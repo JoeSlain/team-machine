@@ -1,3 +1,4 @@
+import { IS_MOBILE } from '~/features/tm/platform'
 import { type Href, One, router, routerStore } from 'one'
 import { useSyncExternalStore } from 'react'
 import { markChatTap, setChatBesideList } from '~/features/tm/perfProbe'
@@ -124,7 +125,7 @@ export async function openFocusedChat(sessionId: string) {
   const href = (coverDisplay
     ? `/duo-chat/${encodeURIComponent(sessionId)}`
     : `/session/${encodeURIComponent(sessionId)}`) as Href
-  if (One.platform !== 'ios' || sessionId.startsWith('pending-session-')) {
+  if (!IS_MOBILE || sessionId.startsWith('pending-session-')) {
     return router.push(href)
   }
   const read = openPhoneChatRead(sessionId)

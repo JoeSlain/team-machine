@@ -1224,22 +1224,29 @@ pub(super) async fn machine_complete_sessions_handler(
                 "machine `{machine_id}` runs an older daemon without complete session census"
             )));
         }
-        let _turn = peer
-            .census
-            .acquire()
+        let query = serde_json::to_value(query)
+            .map_err(|err| ApiError::internal(format!("encode session census: {err}")))?;
+        let question = serde_json::to_string(&(request_principal(&actor), &query))
+            .map_err(|err| ApiError::internal(format!("encode session census: {err}")))?;
+        let (from, asker) = (Arc::clone(&peer), actor.clone());
+        let payload = peer
+            .census_read(question, move || async move {
+                peer_data_request(
+                    &from,
+                    &asker,
+                    &format!("__machine_census__{}", asker.id),
+                    DataRequestKind::SessionList,
+                    query,
+                )
+                .await
+                .map_err(|err| err.message)
+            })
             .await
-            .map_err(|err| ApiError::internal(format!("machine census: {err}")))?;
-        let payload = peer_data_request(
-            &peer,
-            &actor,
-            &format!("__machine_census__{}", actor.id),
-            DataRequestKind::SessionList,
-            serde_json::to_value(query)
-                .map_err(|err| ApiError::internal(format!("encode session census: {err}")))?,
-        )
-        .await
-        .map_err(|err| err.api(StatusCode::BAD_GATEWAY, "read remote machine census"))?;
-        let response: CompleteSessionViews = serde_json::from_value(payload)
+            .map_err(|err| {
+                RemoteDataError::transport(err)
+                    .api(StatusCode::BAD_GATEWAY, "read remote machine census")
+            })?;
+        let response = CompleteSessionViews::deserialize(&*payload)
             .map_err(|err| ApiError::internal(format!("decode remote machine census: {err}")))?;
         response.sessions
     };

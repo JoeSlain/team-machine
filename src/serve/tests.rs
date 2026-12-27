@@ -1176,6 +1176,7 @@ fn session_record() -> SessionRecord {
         provider_limit_wedge: None,
         awaiting_since_ms: None,
         latest_summary: None,
+        last_error: None,
         activity_status: None,
         last_action: None,
         last_action_ts_ms: None,
@@ -6665,6 +6666,86 @@ async fn move_rejects_a_cycle_that_crosses_machine_mirrors() {
         .await
         .expect_err("the peer-spanning ancestry reaches the child");
     assert!(error.message.contains("would create a cycle"));
+}
+
+/// callers give up on a session list while a slow link holds the queue: each one that left must not
+/// cost another full read, and nobody may be answered from a read that began before they asked.
+#[tokio::test]
+async fn a_slow_link_reads_a_session_list_once_for_everyone_waiting() {
+    use axum::extract::{Extension, Path, Query, State};
+    use futures::{StreamExt as _, poll};
+    let _home = IsolatedHome::new();
+    let state = coordinator_state();
+    let (bulk, mut requests) = tokio::sync::mpsc::channel(8);
+    let mut peer = spawn_test_peer();
+    Arc::get_mut(&mut peer).unwrap().outbound = bulk;
+    peer.set_protocol_version(crate::federation::FEDERATION_PROTOCOL_CURRENT);
+    let id = &peer.machine_id;
+    state.peers.write().await.insert(id.clone(), peer.clone());
+
+    let now = crate::session::now_ms();
+    let cutoff = now / 60_000 * 60_000 - 1_800_000;
+    let ask = |age: u64, scoped| {
+        let mut actor = test_actor();
+        actor.issued_at_ms = now - age;
+        actor.expires_at_ms = actor.issued_at_ms + 300_000;
+        if scoped {
+            actor
+                .grants
+                .retain(|g| g.action == crate::authorization::Action::FleetObserve.as_str());
+        }
+        let path = crate::commands::list::census_path(id, Some(cutoff - age)).unwrap();
+        Box::pin(super::machine_complete_sessions_handler(
+            State(state.clone()),
+            Extension(actor),
+            Path(id.clone()),
+            Query::try_from_uri(&path.parse().unwrap()).unwrap(),
+        ))
+    };
+    let mut first = ask(4, false);
+    let mut left = ask(3, false);
+    let mut second = ask(2, false);
+    let mut third = ask(1, false);
+    for read in [&mut first, &mut left, &mut second, &mut third] {
+        assert!(poll!(read).is_pending());
+    }
+    drop(left);
+    assert_eq!(requests.len(), 1);
+    let mut scoped = ask(1, true);
+    assert!(poll!(&mut scoped).is_pending());
+    assert_eq!(requests.len(), 2);
+    drop(scoped);
+    drop(first);
+    assert!(poll!(&mut second).is_pending());
+
+    requests.close();
+    let (_, control) = tokio::sync::mpsc::channel(1);
+    let (ws_tx, ws_rx) = futures::channel::mpsc::unbounded();
+    super::federation_peer_writer_loop(
+        control,
+        requests,
+        ws_tx,
+        crate::federation::FEDERATION_PROTOCOL_LEGACY,
+        peer.clone(),
+    )
+    .await;
+    let sent: Vec<_> = ws_rx.collect().await;
+    assert_eq!(sent.len(), 1);
+    let frame: serde_json::Value = serde_json::from_str(sent[0].to_text().unwrap()).unwrap();
+    assert_eq!(frame["actor"]["issued_at_ms"], now - 3);
+    let request_id = frame["request_id"].as_str().unwrap().to_owned();
+    let reply = peer.pending.lock().await.remove(&request_id).unwrap();
+    reply
+        .send(FedServerMsg::DataAck {
+            request_id,
+            ok: true,
+            error: None,
+            error_code: None,
+            payload: Some(json!({"sessions": []})),
+        })
+        .unwrap();
+    second.await.unwrap();
+    third.await.unwrap();
 }
 
 #[tokio::test]

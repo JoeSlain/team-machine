@@ -149,6 +149,7 @@ pub(super) async fn federation_peer_writer_loop<S>(
     mut bulk_rx: tokio::sync::mpsc::Receiver<FedServerMsg>,
     mut ws_tx: S,
     protocol_version: u32,
+    peer: Arc<federation::PeerFanout>,
 ) -> FedWriterClose
 where
     S: futures::Sink<Message> + Unpin,
@@ -161,6 +162,16 @@ where
             Some(msg) = bulk_rx.recv() => msg,
             else => break,
         };
+        // a session list is large, and callers give up on one while a slow link holds the queue
+        if let FedServerMsg::AuthorizedDataRequest {
+            request_id,
+            kind: DataRequestKind::SessionList,
+            ..
+        } = &msg
+            && peer.abandoned(request_id).await
+        {
+            continue;
+        }
         if let Err(error) = send_server_frame(&mut ws_tx, protocol_version, &msg).await {
             return error;
         }

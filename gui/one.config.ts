@@ -34,14 +34,16 @@ export const oneOptions = {
     version,
     icon,
   },
-  ...(framework && {
-    alias: {
+  alias: {
+    // the phone's shared screens draw SwiftUI's controls; Android draws the same names itself
+    android: { 'one/ios': resolve(import.meta.dir, 'ui/phoneControls/index.tsx') },
+    ...(framework && {
       ios: {
         'one/code': resolve(framework, 'packages/one-v3/src/code/index.native.ts'),
         'one/skin': resolve(framework, 'packages/one-v3/src/skin/index.tsx'),
       },
-    },
-  }),
+    }),
+  },
   bun: {
     plugins: [
       limesync({ dir: 'features/tm/data', tsconfig: 'tsconfig.data.json' }),

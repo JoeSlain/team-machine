@@ -1616,6 +1616,8 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
               only its peek shows. hidden keeps every card mounted, so the decks
               come back as they were. */}
           <div className="tm-pip-deck-layer" data-hidden={hiddenByScreen || undefined}>
+            {/* android gives a touch on a card to the list, menu button or tab behind it; a scroller takes it first */}
+            {overlayModal && !openDuo && One.platform === 'android' ? <div className="tm-pip-floor"><div /></div> : null}
             {/* keep the backdrop mounted while the next card takes over. */}
             {items.length > 0 && !openDuo ? (
               <div

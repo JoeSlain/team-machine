@@ -12,6 +12,7 @@ import {
 } from '../overviewModel'
 import { WorkspaceMenu, type WorkspaceMenuItem } from '../WorkspaceMenu'
 import { Glass } from '~/ui/Glass'
+import { OVERVIEW_FILTER_ALL, overviewFilters, sessionCount, type OverviewFilterId, type OverviewFilterProps } from './overviewFilters'
 import { ModernFilterIcon } from './ModernFilterIcon'
 import type { OverviewModelCompany, OverviewSessionModel } from '../modelLogoData'
 import { FixedLeadingScrollRow } from './FixedLeadingScrollRow.native'
@@ -87,91 +88,20 @@ const leadingContentRow = style(row, { alignItems: 'center', gap: 8 })
 // machine picks form a union, then intersect with the selected workspace.
 
 export const OverviewWorkspaceFilterButton = memo(function OverviewWorkspaceFilterButton({
-  workspaces,
-  workspaceActive,
-  onWorkspaceSelect,
-  workspaceTotal,
-  machines,
-  selectedMachineIds,
-  onMachineSelect,
-  onClearMachines,
-  companies,
-  selectedCompany = 'all',
-  onCompanySelect,
-  models,
-  selectedModel = 'all',
-  onModelSelect,
-  accounts,
-  selectedAccount = 'all',
-  onAccountSelect,
-  sortMode = 'created',
-  onSortChange,
-  activeOnly,
-  onToggleActiveOnly,
-  onClearAll,
-  following,
-  onToggleFollow,
   size = 44,
   bare,
   trigger,
-}: {
-  workspaces: OverviewWorkspace[]
-  workspaceActive: string
-  onWorkspaceSelect: (id: string) => void
-  workspaceTotal: number
-  machines: OverviewMachine[]
-  selectedMachineIds: readonly string[]
-  onMachineSelect: (id: string) => void
-  onClearMachines: () => void
-  companies?: OverviewModelCompany[]
-  selectedCompany?: string
-  onCompanySelect?: (id: string) => void
-  models?: OverviewSessionModel[]
-  selectedModel?: string
-  onModelSelect?: (id: string) => void
-  accounts?: OverviewAccount[]
-  selectedAccount?: string
-  onAccountSelect?: (id: string) => void
-  sortMode?: OverviewSortMode
-  onSortChange?: (mode: OverviewSortMode) => void
-  activeOnly: boolean
-  onToggleActiveOnly?: () => void
-  onClearAll: () => void
-  following: boolean
-  onToggleFollow: () => void
+  ...props
+}: OverviewFilterProps & {
   size?: number
   // the shell's toolbar draws the glass and owns search, so the button is the
   // filter menu alone, carrying the chat tour as an item.
   bare?: boolean
   trigger?: ReactNode
 }) {
-  const activeWorkspace = workspaces.find((ws) => ws.id === workspaceActive)
-  const hasFilter =
-    !overviewFilterIsAll({ workspaceId: workspaceActive, machineIds: selectedMachineIds }) ||
-    activeOnly ||
-    (selectedCompany !== 'all' && Boolean(selectedCompany)) ||
-    (selectedModel !== 'all' && Boolean(selectedModel)) ||
-    (selectedAccount !== 'all' && Boolean(selectedAccount))
-  const workspaceLabel = activeWorkspace?.name ?? 'All Workspaces'
-  const machineLabel =
-    selectedMachineIds.length === 0
-      ? 'All machines'
-      : machines
-          .filter((machine) => selectedMachineIds.includes(machine.machineId))
-          .map((machine) => machine.label)
-          .join(', ')
-  const companyLabel =
-    !selectedCompany || selectedCompany === 'all'
-      ? 'All providers'
-      : selectedCompany
-  const modelLabel =
-    !selectedModel || selectedModel === 'all'
-      ? 'All models'
-      : selectedModel
-  const accountLabel =
-    !selectedAccount || selectedAccount === 'all'
-      ? 'All accounts'
-      : selectedAccount
+  const { activeOnly, onToggleActiveOnly, onClearAll, following, onToggleFollow, sortMode = 'created', onSortChange } = props
+  const { filters, hasFilter } = overviewFilters(props)
+  const valueOf = (id: OverviewFilterId) => filters.find((filter) => filter.id === id)?.value ?? OVERVIEW_FILTER_ALL[id]
 
   const tourGroup = bare ? (
     <UI.Menu.Group key="tour">
@@ -214,7 +144,7 @@ export const OverviewWorkspaceFilterButton = memo(function OverviewWorkspaceFilt
       <UI.Menu.Trigger
         {...filterTrigger}
         data-testid="overview-workspace-filter"
-        aria-label={`Filter & Sort: ${machineLabel}, ${workspaceLabel}, ${companyLabel}, ${modelLabel}, ${accountLabel}${activeOnly ? ', active only' : ''}`}
+        aria-label={`Filter & Sort: ${valueOf('machine')}, ${valueOf('workspace')}, ${valueOf('provider')}, ${valueOf('model')}, ${valueOf('account')}${activeOnly ? ', active only' : ''}`}
         style={{ width: trigger ? undefined : size, minWidth: size, height: size }}
       >
         {trigger ?? <div {...menuRow}>
@@ -235,160 +165,29 @@ export const OverviewWorkspaceFilterButton = memo(function OverviewWorkspaceFilt
               Active Only
             </UI.Menu.CheckboxItem>
 
-            {companies && companies.length > 0 ? (
-              <UI.Menu.SubmenuRoot key="filter-provider">
-                <UI.Menu.SubmenuTrigger label="Provider">
-                  Provider
-                  {!isIOS ? <UI.Menu.ItemSubtitle>{companyLabel}</UI.Menu.ItemSubtitle> : null}
+            {filters.map((filter) => (
+              <UI.Menu.SubmenuRoot key={`filter-${filter.id}`}>
+                <UI.Menu.SubmenuTrigger label={filter.title}>
+                  {filter.title}
+                  {!isIOS ? <UI.Menu.ItemSubtitle>{filter.value}</UI.Menu.ItemSubtitle> : null}
                 </UI.Menu.SubmenuTrigger>
                 <UI.Menu.Popup>
-                  <UI.Menu.CheckboxItem
-                    key="all-providers"
-                    label="All Providers"
-                    checked={!selectedCompany || selectedCompany === 'all'}
-                    onCheckedChange={() => onCompanySelect?.('all')}
-                  >
-                    All Providers
-                  </UI.Menu.CheckboxItem>
-                  {companies.map((company) => (
+                  {filter.options.map((option) => (
                     <UI.Menu.CheckboxItem
-                      key={company.id}
-                      label={company.name}
-                      checked={selectedCompany === company.id}
-                      onCheckedChange={() => onCompanySelect?.(company.id)}
+                      key={option.id}
+                      label={option.label}
+                      checked={option.checked}
+                      onCheckedChange={() => option.select()}
                     >
-                      {company.name}
-                      <UI.Menu.ItemSubtitle>
-                        {company.count === 1 ? '1 session' : `${company.count} sessions`}
-                      </UI.Menu.ItemSubtitle>
+                      {option.label}
+                      {option.sessions === undefined ? null : (
+                        <UI.Menu.ItemSubtitle>{sessionCount(option.sessions)}</UI.Menu.ItemSubtitle>
+                      )}
                     </UI.Menu.CheckboxItem>
                   ))}
                 </UI.Menu.Popup>
               </UI.Menu.SubmenuRoot>
-            ) : null}
-
-            {models && models.length > 0 ? (
-              <UI.Menu.SubmenuRoot key="filter-model">
-                <UI.Menu.SubmenuTrigger label="Model">
-                  Model
-                  {!isIOS ? <UI.Menu.ItemSubtitle>{modelLabel}</UI.Menu.ItemSubtitle> : null}
-                </UI.Menu.SubmenuTrigger>
-                <UI.Menu.Popup>
-                  <UI.Menu.CheckboxItem
-                    key="all-models"
-                    label="All Models"
-                    checked={!selectedModel || selectedModel === 'all'}
-                    onCheckedChange={() => onModelSelect?.('all')}
-                  >
-                    All Models
-                  </UI.Menu.CheckboxItem>
-                  {models.map((model) => (
-                    <UI.Menu.CheckboxItem
-                      key={model.id}
-                      label={model.name}
-                      checked={selectedModel === model.id}
-                      onCheckedChange={() => onModelSelect?.(model.id)}
-                    >
-                      {model.name}
-                      <UI.Menu.ItemSubtitle>
-                        {model.count === 1 ? '1 session' : `${model.count} sessions`}
-                      </UI.Menu.ItemSubtitle>
-                    </UI.Menu.CheckboxItem>
-                  ))}
-                </UI.Menu.Popup>
-              </UI.Menu.SubmenuRoot>
-            ) : null}
-
-            {accounts && accounts.length > 0 ? (
-              <UI.Menu.SubmenuRoot key="filter-account">
-                <UI.Menu.SubmenuTrigger label="Account">
-                  Account
-                  {!isIOS ? <UI.Menu.ItemSubtitle>{accountLabel}</UI.Menu.ItemSubtitle> : null}
-                </UI.Menu.SubmenuTrigger>
-                <UI.Menu.Popup>
-                  <UI.Menu.CheckboxItem
-                    key="all-accounts"
-                    label="All Accounts"
-                    checked={!selectedAccount || selectedAccount === 'all'}
-                    onCheckedChange={() => onAccountSelect?.('all')}
-                  >
-                    All Accounts
-                  </UI.Menu.CheckboxItem>
-                  {accounts.map((account) => (
-                    <UI.Menu.CheckboxItem
-                      key={account.id}
-                      label={account.name}
-                      checked={selectedAccount === account.id}
-                      onCheckedChange={() => onAccountSelect?.(account.id)}
-                    >
-                      {account.name}
-                      <UI.Menu.ItemSubtitle>
-                        {account.count === 1 ? '1 session' : `${account.count} sessions`}
-                      </UI.Menu.ItemSubtitle>
-                    </UI.Menu.CheckboxItem>
-                  ))}
-                </UI.Menu.Popup>
-              </UI.Menu.SubmenuRoot>
-            ) : null}
-
-            <UI.Menu.SubmenuRoot key="filter-workspace">
-              <UI.Menu.SubmenuTrigger label="Workspace">
-                Workspace
-                {!isIOS ? <UI.Menu.ItemSubtitle>{workspaceLabel}</UI.Menu.ItemSubtitle> : null}
-              </UI.Menu.SubmenuTrigger>
-              <UI.Menu.Popup>
-                <UI.Menu.CheckboxItem
-                  key={OVERVIEW_ALL_ID}
-                  label="All Workspaces"
-                  checked={workspaceActive === OVERVIEW_ALL_ID}
-                  onCheckedChange={() => onWorkspaceSelect(OVERVIEW_ALL_ID)}
-                >
-                  All Workspaces
-                  <UI.Menu.ItemSubtitle>{workspaceTotal === 1 ? '1 session' : `${workspaceTotal} sessions`}</UI.Menu.ItemSubtitle>
-                </UI.Menu.CheckboxItem>
-                {workspaces.map((workspace) => (
-                  <UI.Menu.CheckboxItem
-                    key={workspace.id}
-                    label={workspace.name}
-                    checked={workspaceActive === workspace.id}
-                    onCheckedChange={() => onWorkspaceSelect(workspace.id)}
-                  >
-                    {workspace.name}
-                    <UI.Menu.ItemSubtitle>{workspace.count === 1 ? '1 session' : `${workspace.count} sessions`}</UI.Menu.ItemSubtitle>
-                  </UI.Menu.CheckboxItem>
-                ))}
-              </UI.Menu.Popup>
-            </UI.Menu.SubmenuRoot>
-
-            {machines.length > 0 ? (
-              <UI.Menu.SubmenuRoot key="filter-machine">
-                <UI.Menu.SubmenuTrigger label="Machine">
-                  Machine
-                  {!isIOS ? <UI.Menu.ItemSubtitle>{machineLabel}</UI.Menu.ItemSubtitle> : null}
-                </UI.Menu.SubmenuTrigger>
-                <UI.Menu.Popup>
-                  <UI.Menu.CheckboxItem
-                    key="all-machines"
-                    label="All Machines"
-                    checked={selectedMachineIds.length === 0}
-                    onCheckedChange={() => onClearMachines()}
-                  >
-                    All Machines
-                  </UI.Menu.CheckboxItem>
-                  {machines.map((machine) => (
-                    <UI.Menu.CheckboxItem
-                      key={machine.machineId}
-                      label={machine.label}
-                      checked={selectedMachineIds.includes(machine.machineId)}
-                      onCheckedChange={() => onMachineSelect(machine.machineId)}
-                    >
-                      {machine.label}
-                      <UI.Menu.ItemSubtitle>{machine.agentCount === 1 ? '1 session' : `${machine.agentCount} sessions`}</UI.Menu.ItemSubtitle>
-                    </UI.Menu.CheckboxItem>
-                  ))}
-                </UI.Menu.Popup>
-              </UI.Menu.SubmenuRoot>
-            ) : null}
+            ))}
 
             {hasFilter ? (
               <UI.Menu.Item key="clear-all" label="Clear All Filters" destructive onClick={() => onClearAll()}>

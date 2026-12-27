@@ -1,4 +1,5 @@
-import { One, style, systemColor, useHeaderHeight, useSafeAreaInsets, useWindowSize, type SFSymbolName, type Value, type VirtualListHandle, type VirtualListMotion } from 'one'
+import { One, style, systemColor, useSafeAreaInsets, useWindowSize, type SFSymbolName, type Value, type VirtualListHandle, type VirtualListMotion } from 'one'
+import { usePageBarInset } from '~/interface/platform/pageBar'
 import * as UI from 'one/ui'
 import { iOS } from 'one/ios'
 import { Values } from 'one/values'
@@ -165,7 +166,7 @@ const FeedListContent = memo(function FeedListContent({
   })
   const pip = useFloatingPip()
   const insets = useSafeAreaInsets()
-  const headerHeight = useHeaderHeight()
+  const headerHeight = usePageBarInset()
   const { width: windowWidth, height: windowHeight } = useWindowSize()
   const face = usePipCardFace()
   const gridMetrics = useMemo(

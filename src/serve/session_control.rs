@@ -3605,9 +3605,7 @@ async fn resume_for_send(
     body: crate::commands::respawn::RespawnDaemonRequest,
     actor: crate::authorization::Actor,
 ) -> Result<(), ApiError> {
-    let mut principal = actor.clone();
-    principal.issued_at_ms = 0;
-    principal.expires_at_ms = 0;
+    let principal = request_principal(&actor);
     let key = serde_json::to_vec(&(&record.id, record.started_at_ms, principal))
         .map_err(|error| ApiError::internal(format!("encode resume authority: {error}")))?;
     let mut reply = {

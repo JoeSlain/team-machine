@@ -1,7 +1,8 @@
 import { useContext, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from 'react'
 import { ChatsTabActive } from '../next/shellListMargin'
-import { useHeaderHeight, useSafeAreaInsets } from 'one'
+import { useSafeAreaInsets } from 'one'
 import { useSize } from '~/interface/useSize'
+import { BAR_FLOATS, usePageTop } from '~/interface/platform/pageBar'
 import { usePipLeftAvoidance, usePipTopAvoidance } from '../../FloatingPip'
 import { useCoverDisplay } from '../coverDisplay'
 import { column, row } from '~/interface/layout'
@@ -11,14 +12,13 @@ import { column, row } from '~/interface/layout'
 // every frame while the sidebar slides re-renders nothing here.
 export function BarInsets({ focused, wide, children }: { focused: boolean; wide: boolean; children: (insets: BarInsetsValue, measure: (element: Element | null) => void) => ReactNode }) {
   const insets = useSafeAreaInsets()
-  const header = useHeaderHeight()
-  const top = Math.max(insets.top, header ?? 0)
+  const top = usePageTop()
   const widthSink = useRef<(width: number) => void>(null)
   const measure = useSize((width) => widthSink.current?.(width))
   return (
     <>
       <BarPipAvoidance focused={focused} wide={wide} top={top + TOP_BAR_HEIGHT} widthSinkRef={widthSink} />
-      {children({ ...insets, top, safeTop: insets.top }, measure)}
+      {children({ ...insets, top, safeTop: BAR_FLOATS ? insets.top : top }, measure)}
     </>
   )
 }

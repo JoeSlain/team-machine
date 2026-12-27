@@ -50,13 +50,13 @@ import { useStableCallback } from '../../useStableCallback'
 import { useSession } from '~/features/session/useSession'
 import type { MachineResourceSample, SessionRow } from '~/features/tm/zeroSchema'
 import { useFloatingPip } from '../../FloatingPip'
-import { NativeChoice, NativeForm, NativeSection } from '~/ui/NativeChoice.ios'
+import { NativeChoice, NativeForm, NativeSection } from '~/ui/NativeChoice.native'
 import { accountReason, ACCOUNTS_HINT, AGENT_ACCESS, defaultTitle, useAccountChanges } from '~/features/dashboard/accountActions'
 import { ADD_MACHINE, useAddMachine, useMachineChanges, versionText } from '~/features/dashboard/machineActions'
 import { useSignInFlow } from '~/features/dashboard/accountSignIn'
 import { AccountSignIn } from '../../AccountSignIn'
 import { FlowSheet } from '../../FlowSheet'
-import { NativeFormSheet } from '../../NativeFormSheet.ios'
+import { NativeFormSheet } from '../../NativeFormSheet.native'
 import { TabStack } from './TabStack.native'
 import { OverviewStat, OverviewStats } from './OverviewStats.native'
 import { InsetListRow } from './InsetListRow.native'
@@ -246,7 +246,7 @@ const DashboardContent = memo(function DashboardContent({
     useAccountActions(all, accounts.machineId, machines)
 
   const openMachine = useStableCallback((machineId: string) => {
-    const href = (!inTab && sessionId && One.platform === 'ios'
+    const href = (!inTab && sessionId
       ? `/session/${encodeURIComponent(sessionId)}/machine/${encodeURIComponent(machineId)}`
       : `/machine/${encodeURIComponent(machineId)}`) as Href
     if (inTab) {

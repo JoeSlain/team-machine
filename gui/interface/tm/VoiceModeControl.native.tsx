@@ -1,5 +1,4 @@
 import * as UI from 'one/ui'
-import { VoiceCall } from '../../native/FluidSpeechHost/VoiceCall.swift'
 import { stopVoiceMode, updateVoiceMode, voiceModeLabel, type VoiceMode } from '~/features/voice/voiceMode'
 import { sfSymbolIcon } from '~/interface/icons/sfSymbolIcon'
 import { menuPopup, renderMenuActions, type MenuAction } from './menuActions'
@@ -9,10 +8,7 @@ const Listening = sfSymbolIcon('mic.fill')
 const Speaking = sfSymbolIcon('waveform')
 const Muted = sfSymbolIcon('mic.slash.fill')
 
-export const toggleVoiceMute = (voice: VoiceMode) => {
-  void VoiceCall.setMuted(!voice.muted)
-  updateVoiceMode({ muted: !voice.muted })
-}
+export const toggleVoiceMute = (voice: VoiceMode) => updateVoiceMode({ muted: !voice.muted })
 
 const voiceModeActions = (voice: VoiceMode): MenuAction[] => [
   { id: 'voice-mute', title: voice.muted ? 'Unmute' : 'Mute', icon: voice.muted ? 'mic' : 'mic.slash', disabled: voice.phase === 'connecting', onSelect: () => toggleVoiceMute(voice) },

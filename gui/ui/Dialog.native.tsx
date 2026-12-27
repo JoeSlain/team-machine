@@ -1,10 +1,12 @@
 import { X as XIcon } from '~/interface/icons/lucide'
-import { style, useSafeAreaInsets } from 'one'
+import { style, systemColor, useSafeAreaInsets } from 'one'
+import { iOS } from 'one/ios'
 import * as UI from 'one/ui'
 import type { ReactNode } from 'react'
 import { Sheet } from '~/interface/Sheet'
 import { column, fill, row, singleLine, smallButton, textSize } from '~/interface/layout'
 import type { DialogAction, DialogProps } from '~/interface/tm/dialogTypes'
+import { NativeFormSheet } from '~/interface/tm/NativeFormSheet.native'
 
 export type { DialogAction, DialogProps } from '~/interface/tm/dialogTypes'
 
@@ -35,9 +37,66 @@ const primaryButton = style(smallButton, {
 })
 const destructiveButton = style(smallButton, { color: 'white', backgroundColor: 'var(--red9)' })
 
-// the bottom sheet Android and iOS present for a dialog; iOS dialogs that opt
-// into nativeSheet present as SwiftUI sheets instead (Dialog.ios.tsx).
-export function Dialog({ open, onOpenChange, onClosed, title, subtitle, icon, children, primary, secondary, leading, closeLabel = 'Close' }: DialogProps) {
+const Swift = iOS
+
+const TITLE_MENU_HEIGHT = 36
+const titleLabel = style(row, { width: '100%', height: TITLE_MENU_HEIGHT, alignItems: 'center', justifyContent: 'center', gap: 5 })
+
+// a dialog that opts into nativeSheet presents as a real sheet whose body is itself
+// native (a SwiftUI Form). every other dialog keeps the shared sheet.
+export function Dialog(props: DialogProps) {
+  const { nativeSheet, primary } = props
+  if (!nativeSheet || !primary) return <SheetDialog {...props} />
+  const { open, onOpenChange, onClosed, children, closeLabel, title } = props
+  const { titleMenu } = nativeSheet
+  const confirm = { label: primary.label, disabled: !!primary.disabled, onPress: primary.onPress }
+  return (
+    <NativeFormSheet
+      open={open}
+      onOpenChange={onOpenChange}
+      onDismiss={onClosed}
+      title={title}
+      closeLabel={closeLabel}
+      confirm={confirm}
+      principal={
+        titleMenu ? (
+          <Swift.Slot width={240} height={TITLE_MENU_HEIGHT}>
+            <Swift.Menu
+              accessibilityLabel={title}
+              items={titleMenu.options.map((option) => ({
+                type: 'action',
+                id: option.value,
+                title: option.label,
+                systemImage: option.value === titleMenu.selection ? 'checkmark' : undefined,
+              }))}
+              onAction={titleMenu.onSelect}
+              style={{ width: '100%', height: TITLE_MENU_HEIGHT }}
+            >
+              <div {...titleLabel}>
+                <Swift.Text
+                  text={title}
+                  style={{ minWidth: 0, flexShrink: 1 }}
+                  swiftStyle={{
+                    fontSize: 17,
+                    fontWeight: 'semibold',
+                    lineLimitWithOptionalInt: 1,
+                    truncationMode: 'tail',
+                    foregroundStyle: systemColor.label,
+                  }}
+                />
+                <Swift.Image systemName="chevron.down.circle.fill" style={{ width: 18, height: 18, flexShrink: 0 }} />
+              </div>
+            </Swift.Menu>
+          </Swift.Slot>
+        ) : undefined
+      }
+    >
+      {children}
+    </NativeFormSheet>
+  )
+}
+
+function SheetDialog({ open, onOpenChange, onClosed, title, subtitle, icon, children, primary, secondary, leading, closeLabel = 'Close' }: DialogProps) {
   const insets = useSafeAreaInsets()
   return (
     <Sheet open={open} onOpenChange={onOpenChange} onClosed={onClosed} contentPadding={false} showsVerticalScrollIndicator={false}>

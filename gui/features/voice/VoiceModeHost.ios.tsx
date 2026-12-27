@@ -32,10 +32,10 @@ export function VoiceModeHost() {
   const voice = useVoiceMode()
   const session = useTeamMachineRosterSession(voice?.sessionId)
   if (!voice || !session) return null
-  return <Conversation key={`${voice.sessionId}:${voice.service}`} session={session} service={voice.service} />
+  return <Conversation key={`${voice.sessionId}:${voice.service}`} session={session} service={voice.service} muted={voice.muted} />
 }
 
-function Conversation({ session, service }: { session: SessionRow; service: VoiceService }) {
+function Conversation({ session, service, muted }: { session: SessionRow; service: VoiceService; muted: boolean }) {
   const sessionId = session.id
   const connection = useTeamMachineConnectionValue()
   const commands = useTeamMachineCommands()
@@ -113,6 +113,10 @@ function Conversation({ session, service }: { session: SessionRow; service: Voic
       void VoiceCall.stop()
     }
   }, [loaded, service])
+
+  useEffect(() => {
+    void VoiceCall.setMuted(muted)
+  }, [muted])
 
   const sayReply = useEffectEvent((seq: number, body: string, final: boolean) => {
     if (seq <= told.current) return

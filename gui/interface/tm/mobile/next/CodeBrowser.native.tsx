@@ -1,5 +1,6 @@
 import { PlaceholderLines } from '~/interface/Loader'
-import { One, Stack, style, systemColor, useHeaderHeight, useRouter, useSafeAreaInsets } from 'one'
+import { PageGround, usePageBarInset } from '~/interface/platform/pageBar'
+import { One, Stack, style, systemColor, useRouter, useSafeAreaInsets } from 'one'
 import * as UI from 'one/ui'
 import { iOS } from 'one/ios'
 import { memo, useCallback, useMemo } from 'react'
@@ -78,7 +79,7 @@ export function CodeFolderScreen({ projectId, path }: { projectId: string; path:
   return (
     <>
       <Stack.Screen options={{ title: path.split('/').pop() || 'Files' }} />
-      <CodeFolder projectId={projectId} path={path} top={useHeaderHeight()} />
+      <PageGround><CodeFolder projectId={projectId} path={path} top={usePageBarInset()} /></PageGround>
     </>
   )
 }
@@ -136,7 +137,7 @@ export function CodeFileScreen({ projectId, path }: { projectId: string; path: s
   return (
     <>
       <Stack.Screen options={{ title: path.split('/').pop() ?? path }} />
-      <CodeFile projectId={projectId} path={path} top={useHeaderHeight()} />
+      <PageGround><CodeFile projectId={projectId} path={path} top={usePageBarInset()} /></PageGround>
     </>
   )
 }

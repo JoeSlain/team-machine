@@ -5,8 +5,8 @@ import type { GlassProps } from './Glass.types'
 const surface = style(column, {
   position: 'relative',
   overflow: 'hidden',
-  backdropFilter: 'blur(16px)',
-  backgroundColor: 'color-mix(in srgb, var(--color2) 86%, transparent)',
+  // android has no material that blurs what passes behind it
+  backgroundColor: 'var(--color2)',
   border: '1px solid color-mix(in srgb, var(--color12) 10%, transparent)',
 })
 

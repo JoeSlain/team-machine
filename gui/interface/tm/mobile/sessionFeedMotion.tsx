@@ -1,10 +1,10 @@
 import { style, type Value, useKeyboardValues } from 'one'
 import { Values, useCurrent, useValue } from 'one/values'
 import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { IS_ANDROID, IS_MACOS } from '~/features/tm/platform'
+import { IS_MACOS } from '~/features/tm/platform'
 import { column } from '~/interface/layout'
 import { ease } from '../ease'
-import { sessionFeedKeyboardOffset } from './sessionFeedAnchorModel'
+import { mobileComposerKeyboardLift } from './keyboardControl'
 
 const COMPOSER_RESERVE_MS = 200
 const JUMP_ENTER_MS = 160
@@ -35,27 +35,13 @@ export function useFeedLift({
   keyboardGap,
   keyboardRestingLift,
 }: FeedLiftOptions): Value<number> {
-  const keyboard = useKeyboardValues().height
-  // android resizes the layout viewport for the ime, so the feed already sits above it
-  const resized = useValue(0)
-  const height = IS_ANDROID ? resized : keyboard
+  const { height, visible } = useKeyboardValues()
   // the sizes ride values, so the lift keeps one identity for what follows it
-  const gap = useSizeValue(keyboardGap)
   const restingLift = useSizeValue(keyboardRestingLift ?? 0)
-  const resting = useSizeValue(composerHeight)
-  const docked = useSizeValue(keyboardDockedComposerHeight ?? composerHeight)
+  const releasedReserve = useSizeValue(Math.max(0, composerHeight - (keyboardDockedComposerHeight ?? composerHeight)))
   return useMemo(
-    () =>
-      Values.derive(() =>
-        sessionFeedKeyboardOffset({
-          keyboardHeight: Math.max(0, height.get()),
-          keyboardGap: gap.get(),
-          keyboardRestingLift: restingLift.get(),
-          restingComposerHeight: resting.get(),
-          dockedComposerHeight: docked.get(),
-        })
-      ),
-    [docked, gap, height, resting, restingLift]
+    () => Values.subtract(releasedReserve, mobileComposerKeyboardLift(restingLift, height, visible, keyboardGap)),
+    [height, keyboardGap, releasedReserve, restingLift, visible]
   )
 }
 

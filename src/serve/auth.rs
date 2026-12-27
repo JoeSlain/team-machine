@@ -2902,6 +2902,15 @@ impl ApiError {
     }
 }
 
+// each authenticated request gets fresh timestamps. only the comparison key omits them.
+pub(super) fn request_principal(actor: &crate::authorization::Actor) -> impl Serialize {
+    crate::authorization::Actor {
+        issued_at_ms: 0,
+        expires_at_ms: 0,
+        ..actor.clone()
+    }
+}
+
 pub(super) fn require_actor(
     actor: &crate::authorization::Actor,
     action: crate::authorization::Action,

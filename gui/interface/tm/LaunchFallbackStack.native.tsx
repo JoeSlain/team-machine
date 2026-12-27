@@ -13,8 +13,8 @@ import {
   type WhoMode,
 } from '~/features/tm/launchWho'
 import { effortOptionsForAgent } from '~/features/tm/spawnModel'
-import { LaunchModelColumns } from './LaunchModelColumns.ios'
-import { NativeChoice } from '~/ui/NativeChoice.ios'
+import { LaunchModelColumns } from './LaunchModelColumns.native'
+import { NativeChoice } from '~/ui/NativeChoice.native'
 
 const Swift = iOS
 

@@ -85,7 +85,7 @@ if (!(await listening())) {
     cwd: gui,
     detached: true,
     stdio: ['ignore', openSync(log, 'a'), openSync(log, 'a')],
-    env: { ...process.env, ONE_PUBLIC_TM_DEMO: '1' },
+    env: { ...process.env, ONE_PUBLIC_TM_DEMO: '1', TM_CAPTURE_SERVER: '1' },
   })
   child.unref()
   writeFileSync(served, JSON.stringify({ pid: child.pid, framework }))

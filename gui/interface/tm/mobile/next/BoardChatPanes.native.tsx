@@ -6,7 +6,7 @@ import { useSessionActivity, useTeamMachineCommands, useTeamMachineRosterSession
 import { showToast } from '~/interface/platform/toast'
 import { formatMinutes, restartLabels, restartPolicies, throttleMinutes } from '../../chatControlOptions'
 import { useFloatingPip } from '../../FloatingPip'
-import { NativeChoice } from '~/ui/NativeChoice.ios'
+import { NativeChoice } from '~/ui/NativeChoice.native'
 import { formatStatusDuration } from '../../overviewModel'
 import { useNowTick } from '../../useNowTick'
 import { openFeedEventDetail } from '../feedEventDetail'

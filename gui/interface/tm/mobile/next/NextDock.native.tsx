@@ -33,8 +33,8 @@ const BAR_BOTTOM = 4
 export const DOCK_MIN_HEIGHT = DOCK_SHEET_MIN_HEIGHT
 // the floating sheet's side inset at its resting height
 export const DOCK_SIDE_INSET = 28
-// how far the resting sheet's top sits below the safe area plus its detent
-export const DOCK_SAFE_AREA_OVERLAP = 14
+// how far the iPhone's resting sheet's top sits below the safe area plus its detent
+export const DOCK_SAFE_AREA_OVERLAP = One.platform === 'ios' ? 14 : 0
 const DOCK_MIN = DOCK_SHEET_MIN
 
 // a touch-down names the icon the finger started on, so a drag that raises

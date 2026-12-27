@@ -2215,11 +2215,28 @@ fn list_entry(
 
 const COORDINATOR_UNREACHABLE: &str = "the coordinator is unreachable, so only this machine is shown; other machines were not asked and their sessions are unknown";
 
-pub(crate) fn complete_machine_session_rows(
+pub(crate) fn census_path(machine_id: &str, since_ms: Option<u64>) -> Result<String> {
+    // share the archive read within a minute. retain_requested_window trims the extra rows.
+    let path = crate::commands::federated::machine_sessions_path(
+        crate::commands::federated::MachineSessionsQuery {
+            machine_id,
+            ended: false,
+            recent_exited: usize::MAX,
+            recent_exited_since_ms: since_ms.map(|ms| ms - ms % 60_000),
+            kind: "worker",
+            since_ms: None,
+            limit: None,
+            model: None,
+            session: None,
+            closed_only: false,
+        },
+    )?;
+    Ok(path.replacen("/sessions?", "/sessions-complete?", 1))
+}
+
+fn complete_machine_session_rows(
     client: &crate::commands::federated::DaemonClient,
     machines: &[DaemonMachine],
-    kind: &str,
-    recent_exited: usize,
     recent_exited_since_ms: Option<u64>,
 ) -> Vec<Result<Vec<Value>>> {
     std::thread::scope(|scope| {
@@ -2227,21 +2244,7 @@ pub(crate) fn complete_machine_session_rows(
             .iter()
             .map(|machine| {
                 scope.spawn(move || {
-                    let path = crate::commands::federated::machine_sessions_path(
-                        crate::commands::federated::MachineSessionsQuery {
-                            machine_id: &machine.machine_id,
-                            ended: false,
-                            recent_exited,
-                            recent_exited_since_ms,
-                            kind,
-                            since_ms: None,
-                            limit: None,
-                            model: None,
-                            session: None,
-                            closed_only: false,
-                        },
-                    )?;
-                    let path = path.replacen("/sessions?", "/sessions-complete?", 1);
+                    let path = census_path(&machine.machine_id, recent_exited_since_ms)?;
                     client
                         .get_json_with_timeout::<CompleteMachineSessions>(
                             &path,
@@ -2395,15 +2398,7 @@ fn run_daemon_list(
             },
             _ => Ok((client.get_json(&path)?, true)),
         },
-        |machines| {
-            complete_machine_session_rows(
-                &client,
-                machines,
-                kind,
-                usize::MAX,
-                recent_exited_since_ms,
-            )
-        },
+        |machines| complete_machine_session_rows(&client, machines, recent_exited_since_ms),
     )?;
     let self_id = authorization::current_session();
     let mut entries = Vec::new();

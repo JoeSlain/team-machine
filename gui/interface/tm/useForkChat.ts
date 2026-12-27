@@ -1,5 +1,6 @@
 import { One } from 'one'
 import { useTeamMachineCommands } from '~/features/tm/store'
+import { useSessionCapabilities } from '~/features/tm/useSessionCapabilities'
 import type { SessionRow } from '~/features/tm/zeroSchema'
 import { Alert } from '~/interface/platform/alert'
 import { hideFeedback, showFeedback } from '~/interface/platform/toastFeedback'
@@ -10,9 +11,10 @@ export type ForkChat = (seq: number, text: string, rewind: boolean) => void
 
 // opens a new chat that ends just before one of the person's messages, with that
 // message ready to edit. a rewind takes over from the chat it came from, which closes.
-// only claude can carry on from an earlier point.
+// undefined for an agent that cannot carry on from an earlier point.
 export function useForkChat(session: SessionRow | undefined, onForked: (sessionId: string) => void) {
   const { respawnSession } = useTeamMachineCommands()
+  const { fromMessage } = useSessionCapabilities(session)
   const fork = useStableCallback((...[seq, text, rewind]: Parameters<ForkChat>) => {
     if (!session) return
     void One.Haptics.impact('soft')
@@ -29,5 +31,5 @@ export function useForkChat(session: SessionRow | undefined, onForked: (sessionI
       },
     )
   })
-  return session?.harness === 'claude' ? fork : undefined
+  return fromMessage ? fork : undefined
 }

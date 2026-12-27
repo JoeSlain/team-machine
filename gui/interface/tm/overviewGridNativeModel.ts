@@ -369,21 +369,6 @@ function workflowRosterKey(card: OverviewCardModel): string | undefined {
   return `${card.session.machine_id || 'local'}:${workflow.run_id}`
 }
 
-// Header/filter counts use the same display units as the list: ordinary
-// sessions count once, and every workflow run counts once regardless of how
-// many implementation workers it currently owns.
-export function condensedOverviewCards(cards: OverviewCardModel[]): OverviewCardModel[] {
-  const seen = new Set<string>()
-  return cards.filter((card) => {
-    if (isOwnerlessInternalWorkflow(card)) return false
-    const key = workflowRosterKey(card)
-    if (!key) return true
-    if (seen.has(key)) return false
-    seen.add(key)
-    return true
-  })
-}
-
 function overviewWorkflowItems(cards: OverviewCardModel[]): OverviewListWorkflowItem[] {
   const groups = new Map<string, OverviewListWorkflowItem>()
   for (const card of cards) {

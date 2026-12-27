@@ -3259,45 +3259,48 @@ pub(super) async fn inbox_auto_open_aging_loop(participant: bool) {
 }
 
 pub(super) async fn inbox_reconcile_loop(state: AppState) {
-    let mut items: Option<Arc<Vec<crate::inbox::InboxItem>>> = None;
     let mut last_projection: Option<Arc<Vec<crate::inbox::InboxItem>>> = None;
     let mut retry_at = Instant::now();
     loop {
-        let cloud_configured = crate::cloud_outbox::is_configured();
-        let loaded = tokio::task::spawn_blocking(crate::inbox::snapshot)
-            .await
-            .unwrap_or_default();
-        if !items
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, &loaded) || **current == *loaded)
-        {
-            items = Some(loaded);
-        }
-        let items = Arc::clone(items.as_ref().expect("inbox initialized before projection"));
-
+        let items = match tokio::task::spawn_blocking(crate::inbox::snapshot).await {
+            Ok(items) => items,
+            Err(error) => {
+                tracing::warn!("inbox snapshot task failed: {error}");
+                time::sleep(SITES_RECONCILE_GAP).await;
+                continue;
+            }
+        };
         let now = Instant::now();
-        if !last_projection
+        let cloud_retry_due = crate::cloud_outbox::is_configured() && now >= retry_at;
+        let unchanged = last_projection
             .as_ref()
-            .is_some_and(|last| Arc::ptr_eq(last, &items))
-            || (cloud_configured && now >= retry_at)
-        {
+            .is_some_and(|last| Arc::ptr_eq(last, &items) || **last == *items);
+        let mut landed = true;
+        if !unchanged || cloud_retry_due {
+            let baseline = last_projection.as_ref().filter(|_| !cloud_retry_due);
+            let previous: HashMap<_, _> = baseline
+                .into_iter()
+                .flat_map(|rows| rows.iter())
+                .map(|item| (item.item_id.as_str(), item))
+                .collect();
             let mut keep = Vec::new();
-            let mut landed = true;
             for item in items.iter().filter(|item| item.withdrawn.is_none()) {
                 keep.push(item.item_id.clone());
-                landed &= state.sync_writer.write_inbox_item_upsert(item).await;
+                if previous.get(item.item_id.as_str()) != Some(&item) {
+                    landed &= state.sync_writer.write_inbox_item_upsert(item).await;
+                }
             }
             keep.sort();
             landed &= state.sync_writer.write_inbox_items_prune(&keep).await;
-            if landed {
-                last_projection = Some(Arc::clone(&items));
+            if landed && baseline.is_none() {
                 retry_at = now + DERIVED_PROJECTION_RETRY_GAP;
             }
         }
+        // a partial write invalidates the baseline even if the next snapshot reverts.
+        last_projection = landed.then(|| Arc::clone(&items));
 
-        let due_items = Arc::clone(&items);
         let due = tokio::task::spawn_blocking(move || {
-            crate::inbox::due_escalations_for(&due_items, crate::session::now_ms())
+            crate::inbox::due_escalations_for(&items, crate::session::now_ms())
         })
         .await
         .unwrap_or_default();
