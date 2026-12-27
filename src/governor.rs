@@ -1367,7 +1367,7 @@ impl LoadGovernor {
                 })
             })
             .collect();
-        let candidates = if initial.inspect_candidates {
+        let candidates = if initial.inspect_candidates && !heavy_jobs.is_empty() {
             let holders = lock_holders.get_or_insert_with(|| {
                 if quiet_held {
                     Vec::new()

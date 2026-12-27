@@ -146,7 +146,7 @@ impl Archive {
         Ok(())
     }
 
-    fn session_events(&self, key: &str) -> Result<Vec<Event>> {
+    fn session_events(&self, key: &str) -> Result<Vec<Option<Event>>> {
         let mut cat = Command::new(&self.rclone)
             .args([
                 "cat",
@@ -157,7 +157,7 @@ impl Archive {
             .stdout(Stdio::piped())
             .spawn()
             .with_context(|| format!("read compact history {key}"))?;
-        let events = decode(cat.stdout.take().context("history pipe")?);
+        let events = decode(key, cat.stdout.take().context("history pipe")?);
         let status = cat.wait()?;
         if !status.success() {
             bail!("rclone cat {key} exited with {status}");
@@ -176,12 +176,17 @@ fn local_index() -> Result<PathBuf> {
     Ok(directory.join("archive-search.sqlite"))
 }
 
-fn decode(gz: impl std::io::Read) -> Result<Vec<Event>> {
+// a line of a kind this build doesn't model keeps its place, since the index stores positions.
+fn decode(key: &str, gz: impl std::io::Read) -> Result<Vec<Option<Event>>> {
     let mut events = Vec::new();
     for line in BufReader::new(flate2::read::GzDecoder::new(gz)).lines() {
         let line = line?;
         if !line.is_empty() {
-            events.push(serde_json::from_str(&line)?);
+            events.push(crate::events::decode_log_event(
+                &line,
+                Path::new(key),
+                false,
+            )?);
         }
     }
     Ok(events)
@@ -218,9 +223,10 @@ fn searchable<'a>(
     }
 }
 
-fn delivered_ids(events: &[Event]) -> HashSet<&str> {
+fn delivered_ids(events: &[Option<Event>]) -> HashSet<&str> {
     events
         .iter()
+        .flatten()
         .filter_map(|event| match event {
             Event::Activity {
                 activity:
@@ -259,6 +265,7 @@ fn index_session(archive: &Archive, key: &str, size: u64) -> Result<IndexedSessi
         documents: Vec::new(),
     };
     for (line, event) in events.iter().enumerate() {
+        let Some(event) = event else { continue };
         if let Event::SessionStart {
             ts_ms,
             cwd,
@@ -537,6 +544,7 @@ pub(super) fn run(request: &SearchRequest) -> Result<i32> {
                     for row in rows {
                         let Some((kind, _, text)) = events
                             .get(row.line)
+                            .and_then(Option::as_ref)
                             .and_then(|event| searchable(event, &delivered))
                         else {
                             continue;

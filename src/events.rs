@@ -2049,7 +2049,7 @@ fn read_all_with(path: &Path, require_recovery_events: bool) -> Result<Vec<Event
     Ok(out)
 }
 
-fn decode_log_event(
+pub(crate) fn decode_log_event(
     line: &str,
     path: &Path,
     require_recovery_events: bool,

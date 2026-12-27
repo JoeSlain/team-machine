@@ -171,6 +171,7 @@ function finishDismiss(id: string) {
   if (!currentPill || currentPill.id !== id) return
   clearAllTimers()
   heldByTouch = false
+  pinnedDesktopPlacement = undefined
   const dismissed = currentPill
   currentPill = null
   emit()
@@ -182,6 +183,7 @@ function beginDismiss(id: string, swipedOut = false) {
   clearAutoTimer()
   clearHoldCapTimer()
   heldByTouch = false
+  pinnedDesktopPlacement = composerPlacement() ?? pinnedDesktopPlacement
   currentPill = { ...currentPill, closing: true, swipedOut }
   const duration = swipedOut ? SWIPE_EXIT_MS : EXIT_MS
   clearFinishTimer()
@@ -189,7 +191,7 @@ function beginDismiss(id: string, swipedOut = false) {
   finishTimer = setTimeout(() => {
     finishTimer = null
     finishDismiss(id)
-  }, duration + 80)
+  }, duration + 180)
   emit()
 }
 
@@ -203,6 +205,7 @@ export function showMiniToast(message: string, options?: MiniToastOptions): void
   }
   const actions = [options?.action, options?.secondaryAction].filter((action): action is MiniToastAction => action !== undefined)
   const durationMs = options?.durationMs ?? DEFAULT_DURATION_MS
+  pinnedDesktopPlacement = composerPlacement()
   currentPill = {
     id: `mini-${++nextPillId}`,
     message,
@@ -249,24 +252,38 @@ const pillViewportDesktop = style(column, {
 // beside a chat the pill stands centered over it, just above its composer
 const COMPOSER_GAP = 10
 const composers: Element[] = []
+type DesktopPlacement = {
+  readonly top: 0
+  readonly left: number
+  readonly width: number
+  readonly height: number
+  readonly justifyContent: 'flex-end'
+}
+let pinnedDesktopPlacement: DesktopPlacement | undefined
 
 export function anchorMiniToast(element: Element | null) {
   if (!element) return
   composers.push(element)
   return () => {
-    composers.splice(composers.indexOf(element), 1)
+    // snapshot before detaching so closing the chat never drops an active pill to the window bottom
+    if (currentPill && composers.at(-1) === element) {
+      pinnedDesktopPlacement = composerPlacement() ?? pinnedDesktopPlacement
+    }
+    const index = composers.indexOf(element)
+    if (index >= 0) composers.splice(index, 1)
   }
 }
 
-function composerPlacement() {
+function composerPlacement(): DesktopPlacement | undefined {
   const composer = composers.at(-1)
   if (!composer) return undefined
-  const { left, width, top } = composer.getBoundingClientRect()
+  const { left, width, top, height } = composer.getBoundingClientRect()
+  if (width <= 0 || height <= 0) return undefined
   return { top: 0, left, width, height: Math.max(0, top - COMPOSER_GAP), justifyContent: 'flex-end' } as const
 }
 
 function MiniToastPill({ entry }: { entry: MiniToastEntry }) {
-  const enter = useValue(0)
+  const enter = useValue(entry.closing ? 1 : 0)
   const dragY = useValue(0)
   const closingRef = useRef(entry.closing)
   closingRef.current = entry.closing
@@ -277,9 +294,13 @@ function MiniToastPill({ entry }: { entry: MiniToastEntry }) {
   useEffect(() => {
     exitStartedRef.current = false
     currentDyRef.current = 0
-    enter.set(0)
     dragY.set(0)
-    void enter.setSource(Values.timing(1, { duration: ENTER_MS, easing: [0.2, 0.85, 0.35, 1] }))
+    if (closingRef.current) {
+      enter.set(1)
+    } else {
+      enter.set(0)
+      void enter.setSource(Values.timing(1, { duration: ENTER_MS, easing: [0.2, 0.85, 0.35, 1] }))
+    }
     return () => {
       setMiniToastHeld(entry.id, false)
     }
@@ -406,20 +427,46 @@ function MiniToastStack({ bottomOffset, host }: { bottomOffset: number; host: st
   const safeBottom = useSafeAreaInsets().bottom
   const { height: keyboardHeight } = useKeyboardValues()
   const isIOS = One.platform === 'ios'
+  const targetBottom = safeBottom + effectiveBottomOffset
+  const restingBottom = useValue(targetBottom)
+  const prevShownRef = useRef(false)
+  const prevTargetRef = useRef(targetBottom)
+
+  useLayoutEffect(() => {
+    const visible = Boolean(entry && shown)
+    const wasVisible = prevShownRef.current
+    prevShownRef.current = visible
+    if (!isIOS) return
+    // keep a dismissing pill in place while it fades down and out
+    if (entry?.closing) return
+    if (!visible || !wasVisible) {
+      prevTargetRef.current = targetBottom
+      restingBottom.set(targetBottom)
+      return
+    }
+    if (prevTargetRef.current === targetBottom) return
+    prevTargetRef.current = targetBottom
+    void restingBottom.setSource(Values.timing(targetBottom, { duration: ENTER_MS, easing: [0.2, 0.85, 0.35, 1] }))
+  }, [entry, isIOS, restingBottom, shown, targetBottom])
+
   const motion = useMemo(
     () =>
       isIOS
         ? {
-            bottom: Values.add(Values.max(safeBottom + effectiveBottomOffset, keyboardHeight), 14),
+            bottom: Values.add(Values.max(restingBottom, keyboardHeight), 14),
           }
         : undefined,
-    [effectiveBottomOffset, isIOS, keyboardHeight, safeBottom],
+    [isIOS, keyboardHeight, restingBottom],
   )
+  const desktopStyle = isIOS
+    ? undefined
+    : (entry && (entry.closing ? pinnedDesktopPlacement ?? composerPlacement() : composerPlacement() ?? pinnedDesktopPlacement))
+      || { bottom: effectiveBottomOffset + 20 }
   return (
     <div
       {...(isIOS ? pillViewportMobile : pillViewportDesktop)}
       motion={motion}
-      style={isIOS ? undefined : entry && composerPlacement() || { bottom: effectiveBottomOffset + 20 }}
+      style={desktopStyle}
       role="region"
       aria-live="polite"
       aria-label="Notifications"
@@ -444,7 +491,8 @@ export function MiniToastSheetViewport({ raised }: { raised: boolean }) {
     sheetHosts.push(id)
     for (const listener of sheetHostListeners) listener()
     return () => {
-      sheetHosts.splice(sheetHosts.indexOf(id), 1)
+      const index = sheetHosts.indexOf(id)
+      if (index >= 0) sheetHosts.splice(index, 1)
       for (const listener of sheetHostListeners) listener()
     }
   }, [id, raised])

@@ -231,6 +231,10 @@ impl ArtifactManifest {
     }
 
     pub fn read_if_exists(path: &Path) -> Result<Option<Self>> {
+        // a crash can leave the file named but empty, and the record rebuilds it
+        if path.metadata().is_ok_and(|file| file.len() == 0) {
+            return Ok(None);
+        }
         crate::paths::read_json_opt(path)
     }
 
@@ -992,12 +996,27 @@ fn compact_history_for_retention(
             next_check = Instant::now() + Duration::from_millis(200);
         }
         let line = line?;
+        // a host crash zero-fills the blocks it never wrote. they hold nothing, so their length is
+        // the whole of them; anything else on the line still has to parse.
+        let written = line.trim_start_matches('\0');
+        let unwritten = line.len() - written.len();
+        if unwritten > 0 {
+            tracing::warn!(
+                unwritten,
+                "agent history lost its last writes to a host crash"
+            );
+            if written.trim().is_empty() {
+                writeln!(compressed, r#"{{"kind":"unwritten","bytes":{unwritten}}}"#)?;
+                continue;
+            }
+        }
+        let line = written;
         if line.trim().is_empty() {
             compressed.write_all(b"\n")?;
             continue;
         }
         // legacy logs can hold concatenated JSON objects on one line.
-        for parsed in serde_json::Deserializer::from_str(&line).into_iter::<serde_json::Value>() {
+        for parsed in serde_json::Deserializer::from_str(line).into_iter::<serde_json::Value>() {
             let value = parsed.context("decode agent history")?;
             // an event this build no longer models (a retired variant) is kept as written.
             let Ok(mut event) = <Event as serde::Deserialize>::deserialize(&value) else {
@@ -1981,6 +2000,22 @@ mod tests {
 
         let truncated = format!("{}{{", input.trim_end());
         assert!(compact_history(std::io::Cursor::new(truncated)).is_err());
+
+        // the zeroed end a host crash left keeps every event before it (e448379 on beast2).
+        let crashed = format!("{input}{}", "\0".repeat(3683));
+        let compact = compact_history(std::io::Cursor::new(crashed)).expect("compact zeroed end");
+        let mut decoded = String::new();
+        std::io::Read::read_to_string(
+            &mut flate2::read::GzDecoder::new(&compact.gz[..]),
+            &mut decoded,
+        )
+        .expect("gunzip");
+        assert_eq!(decoded.lines().count(), 3);
+        assert_eq!(
+            decoded.lines().last(),
+            Some(r#"{"kind":"unwritten","bytes":3683}"#)
+        );
+        assert!(compact_history(std::io::Cursor::new(format!("{input}\0\0{{"))).is_err());
 
         // a send outcome whose delivery status was later retired (s347827 on studio-64).
         let retired = r#"{"kind":"send_outcome","ts_ms":1797006652717,"message_id":"local:cli:mc-h39p4gbj818h:1797006652583:7ac240526d39","delivery":{"status":"cold_target","idle_ms":4041970},"machine_id":"mc-3aa87nk0z4j17"}"#;
