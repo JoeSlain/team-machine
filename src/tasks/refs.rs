@@ -2018,6 +2018,7 @@ pub(super) fn scan_files_listed_matching(
     keep: &dyn Fn(&TaskRecord) -> bool,
 ) -> Result<Vec<Arc<TaskRecord>>> {
     if let Some(only) = only {
+        lane_read_phase(LaneReadPhase::ReadingMatchingTasks);
         let mut candidates = Vec::with_capacity(only.len());
         let mut fingerprints = Vec::with_capacity(only.len());
         for id in only {
@@ -2039,18 +2040,9 @@ pub(super) fn scan_files_listed_matching(
             keep,
         );
     }
-    let listing = match md_listing_stamped(dir) {
-        Ok(listing) => listing,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(error) if complete => {
-            return Err(error).with_context(|| format!("read task directory {}", dir.display()));
-        }
-        Err(_) => {
-            gaps.set(true);
-            return Ok(Vec::new());
-        }
-    };
-    scan_task_listing_matching(&listing, complete, gaps, keep_cached, keep)
+    with_task_listing(dir, complete, gaps, |listing| {
+        scan_task_listing_matching(listing, complete, gaps, keep_cached, keep)
+    })
 }
 
 /// Every task in `dir` as a cached entry (full for open tasks, compact summary
@@ -2060,6 +2052,18 @@ pub(super) fn scan_files_listed_cached(
     complete: bool,
     gaps: &Cell<bool>,
 ) -> Result<Vec<CachedTaskEntry>> {
+    with_task_listing(dir, complete, gaps, |listing| {
+        scan_task_listing_cached(listing, complete, gaps)
+    })
+}
+
+fn with_task_listing<T>(
+    dir: &Path,
+    complete: bool,
+    gaps: &Cell<bool>,
+    read: impl FnOnce(&CachedListing) -> Result<Vec<T>>,
+) -> Result<Vec<T>> {
+    lane_read_phase(LaneReadPhase::ListingFiles);
     let listing = match md_listing_stamped(dir) {
         Ok(listing) => listing,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -2071,7 +2075,8 @@ pub(super) fn scan_files_listed_cached(
             return Ok(Vec::new());
         }
     };
-    scan_task_listing_cached(&listing, complete, gaps)
+    lane_read_phase(LaneReadPhase::ReadingEntireLane);
+    read(&listing)
 }
 
 pub(super) fn scan_task_listing_cached(

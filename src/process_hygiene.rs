@@ -968,10 +968,10 @@ fn linux_proc_tree_cpu_cs(pid: u32, clk_tck: u64) -> Option<u64> {
     parse_linux_proc_stat_tree_cpu_cs(&stat, clk_tck)
 }
 
-/// index the census once. a reparented job still counts through its process group.
+/// index the census once. a reparented job still counts through its process group, and one that left the group too through the grant's members.
 pub(crate) fn window_cpu_sampler(
     rows: &[PsRow],
-) -> impl Fn(u32, Option<u32>) -> WindowCpuSample + '_ {
+) -> impl Fn(u32, Option<u32>, &[(u32, u64)]) -> WindowCpuSample + '_ {
     let mut children = HashMap::<u32, Vec<u32>>::new();
     for row in rows {
         children.entry(row.ppid).or_default().push(row.pid);
@@ -982,10 +982,15 @@ pub(crate) fn window_cpu_sampler(
         let raw = unsafe { libc::sysconf(libc::_SC_CLK_TCK) };
         u64::try_from(raw).ok().filter(|&v| v > 0).unwrap_or(100)
     };
-    move |holder_pid, pgid| {
+    move |holder_pid, pgid, detached| {
         let mut members = HashSet::new();
         let mut ordered = Vec::new();
-        let mut queue = std::collections::VecDeque::from([(holder_pid, 1usize)]);
+        let mut queue: std::collections::VecDeque<_> = detached
+            .iter()
+            .filter(|&&(pid, start)| crate::windows::holder_alive(pid, start))
+            .map(|&(pid, _)| (pid, 1usize))
+            .chain([(holder_pid, 1)])
+            .collect();
         while let Some((pid, depth)) = queue.pop_front() {
             if pid > 1 && members.insert(pid) {
                 ordered.push(pid);
@@ -2439,7 +2444,7 @@ mod tests {
             .unwrap();
         let sample = || {
             let rows = scan_ps().unwrap();
-            window_cpu_sampler(&rows)(job.id(), Some(job.id())).tree_cpu_cs
+            window_cpu_sampler(&rows)(job.id(), Some(job.id()), &[]).tree_cpu_cs
         };
         let first = sample();
         std::thread::sleep(std::time::Duration::from_secs(2));

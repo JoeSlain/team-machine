@@ -681,6 +681,7 @@ fn codesign_peer_agent(path: &Path) -> Result<()> {
     if cfg!(not(target_os = "macos")) {
         return Ok(());
     }
+    set_agent_uuid(path)?;
     let out = Command::new("codesign")
         .args([
             "--force",
@@ -772,42 +773,67 @@ fn unsigned_peer_agent_sha256(path: &Path) -> Result<String> {
     Ok(crate::federation::sha256_hex(&bytes))
 }
 
+/// the agent's fixed LC_UUID, as in scripts/deploy/codesign-stable.ts: macOS keys local network answers by it.
+const AGENT_UUID: [u8; 16] = *b"tmagenT\0\x80\0\0\0\0\0\0\x01";
+
+fn set_agent_uuid(path: &Path) -> Result<()> {
+    const LC_UUID: u32 = 0x1b;
+    let mut bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+    let at = macho_command(&bytes, |cmd, _| cmd == LC_UUID)
+        .with_context(|| format!("find the LC_UUID of {}", path.display()))?;
+    bytes
+        .get_mut(at + 8..at + 24)
+        .context("truncated Mach-O uuid command")?
+        .copy_from_slice(&AGENT_UUID);
+    // macOS refuses a signed program rewritten in place.
+    let staged = tempfile::NamedTempFile::new_in(path.parent().context("agent has no directory")?)?;
+    std::fs::write(staged.path(), &bytes)?;
+    std::fs::set_permissions(staged.path(), std::fs::metadata(path)?.permissions())?;
+    staged.persist(path).context("write the agent's LC_UUID")?;
+    Ok(())
+}
+
 /// `codesign --remove-signature` leaves a host-dependent `__LINKEDIT` vmsize (macOS 26 keeps the signed
 /// page rounding, macOS 27 shrinks it) and nothing else differs, so the agent identity digest ignores
 /// that one field.
 fn zero_linkedit_vmsize(bytes: &mut [u8]) -> Result<()> {
-    const MH_MAGIC_64: u32 = 0xfeed_facf;
     const LC_SEGMENT_64: u32 = 0x19;
+    let at = macho_command(bytes, |cmd, body| {
+        cmd == LC_SEGMENT_64 && body.starts_with(b"__LINKEDIT\0")
+    })?;
+    bytes
+        .get_mut(at + 32..at + 40)
+        .context("truncated Mach-O segment command")?
+        .fill(0);
+    Ok(())
+}
+
+/// the offset of the first load command `matches` accepts, given its type and what follows its size.
+fn macho_command(bytes: &[u8], matches: impl Fn(u32, &[u8]) -> bool) -> Result<usize> {
+    const MH_MAGIC_64: u32 = 0xfeed_facf;
     const HEADER_LEN: usize = 32;
-    let word = |bytes: &[u8], at: usize| -> Option<u32> {
+    let word = |at: usize| -> Option<u32> {
         Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?))
     };
-    if word(bytes, 0) != Some(MH_MAGIC_64) {
-        bail!("peer agent is not a thin 64-bit little-endian Mach-O");
+    if word(0) != Some(MH_MAGIC_64) {
+        bail!("not a thin 64-bit little-endian Mach-O");
     }
-    let ncmds = word(bytes, 16).context("truncated Mach-O header")?;
     let mut at = HEADER_LEN;
-    for _ in 0..ncmds {
-        let cmd = word(bytes, at).context("truncated Mach-O load command")?;
-        let size = word(bytes, at + 4).context("truncated Mach-O load command")? as usize;
+    for _ in 0..word(16).context("truncated Mach-O header")? {
+        let cmd = word(at).context("truncated Mach-O load command")?;
+        let size = word(at + 4).context("truncated Mach-O load command")? as usize;
         if size < 8 {
             bail!("malformed Mach-O load command size {size}");
         }
-        if cmd == LC_SEGMENT_64 {
-            let name = bytes
-                .get(at + 8..at + 24)
-                .context("truncated Mach-O segment command")?;
-            if name.starts_with(b"__LINKEDIT\0") {
-                bytes
-                    .get_mut(at + 32..at + 40)
-                    .context("truncated Mach-O segment command")?
-                    .fill(0);
-                return Ok(());
-            }
+        let body = bytes
+            .get(at + 8..at + size)
+            .context("truncated Mach-O load command")?;
+        if matches(cmd, body) {
+            return Ok(at);
         }
         at += size;
     }
-    bail!("peer agent has no __LINKEDIT segment")
+    bail!("Mach-O load command not found")
 }
 
 fn verified_peer_agent_sha256(path: &Path) -> Result<String> {

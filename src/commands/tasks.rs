@@ -1321,7 +1321,7 @@ where
     let progress: Vec<_> = (0..items.len())
         .map(|_| {
             std::sync::Arc::new(std::sync::Mutex::new(tasks::LaneReadProgress {
-                phase: tasks::LaneReadPhase::Starting,
+                phase: tasks::LaneReadPhase::Queued,
                 advanced_at: started,
             }))
         })
@@ -1331,6 +1331,7 @@ where
         let (tx, read, filter) = (tx.clone(), read.clone(), filter.clone());
         let progress = progress[index].clone();
         std::thread::spawn(move || {
+            progress.lock().unwrap().phase = tasks::LaneReadPhase::OpeningLane;
             tasks::LANE_READ_PROGRESS.with(|slot| *slot.borrow_mut() = Some(progress));
             let _ = tx.send((index, read(&item, &filter)));
         });

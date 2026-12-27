@@ -1,5 +1,5 @@
 import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
-import { Portal, PortalHost } from '~/interface/platform/overlayPortals'
+import { Portal, PortalHost, portalLayer } from '~/interface/platform/overlayPortals'
 import { overlayAbsoluteFill } from '~/interface/platform/overlayAbsoluteFill'
 import { style, type Value } from 'one'
 import { Values, useValue } from 'one/values'
@@ -443,7 +443,7 @@ export function SharedMobileComposerProvider({ children }: { children: ReactNode
                 <PortalHost name="team-machine-pip-trash" style={{ ...overlayAbsoluteFill, zIndex: 100005 }} />
               </div>
             </Portal>
-            <Portal hostName={mountedPlacedSurface?.host ?? 'root'} name="team-machine-placed-composer" style={{ zIndex: 100002 }}>
+            <Portal hostName={mountedPlacedSurface?.host ?? 'root'} name="team-machine-placed-composer" style={portalLayer(100002)}>
                 {mountedPlacedSurface ? (
                   <div {...overlayLayer} style={{
                       left: mountedPlacedSurface.frameLeftInset ?? 0,

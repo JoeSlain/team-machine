@@ -130,7 +130,7 @@ pub struct WindowEntry {
     pub pgid: Option<u32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) maintenance_reserves_core: bool,
-    /// a quiet window's workload by pid and kernel start identity; a process that detaches to pid 1 stays a member and is never governed as outside work.
+    /// a quiet window's workload by pid and kernel start identity; a process that detaches to pid 1 stays a member and is never governed as outside work. a heavy window lists only the descendants that detached, so its CPU sample can start from them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub members: Vec<(u32, u64)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -626,8 +626,13 @@ pub fn sample_heavy_jobs(
         return Default::default();
     };
     let sample = crate::process_hygiene::window_cpu_sampler(&rows);
-    due.map(|grant| (grant.id.clone(), sample(grant.holder_pid, grant.pgid)))
-        .collect()
+    due.map(|grant| {
+        (
+            grant.id.clone(),
+            sample(grant.holder_pid, grant.pgid, &grant.members),
+        )
+    })
+    .collect()
 }
 
 pub fn without_lent(state: &WindowState, lent: &std::collections::HashSet<String>) -> WindowState {

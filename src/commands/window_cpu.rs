@@ -13,6 +13,9 @@ use crate::process_env::{rusage, ticks_per_ns};
 // reaped-child counters still carry children that exit between samples.
 pub(super) const INTERVAL: Duration = Duration::from_millis(100);
 
+/// the shortest gap between two updates of a grant's members, well under the lending sample's.
+pub(super) const MEMBERS_INTERVAL: Duration = Duration::from_secs(5);
+
 pub(super) struct Budget {
     root: u32,
     cores: f64,
@@ -24,6 +27,8 @@ pub(super) struct Budget {
     charged: u64,
     debt_ticks: f64,
     ticks_per_ns: Option<f64>,
+    /// live descendants launchd adopted outside the command's group: neither the parent chain nor the group leads to them.
+    pub(super) detached: Vec<(u32, u64)>,
 }
 
 impl Budget {
@@ -39,6 +44,7 @@ impl Budget {
             charged: 0,
             debt_ticks: 0.0,
             ticks_per_ns: ticks_per_ns(),
+            detached: Vec::new(),
         }
     }
 
@@ -79,6 +85,7 @@ impl Budget {
             members.push((pid, start, first));
         }
         let mut present = HashSet::with_capacity(members.len());
+        self.detached.clear();
         for (pid, start, first) in members {
             let info = match rusage(pid) {
                 Ok(info) => info,
@@ -121,6 +128,9 @@ impl Budget {
             if found_start != start {
                 self.retired.insert((pid, start));
                 continue;
+            }
+            if bsd.pbi_ppid == 1 && bsd.pbi_pgid != self.root {
+                self.detached.push((pid, start));
             }
             let own = info.ri_user_time.saturating_add(info.ri_system_time);
             let parent = identities

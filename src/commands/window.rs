@@ -1621,8 +1621,9 @@ fn run_in_window_terms(
                 && !quiet_deferred
                 && let Decision::Wait(current) | Decision::Drain(current) = &decision
                 && !timed_out()
-                // a quiet loan lends the host to quiet work: heavy requests wait it out
-                && windows::quiet_loan_until_ms(&machine.id, measured.now_ms).is_none()
+                // a loan protects quiet sampling, but an existing heavy job can outlast the loan.
+                && (matches!(queued_decision, Decision::Drain(_))
+                    || windows::quiet_loan_until_ms(&machine.id, measured.now_ms).is_none())
                 && let Some(reason) =
                     windows::watchdog::contended_wait(state, me, &policy, measured.now_ms, current)
             {
@@ -3020,6 +3021,8 @@ fn run_command(
             budget = (kind == WindowKind::Heavy)
                 .then(|| cpu::Budget::new(pgid, me.cores.max(1), Arc::clone(&anchored)));
         }
+        #[cfg(target_os = "macos")]
+        let (mut members, mut members_published) = (Vec::new(), None);
         let mut forks_seen = 0;
         let mut exit_event = crate::process_exit::subscribe(child.id()).ok().flatten();
         let mut exited = false;
@@ -3158,6 +3161,22 @@ fn run_command(
             if let Some(budget) = budget.as_mut() {
                 // accounting failures take the same teardown as every other error.
                 budget.tick(watch.is_running())?;
+                // other jobs' samples follow the holder and its group, so name each new descendant that left both. a busy gate is tried again next tick.
+                if !me.borrowed_quiet
+                    && members_published
+                        .is_none_or(|at: Instant| at.elapsed() >= cpu::MEMBERS_INTERVAL)
+                    && budget.detached.iter().any(|key| !members.contains(key))
+                    && windows::try_gate(Duration::ZERO, |state| {
+                        if let Some(grant) = state.grants.iter_mut().find(|grant| grant.id == me.id)
+                        {
+                            grant.members.clone_from(&budget.detached);
+                        }
+                    })?
+                    .is_some()
+                {
+                    members.clone_from(&budget.detached);
+                    members_published = Some(Instant::now());
+                }
             }
             // macOS records forks from kevent. this census is the linux backstop;
             // on macOS it can block in a vnode read and never reach the timeout.

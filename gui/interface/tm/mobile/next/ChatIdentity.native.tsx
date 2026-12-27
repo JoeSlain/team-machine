@@ -6,7 +6,7 @@ import { useTeamMachineMachineRowsSelector, useTeamMachineSessions } from '~/fea
 import type { MachineRow, SessionRow } from '~/features/tm/zeroSchema'
 import { column } from '~/interface/layout'
 import { overlayAbsoluteFill } from '~/interface/platform/overlayAbsoluteFill'
-import { Portal } from '~/interface/platform/overlayPortals'
+import { Portal, portalLayer } from '~/interface/platform/overlayPortals'
 import { useAppSkinId } from '~/interface/skins/skinPref'
 import { dismissMobileKeyboard } from '~/interface/tm/mobile/keyboardControl'
 import { compactMachineLabels } from '../../overviewModel'
@@ -228,4 +228,4 @@ const capsuleShell = style(column, {
   borderRadius: CAPSULE_RADIUS,
 })
 // above the board sheet, the pip deck and the placed composer.
-const infoLayer = { ...overlayAbsoluteFill, zIndex: 100003 } as const
+const infoLayer = { ...overlayAbsoluteFill, ...portalLayer(100003) } as const
