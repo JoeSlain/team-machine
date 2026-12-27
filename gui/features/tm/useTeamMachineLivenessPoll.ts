@@ -17,6 +17,7 @@ import { setAppFeedbackTarget } from "./appFeedback";
 import type { CloudConnectionMode, CloudSyncState } from "./cloud/cloudConnectionRuntime";
 import { useZeroConnectionState } from "./zeroClient";
 import { isAppInUse } from "./appInUse";
+import { loadConnectionProfile, resolveConnectionEndpointDetailed } from "./connectionProfile";
 
 const INITIAL_VERSION_TIMEOUT_MS = 2_000;
 const LIVE_VERSION_TIMEOUT_MS = 5_000;
@@ -63,6 +64,11 @@ export function useTeamMachineLivenessPoll({
   const zeroConnected = useZeroConnectionState().name === "connected";
   const readZeroConnected = useEffectEvent(() => zeroConnected);
   const readHasSessionRows = useEffectEvent(() => hasSessionRows);
+  // away from home the private route can sleep for seconds after the app returns. this only records when each route answers.
+  const recordRoutesOnReturn = useEffectEvent(() => {
+    const profile = recordingPerformance ? loadConnectionProfile() : null;
+    if (profile) void resolveConnectionEndpointDetailed(profile, undefined, 6, { targetRole: "coordinator" });
+  });
   const updateRetryRef = useRef<() => void>(undefined);
   const probeLivenessRef = useRef<() => void>(undefined);
   useEffect(() => {
@@ -257,6 +263,7 @@ export function useTeamMachineLivenessPoll({
         const nextActive = isAppInUse(state);
         const resumed = !active && nextActive;
         active = nextActive;
+        if (resumed) recordRoutesOnReturn();
         if (resumed && !running) {
           clearTimeout(retry);
           void runLoad();
