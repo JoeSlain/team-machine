@@ -9,6 +9,9 @@ import { useDockBesideChat } from './dockSheetColumn'
 import { closeChatSidePage, openChatSidePage, useChatSidePage, type SheetPage } from './chatSidePage'
 import { setDockSheetDetent } from './DockSheet.native'
 import { closeFeedPanel } from './feedPanelState'
+import { WidgetPageOpen, type OpenWidgetPage } from '../../widgets/widgetData'
+import { widgetPageAt } from '../../widgets/WidgetPage'
+import { WidgetPageList } from './widgets/WidgetPageScreen.native'
 
 const Swift = iOS
 
@@ -20,6 +23,10 @@ export function useSheetEdges() {
   const { left, right } = useSafeAreaInsets()
   return useMemo(() => ({ paddingLeft: left + SHEET_EDGE, paddingRight: right + SHEET_EDGE }), [left, right])
 }
+
+// what a page in the stack is drawn on, so the one it slides over never shows through.
+// this is the sheet's own color in light and dark, where systemBackground would be black
+const PageGround = createContext<string>(systemColor.secondarySystemGroupedBackground)
 
 const PushPage = createContext<((page: SheetPage) => void) | null>(null)
 
@@ -54,6 +61,10 @@ export function SheetStack({ children }: { children: ReactNode }) {
   )
 }
 
+function WidgetSheetPage({ id, item }: { id: string; item?: string }) {
+  return <WidgetPageList id={id} item={item} active top={useSheetPageTop() + 8} />
+}
+
 // pages opened from here on slide in where they are, on the chat's side too
 const OnChatSide = createContext(false)
 
@@ -78,6 +89,11 @@ function SheetLevel({ children }: { children: ReactNode }) {
     setPage(next)
     setOpen(true)
   }, [besideChat, id])
+  const openWidget = useCallback<OpenWidgetPage>((route, definition) => {
+    const page = widgetPageAt(route, definition)
+    if (page) push({ reading: true, title: page.title, content: <WidgetSheetPage id={page.id} item={page.item} /> })
+    return !!page
+  }, [push])
   // folding the Duo brings the page being read into the sheet, and unfolding puts it back
   const moved = split ? (besideChat && open && page?.reading ? page : undefined) : openBeside ? chatSide.page : undefined
   useLayoutEffect(() => {
@@ -95,7 +111,9 @@ function SheetLevel({ children }: { children: ReactNode }) {
   return (
     <div {...level} ref={measure}>
       <PushPage.Provider value={push}>
-        <PageOpen.Provider value={open || openBeside}>{children}</PageOpen.Provider>
+        <WidgetPageOpen.Provider value={openWidget}>
+          <PageOpen.Provider value={open || openBeside}>{children}</PageOpen.Provider>
+        </WidgetPageOpen.Provider>
       </PushPage.Provider>
       <PageSlot open={open} onOpenChange={setOpen} page={page} height={height} />
     </div>
@@ -113,14 +131,16 @@ export function ChatSidePages({ ground, divider }: { ground: string; divider: Re
     ...page,
     content: (
       <OnChatSide.Provider value>
-        <div key={visit} {...level} style={{ backgroundColor: ground }}>{page.content}</div>
+        <div key={visit} {...level}>{page.content}</div>
         {divider}
       </OnChatSide.Provider>
     ),
-  }, [divider, ground, page, visit])
+  }, [divider, page, visit])
   return (
     <div {...chatSide} ref={measure}>
-      <PageSlot open={open && split} onOpenChange={onChatSideChange} page={shown} height={height} />
+      <PageGround.Provider value={ground}>
+        <PageSlot open={open && split} onOpenChange={onChatSideChange} page={shown} height={height} />
+      </PageGround.Provider>
     </div>
   )
 }
@@ -136,6 +156,7 @@ const useSplitShown = () => {
 }
 
 function PageSlot({ open, onOpenChange, page, height }: { open: boolean; onOpenChange: (open: boolean) => void; page?: SheetPage; height: number }) {
+  const backgroundColor = useContext(PageGround)
   return (
     <Swift.ViewSlot name="navigationDestination" options={{ isPresented: { value: open, onChange: onOpenChange } }} style={ANCHOR}>
       <Swift.Slot height={1}>{null}</Swift.Slot>
@@ -143,7 +164,7 @@ function PageSlot({ open, onOpenChange, page, height }: { open: boolean; onOpenC
         <Swift.VStack spacing={0} swiftStyle={{ navigationTitleWithText: page?.title ?? '', ...PAGE }}>
           <Swift.Slot height={Math.max(1, height)}>
             {page ? (
-              <UI.SafeArea.Provider {...level}>
+              <UI.SafeArea.Provider {...level} style={{ backgroundColor }}>
                 <SheetPageBody>{page.content}</SheetPageBody>
               </UI.SafeArea.Provider>
             ) : null}

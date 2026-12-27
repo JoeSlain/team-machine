@@ -18,7 +18,7 @@ export function WidgetEditor({ surface, open, onClose }: { surface: WidgetSurfac
   useEffect(() => {
     if (open) setShown(surface)
   }, [open, surface])
-  const { placed, addable } = useWidgetEditor(shown, open)
+  const { placed, addable } = useWidgetEditor(shown)
   return (
     <NativeFormSheet open={open} onOpenChange={(next) => { if (!next) onClose() }} title="Widgets" dismiss="done">
       <NativeForm>

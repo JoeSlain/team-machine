@@ -1,17 +1,15 @@
-import { style, systemColor, useRouter, type Href } from 'one'
+import { style, systemColor } from 'one'
 import * as UI from 'one/ui'
 import { Children, useState, type ReactNode } from 'react'
 import type { WidgetFreshness } from '~/features/widgets/widgetDisplay'
 import { STACK_TINTS, widgetPageHref, type WidgetChartData, type WidgetMetricData, type WidgetRowAction, type WidgetRowData, type WidgetTone } from '~/features/widgets/widgetModel'
 import { useSession } from '~/features/session/useSession'
 import { CheckCircle2, ChevronDown, ChevronRight, ChevronUp, Clock, TriangleAlert, WifiOff } from '~/interface/icons/lucide'
-import { openExternalUrl } from '~/interface/platform/siteActions'
 import { column, fill, row, singleLine, textSize } from '~/interface/layout'
 import { OverviewCard, OverviewStat, OverviewStats } from '../OverviewCard'
 import { Segmented } from '../shellParts'
 import { useWidgetInstance } from '../widgets/widgetData'
 import { PageChart, PageRows } from './trendBlocks'
-import { openDockRoute } from '../mobile/next/DockSheet'
 import { rowTitleText, statusDetail, useWidgetAction, useWidgetOpen } from '../widgets/widgetTargets'
 
 // web and macOS: the widget tags drawn with the overview card the tabs use,
@@ -23,7 +21,6 @@ const stackTint = (index: number) => systemColor[STACK_TINTS[index % STACK_TINTS
 export function Widget({ size, title, to, children }: { size?: string; title?: string; symbol?: string; to?: string; children?: ReactNode }) {
   const instance = useWidgetInstance()
   const frame = instance?.frame ?? 'titled'
-  const router = useRouter()
   const parts = Children.toArray(children).filter((child) => typeof child !== 'string')
   const freshness = instance?.freshness
   const compact = size === 'tiny' || size === 'small'
@@ -45,7 +42,7 @@ export function Widget({ size, title, to, children }: { size?: string; title?: s
   const target = definition?.to
   const href = to ?? (definition?.pages?.page && !target ? widgetPageHref(definition) : undefined)
   const open = href
-    ? () => (href.startsWith('https:') ? void openExternalUrl(href) : openDockRoute(href) || router.push(href as Href))
+    ? () => openTarget(href.startsWith('https:') ? { url: href } : { route: href })
     : target ? () => openTarget(target) : undefined
   // tiny and small have no room for the line, so a non-fresh state marks the title
   const mark = compact && freshness && freshness.state !== 'fresh' && freshness.state !== 'waiting' ? freshness : undefined

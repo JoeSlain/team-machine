@@ -9,6 +9,7 @@ import { useCoverDisplay } from '../../coverDisplay'
 import { DOCK_SHEET_MIN_HEIGHT } from '../DockSheet.native'
 import { TabStack, type TabHeaderRightItems } from '../TabStack.native'
 import { useDockBesideChat } from '../dockSheetColumn'
+import { SheetStack } from '../SheetStack.native'
 
 // the Dashboard: the owner's widgets, each titled and opening its page. Edit
 // adds and removes them; a long press on one sizes or removes it.
@@ -54,7 +55,7 @@ export const WidgetDashboard = memo(function WidgetDashboard({ active, title }: 
       <WidgetEditor surface="dashboard" open={editing} onClose={() => setEditing(false)} />
     </>
   )
-  return title ? <TabStack title={title} headerRightItems={editItems}>{page}</TabStack> : page
+  return title ? <TabStack title={title} headerRightItems={editItems}>{page}</TabStack> : <SheetStack>{page}</SheetStack>
 })
 
 const NO_ROWS: readonly string[] = []

@@ -1,18 +1,23 @@
 import { router, type Href } from 'one'
-import { useState } from 'react'
+import { useContext, useState } from 'react'
 import { useTeamMachineCommands } from '~/features/tm/store'
 import { widgetPageHref, type WidgetRowAction, type WidgetRowData, type WidgetTarget } from '~/features/widgets/widgetModel'
 import { Alert } from '~/interface/platform/alert'
 import { openExternalUrl } from '~/interface/platform/siteActions'
 import { openDockRoute } from '../mobile/next/DockSheet'
 import { openMobileChat } from '../mobile/openMobileChat'
-import { useWidgetInstance } from './widgetData'
+import { useWidgetInstance, WidgetPageOpen } from './widgetData'
 
 // where a row or a widget's title leads: a chat, a task, a page, a web page,
 // or one of the widget's declared actions
 export function useWidgetOpen() {
   const instance = useWidgetInstance()
   const run = useWidgetAction()
+  const openPage = useContext(WidgetPageOpen)
+  const openRoute = (route: string) => {
+    if (instance && openPage?.(route, instance.definition)) return
+    if (!openDockRoute(route)) void router.push(route as Href)
+  }
   return (target: WidgetTarget) => {
     if ('session' in target) {
       if (instance?.openSession) instance.openSession(target.session)
@@ -30,10 +35,6 @@ export function useWidgetOpen() {
       if (action) run.start({ ...action, id: target.action, args: target.args ?? {} })
     }
   }
-}
-
-const openRoute = (route: string) => {
-  if (!openDockRoute(route)) void router.push(route as Href)
 }
 
 // runs an action on the machine that published the widget, after its

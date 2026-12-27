@@ -14,7 +14,7 @@ import {
 } from '~/features/widgets/widgetModel'
 import { useQuery } from '~/features/tm/zeroClient'
 import { useFixtureRows } from '~/features/tm/conformanceScenarioContext'
-import { machineConfigCatalogs, machineConfigCatalogGlobals } from '~/features/tm/data/machineConfigCatalog/queries'
+import { machineConfigCatalogGlobals } from '~/features/tm/data/machineConfigCatalog/queries'
 import type { WidgetDefinition } from '~/features/widgets/widgetModel'
 import { nowMs } from '~/features/tm/now'
 import { uiState } from '../uiState'
@@ -27,10 +27,9 @@ const useWidgetLayouts = () => widgetLayouts.use()
 // widgets this device already placed on its own, so one the person removes stays removed
 const placedWidgets = uiState<string[]>('widgetsPlaced', [], (stored): stored is string[] => Array.isArray(stored) && stored.every((id) => typeof id === 'string'))
 
-function useWidgets(surface: WidgetSurface, editing = false) {
-  const layouts = useWidgetLayouts()
-  const projects = editing || layouts[surface].some(placement => placement.widget.includes(':'))
-  const [rows] = useQuery(projects ? machineConfigCatalogs : machineConfigCatalogGlobals)
+// a machine's own row carries its projects' widgets too
+function useWidgetCatalog() {
+  const [rows] = useQuery(machineConfigCatalogGlobals)
   const catalogs = useFixtureRows()?.machineConfigCatalogs ?? rows
   return useMemo(() => {
     const catalog = new Map<string, WidgetDefinition>()
@@ -40,12 +39,20 @@ function useWidgets(surface: WidgetSurface, editing = false) {
         if (!catalog.has(id)) catalog.set(id, widget)
       }
     }
+    return catalog
+  }, [catalogs])
+}
+
+function useWidgets(surface: WidgetSurface) {
+  const layouts = useWidgetLayouts()
+  const catalog = useWidgetCatalog()
+  return useMemo(() => {
     const placed = layouts[surface].flatMap(placement => {
       const definition = catalog.get(legacy[placement.widget] ?? placement.widget)
       return definition ? [{ placement, definition }] : []
     })
     return { catalog, placed }
-  }, [layouts, catalogs, surface])
+  }, [layouts, catalog, surface])
 }
 
 // a widget that names a surface lands there the first time this device's catalog shows it
@@ -65,17 +72,7 @@ export function useSurfaceWidgets(surface: WidgetSurface) {
 }
 
 // the widget a page shows, by the id its route names
-export function useWidget(id: string): WidgetDefinition | undefined {
-  const [rows] = useQuery(machineConfigCatalogs)
-  const catalogs = useFixtureRows()?.machineConfigCatalogs ?? rows
-  return useMemo(() => {
-    for (const row of catalogs ?? []) {
-      const widget = row.plugin_catalog?.find((entry) => widgetId(entry) === id)
-      if (widget) return widget
-    }
-    return undefined
-  }, [catalogs, id])
-}
+export const useWidget = (id: string): WidgetDefinition | undefined => useWidgetCatalog().get(id)
 
 export const widgetActions = {
   add(surface: WidgetSurface, widget: string, size: WidgetSize) {
@@ -100,8 +97,8 @@ export const SURFACE_TITLE: Record<WidgetSurface, string> = { dashboard: 'Dashbo
 export const NO_WIDGETS = 'No widgets. Add some with Edit.'
 
 // the editor's two lists: what sits on the surface, and what can be added to it
-export function useWidgetEditor(surface: WidgetSurface, open = true) {
-  const { placed, catalog } = useWidgets(surface, open)
+export function useWidgetEditor(surface: WidgetSurface) {
+  const { placed, catalog } = useWidgets(surface)
   const order = Object.values(legacy)
   const rank = (id: string) => order.includes(id) ? order.indexOf(id) : order.length
   return {

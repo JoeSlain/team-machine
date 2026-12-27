@@ -681,6 +681,48 @@ pub(crate) fn configured_projects_present(machine_id: Option<&str>) -> Result<Ve
     configured_projects_from_global_engine(machine_id, RootScan::Present)
 }
 
+/// where each configured project's primary checkout is, skipping absent roots like
+/// [`configured_projects_present`]. it reads no branch, HEAD or first commit, which a task lookup
+/// would otherwise ask Git for in every project.
+pub(crate) fn configured_checkouts_present() -> Result<Vec<PathBuf>> {
+    let mut checkouts = Vec::new();
+    for raw in configured_project_roots()?
+        .iter()
+        .filter(|path| !path.trim().is_empty())
+    {
+        let path = PathBuf::from(crate::paths::expand_home(raw));
+        match std::fs::metadata(&path) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => bail!("configured project is not a directory: {}", path.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("inspect configured project {}", path.display()));
+            }
+        }
+        // one retry, as in [`ProjectRecord::derive`]: a stalled read is not a missing repository
+        let root = crate::git::toplevel(&path)
+            .or_else(|| crate::git::toplevel(&path))
+            .and_then(|root| match crate::git::primary_worktree(&root) {
+                Some(primary) if primary != root => crate::git::toplevel(&primary),
+                _ => Some(root),
+            })
+            .ok_or_else(|| rejected_by_git(&path))?;
+        if !checkouts.contains(&root) {
+            checkouts.push(root);
+        }
+    }
+    Ok(checkouts)
+}
+
+fn rejected_by_git(path: &Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "git rejected configured project {}: {}",
+        path.display(),
+        rejection_reason(path, &["rev-parse", "--show-toplevel"])
+    )
+}
+
 /// the configured projects Git can read here, for callers whose own work does
 /// not depend on every project. a root that is absent, unreadable or rejected
 /// by Git is skipped with a note on stderr naming it and Git's reason, so a
@@ -886,11 +928,7 @@ fn projects_from_paths(
                     path.display(),
                     rejection_reason(&path, &["rev-parse", "--show-toplevel"])
                 ),
-                RootScan::Complete | RootScan::Present => bail!(
-                    "git rejected configured project {}: {}",
-                    path.display(),
-                    rejection_reason(&path, &["rev-parse", "--show-toplevel"])
-                ),
+                RootScan::Complete | RootScan::Present => return Err(rejected_by_git(&path)),
             }
         } else if !out.iter().any(|row| row.project_id == project.project_id) {
             out.push(project);

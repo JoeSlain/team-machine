@@ -306,17 +306,18 @@ func processList() throws -> [String]? {
   }
 }
 
+func readJSON(_ url: URL) -> [String: Any]? {
+  guard let data = try? Data(contentsOf: url) else { return nil }
+  return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+}
+
 // keep recording desktops clear without closing work. track only window identities, never titles.
 func tidyBackgroundWindows(_ windows: [[String: Any]]) {
   let root = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".team-machine")
   let state = root.appendingPathComponent("state/desktop-windows.json")
-  func read(_ url: URL) -> [String: Any]? {
-    guard let data = try? Data(contentsOf: url) else { return nil }
-    return try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-  }
-  guard let host = read(root.appendingPathComponent("machine.json"))?["label"] as? String,
+  guard let host = readJSON(root.appendingPathComponent("machine.json"))?["label"] as? String,
         ["studio-64", "pro-128", "pro-64", "mini-16", "ci-64", "air-24", "air-16"].contains(host) else { return }
-  let before = read(state) as? [String: Double] ?? [:]
+  let before = readJSON(state) as? [String: Double] ?? [:]
   let now = Date().timeIntervalSince1970
   let idle = [CGEventType.mouseMoved, .leftMouseDown, .keyDown].allSatisfy {
     CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) >= 900
@@ -346,7 +347,7 @@ func tidyBackgroundWindows(_ windows: [[String: Any]]) {
   if !dry && seen != before {
     try? JSONEncoder().encode(seen).write(to: state, options: .atomic)
   }
-  guard !stale.isEmpty, let queue = read(root.appendingPathComponent("windows/state.json")),
+  guard !stale.isEmpty, let queue = readJSON(root.appendingPathComponent("windows/state.json")),
         (queue["grants"] as? [Any])?.isEmpty == true, (queue["pending"] as? [Any])?.isEmpty == true,
         (cua("list_sessions", [:])["sessions"] as? [Any])?.isEmpty == true,
         let processes = try? processList(),
@@ -407,7 +408,8 @@ func unattendedSystemKeychainRequest(_ tree: String, _ processes: [String]) -> B
 }
 
 // securityagent names the tool, not its pid. allow anonymous fallback only if every live match is a managed build.
-func managedOrGone(_ processes: [String], matching match: (String) -> Bool) -> Bool {
+func managedOrGone(_ processes: [String], matching match: (String) -> Bool,
+                   found: (Substring, Set<Substring>) -> Void = { _, _ in }) -> Bool {
   let matches = processes.filter(match)
   if matches.isEmpty { return true }
   let home = NSHomeDirectory()
@@ -420,11 +422,15 @@ func managedOrGone(_ processes: [String], matching match: (String) -> Bool) -> B
   return matches.allSatisfy { line in
     var row = line.split(separator: " ", maxSplits: 3)
     guard row.count == 4, row[2] == uid else { return false }
+    let pid = row[0]
     var seen = Set<Substring>()
     while seen.insert(row[1]).inserted, let parent = byPID[row[1]] {
       let executable = parent[3]
       if executable == "\(home)/team-machine/.deploy/tm-agent" ||
-          (executable.hasPrefix("\(home)/actions-runner") && executable.hasSuffix("/bin/Runner.Worker")) { return true }
+          (executable.hasPrefix("\(home)/actions-runner") && executable.hasSuffix("/bin/Runner.Worker")) {
+        found(pid, seen)
+        return true
+      }
       row = parent
     }
     return false
@@ -586,9 +592,25 @@ for pass in 0..<4 {
         continue
       }
     }
+    var candidates: [String] = []
     if isAntigravity || isChromiumSafeStorage || cancelRequester != nil || isSwiftPackageKeychain {
       let fresh = try processList()
-      let safe = fresh.map { isSwiftPackageKeychain ? managedOrGone($0, matching: activeMatches) : !$0.contains(where: activeMatches) }
+      let safe = fresh.map { rows in
+        guard let githubRequester else { return !rows.contains(where: activeMatches) }
+        // the package tool can exit as soon as Deny is pressed.
+        let url = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".team-machine/windows/state.json")
+        let grants = readJSON(url)?["grants"] as? [[String: Any]] ?? []
+        return managedOrGone(rows, matching: activeMatches) { pid, ancestors in
+          guard candidates.count < 3 else { return }
+          let grant = grants.first { row in
+            guard let holder = row["holder_pid"] as? Int else { return false }
+            return ancestors.contains(Substring(String(holder)))
+          }
+          let session = grant?["session"] as? String ?? ""
+          let owner = session.range(of: #"^[a-z][0-9]{1,10}$"#, options: .regularExpression) == nil ? "" : "@"+session
+          candidates.append("\(pid):\(githubRequester)\(owner)")
+        }
+      }
       if safe != true {
         installPrompts[id] = "Keychain request held open by active requester: \(request)\(activeProcessSummary(fresh ?? processes, matching: activeMatches))"
         print("\(label) window \(id): inspect \(request)")
@@ -596,7 +618,8 @@ for pass in 0..<4 {
       }
     }
     _ = cua("click", ["pid": pid, "window_id": id, "element_token": token, "session": session])
-    attempted.append((pid, id, button, request, queued, isAntigravity || (isSecureStore && proofBuild == nil)))
+    let summary = candidates.isEmpty ? "" : " candidates [\(candidates.joined(separator: ", "))]"
+    attempted.append((pid, id, button, request + summary, queued, isAntigravity || (isSecureStore && proofBuild == nil)))
   }
   batch = []
   if !attempted.isEmpty {

@@ -16,7 +16,7 @@ pub(crate) fn command() -> Command {
 
 /// how long a checkout-shape read (toplevel, primary worktree, branch) stays cached; checkouts change
 /// rarely.
-const CHECKOUT_TTL: Duration = Duration::from_secs(30);
+pub(crate) const CHECKOUT_TTL: Duration = Duration::from_secs(30);
 
 /// how long a `HEAD` read stays cached. a burst of concurrent placements must not each fork
 /// `rev-parse`, and readers already race a concurrent commit, so a seconds-wide window adds no new
@@ -67,7 +67,7 @@ fn read_cache() -> &'static Mutex<HashMap<String, CachedRead>> {
 /// caller keeps one path for every consumer and lets several cwds inside one repo share an answer.
 /// only successful reads are cached: a path that is not a repository today can become one, and re-running
 /// one cheap read is worth more than the code to expire a negative entry.
-fn cached_read(
+pub(crate) fn cached_read(
     key: String,
     ttl: Duration,
     compute: impl FnOnce() -> Option<String>,

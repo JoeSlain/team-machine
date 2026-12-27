@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import type { WidgetDefinition } from '~/features/widgets/widgetModel'
+import { widgetId, widgetPageHref, type WidgetDefinition } from '~/features/widgets/widgetModel'
 import { WidgetBody } from './PlacedWidget'
 import { metricSlug } from '~/features/widgets/widgetDisplay'
 import { useWidgetValues } from './widgetData'
@@ -9,11 +9,20 @@ import { useWidget } from './widgetLayout'
 // values as the widget, with its own choice of range.
 export function useWidgetPage(id: string, item?: string) {
   const definition = useWidget(id)
-  return { definition, title: definition && (item ? itemTitle(definition, item) : definition.title) }
+  return { definition, title: definition && pageTitle(definition, item) }
+}
+
+// the widget page a route names, when it is one of this widget's own
+export function widgetPageAt(route: string, definition: WidgetDefinition) {
+  const [path, query] = route.split('?')
+  if (path !== widgetPageHref(definition)) return undefined
+  const item = new URLSearchParams(query).get('item') ?? undefined
+  return { id: widgetId(definition), item, title: pageTitle(definition, item) }
 }
 
 // a metric is named by its label's slug, so its label comes from the values that carry it
-function itemTitle(definition: WidgetDefinition, item: string) {
+function pageTitle(definition: WidgetDefinition, item?: string) {
+  if (!item) return definition.title
   for (const value of Object.values(definition.preview ?? {})) {
     if (!Array.isArray(value)) continue
     const metric = value.find((entry) => 'unit' in entry && metricSlug(entry.label) === item)

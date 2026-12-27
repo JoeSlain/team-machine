@@ -140,7 +140,7 @@ fn run_once(id: &str) -> Result<i32> {
     }
     let stamps = scheduled_commands::last_run_path()?;
     let mut store = scheduled_commands::LastRunStore::open(&stamps);
-    let report = scheduled_commands::fire_entry(entry, &setup.label, &setup.id, &mut store, true)?;
+    let report = scheduled_commands::fire_entry(entry, &setup.label, &setup.id, &mut store, None)?;
     println!("{}", report.detail);
     Ok(0)
 }

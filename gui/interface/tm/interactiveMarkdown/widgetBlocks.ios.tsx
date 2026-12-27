@@ -1,16 +1,14 @@
-import { style, systemColor, useRouter, type Href, type SFSymbolName } from 'one'
+import { style, systemColor, type SFSymbolName } from 'one'
 import { iOS } from 'one/ios'
 import { Children, Fragment, useState, type ReactNode } from 'react'
 import type { WidgetFreshness } from '~/features/widgets/widgetDisplay'
 import { STACK_TINTS, widgetPageHref, type WidgetChartData, type WidgetMetricData, type WidgetRowData, type WidgetTone } from '~/features/widgets/widgetModel'
 import { useSession } from '~/features/session/useSession'
-import { openExternalUrl } from '~/interface/platform/siteActions'
 import { column, fill, row, singleLine } from '~/interface/layout'
 import { InsetListRow } from '../mobile/next/InsetListRow.native'
 import { OverviewChart, OverviewStat, OverviewStats } from '../mobile/next/OverviewStats.native'
 import { useWidgetInstance } from '../widgets/widgetData'
 import { PageChart, PageRows } from './trendBlocks'
-import { openDockRoute } from '../mobile/next/DockSheet'
 import { rowTitleText, statusDetail, useWidgetAction, useWidgetOpen } from '../widgets/widgetTargets'
 
 const Swift = iOS
@@ -30,7 +28,6 @@ const COMPACT_MIN_HEIGHT: Record<string, number> = { tiny: 76, small: 76 }
 export function Widget({ size, title, symbol, to, children }: { size?: string; title?: string; symbol?: string; to?: string; children?: ReactNode }) {
   const instance = useWidgetInstance()
   const frame = instance?.frame ?? 'titled'
-  const router = useRouter()
   const parts = Children.toArray(children).filter((child) => typeof child !== 'string')
   const freshness = instance?.freshness
   const openTarget = useWidgetOpen()
@@ -38,7 +35,7 @@ export function Widget({ size, title, symbol, to, children }: { size?: string; t
   const target = definition?.to
   const href = to ?? (definition?.pages?.page && !target ? widgetPageHref(definition) : undefined)
   const open = href
-    ? () => (href.startsWith('https:') ? void openExternalUrl(href) : openDockRoute(href) || router.push(href as Href))
+    ? () => openTarget(href.startsWith('https:') ? { url: href } : { route: href })
     : target ? () => openTarget(target) : undefined
   if (frame === 'ground') {
     // a page's own summary sits on its ground, a hairline between its parts

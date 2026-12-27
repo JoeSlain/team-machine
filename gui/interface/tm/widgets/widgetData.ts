@@ -50,6 +50,10 @@ export function useWidgetValue<T>(key: string | undefined): T | undefined {
 
 export const useWidgetInstance = () => useContext(WidgetInstanceContext)
 
+// opens a widget's own page where the widget sits, for one inside a sheet; false when the route is another page
+export type OpenWidgetPage = (route: string, definition: WidgetDefinition) => boolean
+export const WidgetPageOpen = createContext<OpenWidgetPage | null>(null)
+
 // a namespace's values for one placement, read from what the app already syncs
 type Provider = (options: WidgetOptions, active: boolean) => Record<string, unknown>
 

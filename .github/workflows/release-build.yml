@@ -4,16 +4,53 @@ name: Release build
 # tag build-<version> once the web app and relay the binaries embed are on teammachine.sh; signing stays private.
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - Cargo.lock
+      - Cargo.toml
+      - crates/*/Cargo.toml
+      - rust-toolchain.toml
+      - .cargo/config.toml
+      - vendor/multer/**
+      - .github/workflows/release-build.yml
 
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_TARGET_DIR: ${{ github.workspace }}/target
 
 jobs:
+  # only the default branch can seed later tags. build just external dependencies.
+  dependencies:
+    if: ${{ !github.event.repository.private && github.event_name == 'push' }}
+    runs-on: macos-26
+    steps:
+      - &checkout
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: deps
+        with: &mac-deps
+          path: target/release
+          key: macos-26-deps-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml', 'rust-toolchain.toml', '.cargo/config.toml', 'vendor/multer/**') }}
+      - if: steps.deps.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          cargo tree --locked --edges normal --depth 1 --prefix none |
+            awk '$3 !~ /^\(\// {print "-p", $1 "@" substr($2, 2)}' |
+            xargs cargo build --release --locked -j default
+
   build:
     name: Build ${{ matrix.platform }}
-    if: ${{ !github.event.repository.private }}
+    if: ${{ !github.event.repository.private && github.event_name == 'workflow_dispatch' }}
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     timeout-minutes: 60
     strategy:
       fail-fast: false
@@ -24,17 +61,16 @@ jobs:
           - { platform: linux-arm64, runner: ubuntu-24.04-arm }
     runs-on: ${{ matrix.runner }}
     env:
-      CARGO_INCREMENTAL: '0'
-      CARGO_TARGET_DIR: ${{ github.workspace }}/target
       PLATFORM: ${{ matrix.platform }}
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
-        with:
-          persist-credentials: false
+      - *checkout
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: runner.os == 'macOS'
+        with: *mac-deps
       - name: Build
         shell: bash
         run: |
-          # A manual run on main measures a clean build using the last release's assets.
+          # A manual run on main measures the release build using the last release's assets.
           if [[ "$GITHUB_REF" == refs/heads/main ]]; then
             TM_RELEASE_TAG=$(curl -fsSL https://teammachine.sh/releases/stable)
             [[ "$TM_RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1

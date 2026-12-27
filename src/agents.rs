@@ -1408,7 +1408,7 @@ pub fn catalogs_for_projects(
             ),
         }
     }
-    Ok(statics
+    let mut contexts: Vec<_> = statics
         .into_iter()
         .map(|static_catalog| {
             let mut context = static_catalog.context;
@@ -1420,7 +1420,16 @@ pub fn catalogs_for_projects(
             );
             context
         })
-        .collect())
+        .collect();
+    // the apps read widgets only from a machine's own row, so its projects' widgets go there too
+    if let Some((own, projects)) = contexts.split_first_mut() {
+        for definition in projects.iter_mut().flat_map(|p| p.plugin_catalog.drain(..)) {
+            if !own.plugin_catalog.contains(&definition) {
+                own.plugin_catalog.push(definition);
+            }
+        }
+    }
+    Ok(contexts)
 }
 
 fn static_catalog(
@@ -1833,6 +1842,44 @@ mod tests {
                 std::fs::read_to_string(&agents).unwrap(),
                 "owned by the user\n"
             );
+        });
+    }
+
+    #[test]
+    fn a_projects_widgets_reach_the_row_every_app_reads() {
+        with_temp_home(|home| {
+            write_global_operator_fixture(home);
+            let project = tempfile::tempdir().expect("project");
+            let checkout = project.path().to_path_buf();
+            let plugin = checkout.join(".team-machine/plugins/pace");
+            std::fs::create_dir_all(&plugin).unwrap();
+            for (name, body) in [
+                (
+                    "plugin.ts",
+                    "import { definePlugin } from 'team-machine'\nexport default definePlugin({ title: 'Pace', symbol: 'clock' })\n",
+                ),
+                (
+                    "medium.md",
+                    r#"<Widget size="medium" title="Pace" symbol="clock"><MetricGrid data="pace.now" /></Widget>"#,
+                ),
+                ("preview.json", r#"{"pace.now":[]}"#),
+            ] {
+                std::fs::write(plugin.join(name), body).unwrap();
+            }
+            crate::config_engine::trust_repository_for_tests(&checkout);
+            let project = crate::projects::ProjectRecord::derive(&checkout, None);
+            let catalogs = super::catalogs_for_projects(std::slice::from_ref(&project)).unwrap();
+            assert_eq!(catalogs[0].project_id, None);
+            let widget = catalogs[0]
+                .plugin_catalog
+                .iter()
+                .find(|widget| widget["id"] == "pace")
+                .expect("the project's widget");
+            assert_eq!(
+                widget["scope"],
+                crate::projects::fleet_project_id(&project).as_str()
+            );
+            assert!(catalogs[1].plugin_catalog.is_empty());
         });
     }
 

@@ -361,7 +361,7 @@ pub(crate) fn run_messenger_schedule(id: &str, machine_id: &str, label: &str) ->
         .find(|entry| entry.global && entry.key == id && entry.options().messenger.is_some())
         .context("no global schedule with a messenger grant by that id")?;
     let mut store = LastRunStore::open(&last_run_path()?);
-    Ok(fire_entry(entry, label, machine_id, &mut store, true)?.detail)
+    Ok(fire_entry(entry, label, machine_id, &mut store, None)?.detail)
 }
 
 pub(crate) fn fire_entry(
@@ -369,7 +369,7 @@ pub(crate) fn fire_entry(
     machine_label: &str,
     machine_id: &str,
     store: &mut LastRunStore,
-    force: bool,
+    tick_ms: Option<u64>,
 ) -> Result<FireReport> {
     let id = &entry.hook.id;
     let options = entry.options();
@@ -412,9 +412,10 @@ pub(crate) fn fire_entry(
             detail: format!("`{}` is already running", id),
         });
     };
-    let now = crate::events::now_ms();
     *store = LastRunStore::open(&store.path);
-    if !force && !due(entry, store.last(&entry.key), now) {
+    if let Some(tick) = tick_ms
+        && !due(entry, store.last(&entry.key), tick)
+    {
         return Ok(FireReport {
             mailed: false,
             detail: format!("`{id}` is not due"),
@@ -437,7 +438,11 @@ pub(crate) fn fire_entry(
             machine: machine_id.into(),
         },
     )?;
-    store.record(&entry.key, started_ms)?;
+    // worker startup can put a one-minute interval just beyond the next minute's tick.
+    let stamp = tick_ms
+        .filter(|_| options.every.is_some())
+        .unwrap_or(started_ms);
+    store.record(&entry.key, stamp)?;
     let result = runner::execute(&hook, event, &entry.base, Some(window), false);
     drop(grant);
     let observed_path = failure_path.with_extension("observed");
@@ -643,7 +648,7 @@ pub(crate) async fn scheduled_commands_loop(
             let fire_running = running.clone();
             tokio::task::spawn_blocking(move || {
                 let mut store = LastRunStore::open(&fire_stamps);
-                match fire_entry(&entry, &fire_label, &fire_id, &mut store, false) {
+                match fire_entry(&entry, &fire_label, &fire_id, &mut store, Some(now_ms)) {
                     Ok(report) => tracing::info!(
                         entry = %entry.key,
                         mailed = report.mailed,

@@ -2188,23 +2188,22 @@ impl ScanPace {
 impl ScanBudget {
     fn ready(&mut self) -> bool {
         if let Some(pace) = &mut self.pace {
-            // a paced walk is off the home volume: it waits out a transfer's volume turn.
+            // the audit can hold the lock a transfer needs. checkpoint to give it a turn.
             loop {
-                let transfer = TRANSFER_ACTIVE.load(std::sync::atomic::Ordering::Relaxed);
+                if TRANSFER_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
+                    return false;
+                }
                 let now = Instant::now();
-                if now >= pace.next && !transfer {
+                if now >= pace.next {
                     break;
                 }
                 if scan_expired(self.deadline) {
                     return false;
                 }
-                let wait = if transfer {
-                    Duration::from_millis(25)
-                } else {
-                    pace.next.saturating_duration_since(now)
-                };
                 std::thread::sleep(
-                    wait.min(self.deadline.saturating_duration_since(now))
+                    pace.next
+                        .min(self.deadline)
+                        .saturating_duration_since(now)
                         .min(Duration::from_millis(25)),
                 );
             }

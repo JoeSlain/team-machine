@@ -299,15 +299,22 @@ pub(super) fn read_only_task_remote(git_dir: &Path) -> Option<String> {
         git_dir: git_dir.to_path_buf(),
         remote: None,
     };
-    git_stdout(&probe, &["config", "--get", "team-machine.tasksRemote"])
-        .ok()
-        .flatten()
-        .or_else(|| {
-            git_stdout(&probe, &["remote", "get-url", "origin"])
+    // every board read asks this for every project
+    crate::git::cached_read(
+        format!("task-remote\0{}", git_dir.display()),
+        crate::git::CHECKOUT_TTL,
+        || {
+            git_stdout(&probe, &["config", "--get", "team-machine.tasksRemote"])
                 .ok()
                 .flatten()
-                .map(|_| "origin".to_string())
-        })
+                .or_else(|| {
+                    git_stdout(&probe, &["remote", "get-url", "origin"])
+                        .ok()
+                        .flatten()
+                        .map(|_| "origin".to_string())
+                })
+        },
+    )
 }
 
 pub(super) fn read_only_project_cloud_key(git_dir: &Path, dir: &Path) -> Option<String> {

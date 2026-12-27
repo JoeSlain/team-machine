@@ -1098,11 +1098,7 @@ pub(crate) fn active_ownership_for_session(
         .collect();
     let global_ms = census_started.elapsed().as_millis();
     let mut roots = vec![cwd.to_path_buf()];
-    for project in crate::projects::configured_projects_present(None)? {
-        roots.push(PathBuf::from(
-            project.git_root.as_deref().unwrap_or(&project.cwd),
-        ));
-    }
+    roots.extend(crate::projects::configured_checkouts_present()?);
     let projects_ms = census_started.elapsed().as_millis() - global_ms;
     let mut targets = Vec::new();
     for root in roots {
