@@ -418,38 +418,57 @@ pub(super) async fn machine_launch_lookup_handler(
         .map_err(|error| ApiError::internal(format!("launch lookup join: {error}")))?
         .map_err(|error| ApiError::internal(format!("{error:#}")))?
     } else {
-        let Some(peer) = online_peer(&state, machine_id).await else {
-            // without a cloud lane the only route is the federation link; say it is down, since the launch's outcome is unknown, not refused.
-            if !crate::commands::cloud_writer::command_transport_available() {
-                return Err(fleet_error_to_api(crate::fleet::FleetError::new(
+        let started = tokio::time::Instant::now();
+        let reconnect_until = started + SPAWN_LOOKUP_TIMEOUT;
+        let peer = if let Some(peer) = online_peer(&state, machine_id).await {
+            peer
+        } else {
+            let unavailable = if crate::commands::cloud_writer::command_transport_available() {
+                match fetch_remote_launch_until(
+                    &state,
+                    &actor,
+                    machine_id,
+                    &launch_token,
+                    settle,
+                    session::now_ms().saturating_add(30_000),
+                )
+                .await
+                {
+                    Ok(response) => {
+                        bind_launch_lookup_owner(&state, machine_id, &response).await?;
+                        return Ok(axum::Json(response));
+                    }
+                    Err(error) if error.fleet_route_unavailable() => error,
+                    Err(error) => return Err(error),
+                }
+            } else {
+                fleet_error_to_api(crate::fleet::FleetError::new(
                     crate::fleet::FleetErrorCode::RouteUnavailable,
                     format!(
                         "no live federation link to `{machine_id}` and this machine has no cloud lane; the launch outcome is unknown, so do not relaunch: retry the lookup once the link returns"
                     ),
-                )));
-            }
-            let response = fetch_remote_launch_until(
-                &state,
-                &actor,
-                machine_id,
-                &launch_token,
-                settle,
-                session::now_ms().saturating_add(30_000),
-            )
-            .await?;
-            bind_launch_lookup_owner(&state, machine_id, &response).await?;
-            return Ok(axum::Json(response));
+                ))
+            };
+            online_peer_until(&state, machine_id, reconnect_until, None)
+                .await
+                .ok_or(unavailable)?
         };
-        let token = launch_token;
-        peer_request(&peer, MACHINE_LOOKUP_TIMEOUT, move |request_id| {
-            FedServerMsg::SpawnLookup {
-                request_id,
-                launch_token: token,
-                read_only: !settle,
-            }
-        })
-        .await
-        .map_err(|error| ApiError {
+        let remaining = || MACHINE_LOOKUP_TIMEOUT.saturating_sub(started.elapsed());
+        let lookup = |request_id| FedServerMsg::SpawnLookup {
+            request_id,
+            launch_token: launch_token.clone(),
+            read_only: !settle,
+        };
+        let mut answer = peer_request(&peer, remaining(), lookup).await;
+        if matches!(answer, Err(PeerRequestError::Unreachable(_)))
+            && (!peer.is_online() || peer.control.is_closed())
+            && tokio::time::Instant::now() < reconnect_until
+            && let Some(next) =
+                online_peer_until(&state, machine_id, reconnect_until, Some(peer.link_seq)).await
+        {
+            answer = peer_request(&next, remaining(), lookup).await;
+        }
+        answer.map_err(|error| ApiError {
             status: StatusCode::BAD_GATEWAY,
             message: error.to_string(),
         })?

@@ -709,12 +709,48 @@ async fn federation_connection(state: AppState, socket: WebSocket) {
             "federation peer connected with unhealthy PTY retention"
         );
     }
-    if register_peer_connection(&state, Arc::clone(&peer), share_digests)
+    let paired_at_ms = peer_record.paired_at_ms;
+    // a dead socket can stall the handshake, and the link it replaces needs this lock to close
+    drop(peer_record_guard);
+
+    let coord_cursors = peer
+        .cursors
+        .lock()
         .await
-        .is_some()
+        .for_reconnect(protocol_version, peer_resume);
+    let network_id = federation::sha256_hex(state.machine.id().as_bytes());
+    let hello_ack = FedServerMsg::HelloAck {
+        network_id: format!("net-{}", &network_id[..16]),
+        protocol_version: federation::FEDERATION_PROTOCOL_CURRENT,
+        protocol_min_supported: federation::FEDERATION_PROTOCOL_MIN_SUPPORTED,
+        resume_from: coord_cursors,
+        coordinator_lan: federation::current_lan_ips()
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect(),
+    };
+    let mut writer = match open_peer_link(
+        &state,
+        &peer,
+        paired_at_ms,
+        ws_tx,
+        (control_rx, bulk_rx),
+        protocol_version,
+        hello_ack,
+        share_digests,
+    )
+    .await
     {
-        tracing::info!("federation: peer {machine_id} replaced an existing connection");
-    }
+        Ok(writer) => writer,
+        Err(reason) => {
+            tracing::warn!("federation: peer {machine_id} failed handshake: {reason}");
+            return;
+        }
+    };
+    tracing::info!(
+        "federation: peer {machine_id} ({}) connected",
+        machine.label
+    );
     if state.coordinator {
         tokio::spawn(reconcile_pending_context_for_peer(
             state.clone(),
@@ -734,71 +770,27 @@ async fn federation_connection(state: AppState, socket: WebSocket) {
         ));
         tokio::spawn(flush_pending_inbox_reads(Arc::clone(&peer)));
     }
-    drop(peer_record_guard);
-    tracing::info!(
-        "federation: peer {machine_id} ({}) connected",
-        machine.label
-    );
-
-    let coord_cursors = peer
-        .cursors
-        .lock()
-        .await
-        .for_reconnect(protocol_version, peer_resume);
-    let network_id = federation::sha256_hex(state.machine.id().as_bytes());
-    if let Err(error) = send_server_frame(
-        &mut ws_tx,
-        protocol_version,
-        &FedServerMsg::HelloAck {
-            network_id: format!("net-{}", &network_id[..16]),
-            protocol_version: federation::FEDERATION_PROTOCOL_CURRENT,
-            protocol_min_supported: federation::FEDERATION_PROTOCOL_MIN_SUPPORTED,
-            resume_from: coord_cursors,
-            coordinator_lan: federation::current_lan_ips()
-                .iter()
-                .map(std::string::ToString::to_string)
-                .collect(),
-        },
-    )
-    .await
-    {
-        tracing::warn!(
-            "federation: peer {machine_id} failed handshake: {}",
-            error.close_reason("hello_ack")
-        );
-        let _guard = lock_peer_record(&state, &machine_id).await;
-        deregister_peer_connection(&state, &peer).await;
-        return;
-    }
     if peer.supports_fleet_endpoints() {
-        // send last cached snapshot before querying the newly connected peer whose outbound pump starts below
-        let catalog = cached_or_local_fleet_catalog(&state).await;
-        let _ = send_fed(
-            &mut ws_tx,
-            &FedServerMsg::FleetEndpoints {
-                catalog: Box::new(catalog),
-            },
-        )
-        .await;
+        // send last cached snapshot before querying the newly connected peer below
+        let catalog = Box::new(cached_or_local_fleet_catalog(&state).await);
+        let _ = peer
+            .outbound
+            .send(FedServerMsg::FleetEndpoints { catalog })
+            .await;
     }
     if !state.participant
         && peer.supports_fleet_policies()
         && let Ok(Ok(summary)) = tokio::task::spawn_blocking(crate::fleet_policies::summary).await
     {
-        let _ = send_fed(&mut ws_tx, &FedServerMsg::FleetPolicies { summary }).await;
+        let _ = peer
+            .outbound
+            .send(FedServerMsg::FleetPolicies { summary })
+            .await;
     }
     if state.coordinator && !state.participant {
         broadcast_direct_peers(&state).await;
     }
     issue_and_broadcast_fleet_membership(&state).await;
-
-    // bound each flush (FED_WRITE_STALL) so dead peer readers trigger teardown and reconnect
-    let mut writer = tokio::spawn(federation_peer_writer_loop(
-        control_rx,
-        bulk_rx,
-        ws_tx,
-        protocol_version,
-    ));
     if peer.supports_fleet_endpoints() && !state.participant {
         tokio::spawn({
             let endpoint_state = state.clone();
@@ -1020,6 +1012,63 @@ async fn federation_connection(state: AppState, socket: WebSocket) {
     }
 }
 
+/// sends the hello ack and starts the writer before publishing the link, so nothing is routed onto
+/// a link that never opens. until then the link it replaces keeps answering.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn open_peer_link<S>(
+    state: &AppState,
+    peer: &Arc<PeerFanout>,
+    paired_at_ms: u64,
+    mut ws_tx: S,
+    (control_rx, bulk_rx): (
+        tokio::sync::mpsc::Receiver<FedServerMsg>,
+        tokio::sync::mpsc::Receiver<FedServerMsg>,
+    ),
+    protocol_version: u32,
+    hello_ack: FedServerMsg,
+    share_digests: ShareDigests,
+) -> Result<tokio::task::JoinHandle<FedWriterClose>, String>
+where
+    S: futures::Sink<Message> + Unpin + Send + 'static,
+    S::Error: std::fmt::Display + Send,
+{
+    send_server_frame(&mut ws_tx, protocol_version, &hello_ack)
+        .await
+        .map_err(|error| error.close_reason("hello_ack"))?;
+
+    let _peer_record_guard = lock_peer_record(state, &peer.machine_id).await;
+    let machine_id = peer.machine_id.clone();
+    let paired = tokio::task::spawn_blocking(move || {
+        federation::PeerRecord::stored_paired_at_ms(&machine_id)
+    })
+    .await;
+    if !matches!(paired, Ok(Ok(Some(at_ms))) if at_ms == paired_at_ms) {
+        return Err("the machine was paired again or removed during its handshake".into());
+    }
+    if let Some(current) = state.peers.read().await.get(&peer.machine_id)
+        && current.link_seq > peer.link_seq
+    {
+        return Err("a newer link opened during its handshake".into());
+    }
+    // bound each flush (FED_WRITE_STALL) so dead peer readers trigger teardown and reconnect
+    let writer = tokio::spawn(federation_peer_writer_loop(
+        control_rx,
+        bulk_rx,
+        ws_tx,
+        protocol_version,
+    ));
+    if register_peer_connection(state, Arc::clone(peer), share_digests)
+        .await
+        .is_some()
+    {
+        tracing::info!(
+            "federation: peer {} replaced an existing connection",
+            peer.machine_id
+        );
+    }
+    Ok(writer)
+}
+
 pub(super) async fn register_peer_connection(
     state: &AppState,
     peer: Arc<PeerFanout>,
@@ -1048,6 +1097,10 @@ pub(super) async fn register_peer_connection(
         .share_generation
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     drop(peers);
+    // its machine has hung up, so requests waiting on it fail now with the outcome unknown
+    if let Some(previous) = &previous {
+        previous.close_connection().await;
+    }
     state.peer_registered.notify_waiters();
     clear_retained_peer_shares_disconnected(state, &machine_id).await;
     previous

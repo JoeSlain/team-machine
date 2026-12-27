@@ -41,19 +41,23 @@ pub(super) async fn online_peer(
         .cloned()
 }
 
-async fn online_peer_within_reconnect_grace(
+pub(super) async fn online_peer_until(
     state: &AppState,
     machine_id: &str,
+    deadline: tokio::time::Instant,
+    closed_link: Option<u64>,
 ) -> Option<Arc<federation::PeerFanout>> {
-    let deadline = tokio::time::Instant::now() + PEER_RECONNECT_GRACE;
     loop {
         let registered = state.peer_registered.notified();
         tokio::pin!(registered);
         registered.as_mut().enable();
-        let peer = online_peer(state, machine_id).await;
+        let peer = online_peer(state, machine_id)
+            .await
+            .filter(|peer| Some(peer.link_seq) != closed_link);
         if peer.is_some()
             || tokio::time::Instant::now() >= deadline
-            || !peer_link_dropped_recently(state, machine_id)
+            // closing the old link wakes pending requests before its drop is recorded.
+            || (closed_link.is_none() && !peer_link_dropped_recently(state, machine_id))
         {
             return peer;
         }
@@ -1425,8 +1429,13 @@ pub(super) async fn route_remote_spawn_any(
         }
     }
     let parent_id = spec.parent_id.clone();
-    let (session_id, reply_lost, owner_machine_id) = if let Some(peer) =
-        online_peer_within_reconnect_grace(state, machine_id).await
+    let (session_id, reply_lost, owner_machine_id) = if let Some(peer) = online_peer_until(
+        state,
+        machine_id,
+        tokio::time::Instant::now() + PEER_RECONNECT_GRACE,
+        None,
+    )
+    .await
     {
         match request_remote_spawn(state, &peer, machine_id, spec).await? {
             DirectSpawn::Started {

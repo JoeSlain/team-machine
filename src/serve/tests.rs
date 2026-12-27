@@ -6606,6 +6606,124 @@ async fn move_rejects_a_cycle_that_crosses_machine_mirrors() {
 }
 
 #[tokio::test]
+async fn a_replacement_link_routes_only_after_its_handshake() {
+    use futures::StreamExt as _;
+    const PAIRED_AT_MS: u64 = 7;
+    let _home = IsolatedHome::new();
+    let machine = Arc::new(crate::machine::Machine::load_or_init().expect("machine"));
+    crate::federation::PeerRecord {
+        machine_id: "mc-peer".to_string(),
+        label: "peer".to_string(),
+        session_prefix: "p".to_string(),
+        pubkey: machine.keypair.public.clone(),
+        token_hash: String::new(),
+        token_issued_at_ms: 0,
+        previous_token_hash: None,
+        paired_at_ms: PAIRED_AT_MS,
+        encryption_enrollment: None,
+    }
+    .persist()
+    .expect("persist peer");
+    let state = test_app_state(machine, true);
+    let link = || {
+        let (bulk_tx, bulk_rx) = tokio::sync::mpsc::channel(4);
+        let (control_tx, control_rx) = tokio::sync::mpsc::channel(4);
+        let peer = Arc::new(crate::federation::PeerFanout::with_lanes(
+            "mc-peer".to_string(),
+            "p".to_string(),
+            "peer".to_string(),
+            None,
+            crate::federation::PeerHealth::default(),
+            crate::federation::FedEventSeqMode::RawEventLine,
+            bulk_tx,
+            control_tx,
+        ));
+        (peer, (control_rx, bulk_rx))
+    };
+    let open = |peer, lanes, paired_at_ms| {
+        // a full channel stands in for a socket whose peer stopped reading
+        let (ws_tx, ws_rx) = futures::channel::mpsc::channel(0);
+        let state = state.clone();
+        let opening = tokio::spawn(async move {
+            super::open_peer_link(
+                &state,
+                &peer,
+                paired_at_ms,
+                ws_tx,
+                lanes,
+                crate::federation::FEDERATION_PROTOCOL_LEGACY,
+                FedServerMsg::Kick {
+                    reason: "hello".into(),
+                },
+                HashMap::new(),
+            )
+            .await
+            .map(drop)
+        });
+        (opening, ws_rx)
+    };
+
+    let (old, _old_lanes) = link();
+    register_peer_connection(&state, Arc::clone(&old), HashMap::new()).await;
+    let lookup = |peer: Arc<crate::federation::PeerFanout>| {
+        tokio::spawn(async move {
+            super::peer_request(&peer, Duration::from_secs(5), |request_id| {
+                FedServerMsg::SpawnLookup {
+                    request_id,
+                    launch_token: "lt-test".into(),
+                    read_only: true,
+                }
+            })
+            .await
+        })
+    };
+    let stuck = lookup(Arc::clone(&old));
+    let (late, late_lanes) = link();
+    let (new, new_lanes) = link();
+
+    let (opening, mut socket) = open(Arc::clone(&new), new_lanes, PAIRED_AT_MS);
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!opening.is_finished());
+    let routed = super::online_peer(&state, "mc-peer").await.expect("a link");
+    assert!(Arc::ptr_eq(&routed, &old), "a half-open link is not routed");
+    assert!(!stuck.is_finished());
+
+    socket.next().await.expect("the hello ack");
+    opening.await.unwrap().expect("the link opens");
+    let routed = super::online_peer(&state, "mc-peer").await.expect("a link");
+    assert!(Arc::ptr_eq(&routed, &new));
+    assert!(
+        matches!(
+            stuck.await.unwrap(),
+            Err(super::PeerRequestError::Unreachable(_))
+        ),
+        "a lookup on the replaced link ends unknown, never absent"
+    );
+    let _answering = lookup(routed);
+    let Some(super::Message::Text(frame)) = socket.next().await else {
+        panic!("the lookup reaches the socket");
+    };
+    assert!(frame.contains("lt-test"));
+
+    let (repaired, repaired_lanes) = link();
+    for (peer, lanes, paired_at_ms) in [
+        (late, late_lanes, PAIRED_AT_MS),
+        (repaired, repaired_lanes, PAIRED_AT_MS - 1),
+    ] {
+        let (opening, mut socket) = open(peer, lanes, paired_at_ms);
+        socket.next().await.expect("the hello ack");
+        opening
+            .await
+            .unwrap()
+            .expect_err("an outdated link stays out");
+        let routed = super::online_peer(&state, "mc-peer").await.expect("a link");
+        assert!(Arc::ptr_eq(&routed, &new));
+    }
+}
+
+#[tokio::test]
 async fn federation_writer_prioritizes_control_and_keeps_current_peer_state() {
     {
         use std::pin::Pin;

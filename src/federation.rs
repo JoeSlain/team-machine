@@ -382,6 +382,11 @@ impl PeerRecord {
         crate::paths::read_json_opt(&path)
     }
 
+    /// when this machine was last paired; a re-pair changes it and an unpair clears it.
+    pub fn stored_paired_at_ms(machine_id: &str) -> Result<Option<u64>> {
+        Ok(Self::load_stored(machine_id)?.map(|record| record.paired_at_ms))
+    }
+
     pub fn stored_token_is_stale(
         machine_id: &str,
         now_ms: u64,
@@ -1853,6 +1858,8 @@ pub(crate) const MAX_INFLIGHT_REMOTE_DATA_PER_SESSION: u32 = 4;
 /// liveness. `event` frames from the peer are forwarded into the coordinator's broadcast bus.
 pub struct PeerFanout {
     pub machine_id: String,
+    /// orders links by when their hello was accepted, so a slow handshake cannot replace a newer link.
+    pub link_seq: u64,
     pub session_prefix: String,
     label: String,
     pub team_machine_version: Option<String>,
@@ -1927,8 +1934,10 @@ impl PeerFanout {
             cursors.event_seq_mode = FedEventSeqMode::RawEventLine;
             cursors.rewrite = true;
         }
+        static NEXT_LINK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         PeerFanout {
             machine_id: machine_id.clone(),
+            link_seq: NEXT_LINK.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
             session_prefix,
             label,
             team_machine_version,

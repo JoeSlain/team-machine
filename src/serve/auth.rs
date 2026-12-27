@@ -2863,24 +2863,37 @@ impl ApiError {
         }
     }
 
-    /// human-readable error; callers displaying text must decode fleet error envelopes first.
-    pub(super) fn client_message(&self) -> String {
-        self.message
-            .strip_prefix(FLEET_ERROR_BODY_PREFIX)
-            .and_then(|encoded| serde_json::from_str::<Json>(encoded).ok())
-            .and_then(|body| {
-                body.get("error")
-                    .and_then(|error| error.get("message"))
-                    .and_then(Json::as_str)
-                    .map(str::to_string)
-            })
-            .unwrap_or_else(|| self.message.clone())
-    }
-
-    pub(super) fn is_pending_launch(&self) -> bool {
+    fn fleet_error(&self) -> Option<crate::fleet::FleetError> {
         self.message
             .strip_prefix(FLEET_ERROR_BODY_PREFIX)
             .and_then(|encoded| crate::fleet::decode_error_envelope(encoded.as_bytes()))
+    }
+
+    pub(super) fn client_message(&self) -> String {
+        self.fleet_error()
+            .map(|err| err.message)
+            .unwrap_or_else(|| self.message.clone())
+    }
+
+    pub(super) fn fleet_route_unavailable(&self) -> bool {
+        use crate::fleet::FleetErrorCode::*;
+        matches!(
+            self.status,
+            StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE
+        ) && matches!(
+            self.fleet_error().map(|err| err.code),
+            Some(
+                RouteUnavailable
+                    | SidecarUnavailable
+                    | WriterUnavailable
+                    | ZeroDisconnected
+                    | CloudUnconfigured
+            )
+        )
+    }
+
+    pub(super) fn is_pending_launch(&self) -> bool {
+        self.fleet_error()
             .and_then(|err| err.data)
             .is_some_and(|data| {
                 data.get("pending_launch_token").is_some()
