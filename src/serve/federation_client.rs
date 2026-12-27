@@ -141,7 +141,7 @@ fn participant_load_samples(
             };
             let fresh = tokio::select! {
                 _ = sender.closed() => return,
-                fresh = current_local_windows(&state, stamp, latest.cpu_idle_percent) => fresh,
+                fresh = current_local_windows(&state, stamp, &latest) => fresh,
             };
             if fresh != latest.windows {
                 latest.windows = fresh;

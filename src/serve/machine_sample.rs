@@ -15,7 +15,7 @@ pub(super) const WINDOW_POLL_INTERVAL: Duration = Duration::from_millis(500);
 pub(super) type LocalMachineSamples =
     Samples<Option<f64>, Option<(Option<crate::windows::StateStamp>, MachineLoad)>>;
 pub(super) type LocalWindowSamples = Samples<
-    (Option<crate::windows::StateStamp>, Option<f64>),
+    (Option<crate::windows::StateStamp>, Option<u64>),
     Option<crate::machine::WindowSummary>,
 >;
 pub(super) type FleetSamples =

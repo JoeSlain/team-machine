@@ -1095,7 +1095,7 @@ impl LoadGovernor {
                         memory_pressure_reported: load
                             .is_some_and(|load| load.memory_pressure.is_some()),
                         quiet_held: load
-                            .and_then(|load| load.windows)
+                            .and_then(|load| load.windows.as_ref())
                             .is_some_and(|windows| windows.quiet),
                         excluded,
                     }
@@ -1202,6 +1202,7 @@ impl LoadGovernor {
         });
         let waiting_cores = load
             .windows
+            .as_ref()
             .filter(|w| w.heavy_waiting > 0)
             .and_then(|_| crate::windows::snapshot().ok())
             .and_then(|windows| windows.heavy_queue().map(|entry| entry.cores).min());

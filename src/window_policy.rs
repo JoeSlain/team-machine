@@ -64,7 +64,10 @@ impl From<&MachineLoad> for Load {
             cores: load.cores,
             load_1m: Some(load.load_1m),
             io_stalled_processes: load.io_stalled_processes,
-            quiet_loan_until_ms: load.windows.and_then(|windows| windows.quiet_loan_until_ms),
+            quiet_loan_until_ms: load
+                .windows
+                .as_ref()
+                .and_then(|windows| windows.quiet_loan_until_ms),
             quiet_queue: None,
         }
     }
@@ -200,6 +203,14 @@ impl Decision {
             Verdict::Allow => None,
             Verdict::Wait => Some(&self.reason),
         }
+    }
+
+    pub(crate) fn heavy_hold(&self) -> Option<crate::machine::HeavyWindowHold> {
+        self.wait().map(|reason| crate::machine::HeavyWindowHold {
+            reason: reason.to_owned(),
+            pass_priority: self.pass_priority,
+            pass_cores: self.pass_cores,
+        })
     }
 
     pub(crate) fn host_admission(&self) -> AdmitHeavyHostAdmission<'_> {

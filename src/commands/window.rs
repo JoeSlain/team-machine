@@ -290,6 +290,7 @@ pub enum WindowRequest {
 pub struct PlaceNeed {
     /// idle cores above the machine's heavy floor the job will use.
     pub cores: f64,
+    pub priority: Option<i32>,
     /// memory the job will reserve; zero leaves the heavy budget unchecked.
     pub memory_mib: u64,
     pub max_ms: Option<u64>,
@@ -1466,14 +1467,18 @@ fn run_in_window_terms(
                     live_agents,
                 ) {
                     Ok(outcome) => outcome,
-                    Err(error) => windows::HeavyAdmitOutcome {
-                        decision: Decision::Wait(format!(
-                            "heavy window policy unavailable: {error:#}"
-                        )),
-                        waits_on_cpu_idle: false,
-                        beside_idle: false,
-                        draining_whole_host_head: None,
-                    },
+                    Err(error) => windows::HeavyAdmitOutcome::blocked(Decision::Wait(format!(
+                        "heavy window policy unavailable: {error:#}"
+                    ))),
+                };
+                // an agent waiting on its slice must not hold up work outside it.
+                #[cfg(not(target_os = "macos"))]
+                let outcome = if !matches!(outcome.decision, Decision::Refuse(_))
+                    && let Some(reason) = agent_slice_wait(state, me, admission_policy)
+                {
+                    windows::HeavyAdmitOutcome::blocked(Decision::Unavailable(reason))
+                } else {
+                    outcome
                 };
                 (
                     outcome.decision,
@@ -2340,48 +2345,75 @@ fn caller_budget_var(name: &str) -> bool {
         .is_some_and(|val| Some(&val) != std::env::var_os("TM_EXEC_CPU_CORES").as_ref())
 }
 
-/// an agent shell's scope holds a plain command to the shell's default budget;
-/// a heavy grant runs in its own scope in the same slice, held to its cores
-/// and to the memory limit its profile gives a narrow grant.
 #[cfg(not(target_os = "macos"))]
-fn agent_shell_quota(
-    kind: WindowKind,
-    cores: u32,
-    memory_max_mib: Option<u64>,
-) -> Option<Vec<String>> {
-    let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    (kind == WindowKind::Heavy && cores > 0 && cgroup.contains("/app-tmremote.slice/")).then(|| {
-        [
-            "--user",
-            "--scope",
-            "--quiet",
-            "--collect",
-            "--expand-environment=no",
-            "--slice=app-tmremote.slice",
-            "-p",
-            "MemorySwapMax=0",
-            "-p",
-        ]
-        .iter()
-        .map(|arg| arg.to_string())
-        .chain([format!("CPUQuota={}%", u64::from(cores) * 100)])
-        .chain(
-            memory_max_mib
-                .into_iter()
-                .flat_map(|mib| ["-p".to_string(), format!("MemoryMax={mib}M")]),
-        )
-        .collect()
-    })
+fn agent_scope(pid: u32) -> Option<PathBuf> {
+    let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    let path = cgroup.lines().find_map(|line| line.strip_prefix("0::/"))?;
+    let (parent, scope) = path.split_once("/app-tmremote.slice/")?;
+    let unit = scope.split('/').next()?;
+    Some(format!("/sys/fs/cgroup/{parent}/app-tmremote.slice/{unit}").into())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn agent_slice_wait(
+    state: &windows::WindowState,
+    me: &WindowEntry,
+    policy: &crate::config_engine::MachinePolicy,
+) -> Option<String> {
+    let budget = policy.heavy_memory_mib.unwrap_or_default();
+    let requested = windows::memory_reservation(me, budget, policy);
+    if requested == 0 {
+        return None;
+    }
+    let scope = agent_scope(me.holder_pid)?;
+    let slice = scope.parent()?;
+    let bytes = |path: PathBuf| {
+        std::fs::read_to_string(path)
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()
+    };
+    let limit = ["memory.high", "memory.max"]
+        .into_iter()
+        .filter_map(|file| bytes(slice.join(file)))
+        .min()?;
+    // reserve each grant's full peak until it moves to its own scope,
+    // then only the part not already charged to memory.current.
+    let mut reserved = 0u64;
+    for grant in &state.grants {
+        if grant.id == me.id || me.successor_of.as_ref() == Some(&grant.id) {
+            continue;
+        }
+        let peak = windows::memory_reservation(grant, budget, policy);
+        if peak == 0 {
+            continue;
+        }
+        let Some(holder) =
+            agent_scope(grant.holder_pid).filter(|path| path.parent() == Some(slice))
+        else {
+            continue;
+        };
+        let used = grant
+            .pgid
+            .and_then(agent_scope)
+            .filter(|path| path != &holder && path.parent() == Some(slice))
+            .and_then(|path| bytes(path.join("memory.current")))
+            .unwrap_or_default();
+        reserved = reserved.saturating_add(peak.saturating_sub(used >> 20));
+    }
+    let current = bytes(slice.join("memory.current"))?;
+    let free = (limit.saturating_sub(current) >> 20).saturating_sub(reserved);
+    (requested > free).then(|| format!(
+        "agent slice has {free} MiB free after {reserved} MiB outstanding, under the {requested} MiB requested"
+    ))
 }
 
 /// oom kills in the agent shell slice, which counts every scope inside it; a
 /// grant's own scope is gone by the time its command has exited.
 #[cfg(not(target_os = "macos"))]
-fn agent_slice_oom_kills() -> Option<u64> {
-    let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    let path = cgroup.lines().find_map(|line| line.strip_prefix("0::"))?;
-    let slice = &path[..path.find("/app-tmremote.slice/")? + "/app-tmremote.slice".len()];
-    std::fs::read_to_string(format!("/sys/fs/cgroup{slice}/memory.events"))
+fn agent_slice_oom_kills(slice: &Path) -> Option<u64> {
+    std::fs::read_to_string(slice.join("memory.events"))
         .ok()?
         .lines()
         .find_map(|line| line.strip_prefix("oom_kill ")?.trim().parse().ok())
@@ -2719,19 +2751,37 @@ fn run_command(
         .filter(|_| me.memory_mib == 0 && windows::light_heavy(me))
         .map(std::num::NonZeroU64::get);
     #[cfg(not(target_os = "macos"))]
-    let oom_kills_before = memory_max_mib.and_then(|_| agent_slice_oom_kills());
+    let agent = agent_scope(me.holder_pid);
     #[cfg(not(target_os = "macos"))]
-    let mut child = match agent_shell_quota(kind, me.cores, memory_max_mib) {
-        Some(quota) => {
-            let mut child = std::process::Command::new("systemd-run");
-            child.args(quota).arg("--").args(command);
-            child
+    let oom_kills = || agent.as_deref()?.parent().and_then(agent_slice_oom_kills);
+    #[cfg(not(target_os = "macos"))]
+    let oom_kills_before = memory_max_mib.and_then(|_| oom_kills());
+    // a heavy agent grant runs beside the original shell, with its own CPU budget.
+    #[cfg(not(target_os = "macos"))]
+    let mut child = if kind == WindowKind::Heavy && me.cores > 0 && agent.is_some() {
+        let mut child = std::process::Command::new("systemd-run");
+        child
+            .args([
+                "--user",
+                "--scope",
+                "--quiet",
+                "--collect",
+                "--expand-environment=no",
+                "--slice=app-tmremote.slice",
+                "-p",
+                "MemorySwapMax=0",
+                "-p",
+            ])
+            .arg(format!("CPUQuota={}%", u64::from(me.cores) * 100));
+        if let Some(mib) = memory_max_mib {
+            child.arg("-p").arg(format!("MemoryMax={mib}M"));
         }
-        None => {
-            let mut child = std::process::Command::new(&command[0]);
-            child.args(&command[1..]);
-            child
-        }
+        child.arg("--").args(command);
+        child
+    } else {
+        let mut child = std::process::Command::new(&command[0]);
+        child.args(&command[1..]);
+        child
     };
     #[cfg(not(target_os = "macos"))]
     let _runner_leaf = match runner_grant_leaf(kind, me.cores, &me.id)? {
@@ -3192,7 +3242,7 @@ fn run_command(
     #[cfg(not(target_os = "macos"))]
     if code == 128 + libc::SIGKILL
         && let (Some(limit), Some(before)) = (memory_max_mib, oom_kills_before)
-        && agent_slice_oom_kills().is_some_and(|kills| kills > before)
+        && oom_kills().is_some_and(|kills| kills > before)
     {
         eprintln!(
             "[tm window] the command was killed at the {limit} MiB memory limit of a narrow window that names no memory; reserve what it needs with tm run --param memory_mib=MIB"
@@ -3318,7 +3368,7 @@ fn rank_windows<'a>(
                 .minimum_home_free_disk_gib
                 .max(need.min_home_free_disk_gib);
             let load = machine.load.as_ref();
-            let windows = load.and_then(|load| load.windows);
+            let windows = load.and_then(|load| load.windows.as_ref());
             let queued_priority = windows
                 .filter(|windows| heavy && windows.heavy_waiting > 0)
                 .map(|windows| windows.heavy_waiting_priority.unwrap_or(i64::MAX));
@@ -3488,8 +3538,16 @@ fn rank_windows<'a>(
                 if let Some(reason) = crate::admission::heavy_blocker(reading, floors, capacity) {
                     return wait(reason);
                 }
-                if let Some(reason) = decision.wait() {
-                    return wait(reason.to_owned());
+                if !need.narrow {
+                    let priority = need.priority.unwrap_or_else(|| default_heavy_priority(requested, policy));
+                    let reported = windows.heavy_hold.as_ref().filter(|_| !local);
+                    for hold in reported.into_iter().chain(decision.heavy_hold().as_ref()) {
+                        if hold.pass_priority.is_none_or(|min| priority < min)
+                            && hold.pass_cores.is_none_or(|max| requested > max)
+                        {
+                            return wait(hold.reason.clone());
+                        }
+                    }
                 }
                 let cores = crate::admission::available_cores(idle, floors, capacity);
                 return verdict(
@@ -3829,7 +3887,7 @@ fn status(all: bool, json: bool) -> Result<i32> {
                 (
                     machine.label,
                     machine.online,
-                    machine.load.as_ref().and_then(|load| load.windows),
+                    machine.load.and_then(|load| load.windows),
                 )
             })
             .collect();
@@ -4049,6 +4107,7 @@ mod tests {
         info.load.as_mut().unwrap().windows = Some(crate::machine::WindowSummary {
             governor_paused_jobs: 0,
             heavy_held,
+            heavy_hold: None,
             heavy_reserved_cores: heavy_held,
             heavy_waiting,
             heavy_waiting_cores: heavy_waiting,

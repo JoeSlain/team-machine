@@ -2658,6 +2658,7 @@ fn window_place_request(args: WindowPlaceArgs) -> Result<crate::commands::window
             pooled: args.pool.is_some(),
             cores: args.cores,
             memory_mib: args.memory_mib,
+            priority: None,
             max_ms,
             quiet_profile_max_ms: None,
             needs_agent_screen_recording: false,

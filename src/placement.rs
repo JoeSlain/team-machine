@@ -676,7 +676,7 @@ fn placement_refusal(
 fn quiet_refusal(load: &MachineLoad, now_ms: u64) -> Option<String> {
     // no report is unknown. legacy holds without grant timestamps keep the
     // generic reason; only a proven overlong hold reports a defect.
-    let windows = load.windows.filter(|windows| windows.quiet)?;
+    let windows = load.windows.as_ref().filter(|windows| windows.quiet)?;
     if let Some(defect) = windows.quiet_defect_at(now_ms) {
         return Some(defect);
     }

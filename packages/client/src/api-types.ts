@@ -2699,6 +2699,14 @@ export interface components {
             /** Format: int32 */
             held_jobs: number;
         };
+        /** @description a policy hold evaluated on the host that owns the grants. */
+        HeavyWindowHold: {
+            reason: string;
+            /** Format: int32 */
+            pass_priority?: number | null;
+            /** Format: int32 */
+            pass_cores?: number | null;
+        };
         InboundDeliveryResponse: components["schemas"]["SendDelivery"] & {
             sessionId?: string | null;
             starting?: boolean;
@@ -5362,6 +5370,7 @@ export interface components {
             governor_paused_jobs?: number;
             /** Format: int32 */
             heavy_held: number;
+            heavy_hold?: null | components["schemas"]["HeavyWindowHold"];
             /**
              * Format: int32
              * @description cores promised to held windows, also seen by fleet placement.

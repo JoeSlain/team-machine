@@ -175,7 +175,7 @@ const WHOLE_BUDGET_NOISE: f64 = 0.1;
 /// cores the machine has minus the larger of sampled busy CPU and cores held by heavy windows: reservations and observed use overlap, so charge the maximum.
 pub fn free_cores(load: &MachineLoad, idle_percent: f64) -> f64 {
     let total = load.cores as f64;
-    let held = load.windows.map_or(0, |windows| {
+    let held = load.windows.as_ref().map_or(0, |windows| {
         windows
             .heavy_reserved_cores
             .saturating_add(windows.heavy_waiting_cores)

@@ -363,13 +363,25 @@ pub struct HeavyAdmissionCounts {
     pub held_jobs: u32,
 }
 
+/// a policy hold evaluated on the host that owns the grants.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
+pub struct HeavyWindowHold {
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pass_priority: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pass_cores: Option<u32>,
+}
+
 /// Machine resource windows for placement (`None` fields indicate an older binary).
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct WindowSummary {
     /// jobs whose governor pause intent has not yet been recovered.
     #[serde(default)]
     pub governor_paused_jobs: u32,
     pub heavy_held: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heavy_hold: Option<HeavyWindowHold>,
     /// cores promised to held windows, also seen by fleet placement.
     #[serde(default)]
     pub heavy_reserved_cores: u32,

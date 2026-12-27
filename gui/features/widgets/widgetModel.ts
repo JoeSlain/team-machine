@@ -33,6 +33,8 @@ export type WidgetDefinition = {
   data: readonly string[]
   // one markdown source per size it supports
   sources: Partial<Record<WidgetSize, string>>
+  // `page`, which its title opens, and `item` or `item.<metric>`, which one metric opens
+  pages?: Readonly<Record<string, string>>
   to?: WidgetTarget
   options?: Readonly<Record<string, WidgetOption>>
   actions?: Readonly<Record<string, WidgetAction>>
@@ -43,6 +45,14 @@ export type WidgetDefinition = {
   // where each device adds it the first time it sees it; the person's arrangement wins after that
   place?: Partial<Record<WidgetSurface, WidgetSize>>
 }
+
+// how placements and pages name a widget: a project's carries its scope
+export const widgetId = (widget: Pick<WidgetDefinition, 'scope' | 'id'>) =>
+  widget.scope === 'global' ? widget.id : `${widget.scope}:${widget.id}`
+
+// the page a widget's title opens, or the page of one of its metrics
+export const widgetPageHref = (widget: Pick<WidgetDefinition, 'scope' | 'id'>, item?: string) =>
+  `/widget/${encodeURIComponent(widgetId(widget))}${item ? `?item=${encodeURIComponent(item)}` : ''}`
 
 // the values a widget's tags read
 export type WidgetTone = 'accent' | 'positive' | 'warning' | 'danger'
@@ -56,8 +66,7 @@ export type WidgetChartData = {
   stacks?: readonly { color: number; bins: readonly number[] }[]
   legend?: readonly { label: string; color: number }[]
   axis?: readonly string[]
-  // a window the caption offers as a menu, kept as the placement's option
-  range?: { option: string; options: readonly { value: string; label: string; short?: string }[]; selection: string }
+  range?: WidgetRange
 }
 
 export type WidgetMetricData = {
@@ -66,7 +75,27 @@ export type WidgetMetricData = {
   tone?: WidgetTone
   // "2h target" under the label
   detail?: string
+  // names it in "key#slug" and in the page it opens
+  slug?: string
+  subtitle?: string
+  history?: WidgetHistoryData
 }
+
+// a metric's past, drawn as a small line in a row or a large one on its page
+export type WidgetHistoryData = {
+  values: readonly (number | null)[]
+  target?: number
+  axis: readonly string[]
+  // a bin's value and time as the chart's cursor reads them
+  value: (at: number) => string
+  time: (index: number) => string
+  // round figures up to a chart's top, for its scale
+  ticks: (top: number) => readonly number[]
+  range?: WidgetRange
+}
+
+// a window the caption offers as a menu, kept as the placement's option
+export type WidgetRange = { option: string; options: readonly { value: string; label: string; short?: string }[]; selection: string }
 
 export type WidgetRowAction = WidgetAction & { id: string; args: Record<string, string> }
 

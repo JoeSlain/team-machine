@@ -351,7 +351,7 @@ fn run_peer(request: &ExecRequest, machine: String, pool: Option<&str>) -> Resul
         .as_ref()
         .map(|target| engine.machine_policy(&target.machine_id, &target.label));
     let reported_load = target.as_ref().and_then(|target| target.load.as_ref());
-    let reported_windows = reported_load.and_then(|load| load.windows);
+    let reported_windows = reported_load.and_then(|load| load.windows.as_ref());
     let exec_lent = policy
         .as_ref()
         .is_some_and(|policy| policy.quiet_lending.is_some())
@@ -549,7 +549,7 @@ fn run_peer(request: &ExecRequest, machine: String, pool: Option<&str>) -> Resul
                 policy
                     .as_ref()
                     .is_some_and(|policy| policy.quiet_admits_narrow),
-                &summary,
+                summary,
             )
         {
             eprintln!(
@@ -855,28 +855,23 @@ fn run_pooled(request: &ExecRequest, pool: &str) -> Result<i32> {
             "peer execution parameter min_os must be a numeric version such as 27.0, not {min_os}"
         );
     }
+    let profile = profile.as_ref();
     let need = crate::commands::window::PlaceNeed {
-        cores: f64::from(request.cores.unwrap_or(0)),
-        memory_mib: request
-            .params
-            .get("memory_mib")
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(0),
+        cores: f64::from(request.cores.or_else(|| profile?.cores).unwrap_or(0)),
+        priority: profile.and_then(|p| p.priority),
+        memory_mib: profile.and_then(|p| p.memory_mib).unwrap_or(0),
         max_ms,
-        quiet_profile_max_ms: profile
-            .as_ref()
-            .and_then(|profile| profile.max_ms)
-            .map(|ms| ms.get()),
+        quiet_profile_max_ms: profile.and_then(|p| p.max_ms).map(|ms| ms.get()),
         min_os,
         pooled: true,
         needs_agent_screen_recording: profile
-            .as_ref()
             .is_some_and(|profile| crate::windows::claims_screen_recording(&profile.scopes))
             || tm_policy::command_requirements(&crate::commands::spawn::shell_words(
                 &request.command,
             ))
             .contains(&tm_policy::HostRequirement::ScreenRecording),
-        narrow: request.params.get("window").map(String::as_str) == Some("narrow"),
+        narrow: request.params.get("window").map(String::as_str) == Some("narrow")
+            || profile.is_some_and(|p| p.narrow),
         ..Default::default()
     };
     let selected = crate::commands::window::select_pool_machine(pool, window, need, deadline)?;

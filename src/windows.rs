@@ -377,9 +377,7 @@ const MAX_RECENT_QUIET_RUNS: usize = 16;
 
 impl WindowState {
     pub(crate) fn heavy_queue(&self) -> impl Iterator<Item = &WindowEntry> {
-        self.pending
-            .iter()
-            .filter(|entry| entry.kind == WindowKind::Heavy && !light_heavy(entry))
+        self.pending.iter().filter(|entry| entry.heavy_barrier())
     }
 
     fn track_quiet_idle(&mut self, now_ms: u64) {
@@ -1262,6 +1260,17 @@ pub(crate) struct HeavyAdmitOutcome {
     pub draining_whole_host_head: Option<String>,
 }
 
+impl HeavyAdmitOutcome {
+    pub(crate) fn blocked(decision: Decision) -> Self {
+        Self {
+            decision,
+            waits_on_cpu_idle: false,
+            beside_idle: false,
+            draining_whole_host_head: None,
+        }
+    }
+}
+
 fn admit_heavy_entry(entry: &WindowEntry) -> crate::window_policy::AdmitHeavyEntry<'_> {
     crate::window_policy::AdmitHeavyEntry {
         id: &entry.id,
@@ -1305,12 +1314,9 @@ pub(crate) fn decide_heavy_full(
     live_agents: Option<u32>,
 ) -> Result<HeavyAdmitOutcome> {
     if crate::daemon_restart::launches_closed() {
-        return Ok(HeavyAdmitOutcome {
-            decision: Decision::Wait("waiting for daemon restart".into()),
-            waits_on_cpu_idle: false,
-            beside_idle: false,
-            draining_whole_host_head: None,
-        });
+        return Ok(HeavyAdmitOutcome::blocked(Decision::Wait(
+            "waiting for daemon restart".into(),
+        )));
     }
     let rule_state = crate::window_policy::AdmitHeavyState {
         grants: state.grants.iter().map(admit_heavy_entry).collect(),
@@ -1794,7 +1800,7 @@ pub fn heavy_free_memory_mib(state: &WindowState, policy: &MachinePolicy) -> Opt
     let reserved = state
         .grants
         .iter()
-        .chain(&state.pending)
+        .chain(state.pending.iter().filter(|entry| !entry.unavailable))
         .map(|entry| memory_reservation(entry, budget, policy))
         .fold(0u64, u64::saturating_add);
     Some(budget.saturating_sub(reserved))
@@ -2782,6 +2788,7 @@ pub fn summarize(
         .find(|grant| grant.kind == WindowKind::Quiet);
     WindowSummary {
         governor_paused_jobs,
+        heavy_hold: None,
         heavy_held: heavy_slots_used(
             counted_heavy(&state.grants),
             settings.narrow_grants_per_slot,

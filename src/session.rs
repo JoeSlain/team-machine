@@ -5901,9 +5901,9 @@ pub(crate) fn list_recent_exited_records_complete(
 ) -> Result<Vec<SessionRecord>> {
     let session_dirs = archive_session_dirs(&filter)?;
     let mut archives = Vec::new();
-    visit_recent_archive_paths(session_dirs, cutoff_ms, true, |archive| {
+    visit_recent_archive_paths(session_dirs, cutoff_ms, true, |archive, _| {
         archives.push(archive.clone());
-        Ok(true)
+        true
     })?;
     let workers = std::thread::available_parallelism()
         .map_or(1, usize::from)
@@ -5969,7 +5969,7 @@ fn read_recent_archived_records(
     include_record: impl Fn(&SessionRecord) -> bool,
 ) -> Result<Vec<SessionRecord>> {
     let mut out = Vec::new();
-    visit_recent_archived_records(session_dirs, cutoff_ms, false, |record| {
+    visit_recent_archived_records(session_dirs, cutoff_ms, |record| {
         if include_record(&record) {
             out.push(record);
         }
@@ -5989,7 +5989,7 @@ pub fn visit_exited_records(
     mut visit: impl FnMut(SessionRecord) -> bool,
 ) -> Result<()> {
     let session_dirs = archive_session_dirs(&filter)?;
-    visit_recent_archived_records(session_dirs, cutoff_ms, false, |record| {
+    visit_recent_archived_records(session_dirs, cutoff_ms, |record| {
         !record_matches(&record, &filter) || visit(record)
     })
 }
@@ -6037,35 +6037,32 @@ fn archive_session_dirs(filter: &ScopeFilter) -> Result<SessionDirs> {
 fn visit_recent_archived_records(
     session_dirs: SessionDirs,
     cutoff_ms: Option<u64>,
-    complete: bool,
     mut visit: impl FnMut(SessionRecord) -> bool,
 ) -> Result<()> {
-    visit_recent_archive_paths(session_dirs, cutoff_ms, complete, |archive| {
-        Ok(match read_recent_archive(archive, cutoff_ms, complete)? {
-            Some(record) => visit(record),
-            None => true,
-        })
+    visit_recent_archive_paths(session_dirs, cutoff_ms, false, |archive, verified| {
+        match read_recent_archive(archive, cutoff_ms, verified) {
+            Ok(Some(record)) => visit(record),
+            _ => true,
+        }
     })
 }
 
 fn read_recent_archive(
     archive: &ArchiveEntry,
     cutoff_ms: Option<u64>,
-    complete: bool,
+    verified: bool,
 ) -> Result<Option<SessionRecord>> {
-    let version = complete.then_some((archive.ino, archive.modified_ms));
+    let version = verified.then_some((archive.ino, archive.modified_ms));
     let record = match read_record_file_memo(&archive.path, None, version) {
         Ok(record) => record,
         Err(error)
-            if complete
-                && error
-                    .downcast_ref::<std::io::Error>()
-                    .map(std::io::Error::kind)
-                    != Some(std::io::ErrorKind::NotFound) =>
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
         {
-            return Err(error);
+            return Ok(None);
         }
-        Err(_) => return Ok(None),
+        Err(error) => return Err(error),
     };
     Ok((!cutoff_ms.is_some_and(|cutoff| {
         record
@@ -6080,13 +6077,13 @@ fn visit_recent_archive_paths(
     session_dirs: SessionDirs,
     cutoff_ms: Option<u64>,
     complete: bool,
-    mut visit: impl FnMut(&ArchiveEntry) -> Result<bool>,
+    mut visit: impl FnMut(&ArchiveEntry, bool) -> bool,
 ) -> Result<()> {
     // every archive enters by rename and leaves by remove (see `write_record_at`), both stamping the directory, so a sessions directory's mtime bounds every archive inside it. a directory older than the cutoff is never opened and the rest open newest first only while one could hold the next newest archive; otherwise `tm list` stats every archive ever written (100,000+). unknown mtimes sort first so a metadata failure cannot hide a matching record.
     let mut dirs = sessions_dir_stamps(&session_dirs, cutoff_ms, complete)?;
     dirs.sort_by_key(|(directory_ms, _, _)| std::cmp::Reverse(*directory_ms));
     let mut dirs = dirs.into_iter().peekable();
-    let mut listings: Vec<ArchiveListing> = Vec::new();
+    let mut listings = Vec::new();
     let mut cursors: std::collections::BinaryHeap<(u64, usize, usize)> =
         std::collections::BinaryHeap::new();
     loop {
@@ -6102,11 +6099,11 @@ fn visit_recent_archive_paths(
             } else {
                 stamp
             };
-            let listing = archive_listing(sessions_dir, stamp, complete)?;
+            let (listing, verified) = archive_listing(sessions_dir, stamp, complete)?;
             if let Some(archive) = listing.first() {
                 cursors.push((archive.modified_ms, listings.len(), 0));
             }
-            listings.push(listing);
+            listings.push((listing, verified));
         }
         let Some((modified_ms, listing, position)) = cursors.pop() else {
             break;
@@ -6114,10 +6111,11 @@ fn visit_recent_archive_paths(
         if cutoff_ms.is_some_and(|cutoff| modified_ms < cutoff) {
             continue;
         }
-        if let Some(next) = listings[listing].get(position + 1) {
+        let (entries, verified) = &listings[listing];
+        if let Some(next) = entries.get(position + 1) {
             cursors.push((next.modified_ms, listing, position + 1));
         }
-        if !visit(&listings[listing][position])? {
+        if !visit(&entries[position], *verified) {
             break;
         }
     }
@@ -6477,7 +6475,7 @@ fn archive_listing(
     sessions_dir: &Path,
     stamp: Option<SystemTime>,
     complete: bool,
-) -> Result<ArchiveListing> {
+) -> Result<(ArchiveListing, bool)> {
     let dir = {
         let mut listings = ARCHIVE_LISTINGS
             .lock()
@@ -6502,7 +6500,16 @@ fn archive_listing(
                     .journal_cursor
                     .is_some_and(|(epoch, _, _)| epoch == current_epoch)))
     {
-        return Ok(entry.listing.clone());
+        // the journal can miss out-of-band changes. only a full listing with a current
+        // directory stamp can stand in for checking each archive's version.
+        let verified = complete
+            || (!entry.patched
+                && entry.listing.len() > 1
+                && fs::metadata(sessions_dir)
+                    .and_then(|meta| meta.modified())
+                    .ok()
+                    == Some(stamp));
+        return Ok((entry.listing.clone(), verified));
     }
     let journal_before = archive_journal_path()
         .ok()
@@ -6590,7 +6597,7 @@ fn archive_listing(
             patched: false,
         });
     }
-    Ok(listing)
+    Ok((listing, complete))
 }
 
 /// a cold process has no listing in memory, so `tm list` statted every archive in each recent sessions directory (100,000+, twenty to fifty seconds under load). a listing that cost this many stats is saved for the next process, which re-stats only archives whose inode it has not seen.
@@ -8416,19 +8423,15 @@ mod tests {
             let c3_path = paths::archived_record_path(scope, &c3.id).unwrap();
             write_record_at(&c3_path, &c3).unwrap();
             journal_archived_id(&c3.id, Some(scope)).unwrap();
-            assert_eq!(
-                fast_ids(scope),
-                vec![
-                    "s1-a".to_string(),
-                    "s3-b".to_string(),
-                    "s4-c".to_string(),
-                    "s5-b2".to_string(),
-                    "s6-c2".to_string(),
-                    "s7-b3".to_string(),
-                    "s9-c3".to_string(),
-                ]
-            );
+            let ids = ["s1-a", "s3-b", "s4-c", "s5-b2", "s6-c2", "s7-b3", "s9-c3"];
+            assert_eq!(fast_ids(scope), ids);
             assert!(!cache_patched());
+            assert_eq!(fast_ids(scope), ids);
+
+            // an unjournaled replacement and removal invalidate the cached versions.
+            write_unjournaled(&a_path, &make(scope, &a.id, 0));
+            fs::remove_file(&b_path).unwrap();
+            assert_eq!(fast_ids(scope), ids[2..]);
         });
     }
 }

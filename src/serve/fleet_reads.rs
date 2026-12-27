@@ -931,7 +931,7 @@ pub(crate) async fn current_machine_load(state: &AppState) -> Option<crate::mach
     // refresh only the cheap window summary so pooled placement sees a release at once.
     let stamp = crate::windows::current_state_stamp();
     if stamp != sampled_stamp {
-        let fresh = current_local_windows(state, stamp, load.cpu_idle_percent).await;
+        let fresh = current_local_windows(state, stamp, &load).await;
         if fresh != load.windows {
             load.windows = fresh;
             load.sampled_at_ms = Some(events::now_ms());
@@ -982,11 +982,12 @@ fn alert_missing_console_aqua(host: &str, aqua: Option<bool>) {
 }
 
 fn sample_local_windows(
-    machine_id: &str,
+    machine: &crate::machine::Machine,
     windows: crate::windows::WindowState,
     policy: &crate::config_engine::MachinePolicy,
     windows_config: &crate::config_engine::WindowsSettings,
     cpu_idle_percent: Option<f64>,
+    mut load: crate::window_policy::Load,
 ) -> Option<crate::machine::WindowSummary> {
     let heavy_live_agents = policy
         .heavy_limits
@@ -1000,7 +1001,22 @@ fn sample_local_windows(
         paused_jobs,
         cpu_idle_percent,
     );
-    summary.quiet_loan_until_ms = crate::windows::quiet_loan_until_ms(machine_id, events::now_ms());
+    let now = events::now_ms();
+    summary.quiet_loan_until_ms = crate::windows::quiet_loan_until_ms(machine.id(), now);
+    load.quiet_loan_until_ms = summary.quiet_loan_until_ms;
+    // a peer cannot see this host's grants, lane locks or disk stalls.
+    summary.heavy_hold =
+        match crate::window_policy::evaluate_local(machine, now, load, Default::default()) {
+            Ok(decision) => decision.heavy_hold(),
+            Err(error) => {
+                tracing::warn!(%error, "local window policy projection failed");
+                Some(crate::machine::HeavyWindowHold {
+                    reason: "window policy is unavailable on this host".into(),
+                    pass_priority: None,
+                    pass_cores: None,
+                })
+            }
+        };
     summary.heavy_admission_counts =
         heavy_live_agents.map(|agents| crate::windows::heavy_admission_counts(&windows, agents));
     summary.heavy_memory_full = crate::windows::heavy_memory_full(&windows, policy);
@@ -1011,22 +1027,25 @@ fn sample_local_windows(
 pub(super) async fn current_local_windows(
     state: &AppState,
     stamp: Option<crate::windows::StateStamp>,
-    cpu_idle_percent: Option<f64>,
+    load: &crate::machine::MachineLoad,
 ) -> Option<crate::machine::WindowSummary> {
     let machine = state.machine.clone();
+    let cpu_idle_percent = load.cpu_idle_percent;
+    let observation = crate::window_policy::Load::from(load);
     state
         .local_window_samples
-        .get((stamp, cpu_idle_percent), || {
+        .get((stamp, load.sampled_at_ms), || {
             let read = tokio::task::spawn_blocking(move || {
                 let engine = crate::config_engine::runtime_global_engine().ok()?;
                 let policy = engine.machine_policy(machine.id(), &machine.current_label());
                 let windows = crate::windows::snapshot().ok()?;
                 sample_local_windows(
-                    machine.id(),
+                    &machine,
                     windows,
                     &policy,
                     &engine.windows,
                     cpu_idle_percent,
+                    observation,
                 )
             });
             async move { read.await.ok().flatten() }
@@ -1129,11 +1148,12 @@ pub(super) fn sample_machine_load_for(
         .ok()
         .and_then(|windows| {
             sample_local_windows(
-                machine.id(),
+                machine,
                 windows,
                 &policy,
                 &engine.windows,
                 load.cpu_idle_percent,
+                (&load).into(),
             )
         });
     crate::hooks::observe_pressure(machine.id(), &load, &policy);
@@ -1731,7 +1751,7 @@ pub(super) async fn update_cached_placement_ranking(state: &AppState) {
             heavy_blocker: machine
                 .load
                 .as_ref()
-                .and_then(|l| l.windows)
+                .and_then(|l| l.windows.as_ref())
                 .and_then(|w| w.heavy_blocker_at(now_ms)),
             machine_id: machine.machine_id,
             label: machine.label,

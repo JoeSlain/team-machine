@@ -165,7 +165,7 @@ export interface AgentSpec {
 export type Agent = Defined<'agent', AgentSpec>
 export const defineAgent = (agent: AgentSpec): Agent => brand('agent', agent)
 
-export type { WidgetChart, WidgetMetric, WidgetPublish, WidgetRow, WidgetSource, WidgetTarget, WidgetValue } from './plugins.js'
+export type { WidgetChart, WidgetHistory, WidgetMetric, WidgetPublish, WidgetRow, WidgetSource, WidgetTarget, WidgetValue } from './plugins.js'
 export const definePlugin = (plugin: PluginSpec) => brand('plugin', plugin)
 
 // ---------------------------------------------------------------- schedules/<name>.ts

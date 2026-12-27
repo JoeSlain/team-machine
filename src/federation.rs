@@ -2065,8 +2065,10 @@ impl PeerFanout {
         let Ok(mut latest) = self.load.lock() else {
             return false;
         };
-        let windows_changed = latest.as_ref().and_then(|existing| existing.windows)
-            != load.as_ref().and_then(|incoming| incoming.windows);
+        let windows_changed = latest
+            .as_ref()
+            .and_then(|existing| existing.windows.as_ref())
+            != load.as_ref().and_then(|incoming| incoming.windows.as_ref());
         *latest = load;
         windows_changed
     }

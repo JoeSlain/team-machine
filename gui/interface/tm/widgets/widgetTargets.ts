@@ -1,7 +1,7 @@
 import { router, type Href } from 'one'
 import { useState } from 'react'
 import { useTeamMachineCommands } from '~/features/tm/store'
-import type { WidgetRowAction, WidgetRowData, WidgetTarget } from '~/features/widgets/widgetModel'
+import { widgetPageHref, type WidgetRowAction, type WidgetRowData, type WidgetTarget } from '~/features/widgets/widgetModel'
 import { Alert } from '~/interface/platform/alert'
 import { openExternalUrl } from '~/interface/platform/siteActions'
 import { openDockRoute } from '../mobile/next/DockSheet'
@@ -23,6 +23,8 @@ export function useWidgetOpen() {
       void openExternalUrl(target.url)
     } else if ('route' in target) {
       openRoute(target.route)
+    } else if ('item' in target) {
+      if (instance) openRoute(widgetPageHref(instance.definition, target.item))
     } else {
       const action = instance?.definition.actions?.[target.action]
       if (action) run.start({ ...action, id: target.action, args: target.args ?? {} })
