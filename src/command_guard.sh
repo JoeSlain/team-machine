@@ -133,5 +133,81 @@ if [ -n "$simulator_work" ] && [ -n "${TM_SESSION:-}" ] && ! tm machine grant sh
     exec "$real" "$@"
   ' simulator-boot "$real" "$@"
 fi
+# xcode 27 checks CoreSimulator before exec. keep its first-launch path for
+# older versions and leave unfamiliar wrappers or tool selection to xcrun.
+simctl_version_ge() {
+  for version do
+    case $version in ''|.*|*.|*..*|*[!0-9.]*|0[0-9]*|*.0[0-9]*) return 1 ;; esac
+    [ "${#version}" -le 18 ] || return 1
+  done
+  v_cur=$1
+  v_exp=$2
+  while [ -n "$v_cur" ] || [ -n "$v_exp" ]; do
+    c_part=${v_cur%%.*}
+    e_part=${v_exp%%.*}
+    if [ "$v_cur" = "$c_part" ]; then v_cur=; else v_cur=${v_cur#*.}; fi
+    if [ "$v_exp" = "$e_part" ]; then v_exp=; else v_exp=${v_exp#*.}; fi
+    : "${c_part:=0}" "${e_part:=0}"
+    if [ "$c_part" -gt "$e_part" ]; then return 0; fi
+    if [ "$c_part" -lt "$e_part" ]; then return 1; fi
+  done
+  return 0
+}
+
+try_direct_simctl() {
+  [ -z "${SDKROOT:-}${TOOLCHAINS:-}" ] || return 1
+  core_simctl=/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/bin/simctl
+  core_plist=/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/Info.plist
+  [ -x "$core_simctl" ] && [ -r "$core_plist" ] || return 1
+  dev_dir=
+  if [ -n "${DEVELOPER_DIR:-}" ]; then
+    [ "${DEVELOPER_DIR#/}" != "$DEVELOPER_DIR" ] && [ -d "$DEVELOPER_DIR" ] || return 1
+    dev_dir=$DEVELOPER_DIR
+  elif [ -d /var/db/xcode_select_link ]; then
+    old_pwd=$PWD
+    if cd -P /var/db/xcode_select_link 2>/dev/null; then
+      dev_dir=$PWD
+      cd -- "$old_pwd" 2>/dev/null || return 1
+    fi
+  fi
+  wrapper=$dev_dir/usr/bin/simctl
+  [ -n "$dev_dir" ] && [ -x "$wrapper" ] && [ -r "$wrapper" ] || return 1
+  exp_ver=
+  last_line=
+  {
+    IFS= read -r line || return 1
+    case $line in '#!/bin/bash'|'#!/bin/sh') ;; *) return 1 ;; esac
+    while IFS= read -r line || [ -n "$line" ]; do
+      case $line in
+        EXPECTED_VERSION=\"*\")
+          exp_ver=${line#EXPECTED_VERSION=\"}
+          exp_ver=${exp_ver%\"}
+          ;;
+      esac
+      last_line=$line
+    done
+  } < "$wrapper"
+  [ "$last_line" = "exec \"$core_simctl\" \"\${@}\"" ] || return 1
+  while IFS= read -r line; do
+    case $line in
+      *"<key>CFBundleVersion</key>"*)
+        IFS= read -r line || return 1
+        case $line in *"<string>"*"</string>"*) ;; *) return 1 ;; esac
+        cur_ver=${line#*"<string>"}
+        simctl_version_ge "${cur_ver%%"</string>"*}" "$exp_ver"
+        return $?
+        ;;
+    esac
+  done < "$core_plist"
+  return 1
+}
+
+if [ "$name" = xcrun ] && [ "${1:-}" = simctl ] && [ "$real" = "/usr/bin/xcrun" ] && try_direct_simctl; then
+  shift
+  DEVELOPER_DIR=$dev_dir
+  export DEVELOPER_DIR
+  # shellcheck disable=SC2086 # the clamp is a fixed word list from the check
+  exec $prefix "$core_simctl" "$@"
+fi
 # shellcheck disable=SC2086 # the clamp is a fixed word list from the check
 exec $prefix "$real" "$@"
