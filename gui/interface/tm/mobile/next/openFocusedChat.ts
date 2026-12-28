@@ -100,9 +100,10 @@ function selectBesideList(sessionId: string) {
 
 // the folded Duo pushes its chat as a page. unfolded, or restored unfolded, that chat
 // belongs beside the list, so it becomes the split's selection.
-export function unfoldFocusedChat(sessionId: string) {
+// this can run as the app launches, before the global router is ready, so it takes the page's own.
+export function unfoldFocusedChat(sessionId: string, navigation: Pick<typeof router, 'navigate'>) {
   selectBesideList(sessionId)
-  void showShellChats()
+  void navigation.navigate('/')
 }
 
 // a chat opened from a chat (a parent, a restart), another tab, a notification

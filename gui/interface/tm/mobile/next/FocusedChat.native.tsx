@@ -301,8 +301,8 @@ export function FocusedChatScreen({ routeId, cover = false }: { routeId: string;
   usePipRailAvoidance(1, cover && isFocused)
   const unfolded = useFoldable() && regularWidth && !folded
   useLayoutEffect(() => {
-    if (unfolded && isFocused) unfoldFocusedChat(openId)
-  }, [isFocused, openId, unfolded])
+    if (unfolded && isFocused) unfoldFocusedChat(openId, router)
+  }, [isFocused, openId, router, unfolded])
   const [dockReady, setDockReady] = useState(false)
   useEffect(() => {
     markChatMilestone(routeId, 'mounted')
