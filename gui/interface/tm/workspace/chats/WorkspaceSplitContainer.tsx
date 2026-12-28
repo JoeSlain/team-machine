@@ -3,7 +3,7 @@ import * as UI from 'one/ui'
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { IS_MACOS, IS_NON_MAC_DESKTOP } from '~/features/tm/platform'
 import { PaneConversationProvider, useTeamMachineRosterSession, useTeamMachineSessionsReader } from '~/features/tm/store'
-import { ChevronDown, FileDiff, MessageSquare, Plus, Terminal, X } from '~/interface/icons/lucide'
+import { ChevronDown, FileDiff, Globe, MessageSquare, Plus, Terminal, X } from '~/interface/icons/lucide'
 import { column, fill, row, singleLine, smallButton, textSize } from '~/interface/layout'
 import { useToastPane } from '~/interface/platform/toastPlacement'
 import { useSize } from '~/interface/useSize'
@@ -12,7 +12,7 @@ import type { OverviewCard } from '../../overviewModel'
 import { useShellOverviewCards } from '../../useShellOverviewCards'
 import { useWorkspaceWindow } from '../../useWorkspaceWindow'
 import { HEADER_BACKGROUND } from '../appearance'
-import { useWorkspaceInsets, WorkspaceInsets } from '../insets'
+import { macTitlebarHeight, macTitlebarTrailing, useWorkspaceInsets, WorkspaceInsets } from '../insets'
 import { useWorkspaceShellState } from '../WorkspaceRoutes'
 import {
   isSafeWebviewUrl,
@@ -45,9 +45,11 @@ import {
   type SecondaryPane,
 } from '../splitState'
 import { CHAT_BOARD_TITLES, ChatBoardPane } from './ChatBoardPane'
+import { BrowserPane } from './BrowserPane'
 import { ChatPane } from './ChatPane'
 import { CustomPaneView } from './CustomPaneView'
 import { SessionDiffPane } from './SessionDiffPane'
+import { usePublishSidePaneMenu } from './sidePaneMenu'
 import { ShareSplitPane } from './ShareSplitPane'
 import { WorkspaceChat } from './state'
 import { TerminalPane } from './TerminalPane'
@@ -109,6 +111,10 @@ const dockHeader = style(row, {
 
 const headerGroup = style(row, { alignItems: 'center', gap: 6, minWidth: 0 })
 const identityCell = style(row, fill, { alignItems: 'center', minWidth: 0 })
+// only the controls leave the title bar's drag region
+const titlebarControls = style(row, { appRegion: 'no-drag', alignItems: 'center', minWidth: 0 })
+// the diff's menus drop to their own row when the title bar has less room than this
+const DIFF_MENUS_WIDTH = 240
 const FIXED_GLYPH = { flexShrink: 0 }
 const modeStrip = style(row, {
   flexShrink: 0,
@@ -196,10 +202,11 @@ const primaryBtn = style(smallButton, {
 })
 const primaryBtnLabel = style(textSize[2], { color: 'var(--color1)', fontWeight: '600' })
 
-const PANE_MODES: readonly { kind: 'chat' | 'terminal' | 'diff'; label: string; Icon: typeof MessageSquare }[] = [
+const PANE_MODES: readonly { kind: 'chat' | 'terminal' | 'diff' | 'browser'; label: string; Icon: typeof MessageSquare }[] = [
   { kind: 'chat', label: 'Chat', Icon: MessageSquare },
   { kind: 'terminal', label: 'Terminal', Icon: Terminal },
   { kind: 'diff', label: 'Diff', Icon: FileDiff },
+  { kind: 'browser', label: 'Browser', Icon: Globe },
 ]
 
 // shared rAF-throttled pointer-capture drag helper with lostpointercapture cleanup
@@ -337,20 +344,24 @@ function SecondaryPaneHeader({
   primarySlug,
   alternateSessionId,
   paneIdentity,
+  trailing,
 }: {
   pane: SecondaryPane
   pickerCards: readonly OverviewCard[]
   primarySlug?: string | null
   alternateSessionId?: string
   paneIdentity?: ReactNode
+  trailing: number
 }) {
   const secondarySession = useTeamMachineRosterSession(pane.kind === 'chat' ? pane.sessionId : undefined)
   const customPanes = useCustomPanes()
   const insets = useWorkspaceInsets()
-  const [compact, setCompact] = useState(false)
-  const measure = useSize((width) => setCompact(width < COMPACT_HEADER_WIDTH))
+  const [narrow, setNarrow] = useState(false)
+  const measure = useSize((width) => setNarrow(IS_MACOS ? width - trailing < DIFF_MENUS_WIDTH : width < COMPACT_HEADER_WIDTH))
+  // a browser's address needs the room
+  const compact = narrow || pane.kind === 'browser'
 
-  const switchMode = (kind: 'chat' | 'terminal' | 'diff') => {
+  const switchMode = (kind: 'chat' | 'terminal' | 'diff' | 'browser') => {
     if (kind !== 'chat') return openInSideSplit({ kind })
     const targetId = (pane.kind === 'chat' ? pane.sessionId : undefined) || alternateSessionId
     if (targetId) openInSideSplit({ kind: 'chat', sessionId: targetId })
@@ -361,7 +372,7 @@ function SecondaryPaneHeader({
     const activeCard = pickerCards.find((card) => card.sessionId === pane.sessionId)
     const activeLabel =
       activeCard?.session.slug || activeCard?.session.title || secondarySession?.slug || pane.sessionId
-    identity = (
+    identity = IS_MACOS ? <span {...sessionMenuLabel}>{activeLabel}</span> : (
       <UI.Menu.Root>
         <UI.Menu.Trigger
           {...sessionMenuBtn}
@@ -400,11 +411,25 @@ function SecondaryPaneHeader({
     identity = <span {...targetSlug}>{primarySlug}</span>
   }
 
+  // the window's toolbar holds the Mac's switcher and close button
+  if (IS_MACOS) {
+    const ownRow = pane.kind === 'diff' && narrow
+    return (
+      <>
+        <div {...secondaryHeader} ref={measure} style={{ height: macTitlebarHeight(insets.top), paddingRight: trailing }}>
+          {ownRow ? <span {...sessionMenuLabel}>Diff</span>
+            : pane.kind === 'diff' ? <div {...titlebarControls}>{identity}</div>
+              : <div {...identityCell}>{identity}</div>}
+        </div>
+        {ownRow ? <div {...secondaryHeader}>{identity}</div> : null}
+      </>
+    )
+  }
+
   return (
     <div
       {...secondaryHeader}
       ref={measure}
-      style={IS_MACOS && insets.top > 0 ? { marginTop: insets.top } : undefined}
     >
       <div {...identityCell}>{identity}</div>
       <div {...modeStrip} role="group" aria-label="Split pane view">
@@ -493,12 +518,20 @@ function WorkspaceSecondaryPane({
     return top
   }, [overview.cards, activeSecondary])
 
+  usePublishSidePaneMenu(
+    activeSecondary,
+    pickerCards.filter((card) => card.sessionId !== primarySessionId).map((card) => ({ id: card.sessionId, title: card.session.slug || card.session.title || card.sessionId })),
+    customPanes,
+    IS_MACOS,
+  )
+
   const secondaryInsets = useMemo(() => ({ ...insets, top: 0 }), [insets])
   const secondaryChatValue = useMemo(
     () => (activeSecondary.kind === 'chat' ? { selectedId: activeSecondary.sessionId, composerHeight: 16 } : null),
     [activeSecondary],
   )
 
+  const trailing = IS_MACOS ? macTitlebarTrailing(sidebarCollapsed) : 16
   const header = (paneIdentity?: ReactNode) => (
     <SecondaryPaneHeader
       pane={activeSecondary}
@@ -506,6 +539,7 @@ function WorkspaceSecondaryPane({
       primarySlug={primarySession?.slug}
       alternateSessionId={alternateSessionId}
       paneIdentity={paneIdentity}
+      trailing={trailing}
     />
   )
 
@@ -524,7 +558,7 @@ function WorkspaceSecondaryPane({
 
   return (
     <div {...paneColumn} style={{ flex: 1 }} data-testid="workspace-secondary-pane">
-      {activeSecondary.kind === 'diff' ? null : header()}
+      {activeSecondary.kind === 'diff' || activeSecondary.kind === 'browser' ? null : header()}
       <div {...paneColumn} style={{ flex: 1 }}>
         {activeSecondary.kind === 'chat' && secondaryChatValue ? (
           <WorkspaceInsets.Provider value={secondaryInsets}>
@@ -540,6 +574,8 @@ function WorkspaceSecondaryPane({
           <WorkspaceInsets.Provider value={secondaryInsets}>
             <ChatBoardPane key={primarySessionId} board={activeSecondary.board} sessionId={primarySessionId} />
           </WorkspaceInsets.Provider>
+        ) : activeSecondary.kind === 'browser' ? (
+          <BrowserPane key={primarySessionId} sessionId={primarySessionId} header={header} trailing={trailing} />
         ) : activeSecondary.kind === 'add-custom' ? (
           <AddCustomPaneForm onAdded={(paneId) => openInSideSplit({ kind: 'custom', paneId })} />
         ) : activeSecondary.kind === 'custom' && activeCustomPane ? (

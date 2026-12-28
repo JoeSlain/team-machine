@@ -2708,6 +2708,8 @@ fn window_place_request(args: WindowPlaceArgs) -> Result<crate::commands::window
 
 /// build the command job request, or keep the ordinary session launch.
 fn job_invocation(args: &RunArgs) -> Result<Option<Invocation>> {
+    use std::io::IsTerminal;
+
     let terms = args.pool.is_some()
         || args.window.is_some()
         || args.cores.is_some()
@@ -2861,6 +2863,36 @@ fn job_invocation(args: &RunArgs) -> Result<Option<Invocation>> {
             .iter()
             .any(|param| param.split_once('=').is_some_and(|(name, _)| name == key))
     };
+    // match local heavy admission for an interactive, portable job. scripts,
+    // declared runners and callers with an admission budget keep their wait.
+    let one_shot = !declared_job
+        && (args.machine.is_some() || args.pool.is_some())
+        && args.window == Some(JobWindow::Heavy)
+        && !args.wait
+        && wait_timeout_ms.is_none()
+        && !args.stdin
+        && args.prepare.is_none()
+        && args.cwd.is_none()
+        && args
+            .params
+            .iter()
+            .all(|param| param.starts_with("memory_mib="))
+        && std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+        && [
+            "CI",
+            "TM_WAIT_DEADLINE_MS",
+            "TM_WINDOW",
+            "TM_EXEC_REQUEST",
+            crate::commands::execution::NESTED_WAIT_ENV,
+        ]
+        .iter()
+        .all(|key| std::env::var_os(key).is_none())
+        && tm_policy::window_command_placement(&crate::commands::spawn::shell_words(
+            &args.command,
+        ))?
+        .target
+            == tm_policy::WindowCommandPlacement::Portable;
     let params = execution_params(
         args.params
             .iter()
@@ -2871,6 +2903,7 @@ fn job_invocation(args: &RunArgs) -> Result<Option<Invocation>> {
             )
             .chain(max_ms.map(|max_ms| format!("max_ms={max_ms}")))
             .chain((declared_job && args.wait && !has_param("wait")).then(|| "wait=true".into()))
+            .chain(one_shot.then(|| "wait=false".into()))
             .chain(
                 wait_timeout_ms
                     .filter(|_| declared_job && !has_param("admission_timeout_ms"))

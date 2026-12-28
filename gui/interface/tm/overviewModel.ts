@@ -900,60 +900,9 @@ export function isActiveOverviewCard(card: OverviewCard): boolean {
   )
 }
 
-export const OVERVIEW_ALL_ID = 'all'
-
-export type OverviewWorkspace = {
-  id: string
-  name: string
-  themeName: RepoThemeName
-  count: number
-}
-
-// distinct workspaces present among the cards, for the filter pill. ordered alpha
-// (matching the card seed order) so the menu and the board agree. the caller adds
-// the synthetic "All" option on top.
-export function overviewWorkspaces(cards: OverviewCard[]): OverviewWorkspace[] {
-  const map = new Map<string, OverviewWorkspace>()
-  for (const card of cards) {
-    if (card.pinned) continue
-    const id = overviewWorkspaceId(card)
-    const existing = map.get(id)
-    if (existing) {
-      existing.count += 1
-      continue
-    }
-    map.set(id, {
-      id,
-      name: card.projectName || 'No project',
-      themeName: card.themeName,
-      count: 1,
-    })
-  }
-  return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name))
-}
-
-export function filterOverview(cards: OverviewCard[], workspaceId: string): OverviewCard[] {
-  if (workspaceId === OVERVIEW_ALL_ID) return cards
-  const directMatches = new Set<string>()
-  for (const card of cards) {
-    if (overviewWorkspaceId(card) === workspaceId || card.projectId === workspaceId) {
-      directMatches.add(card.sessionId)
-    }
-  }
-  const keptIds = retainOverviewFamilies(cards, directMatches)
-  return cards.filter((card) => card.pinned || keptIds.has(card.sessionId))
-}
-
 export function overviewWorkspaceId(card: Pick<OverviewCard, 'workspaceGroupKey'>): string {
   return card.workspaceGroupKey
 }
-
-// ── Machine filter ──────────────────────────────────────────────────────────
-// The overview header's second lane: one chip per machine that hosts a live
-// session, showing its agent count + sampled CPU idle, memory and disk. Machine chips are a
-// multi-select: no selections means every machine; one or more selections show
-// their union. It composes with the workspace filter (both AND on the board)
-// rather than clearing it.
 
 export type MachineIdleStatus = 'gray' | 'yellow' | 'red' | 'unknown'
 
@@ -1181,42 +1130,6 @@ export function sessionAccountName(session?: {
   return name || undefined
 }
 
-export type OverviewAccount = {
-  id: string
-  name: string
-  count: number
-}
-
-// distinct accounts present among the cards, for the filter menu. Sessions with
-// no launch record (a plain shell, a pre-rotation row) simply do not appear:
-// "no account" is not something you filter a board down to.
-export function sameCardFilterMeta(a: OverviewCard, b: OverviewCard): boolean {
-  if (a === b) return true
-  return (
-    a.sessionId === b.sessionId &&
-    a.pinned === b.pinned &&
-    a.workspaceGroupKey === b.workspaceGroupKey &&
-    a.projectName === b.projectName &&
-    a.themeName === b.themeName &&
-    a.session.machine_id === b.session.machine_id &&
-    sessionCompany(a.session) === sessionCompany(b.session) &&
-    sessionModel(a.session) === sessionModel(b.session) &&
-    sessionAccountName(a.session) === sessionAccountName(b.session)
-  )
-}
-
-export function overviewSessionAccounts(cards: readonly OverviewCard[]): OverviewAccount[] {
-  const counts = new Map<string, number>()
-  for (const card of cards) {
-    const name = sessionAccountName(card.session)
-    if (!name) continue
-    counts.set(name, (counts.get(name) ?? 0) + 1)
-  }
-  return Array.from(counts.entries())
-    .map(([id, count]) => ({ id, name: id, count }))
-    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
-}
-
 export function overviewParents(cards: readonly OverviewCard[]): Map<string, string | undefined> {
   const parentById = new Map<string, string | undefined>()
   for (const card of cards) {
@@ -1272,76 +1185,6 @@ export function retainOverviewFamilies(
     }
   }
   return keptIds
-}
-
-export function filterOverviewByMachines(
-  cards: OverviewCard[],
-  selectedMachineIds: readonly string[]
-): OverviewCard[] {
-  if (selectedMachineIds.length === 0) return cards
-  const selected = new Set(selectedMachineIds)
-  const directMachineMatches = new Set<string>()
-  for (const card of cards) {
-    const machineId = card.session.machine_id
-    if (machineId && selected.has(machineId)) {
-      directMachineMatches.add(card.sessionId)
-    }
-  }
-  const keptIds = retainOverviewFamilies(cards, directMachineMatches)
-
-  return cards.filter((card) => card.pinned || keptIds.has(card.sessionId))
-}
-
-// ── the board's view filter ────────────────────────────────────────────────
-// two INDEPENDENT lenses that AND together on the board: one project (single
-// select, OVERVIEW_ALL_ID means every project) and a machine set (empty means
-// every machine). they stay separate because the multi-machine question — "what
-// is happening on my other machines" — cuts across projects, so folding machines
-// into the project pill would make the fleet view unreachable.
-
-export type OverviewFilter = {
-  workspaceId: string
-  machineIds: readonly string[]
-}
-
-export const OVERVIEW_FILTER_ALL: OverviewFilter = {
-  workspaceId: OVERVIEW_ALL_ID,
-  machineIds: [],
-}
-
-export function overviewFilterIsAll(filter: OverviewFilter): boolean {
-  return filter.workspaceId === OVERVIEW_ALL_ID && filter.machineIds.length === 0
-}
-
-// drop a selection whose subject left the board — a workspace whose last session
-// ended, a machine that went offline — so a stale pick can never silently blank
-// the board with no way back. returns the SAME object when nothing changed, so
-// the render path can depend on its identity.
-export function pruneOverviewFilter(
-  filter: OverviewFilter,
-  workspaces: readonly OverviewWorkspace[],
-  machines: readonly OverviewMachine[]
-): OverviewFilter {
-  const workspaceId =
-    filter.workspaceId !== OVERVIEW_ALL_ID &&
-    !workspaces.some((workspace) => workspace.id === filter.workspaceId)
-      ? OVERVIEW_ALL_ID
-      : filter.workspaceId
-  const available = new Set(machines.map((machine) => machine.machineId))
-  const machineIds = filter.machineIds.filter((id) => available.has(id))
-  if (workspaceId === filter.workspaceId && machineIds.length === filter.machineIds.length) {
-    return filter
-  }
-  return { workspaceId, machineIds }
-}
-
-export function toggleOverviewMachine(filter: OverviewFilter, machineId: string): OverviewFilter {
-  return {
-    ...filter,
-    machineIds: filter.machineIds.includes(machineId)
-      ? filter.machineIds.filter((id) => id !== machineId)
-      : [...filter.machineIds, machineId],
-  }
 }
 
 // the composer's target. a send whose target is uncertain must fail loudly,

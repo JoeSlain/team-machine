@@ -720,9 +720,8 @@ fn run_in_window_terms(
             }
         );
     }
-    if tm_policy::window_command_placement(&crate::commands::spawn::shell_words(command))?.target
-        == tm_policy::WindowCommandPlacement::Server
-    {
+    let placement = tm_policy::window_command_placement(&words)?;
+    if placement.target == tm_policy::WindowCommandPlacement::Server {
         bail!(
             "a window runs one bounded command; a server holds it until stopped, starving \
              every queued request. Run setup in a window, then run the server directly without \
@@ -792,11 +791,7 @@ fn run_in_window_terms(
             // names size that builder, not the ancestor's local grant.
             if kind == WindowKind::Heavy
                 && !local
-                && tm_policy::window_command_placement(&crate::commands::spawn::shell_words(
-                    command,
-                ))?
-                .target
-                    == tm_policy::WindowCommandPlacement::Remote
+                && placement.target == tm_policy::WindowCommandPlacement::Remote
             {
                 eprintln!(
                     "[tm window] remote work owns admission on its destination; no local window"
@@ -853,16 +848,12 @@ fn run_in_window_terms(
     let mut resource_sized = false;
     let mut movable = false;
     if kind == WindowKind::Heavy {
-        let tm_policy::CommandPlacement {
-            target: placement,
-            reason: stays,
-        } = tm_policy::window_command_placement(&words)?;
-        resource_sized = placement == tm_policy::WindowCommandPlacement::Narrow;
+        resource_sized = placement.target == tm_policy::WindowCommandPlacement::Narrow;
         movable = matches!(
-            placement,
+            placement.target,
             tm_policy::WindowCommandPlacement::Remote | tm_policy::WindowCommandPlacement::Portable
         );
-        if placement == tm_policy::WindowCommandPlacement::Exempt
+        if placement.target == tm_policy::WindowCommandPlacement::Exempt
             && !narrow
             && prepare.is_none()
             && profile_lease.is_none()
@@ -872,7 +863,7 @@ fn run_in_window_terms(
             return exec_in_place(command, &Default::default());
         }
         if !local && prepare.is_none() {
-            match placement {
+            match placement.target {
                 tm_policy::WindowCommandPlacement::Remote => {
                     eprintln!(
                         "[tm window] remote work owns admission on its destination; no local window"
@@ -919,7 +910,7 @@ fn run_in_window_terms(
                     }
                 }
                 tm_policy::WindowCommandPlacement::Local => {
-                    if let Some(reason) = stays {
+                    if let Some(reason) = placement.reason {
                         eprintln!("[tm window] stays on this machine: {reason}");
                     }
                 }
@@ -1095,22 +1086,19 @@ fn run_in_window_terms(
     let started = Instant::now();
     let mut last_reason = String::new();
     let mut last_wait_line = Instant::now();
-    let mut offered_shell = false;
-    let mut offer_shell = || {
-        if kind == WindowKind::Heavy && !me.service && !offered_shell {
-            offered_shell = true;
-            let owner = me
-                .session
-                .clone()
-                .or_else(|| std::env::var("TM_WAIT_SESSION").ok());
-            if let Some(notice) = owner
-                .as_deref()
-                .and_then(crate::execution_target::pressure_offer)
-            {
-                eprintln!("[tm window] {notice}");
-            }
-        }
-    };
+    let can_compare = kind == WindowKind::Heavy
+        && !service
+        && !independent
+        && !no_cpu_pause
+        && !terms.hold_cores
+        && terms.tree.is_none()
+        && terms.boost_file.is_none()
+        && profile.is_none()
+        && prepare.is_none()
+        && me.scopes.is_empty()
+        && requires.is_empty()
+        && std::env::var_os("CI").is_none()
+        && std::env::var_os(crate::commands::execution::POOL_ENV).is_none();
     let mut queued = handoff.is_some();
     let mut draining: Option<(String, Instant)> = None;
     // when the gate last turned busy without a decision in between.
@@ -1329,6 +1317,7 @@ fn run_in_window_terms(
         let mut on_cpu_idle = false;
         let mut orphans: Vec<u32> = Vec::new();
         let mut admitted = None;
+        let mut queue = None;
         let answer = windows::try_gate(poll_wait(), |state| {
             // the job census and gate wait can outlive the load sample while
             // memory fills; read it again at the decision that grants work.
@@ -1680,6 +1669,23 @@ fn run_in_window_terms(
                         && windows::decide(state, me, admission_policy, &measured)
                             != Decision::Grant
                 };
+            if kind == WindowKind::Heavy
+                && last_reason.is_empty()
+                && matches!(decision, Decision::Wait(_) | Decision::Unavailable(_))
+            {
+                let (count, since) = state
+                    .pending
+                    .iter()
+                    .filter(|entry| {
+                        entry.id != me.id && !entry.unavailable && !entry.quiet_deferred
+                    })
+                    .fold((0, measured.now_ms), |(count, since), entry| {
+                        (count + 1, since.min(entry.since_ms))
+                    });
+                if count > 0 {
+                    queue = Some((count, measured.now_ms.saturating_sub(since)));
+                }
+            }
             match &decision {
                 // only a one-shot heavy check releases its queue place.
                 // explicit waiters and service provisioning keep their order
@@ -1771,6 +1777,31 @@ fn run_in_window_terms(
                 }
             }
         }
+        let report_queue = || {
+            if let Some((count, age)) = queue {
+                eprintln!(
+                    "[tm window] {} has {count} pending besides this request. Oldest wait {}.",
+                    machine.label,
+                    crate::commands::wait::format_duration_ms(age)
+                );
+            }
+        };
+        let not_admitted = || {
+            if one_shot {
+                report_queue();
+                eprintln!(
+                    "[tm window] {} declined this request. Add --wait before -- in your original tm run to queue, removing --param wait=false if set. Use --wait-timeout for admission and --max for execution.",
+                    machine.label
+                );
+                if prepare.is_some() {
+                    eprintln!("[tm window] preparation already ran. A new request repeats it.");
+                }
+            }
+            report_window_timing(kind, started.elapsed(), None);
+            if can_compare {
+                suggest_capacity(machine.id(), placement.target, &me, priority);
+            }
+        };
         match decision {
             Decision::Grant => {
                 me = admitted.expect("granted window");
@@ -1785,17 +1816,11 @@ fn run_in_window_terms(
             }
             Decision::Unavailable(reason) => {
                 eprintln!("[tm window] {} host ineligible: {reason}", kind.as_str());
-                offer_shell();
-                eprintln!(
-                    "[tm window] find an eligible host with tm machine place --json --cores {}",
-                    me.cores
-                );
-                report_window_timing(kind, started.elapsed(), None);
+                not_admitted();
                 return Ok(EXIT_TIMED_OUT);
             }
             Decision::Refuse(reason) => {
                 eprintln!("[tm window] {} refused: {reason}", kind.as_str());
-                offer_shell();
                 return Ok(refusal_code);
             }
             // service provisioning polls through waits like --wait instead of
@@ -1805,22 +1830,7 @@ fn run_in_window_terms(
             }
             Decision::Wait(reason) if one_shot => {
                 eprintln!("[tm window] heavy refused now: {reason}");
-                offer_shell();
-                let rerun = format!(
-                    "tm run --window heavy --wait --cores {} -- {}",
-                    me.cores,
-                    crate::commands::spawn::shell_words(command)
-                );
-                eprintln!(
-                    "[tm window] to keep a queue place, run it as one detached watcher: {}",
-                    crate::commands::spawn::shell_words(&[
-                        "tm".into(),
-                        "wait".into(),
-                        "--exec".into(),
-                        rerun
-                    ])
-                );
-                report_window_timing(kind, started.elapsed(), None);
+                not_admitted();
                 return Ok(EXIT_TIMED_OUT);
             }
             Decision::Wait(reason) | Decision::Drain(reason) => {
@@ -1829,7 +1839,7 @@ fn run_in_window_terms(
                 let blocker: String = reason.chars().filter(|c| !c.is_ascii_digit()).collect();
                 if blocker != last_reason {
                     eprintln!("[tm window] waiting for {}: {reason}", kind.as_str());
-                    offer_shell();
+                    report_queue();
                     last_reason = blocker;
                     last_wait_line = Instant::now();
                 } else if last_wait_line.elapsed() >= WAIT_HEARTBEAT {
@@ -1855,11 +1865,12 @@ fn run_in_window_terms(
                     }
                     let queued_for = started.elapsed();
                     eprintln!(
-                        "[tm window] gave up waiting for {} after {}s",
+                        "[tm window] gave up waiting for {} on {} after {}s",
                         kind.as_str(),
+                        machine.label,
                         queued_for.as_secs()
                     );
-                    report_window_timing(kind, queued_for, None);
+                    not_admitted();
                     return Ok(EXIT_TIMED_OUT);
                 }
             }
@@ -3642,6 +3653,78 @@ fn rank_windows<'a>(
     verdicts
 }
 
+// only after the request has left the queue. a capacity sample cannot tell us
+// whether another checkout has the caller's inputs or warm caches.
+fn suggest_capacity(
+    local_id: &str,
+    placement: tm_policy::WindowCommandPlacement,
+    me: &WindowEntry,
+    priority: Option<i32>,
+) {
+    let mac = match placement {
+        tm_policy::WindowCommandPlacement::Portable => false,
+        tm_policy::WindowCommandPlacement::Mac => true,
+        _ => return,
+    };
+    let need = PlaceNeed {
+        cores: f64::from(me.cores),
+        priority,
+        memory_mib: me.memory_mib,
+        max_ms: me.lease_ms,
+        narrow: windows::light_heavy(me),
+        gpu: mac,
+        ..Default::default()
+    };
+    let ranked = crate::commands::network::daemon_fleet_state_with_timeout(Some(POLL)).and_then(
+        |snapshot| {
+            let verdicts = rank_window(&snapshot, WindowKind::Heavy, local_id, &need)?;
+            Ok((snapshot, verdicts))
+        },
+    );
+    let Ok((snapshot, verdicts)) = ranked else {
+        eprintln!("[tm window] could not verify capacity on other hosts");
+        return;
+    };
+    // another builder may have no memory history for this job.
+    let request = WindowEntry {
+        expected_memory_mib: None,
+        ..me.clone()
+    };
+    let hosts = verdicts
+        .into_iter()
+        .filter(|v| !v.local && v.disposition == Disposition::Admit && v.queued_priority.is_none())
+        .filter_map(|verdict| {
+            let host = snapshot
+                .machines
+                .iter()
+                .find(|m| m.label == verdict.label)?;
+            let load = host.load.as_ref()?;
+            let windows = load.windows.as_ref()?;
+            let policy = &snapshot.policies[&host.machine_id].machine;
+            if windows.quiet_waiting || (mac && load.operating_system.as_deref() != Some("macos")) {
+                return None;
+            }
+            if let Some(budget) = policy.heavy_memory_mib
+                && windows::memory_reservation(&request, budget, policy)
+                    > windows.heavy_free_memory_mib?
+            {
+                return None;
+            }
+            Some(verdict.label)
+        })
+        .take(3)
+        .collect::<Vec<_>>();
+    if hosts.is_empty() {
+        eprintln!("[tm window] no other host reports enough unqueued capacity for this request");
+    } else {
+        eprintln!(
+            "[tm window] {}-core capacity without a queue on {}. Choose another host only if its checkout has the inputs and setup costs less than waiting.",
+            me.cores,
+            hosts.join(", ")
+        );
+    }
+}
+
 /// the Mac other than this one where heavy work starts soonest, ranked exactly as `tm machine
 /// place` ranks it: its label and the cores it admits now.
 pub(crate) fn best_heavy_mac(
@@ -3771,16 +3854,26 @@ pub(crate) fn select_pool_machine(
         let can_retry = verdicts
             .iter()
             .any(|verdict| matches!(verdict.disposition, Disposition::Wait | Disposition::Skip));
-        if can_retry && deadline.is_some_and(|end| Instant::now() < end) {
+        if can_retry
+            && let Some(left) = deadline.and_then(|end| end.checked_duration_since(Instant::now()))
+        {
             if !announced_wait {
                 eprintln!("[tm exec] pool {pool}: waiting for a free host ({summary})");
                 announced_wait = true;
             }
-            std::thread::sleep(Duration::from_millis(500));
-            continue;
+            let interval = Duration::from_millis(500);
+            std::thread::sleep(interval.min(left));
+            if left > interval {
+                continue;
+            }
         }
+        let hint = if can_retry && deadline.is_none() {
+            " To wait for this pool add --wait before --, removing --param wait=false if set. Limit admission with --wait-timeout."
+        } else {
+            ""
+        };
         bail!(
-            "no host in pool `{pool}` admits {} work now ({summary})",
+            "no host in pool `{pool}` admits {} work now ({summary}). Command never started.{hint}",
             window.as_str()
         );
     }

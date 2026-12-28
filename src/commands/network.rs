@@ -106,9 +106,21 @@ pub(crate) fn daemon_machines() -> Result<Vec<MachineInfo>> {
 }
 
 pub(crate) fn daemon_fleet_state() -> Result<crate::fleet_state::FleetState> {
-    let snapshot: crate::fleet_state::FleetState =
-        crate::commands::federated::DaemonClient::load_fleet()?
-            .get_json("/api/machines?state=true")?;
+    daemon_fleet_state_with_timeout(None)
+}
+
+pub(crate) fn daemon_fleet_state_with_timeout(
+    timeout: Option<Duration>,
+) -> Result<crate::fleet_state::FleetState> {
+    let started = std::time::Instant::now();
+    let client = crate::commands::federated::DaemonClient::load_fleet_with_timeout(timeout)?;
+    let path = "/api/machines?state=true";
+    let snapshot: crate::fleet_state::FleetState = match timeout {
+        Some(limit) => {
+            client.get_json_once_with_timeout(path, limit.saturating_sub(started.elapsed()))?
+        }
+        None => client.get_json(path)?,
+    };
     anyhow::ensure!(
         snapshot
             .machines

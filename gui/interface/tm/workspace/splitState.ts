@@ -8,6 +8,7 @@ export type SecondaryPane =
   | { kind: 'share'; shareId: string }
   | { kind: 'terminal' }
   | { kind: 'diff' }
+  | { kind: 'browser' }
   | { kind: 'board'; board: ChatBoardTarget }
   | { kind: 'custom'; paneId: string }
   | { kind: 'add-custom' }
@@ -24,7 +25,7 @@ function isSecondaryPane(value: unknown): value is SecondaryPane | null {
   if (rec.kind === 'share') return typeof rec.shareId === 'string' && rec.shareId.length > 0
   if (rec.kind === 'board') return CHAT_BOARDS.includes(rec.board)
   if (rec.kind === 'custom') return typeof rec.paneId === 'string' && rec.paneId.length > 0
-  if (rec.kind === 'terminal' || rec.kind === 'diff' || rec.kind === 'add-custom') return true
+  if (rec.kind === 'terminal' || rec.kind === 'diff' || rec.kind === 'browser' || rec.kind === 'add-custom') return true
   return false
 }
 
@@ -95,10 +96,13 @@ export function setActiveSplitPane(pane: ActiveSplitPane) {
   activeSplitPane = pane
 }
 
+export function focusSplitSide(pane: ActiveSplitPane) {
+  activeSplitPane = pane
+  focusSplitPane?.(pane)
+}
+
 export function toggleActiveSplitPane() {
-  if (!secondaryPaneState.get() || !focusSplitPane) return
-  activeSplitPane = activeSplitPane === 'primary' ? 'secondary' : 'primary'
-  focusSplitPane(activeSplitPane)
+  if (secondaryPaneState.get()) focusSplitSide(activeSplitPane === 'primary' ? 'secondary' : 'primary')
 }
 
 export function clampSplitRatio(ratio: number) {

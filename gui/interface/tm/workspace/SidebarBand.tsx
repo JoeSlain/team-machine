@@ -1,5 +1,6 @@
 import { style } from 'one'
 import * as UI from 'one/ui'
+import { useCurrent } from 'one/values'
 import { useTeamMachineConnection } from '~/features/tm/store'
 import { Search, Settings } from '~/interface/icons/lucide'
 import { column, fill, row } from '~/interface/layout'
@@ -7,6 +8,9 @@ import { SidebarHelpAction } from './SidebarHelpAction'
 import { SessionMetaHint } from '../SessionMetaHint'
 import { MobileBrandLogo } from '../mobile/MobileHeaderTitleContent'
 import { sidebarHeaderButton } from './sidebarBandStyle'
+import { ChatViewButton } from '../ChatViewButton'
+import { sidebarChatView } from '../chatView'
+import type { ShellTabId } from './workspaceSignals'
 import { NewChatAction } from '../NewChatAction'
 import { OwnerStatusAction } from '../OwnerStatusAction'
 import { SavedAction } from '../SavedAction'
@@ -40,7 +44,8 @@ const connectionDot = style(column, {
 })
 
 // the web sidebar's own header; the Mac's controls are native toolbar items
-export function SidebarBand() {
+export function SidebarBand({ tab }: { tab: ShellTabId }) {
+  const view = useCurrent(sidebarChatView)
   const { connection } = useTeamMachineConnection()
   const live = connection.status === 'live'
   const openWindow = useWorkspaceWindow()
@@ -63,6 +68,9 @@ export function SidebarBand() {
       <UI.CommandButton {...sidebarHeaderButton} command="workspace.palette" data-testid="sidebar-search" aria-label="Search">
         <Search size={16} color="color11" />
       </UI.CommandButton>
+      {tab === 'chats' && (
+        <ChatViewButton actions={view.actions} filtered={!!view.summary} size={30} iconSize={16} color="color11" />
+      )}
       <div {...dragFill} />
       <NewChatAction />
       <SidebarHelpAction />

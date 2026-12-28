@@ -1,4 +1,4 @@
-import { memo, useCallback, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useRef, useState } from 'react'
 import { style, useRouter } from 'one'
 import { useMacStartupSettled } from '~/features/tm/macLaunchState'
 import { IS_MACOS } from '~/features/tm/platform'
@@ -8,6 +8,9 @@ import { useAppSkinId } from '~/interface/skins/skinPref'
 import { Search } from '~/interface/icons/lucide'
 import { column, fill, row } from '~/interface/layout'
 import { ChatsHeader } from './ChatsHeader'
+import { ChatViewButton } from '../../ChatViewButton'
+import { sidebarChatView, useChatFilters, useChatView } from '../../chatView'
+import { Glass } from '~/ui/Glass'
 import { OverviewGrid } from '../../OverviewGrid'
 import { ChatNoticeCard, ConnectionNoticeRow, useConnectionNotice } from '../../ConnectionNotice'
 import { TaskSlotsSheet } from '../../TaskSlotsSheet'
@@ -59,6 +62,9 @@ const chatSearchInput = style(fill, {
 })
 
 const chatPane = style(column, fill, { position: 'relative', minHeight: 0 })
+// the Mac's toolbar is full at the default width, so its sidebar keeps the view menu in the
+// corner the list scrolls under, as Xcode's navigators do
+const MAC_VIEW_CORNER = { position: 'absolute', right: 12, bottom: 12, width: 32, height: 32, alignItems: 'center', justifyContent: 'center' } as const
 const chatListFrame = style(column, fill, { minHeight: 0, overflow: 'hidden' })
 
 export const ChatsSidebar = memo(function ChatsSidebar({ onOpenSession: onSelect }: SectionProps) {
@@ -85,6 +91,10 @@ export const ChatsSidebar = memo(function ChatsSidebar({ onOpenSession: onSelect
   const pointerInListRef = useRef(false)
   const attention = useNeedsAttention(cards, activeChatSelection, pointerInListRef)
   const flushHeldAttention = attention.flushHeld
+  const [filters, setFilters] = useChatFilters()
+  const clearFilters = useCallback(() => setFilters({}), [setFilters])
+  const { actions, summary } = useChatView(cards, filters, setFilters)
+  useEffect(() => sidebarChatView.set({ actions, summary }), [actions, summary])
   const handleListPointerEnter = useCallback(() => {
     pointerInListRef.current = true
   }, [])
@@ -134,6 +144,8 @@ export const ChatsSidebar = memo(function ChatsSidebar({ onOpenSession: onSelect
       {inlineSearch && <MessageSearchResults query={searchQuery} onOpenSession={onSelect} />}
       <div {...chatListFrame} onPointerEnter={handleListPointerEnter} onPointerLeave={handleListPointerLeave}>
         <OverviewGrid
+          filters={filters}
+          onClearFilters={clearFilters}
           active={focused}
           cards={cards}
           recentlyClosedCards={recentlyClosedCards}
@@ -149,11 +161,16 @@ export const ChatsSidebar = memo(function ChatsSidebar({ onOpenSession: onSelect
           slotLanes={slotLanes}
           onConfigureSlots={openSlotsEditor}
           topInset={listTopInset}
-          bottomInset={0}
+          bottomInset={IS_MACOS ? 52 : 0}
           onRefresh={retro ? reconnect : undefined}
           refreshRef={retro ? refreshRef : undefined}
           publishMainOrder
         />
+        {IS_MACOS ? (
+          <Glass radius={999} interactive style={MAC_VIEW_CORNER}>
+            <ChatViewButton actions={actions} filtered={!!summary} size={32} iconSize={15} color="color11" />
+          </Glass>
+        ) : null}
       </div>
       <SnoozeSheet {...attention.snoozeSheet} />
       {slotLane && slotsEditor ? (

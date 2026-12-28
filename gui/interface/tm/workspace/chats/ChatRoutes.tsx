@@ -35,6 +35,7 @@ import { resolveDesktopSidebarWidth, useWebSidebarWidth } from '../sidebarState'
 import { WebTabBar } from '../SectionNavigation'
 import { WorkspaceSidebarColumn, sidebarToolbar, useChatSelection, useWorkspaceChatHistory, useWorkspaceSectionLink, useWorkspaceShell, useWorkspaceShellState } from '../WorkspaceRoutes'
 import { useSettleWorkspaceSection } from '../sections'
+import { closeSideSplit } from '../splitState'
 import { ChatComposerDock, ChatPane, workspaceComposerRestingHeight } from './ChatPane'
 import { ChatsSidebar } from './ChatsSidebar'
 import { TerminalPane } from './TerminalPane'
@@ -49,6 +50,7 @@ import {
   useIsTabActive,
 } from '../workspaceSignals'
 import { WorkspaceTabCommand } from '../WorkspaceTabCommand'
+import { useSidePaneMenu } from './sidePaneMenu'
 import { WorkspaceChat } from './state'
 
 const detail = style(column, fill, tabBarClearance, { position: 'relative', minHeight: 0, minWidth: 0 })
@@ -279,6 +281,7 @@ export function SessionLayout({ sharedDetail = false }: { sharedDetail?: boolean
   const showComposer = collapsed || IS_NON_MAC_DESKTOP || !pathname.endsWith('/terminal')
   const [composerHeight, setComposerHeight] = useState(workspaceComposerRestingHeight)
   const sessionActions = useSessionMenuActions(IS_MACOS && !pending ? session : undefined)
+  const sidePane = useSidePaneMenu()
   const controls = IS_NON_MAC_DESKTOP && !collapsed && columnVisibility === 'detailOnly' ? (
     <SidebarControls tab="chats" toggle={toggleSidebar} onSelect={selectSection} />
   ) : undefined
@@ -308,11 +311,19 @@ export function SessionLayout({ sharedDetail = false }: { sharedDetail?: boolean
                   {(collapsed || columnVisibility === 'detailOnly') && (
                     <Stack.Toolbar.Button icon="square.and.pencil" onClick={openNewChat}>New Chat</Stack.Toolbar.Button>
                   )}
+                  {sidePane && (
+                    <Stack.Toolbar.Menu identifier="side-pane" icon={sidePane.icon} aria-label={`Side pane, ${sidePane.label}`}>
+                      {toolbarMenuItems(sidePane.actions)}
+                    </Stack.Toolbar.Menu>
+                  )}
                   {sessionActions.length ? (
                     <Stack.Toolbar.Menu identifier="chat-actions" icon="ellipsis.circle" aria-label="Chat actions">
                       {toolbarMenuItems(sessionMenuSections(sessionActions))}
                     </Stack.Toolbar.Menu>
                   ) : null}
+                  {sidePane && (
+                    <Stack.Toolbar.Button identifier="close-side-pane" icon="xmark" onClick={closeSideSplit}>Close Side Pane</Stack.Toolbar.Button>
+                  )}
                 </Stack.Toolbar>
               </Stack>
               {session && (

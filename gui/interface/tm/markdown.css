@@ -12,7 +12,7 @@
 /* chat (desktop, regular) */
 .tm-md {
   --md-body: 16px; --md-body-lh: 25px; --md-gap: 16px;
-  --md-h1: 22px; --md-h1-lh: 29px; --md-h2: 19px; --md-h2-lh: 26px; --md-h3: 17px; --md-h3-lh: 25px;
+  --md-h1: 20px; --md-h1-lh: 27px; --md-h2: 17px; --md-h2-lh: 25px; --md-h3: 16px; --md-h3-lh: 25px;
   --md-h4: 16px; --md-h4-lh: 25px; --md-h5: 16px; --md-h5-lh: 25px; --md-h6: 14px; --md-h6-lh: 20px;
   --md-code: 14px; --md-code-lh: 20px;
   --md-block: 14px; --md-block-lh: 22px; --md-block-pad: 0; --md-block-gap: 16px;
@@ -72,6 +72,8 @@
   font-family: system-ui;
   font-weight: var(--md-heading-weight);
 }
+/* a table's header names its columns; the rows are what gets read */
+.tm-md th { font-weight: 400; color: var(--md-dim); }
 .tm-md h1 { font-size: var(--md-h1); line-height: var(--md-h1-lh); margin: 14px 0 6px; }
 .tm-md h2 { font-size: var(--md-h2); line-height: var(--md-h2-lh); margin: 12px 0 4px; }
 .tm-md h3 { font-size: var(--md-h3); line-height: var(--md-h3-lh); margin: 10px 0 4px; }

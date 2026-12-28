@@ -1,4 +1,4 @@
-import { expect, test } from 'bun:test'
+import { expect, jest, test } from 'bun:test'
 import { x25519 } from '@noble/curves/ed25519.js'
 import { sha256 } from '@noble/hashes/sha2.js'
 import { connect } from 'node:net'
@@ -375,6 +375,8 @@ test('a quiet attach survives its idle window while a dead one is still reaped',
     idleTimeoutMs: IDLE_MS,
     webSocket: SilentUpstream as unknown as Parameters<typeof startCapabilitySidecar>[0]['webSocket'],
   })
+  // the clock moves only when told to, so a slow machine cannot expire the window by itself
+  jest.useFakeTimers()
   const client = new WebSocket(`ws://127.0.0.1:${sidecar.port}${path}`, [...offer.protocols])
   client.binaryType = 'arraybuffer'
   try {
@@ -382,20 +384,36 @@ test('a quiet attach survives its idle window while a dead one is still reaped',
       client.onopen = () => resolve()
       client.onerror = () => reject(new Error('device websocket failed to open'))
     })
-    client.send(JSON.stringify(deviceStream.descriptor))
-
-    // now say NOTHING, from either side, for several full idle windows. before
-    // the heartbeat this closed at IDLE_MS with 1008 'idle timeout expired'.
-    const closed = await new Promise<{ code: number; reason: string } | null>((resolve) => {
-      const settle = setTimeout(() => resolve(null), IDLE_MS * 4)
+    const closes: { code: number; reason: string }[] = []
+    const closing = new Promise<void>((resolve) => {
       client.onclose = (event) => {
-        clearTimeout(settle)
-        resolve({ code: event.code, reason: event.reason })
+        closes.push({ code: event.code, reason: event.reason })
+        resolve()
       }
     })
-    expect(closed).toBeNull()
+    client.send(JSON.stringify(deviceStream.descriptor))
+
+    // neither side says anything for four idle windows. each round trip here means the sidecar
+    // has read our pong to the heartbeat before last, a third of a window behind at most.
+    const answered = () => new Promise<void>((resolve) => {
+      client.addEventListener('pong' as 'message', () => resolve(), { once: true })
+      // the DOM's type leaves out bun's client ping
+      ;(client as unknown as { ping(): void }).ping()
+    })
+    await answered()
+    for (let step = 0; step < 12; step++) {
+      jest.advanceTimersByTime(Math.ceil(IDLE_MS / 3))
+      await answered()
+    }
+    expect(closes).toEqual([])
     expect(client.readyState).toBe(WebSocket.OPEN)
+
+    // a whole window passes before any pong can arrive
+    jest.advanceTimersByTime(IDLE_MS)
+    await closing
+    expect(closes).toEqual([{ code: 1008, reason: 'idle timeout expired' }])
   } finally {
+    jest.useRealTimers()
     client.close()
     sidecar.stop()
   }

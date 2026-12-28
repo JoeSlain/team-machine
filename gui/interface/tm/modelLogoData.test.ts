@@ -125,7 +125,7 @@ test('harnessLogoSvg produces valid SVG string for known and fallback harnesses'
 })
 
 test('sessionCompany correctly maps harness, model, and runner to parent companies', () => {
-  const { sessionCompany, overviewModelCompanies } = require('./modelLogoData')
+  const { sessionCompany } = require('./modelLogoData')
   expect(sessionCompany({ harness: 'claude', model: 'claude-3-7-sonnet' })).toBe('Anthropic')
   expect(sessionCompany({ harness: 'codex', model: 'gpt-4o' })).toBe('OpenAI')
   expect(sessionCompany({ harness: 'gemini', model: 'gemini-2.5-pro' })).toBe('Google')
@@ -134,17 +134,6 @@ test('sessionCompany correctly maps harness, model, and runner to parent compani
   expect(sessionCompany({ harness: 'deepseek', model: 'deepseek-r1' })).toBe('DeepSeek')
   expect(sessionCompany({ runner: 'claude-builder' })).toBe('Anthropic')
   expect(sessionCompany(null)).toBe('Other')
-
-  const cards = [
-    { session: { harness: 'claude', model: 'claude-3-7-sonnet' } },
-    { session: { harness: 'claude', model: 'claude-3-5-haiku' } },
-    { session: { harness: 'codex', model: 'o3-mini' } },
-  ]
-  const companies = overviewModelCompanies(cards)
-  expect(companies).toEqual([
-    { id: 'Anthropic', name: 'Anthropic', count: 2 },
-    { id: 'OpenAI', name: 'OpenAI', count: 1 },
-  ])
 })
 
 test('sessionCompany reports the backend for Claude-harness third-party runners', () => {
@@ -206,7 +195,7 @@ test('backendProvider prefers runner metadata over the harness', () => {
 })
 
 test('sessionModel correctly maps session model to canonical labels and counts', () => {
-  const { sessionModel, overviewSessionModels } = require('./modelLogoData')
+  const { sessionModel } = require('./modelLogoData')
   expect(sessionModel({ model: 'claude-opus-4-8' })).toBe('Opus')
   expect(sessionModel({ model: 'claude-3-7-sonnet' })).toBe('Sonnet')
   expect(sessionModel({ model: 'claude-fable-5' })).toBe('Fable')
@@ -217,17 +206,6 @@ test('sessionModel correctly maps session model to canonical labels and counts',
   expect(sessionModel({ model: 'gemini-2.5-flash' })).toBe('Flash')
   expect(sessionModel(null)).toBe('Other')
   expect(sessionModel({})).toBe('Other')
-
-  const cards = [
-    { session: { model: 'claude-opus-4-8' } },
-    { session: { model: 'opus' } },
-    { session: { model: 'claude-3-7-sonnet' } },
-  ]
-  const models = overviewSessionModels(cards)
-  expect(models).toEqual([
-    { id: 'Opus', name: 'Opus', count: 2 },
-    { id: 'Sonnet', name: 'Sonnet', count: 1 },
-  ])
 })
 
 test('session attribution correctly identifies Codex coordinator vs genuine Muse session', () => {

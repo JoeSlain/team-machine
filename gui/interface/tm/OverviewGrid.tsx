@@ -99,6 +99,16 @@ function sessionIdAtBoardY(
   return item && (item.type === 'card' || item.type === 'child') ? item.card.sessionId : undefined
 }
 
+const clearFilters = style(row, textSize[3], {
+  alignItems: 'center',
+  minHeight: 36,
+  paddingInline: 12,
+  borderWidth: 0,
+  backgroundColor: 'transparent',
+  color: 'var(--accent10)',
+  fontWeight: '600',
+  opacity: { default: 1, active: 0.55 },
+})
 const emptyState = style(column, fill, {
   alignItems: 'center',
   justifyContent: 'center',
@@ -360,6 +370,7 @@ const BoardRow = memo(
             jobs={item.jobs}
             attentionMark={item.attentionMark}
             attention={item.attention}
+            showProject={item.showProject}
             selected={selected}
             childrenCollapsed={item.childrenCollapsed}
             onToggleChildren={item.hasChildren ? toggleSessionChildren : undefined}
@@ -459,7 +470,8 @@ export const OverviewGrid = memo(function OverviewGrid({
   bottomInset = 0,
   edgeEffects,
   clippedTop = 0,
-  filter,
+  filters,
+  onClearFilters,
   searchQuery,
   onScrollY,
   orderResetKey,
@@ -470,7 +482,6 @@ export const OverviewGrid = memo(function OverviewGrid({
   onNewChatInWorkspace,
   launchableWorkspaceKeys,
   active = true,
-  selectedMachineIds,
   emptyProjects,
   publishMainOrder,
   slotLanes,
@@ -516,10 +527,9 @@ export const OverviewGrid = memo(function OverviewGrid({
     cards,
     recentlyClosedCards,
     stuckCards,
-    filter,
+    filters,
     searchQuery,
     orderResetKey,
-    selectedMachineIds,
     emptyProjects,
     slotLanes,
     attention,
@@ -842,8 +852,8 @@ export const OverviewGrid = memo(function OverviewGrid({
   const firstContentKey = firstContent && overviewListItemKey(firstContent)
   const searching = !!searchQuery?.trim()
   const emptyComponent = useMemo(
-    () => <OverviewGridEmptyState allEmpty={heldCards.length === 0} searching={searching} onLayout={onContentRowLayout} />,
-    [heldCards.length, onContentRowLayout, searching]
+    () => <OverviewGridEmptyState allEmpty={heldCards.length === 0} searching={searching} onClearFilters={onClearFilters} onLayout={onContentRowLayout} />,
+    [heldCards.length, onClearFilters, onContentRowLayout, searching]
   )
 
   const lastHandledCenterTokenRef = useRef(0)
@@ -1201,10 +1211,12 @@ export const OverviewGrid = memo(function OverviewGrid({
 const OverviewGridEmptyState = memo(function OverviewGridEmptyState({
   allEmpty,
   searching,
+  onClearFilters,
   onLayout,
 }: {
   allEmpty: boolean
   searching: boolean
+  onClearFilters?: () => void
   onLayout: (width: number, height: number) => void
 }) {
   const measure = useSize(onLayout)
@@ -1224,9 +1236,9 @@ const OverviewGridEmptyState = memo(function OverviewGridEmptyState({
     <div {...emptyState} data-testid={allEmpty ? 'overview-empty-global' : 'overview-empty-workspace'} ref={measure}>
       <EmptyState
         art={searching ? 'search' : 'chats'}
-        title={searching ? 'No matching chats' : 'No chats in this workspace'}
-        message={searching ? undefined : 'Pick another workspace, or All.'}
+        title="No matching chats"
       />
+      {searching || !onClearFilters ? null : <UI.Button {...clearFilters} onClick={onClearFilters}>Clear Filters</UI.Button>}
     </div>
   )
 })

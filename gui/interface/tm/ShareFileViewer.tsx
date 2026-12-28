@@ -3,6 +3,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useState, type 
 import { useSafeAreaInsets, style } from 'one'
 import * as UI from 'one/ui'
 import { inferLanguageFromPath } from 'one/code'
+import { DIFF_THEME } from '~/interface/tm/diffTheme'
 import { Download } from '~/interface/icons/lucide'
 import type { ShareItem } from '~/features/tm/types'
 import type { InboxItemRow, MachineRow } from '~/features/tm/zeroSchema'
@@ -820,7 +821,7 @@ const ShareDiffBlock = memo(function ShareDiffBlock({
                 language={inferLanguageFromPath(section.path || fileName)}
                 layout="auto"
                 showLineNumbers
-                theme={scheme}
+                theme={DIFF_THEME[scheme]}
               />
             ))
           ) : (

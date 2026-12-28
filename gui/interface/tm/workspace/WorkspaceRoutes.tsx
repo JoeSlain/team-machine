@@ -426,7 +426,7 @@ export function WorkspaceSidebarColumn({ tab, chrome = true, children }: {
         // a compact window swaps the band and strip for the tab bar; on wide web the
         // chrome floats over the full-height scroller so sidebar items scroll softly beneath it
         <div {...sidebarChrome} style={skinned ? { backgroundColor: 'transparent' } : undefined}>
-          <SidebarBand />
+          <SidebarBand tab={tab} />
           <SectionStrip tab={tab} onSelect={selectSection} />
         </div>
       )}

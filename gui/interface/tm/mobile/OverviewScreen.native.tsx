@@ -70,10 +70,7 @@ import { overlayAbsoluteFill } from '~/interface/platform/overlayAbsoluteFill'
 import logo from '../../../assets/ios.xcassets/TeamMachineLogo.imageset/logo-tm.png?url'
 import { emptyBoardProjects, spawnTargetsForRows, useSpawnMenuItemsForRows } from './useSpawnMenuItems'
 import {
-  OVERVIEW_ALL_ID,
   buildOverview,
-  isActiveOverviewCard,
-  filterOverview,
   resolveOverviewComposerTarget,
   type OverviewCard,
   type OverviewCardMarks,
@@ -83,8 +80,10 @@ import {
   seedSessionViewCursors,
   useSessionViewCursors,
 } from './sessionViewCursor'
-import { OverviewWorkspaceFilterButton } from './OverviewFilterBar'
-import { overviewFilterHeaderItem, overviewFilterTitle, type OverviewFilterProps } from './overviewFilters'
+import { ChatViewButton } from '../ChatViewButton'
+import type { MenuAction } from '../menuActions'
+import { filterChats, readChatFacets, type ChatFilters } from '../chatFacets'
+import { chatViewHeaderItem, useChatFilters, useChatGrouping, useChatView } from '../chatView'
 import { SavedSheet } from './SavedSheet.native'
 import {
   FocusedChatDetail,
@@ -145,7 +144,6 @@ import { overviewRowTitleToggleLabel, toggleOverviewRowTitle, useOverviewRowTitl
 import { presentOtaChangelog, triggerOtaCheck, useOtaUpdateState } from '~/interface/platform/ota-update-notification'
 import { otaOutcomeMessage } from '~/interface/platform/ota-update-orchestrator'
 import { OverviewMoreMenu } from './overview/OverviewMoreMenu'
-import { useOverviewBoardFilters, useOverviewFilterSelection } from './overview/useOverviewBoardFilters'
 import { useHeldValue, useStableBySignature, useStableMenuActions, useStableValue } from './useStableMenuActions'
 import { registerMachineChatFilter } from './machineChatFilter'
 import { useFloatingPip } from '../FloatingPip'
@@ -385,7 +383,8 @@ const OverviewScreenBody = memo(function OverviewScreenBody({
 }: OverviewScreenBodyProps & { liveActive: boolean }) {
   const [searchText, setSearchText] = useState('')
   const deferredSearchText = useDeferredValue(searchText)
-  const [activeOnly, setActiveOnly] = useState(false)
+  const [filters, setFilters] = useChatFilters()
+  const byStatus = useChatGrouping() === 'status' || !!filters.status?.length
   const [following, setFollowing] = useState(false)
   const sortMode = useOverviewSort()
   const tasks = useTaskAssignments(true, sameOverviewTaskAssignments)
@@ -400,10 +399,10 @@ const OverviewScreenBody = memo(function OverviewScreenBody({
   const machineConfigCatalogs = useMachineConfigCatalogGlobals(true)
   const search = !!deferredSearchText.trim()
   const sameStructure = useMemo(() => {
-    const options = { activeOnly, following, search, slotLeadSlugs }
+    const options = { byStatus, following, search, slotLeadSlugs }
     return (previous: Parameters<typeof sameOverviewRosterStructure>[0], next: typeof previous) =>
       sameOverviewRosterStructure(previous, next, options)
-  }, [activeOnly, following, search, slotLeadSlugs])
+  }, [byStatus, following, search, slotLeadSlugs])
   const board = useTeamMachineBoardState(liveActive, sameStructure, sortMode)
   const liveData = useHeldValue<OverviewLiveData | null>(
     (previous) => {
@@ -433,8 +432,8 @@ const OverviewScreenBody = memo(function OverviewScreenBody({
       searchText={searchText}
       setSearchText={setSearchText}
       deferredSearchText={deferredSearchText}
-      activeOnly={activeOnly}
-      setActiveOnly={setActiveOnly}
+      filters={filters}
+      setFilters={setFilters}
       following={following}
       setFollowing={setFollowing}
       sortMode={sortMode}
@@ -462,8 +461,8 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
   searchText,
   setSearchText,
   deferredSearchText,
-  activeOnly,
-  setActiveOnly,
+  filters,
+  setFilters,
   following,
   setFollowing,
   sortMode,
@@ -473,8 +472,8 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
   searchText: string
   setSearchText: (text: string) => void
   deferredSearchText: string
-  activeOnly: boolean
-  setActiveOnly: React.Dispatch<React.SetStateAction<boolean>>
+  filters: ChatFilters
+  setFilters: (next: ChatFilters) => void
   following: boolean
   setFollowing: (enabled: boolean) => void
   sortMode: ReturnType<typeof useOverviewSort>
@@ -583,36 +582,13 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
     void One.Haptics.selection()
     setSavedOpen(true)
   }, [])
-  const [filter, setFilter] = useState<string>(OVERVIEW_ALL_ID)
-  const filterSelection = useOverviewFilterSelection()
-  const {
-    selectedMachineIds,
-    setSelectedMachineIds,
-    selectedCompany,
-    setSelectedCompany,
-    selectedModel,
-    setSelectedModel,
-    selectedAccount,
-    setSelectedAccount,
-  } = filterSelection
   useEffect(() => {
     const state = conformanceScenario?.drive?.scenarioState
     if (!state?.startsWith('overview-')) return
-    setSelectedMachineIds([])
-    setSelectedCompany('all')
-    setSelectedModel('all')
-    setSelectedAccount('all')
-    if (state === 'overview-o02-workspace-empty') {
-      setFilter('conformance-empty-workspace')
-      setActiveOnly(false)
-    } else if (state === 'overview-o02-idle-filtered-empty') {
-      setFilter(OVERVIEW_ALL_ID)
-      setActiveOnly(true)
-    } else {
-      setFilter(OVERVIEW_ALL_ID)
-      setActiveOnly(false)
-    }
-  }, [conformanceScenario?.drive?.scenarioState])
+    setFilters(state === 'overview-o02-workspace-empty' ? { project: ['conformance-empty-workspace'] }
+      : state === 'overview-o02-idle-filtered-empty' ? { status: ['needs-you', 'working'] }
+      : {})
+  }, [conformanceScenario?.drive?.scenarioState, setFilters])
   // the composer's target: undefined = the default chat (default), or a session id
   // selected by tapping a card header.
   const selectedId = useMobileOverviewSelectedSessionId()
@@ -623,14 +599,12 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
     token: number
   }>()
   const centerSessionInBoard = useCallback((sessionId: string) => {
-    setFilter(OVERVIEW_ALL_ID)
-    setActiveOnly(false)
-    setSelectedMachineIds([])
+    setFilters({})
     setCenterSessionRequest((current) => ({
       sessionId,
       token: (current?.token ?? 0) + 1,
     }))
-  }, [setActiveOnly, setSelectedMachineIds])
+  }, [setFilters])
   const mobileChatOpenRequest = useMobileChatOpenRequest()
   // The board intentionally omits exited sessions, but notifications, tasks,
   // inbox items, and shares must still open their historical chat. While a
@@ -913,43 +887,12 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
     if (!sessionViewCursor.hydrated) return
     seedSessionViewCursors(cards)
   }, [cards, sessionViewCursor.hydrated])
-  // what the board shows: all cards, or only active ones when "Active only" is on.
-  // selection/composer-target logic below stays on the full `cards` set so the
-  // active-only VIEW filter never drops the composer's current target.
+  // selection/composer-target logic below stays on the full `cards` set so a filter
+  // never drops the composer's current target.
   const displayCards = useMemo(
-    () =>
-      activeOnly
-        ? [...cards.filter(isActiveOverviewCard), ...parkedCards]
-        : parkedCards.length === 0
-          ? cards
-          : [...cards, ...parkedCards],
-    [cards, parkedCards, activeOnly]
+    () => (parkedCards.length === 0 ? cards : [...cards, ...parkedCards]),
+    [cards, parkedCards]
   )
-  const { modelCompanies, sessionModels, sessionAccounts, workspaces, machineList, boardCards, toggleMachine } =
-    useOverviewBoardFilters(displayCards, machineRows, filterSelection)
-  // follow tours the visible chats; filters narrow the tour.
-  const followCards = useMemo(
-    () => (following ? filterOverview(boardCards, filter).filter((card) => card.session.harness !== 'shell') : NO_CARDS),
-    [boardCards, filter, following],
-  )
-  const stopFollowing = useCallback(() => setFollowing(false), [setFollowing])
-  const tourSelect = useOverviewFollow({
-    enabled: following,
-    cards: followCards,
-    selectedId,
-    select: setMobileOverviewSelectedSessionId,
-    onInterrupt: stopFollowing,
-  })
-  // stable so the filter button does not re-render on each card tick.
-  const toggleFollow = useStableCallback(() => {
-    if (!following) {
-      // turning it on jumps right away; the settle and dwell pace later moves.
-      const nextFollowCards = filterOverview(boardCards, filter).filter((card) => card.session.harness !== 'shell')
-      const target = overviewFollowTarget(nextFollowCards, selectedIdRef.current)
-      if (target) tourSelect(target)
-    }
-    setFollowing(!following)
-  })
 
   const status = connection.status
   const unpairedDefault = status === 'error' &&
@@ -1294,12 +1237,8 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
 
   // every configured project the create sheet offers, for the board's
   // empty-project headers. the board model drops the ones a session already
-  // represents; a machine filter narrows to that machine's projects.
-  const emptyProjects = useStableValue(useMemo(
-    () => emptyBoardProjects(spawnTargets.filter((target) => selectedMachineIds.length === 0
-      || projectRows.some((project) => project.project_id === target.projectId && selectedMachineIds.includes(project.machine_id ?? '')))),
-    [projectRows, selectedMachineIds, spawnTargets]
-  ))
+  // represents.
+  const emptyProjects = useStableValue(useMemo(() => emptyBoardProjects(spawnTargets), [spawnTargets]))
   const { launchableKeySet, launchableKeySignature } = useMemo(() => {
     const keys: string[] = []
     for (const t of spawnTargets) {
@@ -1636,28 +1575,11 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
     ),
     true
   )
-  const toggleActiveOnly = useCallback(() => startTransition(() => setActiveOnly((value) => !value)), [setActiveOnly])
-  const clearMachineFilter = useCallback(() => startTransition(() => setSelectedMachineIds([])), [setSelectedMachineIds])
-  const selectWorkspaceFilter = useCallback((next: string) => startTransition(() => setFilter(next)), [])
-  const selectCompanyFilter = useCallback((next: string) => startTransition(() => setSelectedCompany(next)), [setSelectedCompany])
-  const selectModelFilter = useCallback((next: string) => startTransition(() => setSelectedModel(next)), [setSelectedModel])
-  const selectAccountFilter = useCallback((next: string) => startTransition(() => setSelectedAccount(next)), [setSelectedAccount])
-  const clearAllFilters = useCallback(() => {
-    startTransition(() => {
-      setFilter(OVERVIEW_ALL_ID)
-      setSelectedMachineIds([])
-      setSelectedCompany('all')
-      setSelectedModel('all')
-      setSelectedAccount('all')
-      setActiveOnly(false)
-    })
-  }, [setActiveOnly, setSelectedAccount, setSelectedCompany, setSelectedMachineIds, setSelectedModel])
   useEffect(() => registerMachineChatFilter((machineId) => {
-    clearAllFilters()
     setSearchText('')
     headerSearch.current?.clearText()
-    setSelectedMachineIds([machineId])
-  }), [clearAllFilters])
+    setFilters({ machine: [machineId] })
+  }), [setFilters])
 
   // both panes paint the same ground; see OVERVIEW_PANE_GROUND.
   const dark = useSystemScheme() === 'dark'
@@ -1772,8 +1694,37 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
   }, [listOverChat])
   const besideChat = !!wideChatController
   const boardSelectedId = detailShown ? (wideChatSessionId ?? selectedId) : undefined
-  const attention = useNeedsAttention(boardCards, boardSelectedId, false)
+  const attention = useNeedsAttention(displayCards, boardSelectedId, false)
   const attentionMenuActions = attention.getMenuActions
+  const clearFilters = useCallback(() => setFilters({}), [setFilters])
+  const readFacet = useMemo(() => readChatFacets(displayCards, attention.entries), [attention.entries, displayCards])
+  // follow tours the visible chats; filters narrow the tour.
+  const tourCards = useCallback(
+    () => filterChats(displayCards, filters, readFacet).filter((card) => card.session.harness !== 'shell'),
+    [displayCards, filters, readFacet],
+  )
+  const followCards = useMemo(
+    () => (following ? tourCards() : NO_CARDS),
+    [following, tourCards],
+  )
+  const stopFollowing = useCallback(() => setFollowing(false), [setFollowing])
+  const tourSelect = useOverviewFollow({
+    enabled: following,
+    cards: followCards,
+    selectedId,
+    select: setMobileOverviewSelectedSessionId,
+    onInterrupt: stopFollowing,
+  })
+  // stable so the filter button does not re-render on each card tick.
+  const toggleFollow = useStableCallback(() => {
+    if (!following) {
+      // turning it on jumps right away; the settle and dwell pace later moves.
+      const target = overviewFollowTarget(tourCards(), selectedIdRef.current)
+      if (target) tourSelect(target)
+    }
+    setFollowing(!following)
+  })
+
   // a row that needs the person leads its menu with Done and Snooze
   const getBoardMenuActions = useCallback((session: SessionRow, chatTarget: boolean) => {
     const actions = getSessionMenuActions(session, chatTarget)
@@ -1793,10 +1744,10 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
         // match the chat ground while the board covers the stage.
         groundColor={ground}
         onContentLayout={onBoardContentLayout}
-        cards={boardCards}
+        cards={displayCards}
         liveSessions={boardActive && !demoMode}
-        recentlyClosedCards={activeOnly ? NO_CARDS : recentlyClosedCards}
-        stuckCards={activeOnly ? NO_CARDS : stuckCards}
+        recentlyClosedCards={recentlyClosedCards}
+        stuckCards={stuckCards}
         // the wide shell marks the chat its detail column shows and the split
         // layout the chat under the list. a phone list pushes each chat, so it
         // marks none, as a navigation list does; a mark there stuck on whichever
@@ -1821,7 +1772,8 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
         headerActive={!!header && headerHeight > 0}
         bottomInset={bottomInset}
         edgeEffects={CHATS_LIST_EDGES}
-        filter={filter}
+        filters={filters}
+        onClearFilters={clearFilters}
         searchQuery={deferredSearchText}
         // seed the list while covered, then defer focus return so a rapid
         // back-and-tap stays interruptible on phones.
@@ -1829,14 +1781,13 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
         orderResetKey={sortMode}
         onRefresh={handleRefresh}
         refreshing={refreshing}
-        selectedMachineIds={selectedMachineIds}
         emptyProjects={emptyProjects}
         slotLanes={slotLanes}
         onConfigureSlots={openSlotsEditor}
         publishMainOrder
       />
     ),
-    [activeOnly, attention.entries, boardActive, boardCards, boardSelectedId, centerSessionRequest, detailShown, effectiveTargetId, emptyProjects, filter, getBoardMenuActions, handleNewChatInWorkspace, handleRefresh, launchableWorkspaceKeys, onAddSession, onBoardContentLayout, onCloseSession, onDoubleTapSession, onOpenSession, onSelectSession, onStartVoice, openSlotsEditor, paneBg, recentlyClosedCards, deferredSearchText, refreshing, selectedId, selectedMachineIds, slotLanes, sortMode, stuckCards, wideChatSessionId]
+    [attention.entries, boardActive, displayCards, boardSelectedId, centerSessionRequest, clearFilters, detailShown, effectiveTargetId, emptyProjects, filters, getBoardMenuActions, handleNewChatInWorkspace, handleRefresh, launchableWorkspaceKeys, onAddSession, onBoardContentLayout, onCloseSession, onDoubleTapSession, onOpenSession, onSelectSession, onStartVoice, openSlotsEditor, paneBg, recentlyClosedCards, deferredSearchText, refreshing, selectedId, slotLanes, sortMode, stuckCards, wideChatSessionId]
   )
 
   // the non-daemon transport's status, over the board's top trailing corner.
@@ -2063,45 +2014,28 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
   // the hardware console's header buttons are its keycaps rather than glass
   const keyedHeader = retroHeader || (skinId === 'hardware' && compactHeader)
   const retroLogoMenu = useMemo(() => retroHeader ? buildLogoMenu(true, true) : undefined, [buildLogoMenu, retroHeader])
-  const filterProps = useMemo<OverviewFilterProps>(
-    () => ({
-      workspaces,
-      workspaceActive: filter,
-      onWorkspaceSelect: selectWorkspaceFilter,
-      workspaceTotal: displayCards.length,
-      machines: machineList,
-      selectedMachineIds,
-      onMachineSelect: toggleMachine,
-      onClearMachines: clearMachineFilter,
-      companies: modelCompanies,
-      selectedCompany,
-      onCompanySelect: selectCompanyFilter,
-      models: sessionModels,
-      selectedModel,
-      onModelSelect: selectModelFilter,
-      accounts: sessionAccounts,
-      selectedAccount,
-      onAccountSelect: selectAccountFilter,
-      sortMode,
-      onSortChange: setOverviewSort,
-      activeOnly,
-      onToggleActiveOnly: toggleActiveOnly,
-      onClearAll: clearAllFilters,
-      following,
-      onToggleFollow: toggleFollow,
-    }),
-    [activeOnly, clearAllFilters, clearMachineFilter, displayCards.length, filter, following, machineList, modelCompanies, selectedAccount, selectedCompany, selectedMachineIds, selectedModel, selectAccountFilter, selectCompanyFilter, selectModelFilter, selectWorkspaceFilter, sessionAccounts, sessionModels, sortMode, toggleActiveOnly, toggleFollow, toggleMachine, workspaces],
-  )
+  const listActions = useMemo<MenuAction[]>(() => [
+    {
+      kind: 'submenu',
+      id: 'sort',
+      title: 'Sort By',
+      icon: 'arrow.up.arrow.down',
+      subtitle: sortMode === 'updated' ? 'Recent Activity' : 'Workspace Order',
+      items: [
+        { id: 'updated', title: 'Recent Activity', checked: sortMode === 'updated', onSelect: () => setOverviewSort('updated') },
+        { id: 'created', title: 'Workspace Order', checked: sortMode === 'created', onSelect: () => setOverviewSort('created') },
+      ],
+    },
+    { kind: 'section', id: 'tour', items: [{ id: 'tour-chats', title: 'Tour Chats', icon: 'eye', checked: following, onSelect: toggleFollow }] },
+  ], [following, sortMode, toggleFollow])
+  const view = useChatView(displayCards, filters, setFilters, listActions)
   const workspaceFilter = useMemo(
     () => (
-      <OverviewWorkspaceFilterButton
-        bare
-        size={TOOLBAR_SLOT_SIZE}
-        trigger={retroHeader ? <RetroBarTitle disclosure>Timeline</RetroBarTitle> : undefined}
-        {...filterProps}
-      />
+      <ChatViewButton actions={view.actions} filtered={!!view.summary} size={TOOLBAR_SLOT_SIZE} iconSize={20}>
+        {retroHeader ? <RetroBarTitle disclosure>Timeline</RetroBarTitle> : undefined}
+      </ChatViewButton>
     ),
-    [filterProps, retroHeader],
+    [retroHeader, view.actions, view.summary],
   )
   const statusLabel = standingStatusCount > 0 ? `Status notes, ${standingStatusCount}` : 'Status notes'
   const statusSymbol = standingStatusCount > 0 ? 'megaphone.fill' : 'megaphone'
@@ -2112,7 +2046,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
   const headerOptions = useMemo<StackScreenOptions>(() => ({
     ...OVERVIEW_HEADER_OPTIONS,
     headerShown: showNativeHeader,
-    ...(IS_ANDROID && { headerTitle: overviewFilterTitle(filterProps) || 'Team Machine', headerStyle: { backgroundColor: paneBg } }),
+    ...(IS_ANDROID && { headerTitle: view.summary || 'Team Machine', headerStyle: { backgroundColor: paneBg } }),
     ...(retroHeader && {
       ...RETRO_HEADER_OPTIONS,
       headerTitle: () => workspaceFilter,
@@ -2164,7 +2098,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
         icon: { type: 'sfSymbol', name: 'bookmark' },
         onClick: openSaved,
       },
-      IS_ANDROID ? overviewFilterHeaderItem(filterProps) : { type: 'custom', element: workspaceFilter },
+      IS_ANDROID ? chatViewHeaderItem(view.actions) : { type: 'custom', element: workspaceFilter },
     ] : undefined,
     ...(keyedHeader && !retroHeader && showNativeHeader && {
       unstable_headerRightItems: headerKeyItems('hardware', () => [
@@ -2189,7 +2123,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
       onBlur: handleHeaderSearchEnd,
       onClose: closeHeaderSearch,
     } : undefined,
-  }), [closeHeaderSearch, coverRail, filterProps, handleCreateSessionShortcut, handleHeaderSearchEnd, handleHeaderSearchFocus, keyedHeader, keyedSearchOpen, openOwnerStatus, openSaved, paneBg, retroHeader, retroLogoMenu, setSearchText, shellMenu, showNativeHeader, statusLabel, statusSymbol, workspaceFilter])
+  }), [closeHeaderSearch, coverRail, view.actions, view.summary, handleCreateSessionShortcut, handleHeaderSearchEnd, handleHeaderSearchFocus, keyedHeader, keyedSearchOpen, openOwnerStatus, openSaved, paneBg, retroHeader, retroLogoMenu, setSearchText, shellMenu, showNativeHeader, statusLabel, statusSymbol, workspaceFilter])
 
   // held so a tick that changes no menu input does not rebuild the toolbar's
   // more-menu node and re-walk its native menu.

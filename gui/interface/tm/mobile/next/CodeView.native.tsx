@@ -3,6 +3,7 @@ import { PageGround, usePageBarInset } from '~/interface/platform/pageBar'
 import { type Href, One, type SFSymbolName, Stack, style, systemColor, useRouter, useSystemScheme, type VirtualListHandle } from 'one'
 import { onTabReselect } from '../tabReselect'
 import { inferLanguageFromPath } from 'one/code'
+import { DIFF_THEME } from '~/interface/tm/diffTheme'
 import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { HostedSymbol } from '../../HostedSymbol.native'
 import { useSafeAreaInsets } from 'one'
@@ -1085,7 +1086,7 @@ const DiffPiece = memo(function DiffPiece({ path, piece, last }: { path: string;
             patch={piece.patch}
             language={language}
             layout="stacked"
-            theme={scheme}
+            theme={DIFF_THEME[scheme]}
             showLineNumbers={false}
             style={WORKTREE_DIFF_CHUNK}
           />

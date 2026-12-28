@@ -1,6 +1,7 @@
 import { Loader } from '~/interface/Loader'
 import { One, useLocalSearchParams, useParams, usePathname, useRouter, type Href } from 'one'
 import { inferLanguageFromPath } from 'one/code'
+import { DIFF_THEME } from '~/interface/tm/diffTheme'
 import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useCodeStore, useCodeWorkspace } from '~/interface/tm/workspace/codeStore'
 import { useWorkspaceInsets } from '~/interface/tm/workspace/insets'
@@ -1347,7 +1348,7 @@ export function DiffLines({
           language={language}
           layout={resolvedLayout}
           showLineNumbers
-          theme={scheme}
+          theme={DIFF_THEME[scheme]}
           style={embeddedCodeFrame}
         />
       ))}

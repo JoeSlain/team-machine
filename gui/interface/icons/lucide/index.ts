@@ -70,6 +70,7 @@ export { Pin } from "./icons/Pin";
 export { Play } from "./icons/Play";
 export { Plus } from "./icons/Plus";
 export { RefreshCw } from "./icons/RefreshCw";
+export { SquareMousePointer } from "./icons/SquareMousePointer";
 export { Reply } from "./icons/Reply";
 export { RotateCcw } from "./icons/RotateCcw";
 export { Search } from "./icons/Search";

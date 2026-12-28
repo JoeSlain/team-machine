@@ -1,3 +1,4 @@
+import type { ChatFilters } from './chatFacets'
 import type { OverviewCard as OverviewCardModel } from './overviewModel'
 import type { MenuAction } from './menuActions'
 import type { SessionRow } from '~/features/tm/zeroSchema'
@@ -58,7 +59,8 @@ export type OverviewGridProps = {
   // contentInset, which extends the reachable scroll range upward by exactly
   // the hidden amount instead of shifting the content.
   clippedTop?: number
-  filter?: string
+  filters?: ChatFilters
+  onClearFilters?: () => void
   searchQuery?: string
   onScrollY?: (y: number, dragging?: boolean) => void
   active?: boolean
@@ -76,7 +78,6 @@ export type OverviewGridProps = {
   emptyProjects?: readonly OverviewEmptyProject[]
   // workspace keys whose project has a launchable tree; only those headers offer +
   launchableWorkspaceKeys?: ReadonlySet<string>
-  selectedMachineIds?: readonly string[]
   // publish visible session order so a pushed chat's right-edge swipe walks
   // the exact main list the user came from.
   publishMainOrder?: boolean
@@ -97,6 +98,7 @@ export type OverviewAdminRowProps = {
   attentionMark?: AttentionKind
   // the row is the session's copy in Needs attention, which says why
   attention?: AttentionKind
+  showProject?: boolean
   selected?: boolean
   // the row is the chat pane's session, so its menu swaps chat and terminal.
   chatTarget?: boolean
@@ -177,6 +179,8 @@ export type OverviewListCardItem = {
   attention?: AttentionKind
   // the row itself needs the person, shown in place of the section
   attentionMark?: AttentionKind
+  // the group above says a status, so the row names its project
+  showProject?: boolean
 }
 
 export type OverviewListChildItem = {

@@ -93,6 +93,7 @@ export const OverviewAdminRow = memo(function OverviewAdminRow({
   jobs,
   attentionMark,
   attention,
+  showProject,
   selected,
   chatTarget = false,
   onSelectSession,
@@ -227,6 +228,7 @@ export const OverviewAdminRow = memo(function OverviewAdminRow({
                 card={card}
                 jobs={jobs}
                 attention={attention}
+                project={showProject ? workspace : undefined}
                 scheme={scheme}
                 title={
                   <OverviewChatTitle
@@ -238,6 +240,7 @@ export const OverviewAdminRow = memo(function OverviewAdminRow({
                     // weight marks unread; selection is the fill alone
                     fontWeight={card.hasUnseenMessage ? '600' : '400'}
                     opacity={NATIVE_TOUCH ? TOUCH_TITLE_OPACITY[dim] : undefined}
+                    read={!card.hasUnseenMessage && !selected}
                   />
                 }
                 summaryCell={rowSummaryCell}
@@ -270,6 +273,7 @@ export const OverviewAdminRow = memo(function OverviewAdminRow({
       swipeable,
       multiSelecting,
       workspace,
+      showProject,
       modelEffort,
       agentPause,
       handingOff,
@@ -454,6 +458,7 @@ export const OverviewChildRow = memo(function OverviewChildRow({
       font={(touchNested ? nestedTitleFont : childTitleFont)[NATIVE_TOUCH || !idle ? 'none' : 'idle']}
       fontWeight={card.hasUnseenMessage ? '600' : '400'}
       opacity={NATIVE_TOUCH && idle ? TOUCH_TITLE_OPACITY.idle : undefined}
+      read={!card.hasUnseenMessage && !selected}
     />
   )
   const now = nowMs()
@@ -651,6 +656,7 @@ function RowSwipeActions({
 // host row owns its frame, indentation, disclosure and selection
 function SessionRowCells({
   card,
+  project,
   jobs,
   attention,
   scheme,
@@ -661,6 +667,7 @@ function SessionRowCells({
   children,
 }: Pick<OverviewAdminRowProps, 'card' | 'jobs' | 'attention'> & {
   scheme: ShadowScheme
+  project?: string
   title: ReactNode
   summaryCell: ReturnType<typeof style> | null
   summaryText: ReturnType<typeof style>
@@ -691,8 +698,8 @@ function SessionRowCells({
           <div {...summaryText}>
             <SessionStatusLine
               // the reason a row needs attention stands alone on its status line
-              branch={attention && POINTER_ROWS ? undefined : card.treeLabel}
-              activity={NATIVE_TOUCH || attention ? undefined : card.headline}
+              branch={attention && POINTER_ROWS ? undefined : NATIVE_TOUCH && project ? [project, card.treeLabel].filter(Boolean).join(', ') : card.treeLabel}
+              activity={NATIVE_TOUCH || attention ? undefined : project ? [project, card.headline].filter(Boolean).join(', ') : card.headline}
               role={attention ? ATTENTION_REASON[attention] : undefined}
               jobs={POINTER_ROWS ? undefined : jobs}
               age={NATIVE_TOUCH ? undefined : <SessionRowMeta card={card} compactSidebar scheme={scheme} />}

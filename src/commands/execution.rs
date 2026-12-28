@@ -298,7 +298,7 @@ fn run_peer(request: &ExecRequest, machine: String, pool: Option<&str>) -> Resul
 
     let engine = crate::config_engine::runtime_global_engine()?;
     let command = &request.command;
-    let script = match command.as_slice() {
+    let mut script = match command.as_slice() {
         [script] => script.clone(),
         words => crate::commands::spawn::shell_words(words),
     };
@@ -481,7 +481,6 @@ fn run_peer(request: &ExecRequest, machine: String, pool: Option<&str>) -> Resul
     if memory_mib.is_some() && exec_window != Some(WindowKind::Heavy) {
         bail!("peer execution parameter memory_mib requires a heavy or narrow window");
     }
-    let mut exec_command = vec!["/bin/sh".to_string(), "-c".to_string(), script];
     // piped caller input is captured now and rides the spawn as `stdin_b64`; a terminal caller keeps the interactive pty.
     let terminal_caller = std::io::stdin().is_terminal();
     let exec_stdin = if terminal_caller {
@@ -495,26 +494,17 @@ fn run_peer(request: &ExecRequest, machine: String, pool: Option<&str>) -> Resul
         )?
     };
     // the exec session owns a pty, so a prompt read would block until the deadline when stdin is closed: with no terminal and no captured input, start the shell with stdin at eof.
-    if !terminal_caller
-        && exec_stdin.is_none()
-        && let Some(script) = exec_command.get_mut(2)
-    {
+    if !terminal_caller && exec_stdin.is_none() {
         script.insert_str(0, "exec </dev/null; ");
     }
-
-    if let Some(script) = exec_command.get_mut(2) {
-        let mut exports = format!(
+    script.insert_str(
+        0,
+        &format!(
             "export {NAMED_MACHINE_ENV}='{}'; ",
             machine.replace('\'', "'\\''")
-        );
-        if let Some(pool) = pool {
-            exports.push_str(&format!(
-                "export {POOL_ENV}='{}'; ",
-                pool.replace('\'', "'\\''")
-            ));
-        }
-        script.insert_str(0, &exports);
-    }
+        ),
+    );
+    let mut exec_command = vec!["/bin/sh".to_string(), "-c".to_string(), script];
 
     if let Some(window) = exec_window {
         let kind = if exec_narrow {
@@ -539,10 +529,12 @@ fn run_peer(request: &ExecRequest, machine: String, pool: Option<&str>) -> Resul
         if window == WindowKind::Heavy && wait {
             admitted.push("--wait".into());
         }
-        let implicit_wait = window == WindowKind::Quiet
-            || (window == WindowKind::Heavy && wait && !request.params.contains_key("wait"));
-        if implicit_wait
-            && let Some(summary) = reported_windows
+        if let Some(summary) = reported_windows
+            && reported_load
+                .and_then(|load| load.sampled_at_ms)
+                .is_some_and(|at| {
+                    crate::events::now_ms().saturating_sub(at) <= crate::placement::MAX_LOAD_AGE_MS
+                })
             && let Some(contention) = window_contention(
                 window,
                 exec_narrow,
@@ -552,19 +544,14 @@ fn run_peer(request: &ExecRequest, machine: String, pool: Option<&str>) -> Resul
                 summary,
             )
         {
-            eprintln!(
-                "[tm exec] {machine} reports {contention}; this {} window request waits behind it and stays pinned to {machine}{}",
-                if exec_narrow {
-                    "narrow"
-                } else {
-                    window.as_str()
-                },
-                if window == WindowKind::Heavy {
-                    "; stop and rerun with --param wait=false to refuse immediately, or route to another host"
-                } else {
-                    "; stop to route to another host"
-                },
-            );
+            let action = match (window, wait) {
+                (WindowKind::Heavy, false) => "checking admission once",
+                (WindowKind::Heavy, true) => {
+                    "waiting for admission. Use --param wait=false on a future request to check once"
+                }
+                (WindowKind::Quiet, _) => "waiting for quiet admission",
+            };
+            eprintln!("[tm exec] {machine} reports {contention}. Pinned to {machine}, {action}.");
         }
         if let Some(profile) = exec_profile {
             admitted.extend(["--param".into(), format!("profile={profile}")]);
@@ -588,6 +575,14 @@ fn run_peer(request: &ExecRequest, machine: String, pool: Option<&str>) -> Resul
             "-c".into(),
             crate::commands::spawn::shell_words(&admitted),
         ];
+    }
+
+    // admission, including its capacity advice, must see the same pool as the job.
+    if let Some(pool) = pool {
+        exec_command[2].insert_str(
+            0,
+            &format!("export {POOL_ENV}='{}'; ", pool.replace('\'', "'\\''")),
+        );
     }
 
     // a command in a builder workspace holds the shared lease so the idle prune cannot delete the checkout under it.

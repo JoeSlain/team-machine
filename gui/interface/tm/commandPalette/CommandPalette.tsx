@@ -203,6 +203,15 @@ function WorkspaceCommandPaletteDialog({
         run: () => openInSideSplit({ kind: 'diff' }),
       },
       {
+        id: 'action:split-browser',
+        group: 'Actions',
+        label: 'Open Browser in Split View',
+        detail: "Your local site beside the chat",
+        keywords: ['browser', 'web', 'site', 'preview', 'localhost'],
+        icon: 'split',
+        run: () => openInSideSplit({ kind: 'browser' }),
+      },
+      {
         id: 'action:split-add-custom',
         group: 'Actions',
         label: 'Pin Custom Split Pane',

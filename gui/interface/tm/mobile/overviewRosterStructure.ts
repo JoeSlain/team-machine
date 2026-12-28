@@ -9,7 +9,8 @@ import { daemonSessionSlug } from '../workspaceModel'
 
 type BoardRoster = { sessions: TeamMachineSessions; boardRows: TeamMachineBoardRows }
 type Options = {
-  activeOnly: boolean
+  // chats are grouped or filtered by status, so a status moves them
+  byStatus: boolean
   following: boolean
   search: boolean
   slotLeadSlugs: ReadonlySet<string>
@@ -40,7 +41,7 @@ function sameRowStructure(a: SessionRow, b: SessionRow, options: Options) {
     b.parent_id || options.slotLeadSlugs.has(a.slug ?? '') || options.slotLeadSlugs.has(b.slug ?? '')
   )) return false
   if (b.harness === 'shell' && (daemonSessionSlug(a) !== daemonSessionSlug(b) || shellJobLabel(a) !== shellJobLabel(b))) return false
-  if (options.activeOnly && (a.awaiting_answer !== b.awaiting_answer || sessionStatus(a) !== sessionStatus(b))) return false
+  if (options.byStatus && (a.awaiting_answer !== b.awaiting_answer || sessionStatus(a) !== sessionStatus(b))) return false
   if (options.following && (sessionStatus(a) !== sessionStatus(b) ||
     Boolean(a.last_agent_message_ts_ms) !== Boolean(b.last_agent_message_ts_ms))) return false
 

@@ -35,7 +35,7 @@ import { shareFileViewUrl } from '../../shareUrls'
 import { SiteView } from '../../SiteView'
 import { useWorkspaceWindow } from '../../useWorkspaceWindow'
 import { HEADER_BACKGROUND } from '../appearance'
-import { useWorkspaceInsets } from '../insets'
+import { macTitlebarHeight, macTitlebarTrailing, useWorkspaceInsets } from '../insets'
 import { cacheSplitShare, closeSideSplit, useCachedSplitShare } from '../splitState'
 
 // content runs edge-to-edge under both the top titlebar header and the bottom
@@ -343,9 +343,9 @@ export const ShareSplitPane = memo(function ShareSplitPane({
   // on macOS split view the title sits up in the unified titlebar band (same
   // baseline as the primary chat's native title); in a detached macOS window
   // the window titlebar itself owns the title so no extra bar is drawn.
-  const macTitlebarHeight = Math.max(insets.top || 48, 44)
+  const titlebarHeight = macTitlebarHeight(insets.top)
   const showTopHeader = !(detached && IS_MACOS)
-  const contentTopInset = IS_MACOS ? macTitlebarHeight : WEB_HEADER_HEIGHT
+  const contentTopInset = IS_MACOS ? titlebarHeight : WEB_HEADER_HEIGHT
   const hasSecondaryControls = !detached && (Boolean(onToggleExpand) || Boolean(activeItem))
   const hasContentControls = canReply || Boolean(copyValue) || activeItem?.kind === 'file'
 
@@ -415,9 +415,8 @@ export const ShareSplitPane = memo(function ShareSplitPane({
           style={
             IS_MACOS
               ? {
-                  height: macTitlebarHeight,
-                  // clear the native macOS trailing toolbar items (ellipsis / collapsed tab strip)
-                  paddingRight: sidebarCollapsed ? 336 : 60,
+                  height: titlebarHeight,
+                  paddingRight: macTitlebarTrailing(sidebarCollapsed),
                   backgroundColor: 'light-dark(rgba(255, 255, 255, 0.84), rgba(17, 17, 19, 0.84))',
                 }
               : undefined
@@ -541,7 +540,7 @@ export const ShareSplitPane = memo(function ShareSplitPane({
               <ExternalLink size={16} />
             </UI.Button>
           ) : null}
-          {!detached ? (
+          {!detached && !IS_MACOS ? (
             <UI.Button
               {...dockIconBtn}
               aria-label="Close split pane"

@@ -18,6 +18,7 @@ import {
 } from 'react'
 import { column, row, scrollX, singleLine, textSize } from '~/interface/layout'
 import { useShadowScheme } from '~/interface/tm/style'
+import { DIFF_THEME } from '~/interface/tm/diffTheme'
 import { resolveMetricGridColumns } from './formModel'
 import { useBlockStreaming, useStreamFade } from './streaming'
 import { WidgetChart, WidgetHero, WidgetStats } from './widgetBlocks'
@@ -1390,7 +1391,7 @@ export const Diff = memo(function Diff({
         newFile={!patch && after !== undefined ? { path, content: after } : undefined}
         language={language ?? (file ? undefined : 'ts')}
         layout="stacked"
-        theme={scheme}
+        theme={DIFF_THEME[scheme]}
         showLineNumbers
         style={{ borderWidth: 0, borderRadius: 0 }}
       />

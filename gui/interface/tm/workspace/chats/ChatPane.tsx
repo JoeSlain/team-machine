@@ -76,9 +76,9 @@ const MAC_COMPOSER_CLEARANCE = 20
 const MAC_COMPOSER_DOCK_PADDING = 12 - 9
 const MIN_COMPOSER_HEIGHT = COMPOSER_RESTING_HEIGHT + MAC_COMPOSER_DOCK_PADDING
 
-const sessionHeaderTitle = style(textSize[5], singleLine, { fontSize: 15, lineHeight: '18px', fontWeight: '500' })
+const sessionHeaderTitle = style(textSize[5], singleLine, { fontSize: 14, lineHeight: '20px', fontWeight: '500', flexShrink: 0, maxWidth: '100%' })
 
-const sessionHeaderSubtitle = style(textSize[2], singleLine, { fontSize: 12, lineHeight: '15px', color: ink.tertiary })
+const sessionHeaderSubtitle = style(textSize[2], singleLine, { fontSize: 13, lineHeight: '20px', color: ink.tertiary, minWidth: 0 })
 
 const WEB_CHAT_HEADER_HEIGHT = 52
 
@@ -98,7 +98,7 @@ const composerDockOverlay = style(composerDock, { position: 'absolute', left: 0,
 
 const composerDockColumn = style(column, { width: '100%', maxWidth: CHAT_MAX_WIDTH, pointerEvents: 'auto' })
 
-// leading and trailing columns share the slack so the titles sit at the true center
+// leading and trailing columns share the slack so the name starts on the conversation's text edge
 const chatHeader = style(wideOnly, {
   ...(IS_NON_MAC_DESKTOP ? {
     position: 'absolute',
@@ -109,10 +109,9 @@ const chatHeader = style(wideOnly, {
     backdropFilter: 'blur(16px)',
   } : {}),
   display: 'grid',
-  gridTemplateColumns: 'minmax(max-content, 1fr) minmax(0, auto) minmax(max-content, 1fr)',
+  gridTemplateColumns: `minmax(max-content, 1fr) minmax(0, calc(${CHAT_MAX_WIDTH}px - 2 * var(--c-space-4))) minmax(max-content, 1fr)`,
   height: WEB_CHAT_HEADER_HEIGHT,
   alignItems: 'center',
-  gap: 'var(--c-space-3)',
   paddingInline: 'var(--c-space-4)',
   // clear the window buttons a linux window floats over the top right
   paddingInlineEnd: 'max(var(--c-space-4), calc(var(--c-space-1) + 100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw)))',
@@ -153,8 +152,9 @@ const phoneBackButton = style(column, {
 })
 
 const chatHeaderSide = style(row, { alignItems: 'center', gap: 'var(--c-space-2)', minWidth: 0 })
-const chatHeaderTrailing = style(chatHeaderSide, { justifyContent: 'flex-end' })
-const chatHeaderTitles = style(column, { minWidth: 0, alignItems: 'center', gap: 2, appRegion: 'drag' })
+const chatHeaderLeading = style(chatHeaderSide, { paddingRight: 'var(--c-space-3)' })
+const chatHeaderTrailing = style(chatHeaderSide, { justifyContent: 'flex-end', paddingLeft: 'var(--c-space-3)' })
+const chatHeaderTitles = style(row, { minWidth: 0, alignItems: 'baseline', gap: 10, appRegion: 'drag' })
 
 // a live chat opens on the surface the person chose for it, else on the default
 function useChatSurface(session: SessionRow | undefined): SessionMainSurface {
@@ -384,7 +384,7 @@ function ChatHeader({ session, subtitle, branch, onBack, starting = false, route
     </div>
     )}
     <Skinned skin="retro.conversation.toolbar" {...chatHeader} style={skinned && !retro ? { backgroundColor: 'transparent' } : undefined}>
-      <div {...chatHeaderSide}>
+      <div {...(controls || onBack ? chatHeaderLeading : chatHeaderSide)}>
         {controls}
         {onBack ? (
           <UI.Button
