@@ -35,6 +35,7 @@
 - Cross-machine session moves (`tm session respawn --resume --machine`) carrying managed Git worktrees, uncommitted edits, child trees (`--tree`) and warm prompt cache
 - Mid-task model switching (`tm session respawn --handoff`) with per-provider native thread delta-resume
 - Drop-in `~/.team-machine/config/` folder convention (`fleet.ts`, `models/`, `agents/`, `rules/`, `schedules/`, `events/`, `scripts/`, `skills/`) synced by Git
+- Works over Tailscale: one pairing code connects a phone at home and away
 - Self-hosted remote access on your own Cloudflare account (named tunnels and end-to-end encrypted Workers + Durable Objects sync)
 - Zero-polling coordination via detached `tm wait`, coalesced inbox throttling, claim-fenced task trees and auto-filling slots
 - Full commit and line provenance (`tm git why line`, `tm git why commit`, `tm search`)

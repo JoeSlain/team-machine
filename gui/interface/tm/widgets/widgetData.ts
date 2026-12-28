@@ -17,7 +17,8 @@ import { useTaskCounts } from '../useTaskCounts'
 // how a surface draws a widget: on the page's ground under its title, in an
 // inset card, titled with its own heading (Dashboard and shares), or as the
 // page it opens, whose bar carries the title
-export type WidgetFrame = 'ground' | 'card' | 'titled' | 'page'
+export type WidgetFrame = 'ground' | 'card' | 'titled' | 'page' | 'sheet-page'
+export const isPage = (frame?: WidgetFrame) => frame === 'page' || frame === 'sheet-page'
 
 export type WidgetValues = {
   values: Readonly<Record<string, unknown>>

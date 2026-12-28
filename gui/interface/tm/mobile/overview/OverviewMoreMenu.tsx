@@ -7,7 +7,6 @@ import { memo } from 'react'
 import { useMenuOpen } from '../../useMenuOpen'
 import '~/theme/one-ui.css'
 import { generatedThemes } from '~/theme/generatedThemes'
-import { overviewRowTitleToggleLabel, toggleOverviewRowTitle, useOverviewRowTitle } from '../../overviewTitlePref'
 import { sessionMenuSections } from '../../sessionMenuSections'
 import type { ConnectSheetMode } from '../ConnectSheet'
 import { menuPopup, renderMenuActions, type MenuAction } from '../../menuActions'
@@ -59,7 +58,6 @@ export const OverviewMoreMenu = memo(function OverviewMoreMenu({
   reconnectMenuSubtitle: string
   reconnectMenuTitle: string
 }) {
-  const rowTitle = useOverviewRowTitle()
   const scheme = useSystemScheme()
   // lazy rows are read only while the menu is open
   const { open, root, trigger } = useMenuOpen()
@@ -93,7 +91,6 @@ export const OverviewMoreMenu = memo(function OverviewMoreMenu({
       : []
     const app: MenuAction[] = [
       ...appActions,
-      { id: 'row-title', title: overviewRowTitleToggleLabel(rowTitle), onSelect: toggleOverviewRowTitle },
       ...(onOpenSettings ? [{ id: 'settings', title: 'Settings', onSelect: onOpenSettings }] : []),
       ...(IS_MOBILE ? [{ id: 'people', title: 'People', onSelect: () => openPeopleSheet(EVERYONE) }] : []),
       ...(onOpenHelp ? [{ id: 'help', title: 'Help', onSelect: onOpenHelp }] : []),

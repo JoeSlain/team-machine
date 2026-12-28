@@ -370,12 +370,53 @@ pub(crate) struct AdmitHeavyPolicy {
     pub live_agents: Option<u32>,
 }
 
-#[derive(Serialize)]
-pub(crate) struct AdmitHeavyState<'a> {
+impl AdmitHeavyEntry<'static> {
+    pub(crate) fn probe() -> Self {
+        AdmitHeavyEntry {
+            id: "probe",
+            kind: crate::windows::WindowKind::Heavy,
+            cores: 1,
+            narrow: false,
+            resource_sized: false,
+            requires_console: false,
+            movable: false,
+            service: false,
+            holder_pid: 1,
+            pgid: None,
+            session: None,
+            command: "probe",
+            since_ms: 0,
+            granted_ms: None,
+            quiet_wait: None,
+            noise_wait: false,
+            alone_since_ms: None,
+            unavailable: false,
+            quiet_deferred: false,
+            yielded: 0,
+            priority: 0,
+            boost: None,
+            memory_mib: 0,
+            expected_memory_mib: None,
+            memory_exempt: false,
+            scopes: &[],
+            successor_of: None,
+            hold_cores: false,
+        }
+    }
+}
+
+#[derive(Default, Serialize)]
+pub(crate) struct AdmitHeavyQueue<'a> {
     pub grants: Vec<AdmitHeavyEntry<'a>>,
     pub pending: Vec<AdmitHeavyEntry<'a>>,
     pub idle_samples: BTreeMap<&'a str, AdmitHeavyIdleSample>,
     pub cpu_repayments: &'a [crate::windows::CpuRepayment],
+}
+
+#[derive(Serialize)]
+pub(crate) struct AdmitHeavyState<'a, Q> {
+    #[serde(flatten)]
+    pub queue: Q,
     pub measured: AdmitHeavyMeasured<'a>,
     pub policy: AdmitHeavyPolicy,
 }
@@ -428,7 +469,7 @@ fn default_window_rule_path() -> Result<std::path::PathBuf> {
 }
 
 pub(crate) fn admit_heavy(
-    state: &AdmitHeavyState<'_>,
+    state: &AdmitHeavyState<'_, impl Serialize>,
     entry: AdmitHeavyEntry<'_>,
 ) -> Result<AdmitHeavyDecision> {
     let rule_path = crate::tree::rule("window")?;
@@ -479,42 +520,10 @@ pub(crate) fn legacy_window_rule_warning() -> Option<crate::config_engine::Confi
     if rule_path == default_path {
         return None;
     }
-    let probe_entry = AdmitHeavyEntry {
-        id: "probe",
-        kind: crate::windows::WindowKind::Heavy,
-        cores: 1,
-        narrow: false,
-        resource_sized: false,
-        requires_console: false,
-        movable: false,
-        service: false,
-        holder_pid: 1,
-        pgid: None,
-        session: None,
-        command: "probe",
-        since_ms: 0,
-        granted_ms: None,
-        quiet_wait: None,
-        noise_wait: false,
-        alone_since_ms: None,
-        unavailable: false,
-        quiet_deferred: false,
-        yielded: 0,
-        priority: 0,
-        boost: None,
-        memory_mib: 0,
-        expected_memory_mib: None,
-        memory_exempt: false,
-        scopes: &[],
-        successor_of: None,
-        hold_cores: false,
-    };
+    let probe_entry = AdmitHeavyEntry::probe();
     let default_admission = Decision::default();
     let probe_state = AdmitHeavyState {
-        grants: Vec::new(),
-        pending: Vec::new(),
-        idle_samples: BTreeMap::new(),
-        cpu_repayments: &[],
+        queue: AdmitHeavyQueue::default(),
         measured: AdmitHeavyMeasured {
             now_ms: 1_000,
             cores: 8,

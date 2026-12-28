@@ -3375,6 +3375,61 @@ struct WindowVerdict {
     quiet_queue_rank: Option<(u32, f64)>,
 }
 
+fn check_queue(
+    load: &crate::machine::MachineLoad,
+    decision: &crate::window_policy::Decision,
+    policy: &crate::config_engine::MachinePolicy,
+    settings: &crate::config_engine::WindowsSettings,
+    need: &PlaceNeed,
+    requested: u32,
+    now_ms: u64,
+) -> Result<crate::window_policy::AdmitHeavyDecision> {
+    let windows = load.windows.as_ref().context("missing window summary")?;
+    let queue = windows
+        .heavy_queue
+        .as_ref()
+        .context("missing heavy queue")?;
+    let reading = crate::admission::Reading::of(load);
+    use crate::window_policy::{AdmitHeavyEntry, AdmitHeavyMeasured, AdmitHeavyState};
+    let state = AdmitHeavyState {
+        queue,
+        policy: windows::admission_policy(
+            policy,
+            settings.idle_heavy_lend_ms,
+            settings.idle_heavy_sample_ms,
+            windows.heavy_admission_counts.map(|c| c.live_agents),
+        ),
+        measured: AdmitHeavyMeasured {
+            now_ms,
+            cores: load.cores,
+            governor_paused_jobs: windows.governor_paused_jobs,
+            recovery_idle_percent: decision.governor_recovery_idle_percent.unwrap_or_default(),
+            cpu_idle_percent: reading.cpu_idle_percent,
+            free_disk_gib: reading.free_disk_gib,
+            free_disk_volume: None,
+            home_free_disk_gib: reading.home_free_disk_gib,
+            home_free_disk_volume: None,
+            external_disk_used_percent: reading.external_disk_used_percent,
+            memory_pressure: reading.memory_pressure,
+            memory_available_bytes: reading.memory_available_bytes,
+            console_aqua: None,
+            host_admission: decision.host_admission(),
+        },
+    };
+    let probe = AdmitHeavyEntry {
+        cores: requested,
+        narrow: need.narrow,
+        movable: true,
+        since_ms: now_ms,
+        priority: need
+            .priority
+            .unwrap_or_else(|| default_heavy_priority(requested, policy)),
+        memory_mib: need.memory_mib,
+        ..AdmitHeavyEntry::probe()
+    };
+    crate::window_policy::admit_heavy(&state, probe)
+}
+
 /// rank fresh fleet observations using the same resource floors as the local gate.
 fn rank_windows<'a>(
     machines: &[crate::commands::network::MachineInfo],
@@ -3388,7 +3443,7 @@ fn rank_windows<'a>(
         &'a crate::window_policy::Decision,
     ),
     now_ms: u64,
-    quiet_ceiling_ms: u64,
+    settings: &crate::config_engine::WindowsSettings,
 ) -> Vec<WindowVerdict> {
     let heavy = kind == WindowKind::Heavy;
     let mut verdicts: Vec<_> = machines
@@ -3410,11 +3465,16 @@ fn rank_windows<'a>(
             let queued_priority = windows
                 .filter(|windows| heavy && windows.heavy_waiting > 0)
                 .map(|windows| windows.heavy_waiting_priority.unwrap_or(i64::MAX));
+            // the profiling pool keeps a dedicated clock and lends its recording Mac between takes.
+            let quiet_tier = u32::from(
+                !heavy && need.pooled && policy.pool.as_deref() == Some("profiling")
+                    && policy.measures_only() == need.needs_agent_screen_recording,
+            );
             let verdict = |disposition, score, reason| WindowVerdict {
                 disposition,
                 label: machine.label.clone(),
                 local,
-                tier: if heavy { policy.heavy_tier } else { 1 },
+                tier: if heavy { policy.heavy_tier } else { 1 + quiet_tier },
                 minimum_free_disk_gib,
                 minimum_home_free_disk_gib,
                 score,
@@ -3470,7 +3530,7 @@ fn rank_windows<'a>(
                 && let Some(requested_ms) = need.max_ms
                 && let Some(limit_ms) = windows::exclusive_limit(
                     need.quiet_profile_max_ms.or(policy.quiet_max_ms),
-                    quiet_ceiling_ms,
+                    settings.quiet_max_ms,
                 )
                 && requested_ms > limit_ms
             {
@@ -3542,10 +3602,10 @@ fn rank_windows<'a>(
                 {
                     return wait("the quiet queue has not been idle long enough to lend this host".into());
                 }
-                if windows.heavy_memory_full {
+                if windows.heavy_queue.is_none() && windows.heavy_memory_full {
                     return wait("held heavy windows reserve its heavy memory budget".into());
                 }
-                if let Some(free) = windows.heavy_free_memory_mib
+                if windows.heavy_queue.is_none() && let Some(free) = windows.heavy_free_memory_mib
                     && need.memory_mib > free
                 {
                     return wait(format!(
@@ -3568,15 +3628,30 @@ fn rank_windows<'a>(
                     },
                     ..base
                 };
-                let capacity = crate::admission::Capacity {
+                let mut capacity = crate::admission::Capacity {
                     total_cores: load.cores,
-                    held_cores: windows.heavy_reserved_cores.saturating_add(windows.heavy_waiting_cores),
+                    held_cores: windows.heavy_reserved_cores,
                     requested_cores: requested,
                 };
+                if windows.heavy_queue.is_none() {
+                    capacity.held_cores = capacity.held_cores.saturating_add(windows.heavy_waiting_cores);
+                }
                 if let Some(reason) = crate::admission::heavy_blocker(reading, floors, capacity) {
                     return wait(reason);
                 }
                 let mut cores = crate::admission::available_cores(idle, floors, capacity);
+                if windows.heavy_queue.is_some() {
+                    use crate::window_policy::AdmitHeavyVerdict;
+                    match check_queue(load, decision, policy, settings, need, requested, now_ms) {
+                        Ok(reply) if reply.decision == AdmitHeavyVerdict::Allow => {
+                            // a wider job may lose its priority or block a waiting job's next turn.
+                            cores = cores.min(f64::from(requested));
+                        }
+                        Ok(reply) if reply.decision == AdmitHeavyVerdict::Refuse => return never(reply.reason),
+                        Ok(reply) => return wait(reply.reason),
+                        Err(error) => return wait(format!("could not check the heavy queue: {error}")),
+                    }
+                }
                 if !need.narrow {
                     let reported = windows.heavy_hold.as_ref().filter(|_| !local);
                     for hold in reported.into_iter().chain(decision.heavy_hold().as_ref()) {
@@ -3636,7 +3711,7 @@ fn rank_windows<'a>(
             }
             if windows.heavy_held == 0 && windows.heavy_waiting == 0 {
                 WindowVerdict {
-                    tier: 0,
+                    tier: quiet_tier,
                     ..verdict(Disposition::Admit, Some(idle), format!("free for quiet work now ({idle:.0}% CPU idle)"))
                 }
             } else {
@@ -3794,7 +3869,7 @@ fn rank_window(
             (&snapshot.policies[id].machine, &decisions[id])
         },
         snapshot.observed_at_ms,
-        engine.windows.quiet_max_ms,
+        &engine.windows,
     ))
 }
 
@@ -3826,6 +3901,7 @@ fn pick_pool_verdict(
             .filter_map(|verdict| verdict.quiet_queue_rank.map(|rank| (rank, verdict)))
             .min_by(|((ta, ia), a), ((tb, ib), b)| {
                 ta.cmp(tb)
+                    .then_with(|| a.tier.cmp(&b.tier))
                     .then_with(|| ib.total_cmp(ia))
                     .then_with(|| a.label.cmp(&b.label))
             })
@@ -4243,6 +4319,7 @@ mod tests {
             heavy_reserved_cores: heavy_held,
             heavy_waiting,
             heavy_waiting_cores: heavy_waiting,
+            heavy_queue: None,
             heavy_waiting_priority: None,
             quiet,
             quiet_waiting,
@@ -4286,7 +4363,7 @@ mod tests {
                     },
                     |machine| (&policy, &decisions[&machine.machine_id]),
                     now_ms,
-                    crate::config_engine::WindowsSettings::default().quiet_max_ms,
+                    &Default::default(),
                 )
             };
         {
@@ -4425,7 +4502,7 @@ mod tests {
                     },
                     |machine| (&policy, &decisions[&machine.machine_id]),
                     2_000,
-                    0,
+                    &Default::default(),
                 )
             };
             let heavy = rank_heavy(false, 2.0);
@@ -4458,7 +4535,7 @@ mod tests {
                     },
                     |_| (&policy, &sized),
                     2_000,
-                    0,
+                    &Default::default(),
                 )
                 .remove(0)
             };
@@ -4498,7 +4575,7 @@ mod tests {
                     },
                     |machine| (&policy, &decisions[&machine.machine_id]),
                     2_000,
-                    0,
+                    &Default::default(),
                 )
                 .remove(0)
             };
@@ -4539,7 +4616,7 @@ mod tests {
                 },
                 |machine| (&mem_policy, &decisions[&machine.machine_id]),
                 2_000,
-                0,
+                &Default::default(),
             )
             .remove(0);
             assert_eq!(verdict.disposition, Disposition::Wait);

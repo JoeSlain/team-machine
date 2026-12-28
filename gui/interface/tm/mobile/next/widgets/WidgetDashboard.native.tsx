@@ -54,7 +54,7 @@ function DashboardPage({ active, inColumn, underHeader }: { active: boolean; inC
 const NO_ROWS: readonly string[] = []
 // with a widget's own 16 its text starts on the page title's edge
 const EDGE = 4
-const pageRoot = style(column, { gap: 18 })
+const pageRoot = style(column, { gap: 40 })
 const emptyText = style({ paddingInline: 4, paddingTop: 24, fontSize: 17, lineHeight: '22px', color: systemColor.secondaryLabel })
 const editButton = style({
   alignSelf: 'center',

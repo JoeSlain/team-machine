@@ -17,7 +17,7 @@ export function WidgetPageScreen({ id, item, active }: { id: string; item?: stri
 }
 
 // a widget's page as it scrolls, on its own route or inside a sheet
-export function WidgetPageList({ id, item, active, top }: { id: string; item?: string; active: boolean; top: number }) {
+export function WidgetPageList({ id, item, active, top, inSheet }: { id: string; item?: string; active: boolean; top: number; inSheet?: boolean }) {
   const insets = useSafeAreaInsets()
   const { definition } = useWidgetPage(id, item)
   return (
@@ -29,7 +29,7 @@ export function WidgetPageList({ id, item, active, top }: { id: string; item?: s
       estimatedRowHeight={1}
       contentInset={{ top, bottom: insets.bottom }}
       contentStyle={{ paddingLeft: insets.left + 20, paddingRight: insets.right + 20, paddingBottom: DOCK_SHEET_MIN_HEIGHT + 24 }}
-      header={definition ? <WidgetPage definition={definition} item={item} active={active} /> : null}
+      header={definition ? <WidgetPage definition={definition} item={item} active={active} inSheet={inSheet} /> : null}
     />
   )
 }

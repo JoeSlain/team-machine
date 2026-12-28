@@ -830,7 +830,8 @@ fn run() -> Result<i32> {
             tool,
             cwd,
         } => Ok(if let Some(args) = privilege_shim {
-            measurement_guard::shim_check(&args)
+            measurement_guard::lab_device_check(&args)
+                .or_else(|| measurement_guard::shim_check(&args))
                 .unwrap_or_else(|| policy::run_privilege_shim_check(&args))
         } else if codex_hook {
             policy::run_codex_hook_check()

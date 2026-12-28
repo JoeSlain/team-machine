@@ -728,6 +728,9 @@ pub struct MachinePolicyOverride {
     /// concurrent simulators; 0 means this machine runs none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub simulators: Option<u32>,
+    /// real devices attached to this machine, by udid, that `scripts/sim-claim.sh` lends out.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lab_devices: BTreeMap<String, LabDevice>,
     /// a claimed android emulator whose console and adb ports carried no
     /// traffic this long is stopped, even while its owner is live; absent
     /// never stops one (`crate::emulators`).
@@ -861,6 +864,24 @@ pub struct HeavyLimits {
     pub max_live_agents: u32,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LabDevice {
+    pub name: String,
+    pub model: String,
+    /// what it is set up for, such as profiling or web inspector.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub can: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// why no agent may use it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off_limits: Option<String>,
+    /// the machine it is attached to, filled in when the policy is resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+}
+
 /// One machine's resolved policy: code defaults, then the deprecated
 /// `placement` lists, then `machines.defaults`, then any named `machine_pools`
 /// entry, then the machine's own entry.
@@ -895,6 +916,9 @@ pub struct MachinePolicy {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub exec_refusals: BTreeMap<String, String>,
     pub simulators: Option<u32>,
+    /// every machine's, each naming its own.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lab_devices: BTreeMap<String, LabDevice>,
     pub emulator_idle_minutes: Option<u32>,
     pub emulator_heavy_slots: u32,
     pub heavy_memory_mib: Option<u64>,
@@ -990,6 +1014,21 @@ pub fn machine_policy_with_pools(
         exec_narrow_cores: None,
         exec_refusals: BTreeMap::new(),
         simulators: None,
+        lab_devices: machines
+            .iter()
+            .flat_map(|(machine, entry)| {
+                entry.lab_devices.iter().map(|(udid, device)| {
+                    let machine = Some(machine.clone());
+                    (
+                        udid.clone(),
+                        LabDevice {
+                            machine,
+                            ..device.clone()
+                        },
+                    )
+                })
+            })
+            .collect(),
         emulator_idle_minutes: None,
         emulator_heavy_slots: 0,
         heavy_memory_mib: None,

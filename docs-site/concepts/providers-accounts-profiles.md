@@ -22,6 +22,20 @@ tm account use codex work              # set preferred login for automatic launc
 tm account env claude work             # print shell exports for manual use
 ```
 
+### Use an API key
+
+An API key works as an account too. The command reads the key from standard input, so it stays out of your shell history. On a Mac, copy the key and run:
+
+```sh
+pbpaste | tm account add claude api --api-key-stdin
+```
+
+A key bills for each use, so the account starts paused and automatic launches leave it alone until you unpause it.
+
+### Manage accounts in the app
+
+Open **Fleet** to sign in, pause or enable an account, and see how fast each one is using its limits. When a provider has given you a limit reset you haven't used, you can use it there.
+
 Pause an account to keep automatic launches off it:
 
 ```sh

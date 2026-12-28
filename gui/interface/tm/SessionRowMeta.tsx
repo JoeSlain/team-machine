@@ -1,5 +1,6 @@
 import { memo, useMemo, useState } from 'react'
 import { statusTextToken } from './sessionStatus'
+import { ExecutionTargetMark } from './ExecutionTargetMark'
 import { canShowSessionModelChip, SessionMarks, sessionModelEffortLabel } from './SessionModelChip'
 import { SessionMetaHint } from './SessionMetaHint'
 import { MetaSeparator } from './MetaSeparator'
@@ -78,9 +79,15 @@ const machineWashFrame = style(column, {
   position: 'absolute', top: 0, left: 0, bottom: 0, width: 18, pointerEvents: 'none',
 })
 const machineBadge = style(column, {
+  position: 'relative',
   alignSelf: 'stretch', width: MACHINE_NAME_WIDTH, flexShrink: 0, overflow: 'visible',
   alignItems: 'center', justifyContent: 'center',
 })
+// a chat whose commands run on another machine wears a plug at the foot of its machine's name
+const REMOTE_PLUG = 8.5
+// the name moves up so the plug only touches its first letter
+const REMOTE_NAME_LIFT = 2.5
+const remotePlug = style({ position: 'absolute', left: MACHINE_NAME_WIDTH - REMOTE_PLUG / 2 - 1.5, bottom: -0.5 })
 function machineSeed(machine: { machine_id?: string | null; label?: string | null }, label?: string | null) {
   return machine.machine_id || machine.label || label || ''
 }
@@ -135,10 +142,12 @@ const ageActivityGroup = style(row, { alignItems: 'center', gap: 2, flexShrink: 
 const MetaMachineBadge = memo(function MetaMachineBadge({
   machine,
   label,
+  remote,
   scheme,
 }: {
   machine: { machine_id?: string | null; label?: string | null }
   label: string
+  remote: boolean
   scheme?: ShadowScheme
 }) {
   const ownScheme = useShadowScheme()
@@ -146,7 +155,8 @@ const MetaMachineBadge = memo(function MetaMachineBadge({
   const light = (scheme ?? ownScheme) === 'light'
   return (
     <div {...machineBadge}>
-      <span {...machineBadgeLabel} style={{ color: light ? machineMark(seed, false) : machineColor(seed) }}>{label}</span>
+      <span {...machineBadgeLabel} style={{ color: light ? machineMark(seed, false) : machineColor(seed), marginBottom: remote ? REMOTE_NAME_LIFT * 2 : undefined }}>{label}</span>
+      {remote ? <div {...remotePlug}><ExecutionTargetMark size={REMOTE_PLUG} outlined /></div> : null}
     </div>
   )
 })
@@ -368,7 +378,7 @@ export const SessionRowMeta = memo(function SessionRowMeta({
             <div {...machineWashFrame} style={{ backgroundImage: machineWash(machineSeed(machine, card.machineShortLabel)) }} />
           ) : null}
           <SessionMetaHint hint={card.session.execution_target ? `${machine.label}, ${card.session.execution_target}` : machine.label}>
-            <MetaMachineBadge machine={machine} label={card.machineShortLabel || (machine.label || machine.machine_id || '??').slice(0, 3)} scheme={scheme} />
+            <MetaMachineBadge machine={machine} label={card.machineShortLabel || (machine.label || machine.machine_id || '??').slice(0, 3)} remote={!!card.session.execution_target} scheme={scheme} />
           </SessionMetaHint>
         </>
       ) : null}

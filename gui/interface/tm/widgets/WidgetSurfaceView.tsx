@@ -14,7 +14,7 @@ type Placed = { placement: WidgetPlacement; definition: WidgetDefinition }
 // a surface's placed widgets. two tiny or two small widgets in a row share it;
 // with more than one lane (a wide window) each widget goes to the shortest lane,
 // and `stacked` gives each its own row where half the width is too narrow for it. a long press or right click edits, resizes or removes one.
-export function WidgetSurfaceView({ surface, frame, active, openSession, lanes = 1, stacked = false, gap = 18 }: {
+export function WidgetSurfaceView({ surface, frame, active, openSession, lanes = 1, stacked = false, gap = 40 }: {
   surface: WidgetSurface
   frame: WidgetFrame
   active: boolean

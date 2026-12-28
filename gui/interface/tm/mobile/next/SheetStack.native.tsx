@@ -63,7 +63,7 @@ export function SheetStack({ children }: { children: ReactNode }) {
 }
 
 function WidgetSheetPage({ id, item }: { id: string; item?: string }) {
-  return <WidgetPageList id={id} item={item} active top={useSheetPageTop() + 8} />
+  return <WidgetPageList id={id} item={item} active inSheet top={useSheetPageTop() + 8} />
 }
 
 // pages opened from here on slide in where they are, on the chat's side too

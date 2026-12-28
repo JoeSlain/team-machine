@@ -44,7 +44,7 @@ export function useSessionSettings(session: SessionRow, onError?: (message: stri
 
   const changeSpeed = (next: string) => {
     if (!runner || updating || next === speed) return
-    const options = runnerOptionOverridesForValues(runner, { ...optionValues, 'service-tier': next })
+    const options = runnerOptionOverridesForValues(runner, { ...optionValues, 'service-tier': next }, 'live')
     if (options) confirmSessionSpeed(next, () => applySettings(runner.id, options))
   }
 

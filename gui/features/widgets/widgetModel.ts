@@ -123,7 +123,7 @@ export const DEFAULT_WIDGET_LAYOUTS: WidgetLayouts = {
   dashboard: [{ id: 'make-a-widget', widget: 'make-a-widget', size: 'medium' }],
 }
 
-// places each catalog widget that names a surface the first time this device sees it, above what is already there
+// places each catalog widget that names a surface the first time this device sees it, below what is already there
 export function placeNewWidgets(
   layouts: WidgetLayouts,
   seen: readonly string[],
@@ -133,10 +133,10 @@ export function placeNewWidgets(
   const fresh = [...catalog].filter(([id, definition]) => definition.place && !seen.includes(id))
   if (!fresh.length) return undefined
   let next = layouts
-  for (const [id, definition] of fresh.reverse()) {
+  for (const [id, definition] of fresh) {
     for (const surface of WIDGET_SURFACES) {
       const size = definition.place?.[surface]
-      if (size) next = { ...next, [surface]: [{ id: `${id}:${now.toString(36)}`, widget: id, size }, ...next[surface]] }
+      if (size) next = { ...next, [surface]: [...next[surface], { id: `${id}:${now.toString(36)}`, widget: id, size }] }
     }
   }
   return { layouts: next, seen: [...seen, ...fresh.map(([id]) => id)] }

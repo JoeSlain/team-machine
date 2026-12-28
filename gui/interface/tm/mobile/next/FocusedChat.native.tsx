@@ -2050,7 +2050,7 @@ function DockButton({
 }) {
   return (
     <div
-      {...(selected ? viewButtonSelected : viewButton)}
+      {...viewButton}
       data-testid={`next-board-view-${id}`}
       role="tab"
       aria-label={count ? `${label}, ${count}` : label}
@@ -2067,7 +2067,7 @@ function DockButton({
         swiftStyle={{
           imageScale: 'medium',
           fontSize: 19,
-          foregroundStyle: selected ? systemColor.label : systemColor.secondaryLabel,
+          foregroundStyle: selected ? systemColor.label : systemColor.tertiaryLabel,
           frameWithWidthAndHeightAndAlignment: { width: 28, height: 28, alignment: 'center' },
         }}
       />
@@ -2268,7 +2268,6 @@ const viewButton = style(column, {
   '--one-hit-slop-left': 5,
   '--one-hit-slop-right': 5,
 })
-const viewButtonSelected = style(viewButton, { backgroundColor: systemColor.tertiarySystemFill })
 const SHEET_BAR = { marginTop: SHEET_BAR_TOP, marginBottom: SHEET_BAR_BOTTOM }
 const DOCK_PAGE = 5
 const dockHost = style(column, { height: VIEW_BAR_HEIGHT, alignSelf: 'stretch' })

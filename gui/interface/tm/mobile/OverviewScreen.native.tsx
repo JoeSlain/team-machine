@@ -144,7 +144,6 @@ import { showFeedPanel } from './next/feedPanelState'
 import { isFocusedShellWide, openFocusedChat, selectFocusedChat, setListOverChat, useFocusedChat } from './next/openFocusedChat'
 import { clearMobileNewChatRequest, useMobileNewChatRequest, type MobileNewChatRequest } from './mobileNewChatRequest'
 import { requestComposerFocus } from '../composerFocus'
-import { overviewRowTitleToggleLabel, toggleOverviewRowTitle, useOverviewRowTitle } from '../overviewTitlePref'
 import { presentOtaChangelog, triggerOtaCheck, useOtaUpdateState } from '~/interface/platform/ota-update-notification'
 import { otaOutcomeMessage } from '~/interface/platform/ota-update-orchestrator'
 import { OverviewMoreMenu } from './overview/OverviewMoreMenu'
@@ -936,7 +935,6 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
 
   const cloudPresentation = cloudSyncPresentation(cloudTransport)
   const reconnectMenuTitle = status === 'live' ? 'Refresh' : 'Reconnect'
-  const rowTitle = useOverviewRowTitle()
   const reconnectMenuSubtitle = status === 'live' ? 'Reload sessions' : 'Try connecting again'
   const splashFrame = useRef(0)
   // leave the launch splash when the local list or its empty state has painted.
@@ -1971,19 +1969,9 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
             },
           ],
         },
-        {
-          // bottom-bar SwiftUI menu opens upward, rendering the last section at the top.
-          type: 'section',
-          id: 'display-section',
-          title: 'Team Machine',
-          children: [
-            { type: 'action', id: 'row-title', title: overviewRowTitleToggleLabel(rowTitle), systemImage: 'number' },
-          ],
-        },
       ],
       onAction: (id) => {
-        if (id === 'row-title') toggleOverviewRowTitle()
-        else if (id === 'ota-update') void updateAndReload()
+        if (id === 'ota-update') void updateAndReload()
         else if (id === 'changelog') void presentOtaChangelog()
         else if (id === 'settings') openSettings()
         else if (id === 'people') openPeopleSheet(EVERYONE)
@@ -2001,7 +1989,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
         }
       },
     }),
-    [exitDemoMode, handleRefresh, openConnect, openHelp, openSettings, otaUpdate, reconnectMenuSubtitle, reconnectMenuTitle, rowTitle, updateAndReload],
+    [exitDemoMode, handleRefresh, openConnect, openHelp, openSettings, otaUpdate, reconnectMenuSubtitle, reconnectMenuTitle, updateAndReload],
   )
   useEffect(() => onShellMenu(shellMenu), [onShellMenu, shellMenu])
   const compactHeader = !detailShown && !showOnboarding

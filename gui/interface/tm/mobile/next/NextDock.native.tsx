@@ -60,7 +60,7 @@ function DockButton({ item, selected, onPressStart, onPress }: {
 }) {
   return (
     <div
-      {...(selected ? viewButtonSelected : viewButton)}
+      {...viewButton}
       data-testid={`next-dock-${item.id}`}
       role="tab"
       aria-label={item.label}
@@ -74,7 +74,7 @@ function DockButton({ item, selected, onPressStart, onPress }: {
         swiftStyle={{
           imageScale: 'medium',
           fontSize: 19,
-          foregroundStyle: selected ? systemColor.label : systemColor.secondaryLabel,
+          foregroundStyle: selected ? systemColor.label : systemColor.tertiaryLabel,
           frameWithWidthAndHeightAndAlignment: { width: 28, height: 28, alignment: 'center' },
         }}
       />
@@ -195,5 +195,4 @@ const viewButton = style(column, {
   '--one-hit-slop-left': 5,
   '--one-hit-slop-right': 5,
 })
-const viewButtonSelected = style(viewButton, { backgroundColor: systemColor.tertiarySystemFill })
 const VIEW_SYMBOL = { width: 28, height: 28 }

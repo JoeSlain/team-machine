@@ -2081,6 +2081,8 @@ pub(super) async fn mirror_remote_session(
                 || existing.title != record.title
                 || existing.slug_pinned != record.slug_pinned
                 || existing.parent_id != record.parent_id
+                || existing.model != record.model
+                || existing.effort != record.effort
         } else {
             true
         };
@@ -2159,24 +2161,29 @@ pub(super) async fn handle_fed_client_frame(
             let backfill = {
                 let mut mirrored = peer.sessions.write().await;
                 for incoming in &sessions {
-                    if let Some(existing) = mirrored.get(&incoming.id) {
+                    if let Some(existing) = mirrored.get_mut(&incoming.id) {
+                        // a snapshot can be the first notice of a live edit. keep event-derived
+                        // identity on unrelated snapshots.
+                        let recipe_changed = ["model", "effort"].iter().any(|key| {
+                            existing.runner_options.get(*key) != incoming.runner_options.get(*key)
+                        });
                         let changed = existing.slug != incoming.slug
                             || existing.title != incoming.title
                             || existing.slug_pinned != incoming.slug_pinned
-                            || existing.parent_id != incoming.parent_id;
-                        if changed {
-                            // refresh identity without clobbering event-applied state
-                            let mut inc = existing.clone();
-                            inc.slug = incoming.slug.clone();
-                            inc.title = incoming.title.clone();
-                            inc.slug_pinned = incoming.slug_pinned;
-                            inc.parent_id = incoming.parent_id.clone();
-                            mirrored.insert(inc.id.clone(), inc.clone());
-                            updated_identities.push(inc);
-                        }
-                    }
-                    if let Some(existing) = mirrored.get_mut(&incoming.id) {
+                            || existing.parent_id != incoming.parent_id
+                            || recipe_changed;
                         OwnerSettings::of(incoming).apply(existing);
+                        if changed {
+                            existing.slug.clone_from(&incoming.slug);
+                            existing.title.clone_from(&incoming.title);
+                            existing.slug_pinned = incoming.slug_pinned;
+                            existing.parent_id.clone_from(&incoming.parent_id);
+                            if recipe_changed {
+                                existing.model.clone_from(&incoming.model);
+                                existing.effort.clone_from(&incoming.effort);
+                            }
+                            updated_identities.push(existing.clone());
+                        }
                     }
                 }
                 sessions_to_backfill(sessions, &mirrored)

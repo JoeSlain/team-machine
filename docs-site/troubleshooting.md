@@ -46,7 +46,7 @@ Launches you start yourself from the terminal, phone or desktop are never refuse
 
 1. Run `tm daemon status` and confirm the daemon is running.
 2. Run `tm app connect --setup` (or `tm app connect`) and scan the new QR code.
-3. Confirm the phone and daemon share a network, or configure remote access with [reach your phone away from home](/guides/reach-your-phone-away-from-home).
+3. Confirm the phone and daemon share a network, or [connect with Tailscale or Cloudflare](/guides/reach-your-phone-away-from-home).
 4. Read phone-side connection diagnostics on the paired host in `~/.team-machine/logs/device-logs/<device>.jsonl`.
 
 ## A launch or worktree is refused for disk space

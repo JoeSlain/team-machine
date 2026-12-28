@@ -4,6 +4,20 @@
 //! performance cores from the agents beside it. the guard runs what this
 //! prints on stdout in front of the real command.
 
+/// a fleet that lists no devices lends none, so it gates none.
+pub(crate) fn lab_device_check(args: &[String]) -> Option<i32> {
+    let reason = tm_policy::lab_device_refusal_here(args)?;
+    match crate::windows::configured_local_policy() {
+        Ok(policy) if policy.lab_devices.is_empty() => return None,
+        Ok(_) => eprintln!(
+            "{}: refused for this agent session: {reason} (Team Machine guardrail)",
+            args[0]
+        ),
+        Err(error) => eprintln!("{}: lab devices: {error:#}", args[0]),
+    }
+    Some(1)
+}
+
 /// `None` for a command this guard does not judge.
 pub(crate) fn shim_check(args: &[String]) -> Option<i32> {
     let (name, rest) = args.split_first()?;

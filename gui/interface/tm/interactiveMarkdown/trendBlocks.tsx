@@ -208,16 +208,17 @@ function TrendSkeleton() {
 
 // a titled part of a widget's page, its rows in a card with room for whole sentences
 export function PageRows({ rows, title, empty }: { rows: readonly WidgetRowData[]; title?: string; empty?: string }) {
+  const flat = useWidgetInstance()?.frame === 'sheet-page'
   if (!rows.length && !empty) return null
   return (
     <PageSection title={title}>
-      <div {...card}>
+      <div {...(flat ? column : card)}>
         {rows.length ? rows.map((entry, index) => (
           <Fragment key={entry.id}>
-            {index ? <div {...cardHairline} /> : null}
-            <PageRow entry={entry} />
+            {index ? <div {...(flat ? hairline : cardHairline)} /> : null}
+            <PageRow entry={entry} flat={flat} />
           </Fragment>
-        )) : <span {...emptyRow}>{empty}</span>}
+        )) : <span {...emptyRow} style={flat ? FLAT : undefined}>{empty}</span>}
       </div>
     </PageSection>
   )
@@ -254,7 +255,10 @@ export function PageSection({ title, trailing, children }: { title?: string; tra
   )
 }
 
-function PageRow({ entry }: { entry: WidgetRowData }) {
+// a sheet draws no card, so its rows keep the edge of the title above them
+const FLAT = { paddingLeft: 0, paddingRight: 0 }
+
+function PageRow({ entry, flat }: { entry: WidgetRowData; flat: boolean }) {
   const open = useWidgetOpen()
   const action = useWidgetAction()
   const target = entry.open
@@ -280,8 +284,8 @@ function PageRow({ entry }: { entry: WidgetRowData }) {
       {target && !entry.actions?.length ? <ChevronRight size={14} color={systemColor.tertiaryLabel} /> : null}
     </>
   )
-  if (!target || entry.actions?.length) return <div {...pageRow}>{content}</div>
-  return <UI.Button {...pageRowButton} onClick={() => open(target)}>{content}</UI.Button>
+  if (!target || entry.actions?.length) return <div {...pageRow} style={flat ? FLAT : undefined}>{content}</div>
+  return <UI.Button {...pageRowButton} style={flat ? FLAT : undefined} onClick={() => open(target)}>{content}</UI.Button>
 }
 
 function ToneIcon({ tone }: { tone: WidgetTone }) {

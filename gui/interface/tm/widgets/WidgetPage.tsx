@@ -31,7 +31,7 @@ function pageTitle(definition: WidgetDefinition, item?: string) {
   return definition.title
 }
 
-export function WidgetPage({ definition, item, active }: { definition: WidgetDefinition; item?: string; active: boolean }) {
+export function WidgetPage({ definition, item, active, inSheet = false }: { definition: WidgetDefinition; item?: string; active: boolean; inSheet?: boolean }) {
   const [options, setOptions] = useState<Record<string, string>>({})
   const values = useWidgetValues(definition, options, active)
   const source = item ? definition.pages?.[`item.${item}`] ?? definition.pages?.item : definition.pages?.page
@@ -41,7 +41,7 @@ export function WidgetPage({ definition, item, active }: { definition: WidgetDef
       definition={definition}
       page={{ source, item }}
       values={values}
-      frame="page"
+      frame={inSheet ? 'sheet-page' : 'page'}
       active={active}
       setOption={(name, value) => setOptions((current) => ({ ...current, [name]: value }))}
     />

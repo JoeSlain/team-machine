@@ -19,7 +19,9 @@
 #
 # xcrun: an agent boots an ios simulator only on a udid its session (or a
 # process above the boot call) claimed through sim-claim.sh, so the claim cap
-# and load admission count every booted device, xcodebuildmcp's included.
+# and load admission count every booted device, xcodebuildmcp's included. it installs
+# on, drives or records a real device only with a claim on its udid, xcodebuild
+# included, and erases a simulator only when TM_SIM_ERASE names it.
 #
 # pkill, killall: a pattern inside a script reaches every process that matches it.
 # here the arguments are expanded, so an empty or wrong parent pid is refused too.
@@ -71,7 +73,15 @@ case $name in
         gated=no
         if [ "${4:-}" = recordVideo ]; then simulator_work=record; fi
         ;;
-      xctrace\ *) ;;
+      xctrace\ * | "simctl erase") ;;
+      "devicectl device") if [ "${3:-}" = info ]; then gated=no; fi ;;
+      *) gated=no ;;
+    esac
+    ;;
+  xcodebuild)
+    # only a run on a real device needs a claim
+    case "$*" in
+      *id=????????-????????????????*) ;;
       *) gated=no ;;
     esac
     ;;

@@ -101,12 +101,12 @@ export function runnerOptionOverridesWithChange(
   return next
 }
 
-// translate a configured launch selection into only the values that override a
-// runner's defaults. a fixed runner can satisfy its own defaults without an
-// option schema; changing a value requires the runner to declare and accept it.
+// only launches infer the model's starting effort. live edits must send the
+// selected values even when the user switches back to a default.
 export function runnerOptionOverridesForValues(
   runner: ApiRunner,
   requested: Readonly<Record<string, ApiRunnerOptionValue | undefined>>,
+  mode: 'launch' | 'live' = 'launch',
 ): Record<string, ApiRunnerOptionValue> | undefined {
   const selected = resolvedRunnerOptionValues(runner, Object.fromEntries(
     Object.entries(requested).flatMap(([optionId, value]) => value === undefined ? [] : [[optionId, value]]),
@@ -127,7 +127,7 @@ export function runnerOptionOverridesForValues(
       schema.type === 'enum'
       && !runnerOptionChoices(runner, optionId, selected).some((choice) => choice.value === value)
     ) return undefined
-    if ((optionId === 'effort' ? defaults : runner.defaults)[optionId] !== value) overrides[optionId] = value
+    if (mode === 'live' || (optionId === 'effort' ? defaults : runner.defaults)[optionId] !== value) overrides[optionId] = value
   }
   return overrides
 }

@@ -50,6 +50,7 @@ pub(crate) fn install_shims() -> Result<PathBuf> {
         "umount",
         "emulator",
         "xcrun",
+        "xcodebuild",
         "pkill",
         "killall",
     ] {

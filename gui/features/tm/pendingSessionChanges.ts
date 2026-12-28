@@ -144,6 +144,8 @@ function applyChange(row: SessionRow, change: SessionChange): SessionRow {
     ...(change.chat_controls && row.chat_controls ? { chat_controls: { ...row.chat_controls, ...change.chat_controls } } : {}),
     ...(change.runner !== undefined ? { runner: change.runner } : {}),
     ...(change.runner_options ? { runner_options: change.runner_options } : {}),
+    ...(typeof change.runner_options?.model === 'string' ? { model: change.runner_options.model } : {}),
+    ...(typeof change.runner_options?.effort === 'string' ? { effort: change.runner_options.effort } : {}),
   }
 }
 

@@ -60,7 +60,7 @@ Next: [your first session](/getting-started/first-session).
 - **macOS app:** Download [TeamMachine.dmg](/downloads/TeamMachine.dmg) (Apple silicon, macOS 27 or later). After `tm setup` it connects to your local daemon on its own.
 - **Web app:** Built into `tm`. Run `tm app open` to open it already signed in.
 - **iOS app:** Install from the [App Store](https://apps.apple.com/app/team-machine/id6778793243) (iOS 17+), then run `tm app connect --setup` on your Mac or Linux host and scan the QR code.
-- **Self-hosted remote access on Cloudflare:** Set up a named Cloudflare tunnel on your own domain (`tm daemon tunnel setup cloudflare --tunnel-id <uuid> --hostname tm.example.com`) or deploy the end-to-end encrypted Cloudflare Workers sync relay. See [Reach your phone away from home](/guides/reach-your-phone-away-from-home).
+- **Away from home:** Team Machine works over Tailscale with no extra setup. You can also use a Cloudflare tunnel on your own domain, or deploy the end-to-end encrypted relay to your Cloudflare account. See [Connect with Tailscale or Cloudflare](/guides/reach-your-phone-away-from-home).
 - **Linux native app:** See [Desktop, web and phone](/getting-started/phone-and-web) for workspace shortcuts and native app details.
 - **Docker (Linux servers and CI):** See [Run with Docker](/getting-started/docker).
 

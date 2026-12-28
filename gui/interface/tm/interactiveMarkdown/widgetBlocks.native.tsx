@@ -7,7 +7,7 @@ import { useSession } from '~/features/session/useSession'
 import { column, fill, row, singleLine } from '~/interface/layout'
 import { InsetListRow } from '../mobile/next/InsetListRow.native'
 import { OverviewChart, OverviewStat, OverviewStats } from '../mobile/next/OverviewStats.native'
-import { useWidgetInstance } from '../widgets/widgetData'
+import { isPage, useWidgetInstance } from '../widgets/widgetData'
 import { PageChart, PageRows } from './trendBlocks'
 import { rowTitleText, statusDetail, useWidgetAction, useWidgetOpen } from '../widgets/widgetTargets'
 
@@ -51,7 +51,7 @@ export function Widget({ size, title, symbol, to, children }: { size?: string; t
     )
   }
   const figures = freshness?.dim ? <div {...dimmed}>{parts}</div> : parts
-  if (frame === 'page') {
+  if (isPage(frame)) {
     return (
       <div {...page}>
         {figures}
@@ -137,7 +137,7 @@ export function WidgetChart({ value, legend }: { value: WidgetChartData; legend?
       </div>
     )
   }
-  if (instance?.frame === 'page') return <PageChart value={value} />
+  if (isPage(instance?.frame)) return <PageChart value={value} />
   return (
     <div {...chartBlock}>
       <OverviewChart
@@ -211,7 +211,7 @@ export function WidgetRows({ rows, title, collapsed, empty }: { rows: readonly W
       </div>
     )
   }
-  if (instance?.frame === 'page') return <PageRows rows={rows} title={title} empty={empty} />
+  if (isPage(instance?.frame)) return <PageRows rows={rows} title={title} empty={empty} />
   if (!rows.length) {
     if (!empty || size !== 'large') return null
     return (
@@ -347,7 +347,7 @@ const heading = style(row, {
   backgroundColor: 'transparent',
   opacity: { default: 1, active: 0.5 },
 })
-const headingTitle = style(singleLine, { flex: 1, minWidth: 0, textAlign: 'left', fontSize: 15, lineHeight: '20px', fontWeight: '600', color: systemColor.label })
+const headingTitle = style(singleLine, { flex: 1, minWidth: 0, textAlign: 'left', fontSize: 15, lineHeight: '20px', fontWeight: '600', color: systemColor.secondaryLabel })
 // a placed widget sits on the page itself, under its title
 const titledCard = style(column, { paddingInline: 16 })
 const compactCard = style(column, {

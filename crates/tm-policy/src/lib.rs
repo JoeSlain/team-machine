@@ -7986,10 +7986,13 @@ pub fn run_privilege_shim_check(args: &[String]) -> i32 {
         let claims = std::fs::read_to_string(sim_claim_file()).unwrap_or_default();
         let owner = emulator_claim_owner(&caller.session);
         let owners = [owner.as_str(), caller.session.as_str()];
-        return match simulator_boot_refusal(rest, &owners, &ancestor_pids(), &claims) {
+        let erase = std::env::var("TM_SIM_ERASE").unwrap_or_default();
+        return match simulator_boot_refusal(rest, &owners, &ancestor_pids(), &claims)
+            .or_else(|| simulator_erase_refusal(rest, &erase))
+        {
             Some(reason) => {
                 eprintln!(
-                    "xcrun: simulator boot refused for this agent session: {reason} (Team Machine guardrail)"
+                    "xcrun: refused for this agent session: {reason} (Team Machine guardrail)"
                 );
                 1
             }
@@ -8117,7 +8120,6 @@ pub fn simulator_boot_refusal(
     ancestors: &[u32],
     claims: &str,
 ) -> Option<String> {
-    let owner = owners.first().copied().unwrap_or_default();
     let [tool, verb, device, rest @ ..] = args else {
         return None;
     };
@@ -8142,6 +8144,18 @@ pub fn simulator_boot_refusal(
             "a simulator boot must name the udid its session claimed, not `{device}`; {guidance}"
         ));
     }
+    unclaimed(device, owners, ancestors, claims, &guidance)
+}
+
+/// `None` when one of `owners`, or a process above this one, holds `device`.
+fn unclaimed(
+    device: &str,
+    owners: &[&str],
+    ancestors: &[u32],
+    claims: &str,
+    guidance: &str,
+) -> Option<String> {
+    let owner = owners.first().copied().unwrap_or_default();
     let holders: Vec<&str> = claims
         .lines()
         .filter_map(|line| {
@@ -8165,6 +8179,86 @@ pub fn simulator_boot_refusal(
         return Some(format!("{device} is claimed by {other}, not {owner}"));
     }
     Some(format!("{owner} holds no claim on {device}; {guidance}"))
+}
+
+/// a claim lends a simulator with the apps and sign-ins on it, so an erase names its udid twice.
+pub fn simulator_erase_refusal(args: &[String], confirmed: &str) -> Option<String> {
+    let [tool, verb, devices @ ..] = args else {
+        return None;
+    };
+    if tool != "simctl" || verb != "erase" {
+        return None;
+    }
+    let agreed = |device: &String| device != "all" && device.eq_ignore_ascii_case(confirmed);
+    (!devices.iter().all(agreed)).then(|| {
+        "erasing deletes every app and sign-in on it, which a claim does not allow; for a simulator you created, run it with TM_SIM_ERASE=<udid>".to_string()
+    })
+}
+
+/// `lab_device_refusal` for the calling session; a person's own shell is never gated.
+pub fn lab_device_refusal_here(args: &[String]) -> Option<String> {
+    let (name, rest) = args.split_first()?;
+    let caller = PrivilegeCaller::from_env()?;
+    let owner = emulator_claim_owner(&caller.session);
+    let owners = [owner.as_str(), caller.session.as_str()];
+    let claims = std::fs::read_to_string(sim_claim_file()).unwrap_or_default();
+    lab_device_refusal(name, rest, &owners, &ancestor_pids(), &claims)
+}
+
+/// installing on, driving or profiling a real device takes a claim on its udid. two phones can
+/// share a name, so a name is refused.
+pub fn lab_device_refusal(
+    name: &str,
+    args: &[String],
+    owners: &[&str],
+    ancestors: &[u32],
+    claims: &str,
+) -> Option<String> {
+    let real = |id: &str| {
+        id.len() == 25
+            && id.char_indices().all(|(at, ch)| {
+                if at == 8 {
+                    ch == '-'
+                } else {
+                    ch.is_ascii_hexdigit()
+                }
+            })
+    };
+    let after = |flags: &[&str]| {
+        args.iter().enumerate().find_map(|(at, arg)| {
+            flags.iter().find_map(|flag| match arg.strip_prefix(flag)? {
+                "" => args.get(at + 1).cloned(),
+                rest => rest.strip_prefix('=').map(str::to_string),
+            })
+        })
+    };
+    if !matches!(name, "xcrun" | "xcodebuild") {
+        return None;
+    }
+    let word = |at: usize| args.get(at).map(String::as_str);
+    let device = if name == "xcodebuild" {
+        after(&["-destination"])?
+            .split(',')
+            .find_map(|part| part.trim().strip_prefix("id=").map(str::to_string))
+            .filter(|id| real(id))?
+    } else {
+        match (word(0)?, word(1)?) {
+            ("devicectl", "device") if word(2) != Some("info") => after(&["--device", "-d"])?,
+            ("xctrace", "record") => {
+                after(&["--device"]).filter(|id| id.len() != 36 || id.matches('-').count() != 4)?
+            }
+            _ => return None,
+        }
+    };
+    if !real(&device) {
+        return Some(format!(
+            "name a real device by its udid, not `{device}`; `~/team-machine/scripts/sim-claim.sh devices` lists them"
+        ));
+    }
+    let guidance = format!(
+        "claim it first: `~/team-machine/scripts/sim-claim.sh claim {device} --note \"<what you are doing>\"`"
+    );
+    unclaimed(&device, owners, ancestors, claims, &guidance)
 }
 
 pub fn ancestor_pids() -> Vec<u32> {
@@ -12287,5 +12381,48 @@ say = "pushing to main is guarded for one — get explicit user permission first
             !eval_linked("git restore foreign.txt").is_block(),
             "linked-tree restore stays outside the primary guard"
         );
+    }
+
+    #[test]
+    fn a_real_device_takes_a_claim_on_its_udid() {
+        const AIR: &str = "00008150-001925D41ED8401C";
+        let claims =
+            format!("{AIR}\tiPhone Air\ta1\t-\t1\n{AIR}\tiPhone Air\tb2\t-\t1\tprofiling\n");
+        let refused = |name: &str, line: &str, owner: &str| {
+            let args: Vec<String> = line.split(' ').map(str::to_string).collect();
+            lab_device_refusal(name, &args, &[owner], &[], &claims).is_some()
+        };
+        let install = format!("devicectl device install app --device {AIR} x.app");
+        assert!(!refused("xcrun", &install, "a1"));
+        assert!(!refused("xcrun", &install, "b2"));
+        assert!(refused("xcrun", &install, "c3"));
+        assert!(refused(
+            "xcrun",
+            "devicectl device process launch --device=foobully x",
+            "a1"
+        ));
+        assert!(!refused(
+            "xcrun",
+            &format!("devicectl device info apps --device {AIR}"),
+            "c3"
+        ));
+        assert!(!refused("xcrun", "devicectl list devices", "c3"));
+        let record = format!("xctrace record --template Logging --device {AIR}");
+        assert!(refused("xcrun", &record, "c3"));
+        assert!(!refused("xcrun", "xctrace record --attach 12", "c3"));
+        assert!(refused(
+            "xcodebuild",
+            &format!("test -destination platform=iOS,id={AIR}"),
+            "c3"
+        ));
+        assert!(!refused(
+            "xcodebuild",
+            "build -destination generic/platform=iOS",
+            "c3"
+        ));
+        let erase = |device: &str| {
+            simulator_erase_refusal(&["simctl".into(), "erase".into(), device.into()], "X1")
+        };
+        assert!(erase("X1").is_none() && erase("X2").is_some() && erase("all").is_some());
     }
 }

@@ -682,15 +682,32 @@ fn invoke_workspace(
     transfer: Option<&str>,
 ) -> Result<()> {
     let output = invoke_output(binding, cwd, phase, |command| {
+        if phase == "finish" {
+            command.stderr(Stdio::piped());
+        }
         if let Some(transfer) = transfer {
             command.env("TM_EXECUTION_MOVE", transfer);
         }
     })?;
+    workspace_result(binding, phase, &output)
+}
+
+fn workspace_result(binding: &Binding, phase: &str, output: &Output) -> Result<()> {
     let status = output.status;
-    if !status.success() {
-        bail!("execution target {} {phase} exited {status}", binding.id);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = stderr.trim();
+    if status.success() || (phase == "verify-finish" && matches!(status.code(), Some(2 | 3))) {
+        if !detail.is_empty() {
+            eprintln!("{detail}");
+        }
+        return Ok(());
     }
-    Ok(())
+    let message = format!("execution target {} {phase} exited {status}", binding.id);
+    if detail.is_empty() {
+        bail!("{message}");
+    }
+    let detail: String = detail.chars().take(2048).collect();
+    bail!("{message}:\n{detail}")
 }
 
 fn invoke_output(
@@ -977,12 +994,8 @@ pub(crate) fn preflight_finish(record: &crate::session::SessionRecord) -> Result
         let output = invoke_output(&binding, &tree.root, "verify-finish", |command| {
             command.stderr(Stdio::piped());
         })?;
+        workspace_result(&binding, "verify-finish", &output)?;
         let status = output.status;
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.trim();
-        if !detail.is_empty() && matches!(status.code(), Some(0 | 2 | 3)) {
-            eprintln!("{detail}");
-        }
         if status.success() {
             guard.pending.push((binding, tree.root));
         } else if status.code() == Some(2) {
@@ -991,18 +1004,6 @@ pub(crate) fn preflight_finish(record: &crate::session::SessionRecord) -> Result
         } else if status.code() == Some(3) {
             invoke(&binding, &tree.root, "park")?;
             guard.ended.push((binding, tree.root));
-        } else {
-            if !detail.is_empty() {
-                let detail: String = detail.chars().take(2048).collect();
-                bail!(
-                    "execution target {} verify-finish exited {status}:\n{detail}",
-                    binding.id
-                );
-            }
-            bail!(
-                "execution target {} verify-finish exited {status}",
-                binding.id
-            );
         }
     }
     guard.restore_on_drop = false;

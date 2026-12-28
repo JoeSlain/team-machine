@@ -21,7 +21,7 @@ A spend limit caps relay writes. Session logs stay on the machine that ran the s
 
 ## Pairing phones and remote devices
 
-On your home network or Tailscale, `tm app connect` pairs your phone directly with a generated bearer token, which the phone keeps in the iOS Keychain.
+On your home network or over Tailscale, `tm app connect` pairs your phone directly with a generated bearer token, which the phone keeps in the iOS Keychain.
 
 The daemon never accepts pairing over a public tunnel. Away from home, a new device's key needs your approval. `pair open` gives your designated phone a short window to pair without that second step. Any other device waits until you compare its fingerprint with the one on the phone and approve it:
 

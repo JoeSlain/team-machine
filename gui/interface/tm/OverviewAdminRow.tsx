@@ -112,7 +112,6 @@ export const OverviewAdminRow = memo(function OverviewAdminRow({
   listHandlesSelection = false,
   multiSelecting = false,
   pendingReparent = null,
-  rowTitle = 'slug',
   scheme = 'light',
 }: OverviewAdminRowProps) {
   const isClosed = card.session.state === 'exited' || !!card.session.exited_at_ms
@@ -167,7 +166,7 @@ export const OverviewAdminRow = memo(function OverviewAdminRow({
     () => {
       const now = nowMs()
       const timeLabel = formatOverviewTimeLabel(card.startedAtMs, card.statusSinceMs, card.status, now)
-      const title = rowTitle === 'id' ? card.sessionId : card.title
+      const title = card.title
       const rowAriaLabel = `${[workspace, card.treeLabel, card.title].filter(Boolean).join(', ')} (${card.sessionId})${paused ? ', incoming paused' : ''}${attentionMark ? `, ${ATTENTION_REASON[attentionMark].toLowerCase()}` : ''}${card.hasUnseenMessage ? ', unread message' : ''}, ${summaryPreview}, ${statusLabel}, ${overviewTimeAccessibilityLabel(timeLabel)}, ${card.agentLabel}${modelEffort ? `, ${modelEffort}` : ''}`
       return (
         <OverviewRowTrigger sessionId={card.sessionId} swipeable={swipeable} multiSelecting={multiSelecting}>
@@ -283,7 +282,6 @@ export const OverviewAdminRow = memo(function OverviewAdminRow({
       agentPause,
       handingOff,
       paused,
-      rowTitle,
       selectedBg,
       reparentState,
       scheme,
@@ -394,7 +392,6 @@ export const OverviewChildRow = memo(function OverviewChildRow({
   listHandlesSelection = false,
   multiSelecting = false,
   pendingReparent = null,
-  rowTitle = 'slug',
   scheme = 'light',
 }: Pick<
   OverviewAdminRowProps,
@@ -418,7 +415,6 @@ export const OverviewChildRow = memo(function OverviewChildRow({
   | 'listHandlesSelection'
   | 'multiSelecting'
   | 'pendingReparent'
-  | 'rowTitle'
   | 'scheme'
 > & {
   depth: number
@@ -470,7 +466,7 @@ export const OverviewChildRow = memo(function OverviewChildRow({
         </div>
       ) : null}
       <OverviewChatTitle
-        text={rowTitle === 'id' ? card.sessionId : card.title}
+        text={card.title}
         icon={card.bot ? undefined : card.profileIcon}
         attention={attentionMark}
         handingOff={handingOff}
@@ -558,7 +554,7 @@ export const OverviewChildRow = memo(function OverviewChildRow({
           {retro ? (
             <RetroTimelineCells
               card={card}
-              title={rowTitle === 'id' ? card.sessionId : card.title}
+              title={card.title}
               summary={isShellJob ? shellOutput || shellCommand : summary}
               time={formatStatusDuration(card.statusSinceMs, now) || STATUS_LABEL[card.status]}
               attention={attentionMark}

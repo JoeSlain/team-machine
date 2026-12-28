@@ -6,7 +6,6 @@ import type { ReactNode, RefObject } from 'react'
 import type { VirtualListProps } from 'one'
 import type { Value } from 'one/values'
 import type { LaneSlots } from '~/features/tasks/taskSlots'
-import type { OverviewRowTitle } from './overviewTitlePref'
 import type { PendingReparent } from './mobile/multiSelection'
 import type { ShadowScheme } from './style'
 import type { AttentionEntry, AttentionKind } from './needsAttention'
@@ -118,7 +117,6 @@ export type OverviewAdminRowProps = {
   listHandlesSelection?: boolean
   multiSelecting?: boolean
   pendingReparent?: PendingReparent | null
-  rowTitle?: OverviewRowTitle
   scheme?: ShadowScheme
 }
 

@@ -19,6 +19,7 @@ Team Machine is configured by one folder, `~/.team-machine/config/`. Each file's
   rules/<decision>.ts       defineRule: a decision the engine enforces
   scripts/<name>.ts         defineScript: run with `tm run <name>` or from the app
   channels/<name>.ts        defineChannel: Telegram, Slack
+  plugins/<name>/plugin.ts  definePlugin: a widget and the script that fills it
 ```
 
 Other folders (`lib/`, data files) are yours. The engine reads only the folders above. Files import the API from `team-machine`:

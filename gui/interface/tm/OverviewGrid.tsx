@@ -75,7 +75,6 @@ import {
 import { getConformanceScenario } from '~/features/tm/conformanceScenario'
 import { onTabReselect } from './mobile/tabReselect'
 import { useChoosingSessions, useMultipleSessions, usePendingReparent, type PendingReparent } from './mobile/multiSelection'
-import { useOverviewRowTitle, type OverviewRowTitle } from './overviewTitlePref'
 import { useShadowScheme, type ShadowScheme } from './style'
 import { clearingTabBar, column, fill, row, singleLine, textSize } from '~/interface/layout'
 import { RetroTimelinePullSurface, RetroTimelineRefresh, type RetroRefreshHandle } from './RetroTimelineRefresh'
@@ -202,7 +201,6 @@ type BoardRowProps = {
   listHandlesSelection: boolean
   multiSelecting: boolean
   pendingReparent: PendingReparent | null
-  rowTitle: OverviewRowTitle
   scheme: ShadowScheme
   retro: boolean
   sizes: OverviewRowSizes
@@ -232,7 +230,6 @@ const BoardRow = memo(
     listHandlesSelection,
     multiSelecting,
     pendingReparent,
-    rowTitle,
     scheme,
     retro,
     sizes,
@@ -360,7 +357,6 @@ const BoardRow = memo(
             listHandlesSelection={listHandlesSelection}
             multiSelecting={multiSelecting}
             pendingReparent={pendingReparent}
-            rowTitle={rowTitle}
             scheme={scheme}
           />
         )
@@ -391,7 +387,6 @@ const BoardRow = memo(
             listHandlesSelection={listHandlesSelection}
             multiSelecting={multiSelecting}
             pendingReparent={pendingReparent}
-            rowTitle={rowTitle}
             scheme={scheme}
           />
         )
@@ -430,7 +425,6 @@ function boardRowPropsEqual(a: BoardRowProps, b: BoardRowProps): boolean {
     a.listHandlesSelection === b.listHandlesSelection &&
     a.multiSelecting === b.multiSelecting &&
     a.pendingReparent === b.pendingReparent &&
-    a.rowTitle === b.rowTitle &&
     a.scheme === b.scheme &&
     a.retro === b.retro &&
     a.sizes === b.sizes &&
@@ -954,7 +948,6 @@ export const OverviewGrid = memo(function OverviewGrid({
     lastHandledCenterTokenRef.current = centerSessionRequest.token
   }, [centerSessionRequest, clippedTop, listHeight, listItems])
 
-  const rowTitle = useOverviewRowTitle()
   const scheme = useShadowScheme()
   // a session can have two rows (its Needs attention copy), so the one clicked keeps the highlight
   const [pickedKey, setPickedKey] = useState<string>()
@@ -1021,7 +1014,6 @@ export const OverviewGrid = memo(function OverviewGrid({
         listHandlesSelection={listHandlesSelection}
         multiSelecting={multiSelecting}
         pendingReparent={pendingReparent}
-        rowTitle={rowTitle}
         scheme={scheme}
         retro={retro}
         sizes={sizes}
@@ -1045,7 +1037,6 @@ export const OverviewGrid = memo(function OverviewGrid({
     onOpenSession,
     onStartVoice,
     pendingReparent,
-    rowTitle,
     retro,
     scheme,
     sizes,

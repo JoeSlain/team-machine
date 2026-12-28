@@ -395,6 +395,10 @@ pub struct WindowSummary {
     /// older binary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heavy_waiting_priority: Option<i64>,
+    /// command-free input for the window rule when placement has to compare queue order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(ignore)]
+    pub heavy_queue: Option<serde_json::Value>,
     /// a quiet window is running: the machine yields placement.
     pub quiet: bool,
     /// a quiet window is waiting to start.

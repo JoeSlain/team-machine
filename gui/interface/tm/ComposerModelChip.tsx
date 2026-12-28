@@ -129,7 +129,7 @@ export const ComposerModelChip = memo(function ComposerModelChip({
         requested = runnerOptionOverridesWithChange(nextRunner, requested, 'effort', selection.effort)
       }
       const nextOptions = nextRunner
-        ? runnerOptionOverridesForValues(nextRunner, requested)
+        ? runnerOptionOverridesForValues(nextRunner, requested, 'live')
         : undefined
       if (!nextRunner || !nextOptions) {
         onError?.('No configured recipe matches this selection.')

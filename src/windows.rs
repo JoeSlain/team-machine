@@ -1321,21 +1321,8 @@ fn admit_heavy_entry(entry: &WindowEntry) -> crate::window_policy::AdmitHeavyEnt
     }
 }
 
-pub(crate) fn decide_heavy_full(
-    state: &WindowState,
-    me: &WindowEntry,
-    policy: &MachinePolicy,
-    measured: &Measured,
-    idle_heavy_lend_ms: u64,
-    idle_heavy_sample_ms: u64,
-    live_agents: Option<u32>,
-) -> Result<HeavyAdmitOutcome> {
-    if crate::daemon_restart::launches_closed() {
-        return Ok(HeavyAdmitOutcome::blocked(Decision::Wait(
-            "waiting for daemon restart".into(),
-        )));
-    }
-    let rule_state = crate::window_policy::AdmitHeavyState {
+fn admission_queue(state: &WindowState) -> crate::window_policy::AdmitHeavyQueue<'_> {
+    crate::window_policy::AdmitHeavyQueue {
         grants: state.grants.iter().map(admit_heavy_entry).collect(),
         pending: state.pending.iter().map(admit_heavy_entry).collect(),
         idle_samples: state
@@ -1360,6 +1347,54 @@ pub(crate) fn decide_heavy_full(
             })
             .collect(),
         cpu_repayments: &state.cpu_repayments,
+    }
+}
+
+pub(crate) fn admission_policy(
+    policy: &MachinePolicy,
+    idle_heavy_lend_ms: u64,
+    idle_heavy_sample_ms: u64,
+    live_agents: Option<u32>,
+) -> crate::window_policy::AdmitHeavyPolicy {
+    crate::window_policy::AdmitHeavyPolicy {
+        heavy_windows: policy.heavy_windows,
+        heavy_memory_mib: policy.heavy_memory_mib,
+        heavy_unsized_memory_mib_per_core: policy.heavy_unsized_memory_mib_per_core,
+        minimum_available_memory_mib: policy.minimum_available_memory_mib,
+        minimum_free_disk_gib: policy.minimum_free_disk_gib,
+        minimum_home_free_disk_gib: policy.minimum_home_free_disk_gib,
+        maximum_external_disk_used_percent: policy.maximum_external_disk_used_percent,
+        whole_host_idle_percent: policy.whole_host_idle_percent,
+        priority_aging_secs: policy.priority_aging_secs,
+        priority_aging_step: policy.priority_aging_step,
+        priority_aging_ceiling: policy.priority_aging_ceiling,
+        heavy_backfill_secs: policy.heavy_backfill_secs,
+        quiet_admits_narrow: policy.quiet_admits_narrow,
+        quiet_exclusive_drain_secs: policy.quiet_exclusive_drain_secs,
+        quiet_noise_hold_secs: policy.quiet_noise_hold_secs,
+        idle_heavy_lend_ms,
+        idle_heavy_sample_ms,
+        heavy_limits: policy.heavy_limits,
+        live_agents,
+    }
+}
+
+pub(crate) fn decide_heavy_full(
+    state: &WindowState,
+    me: &WindowEntry,
+    policy: &MachinePolicy,
+    measured: &Measured,
+    idle_heavy_lend_ms: u64,
+    idle_heavy_sample_ms: u64,
+    live_agents: Option<u32>,
+) -> Result<HeavyAdmitOutcome> {
+    if crate::daemon_restart::launches_closed() {
+        return Ok(HeavyAdmitOutcome::blocked(Decision::Wait(
+            "waiting for daemon restart".into(),
+        )));
+    }
+    let rule_state = crate::window_policy::AdmitHeavyState {
+        queue: admission_queue(state),
         measured: crate::window_policy::AdmitHeavyMeasured {
             now_ms: measured.now_ms,
             cores: measured.cores,
@@ -1384,27 +1419,12 @@ pub(crate) fn decide_heavy_full(
             console_aqua: measured.host.console_aqua,
             host_admission: measured.host.admission.host_admission(),
         },
-        policy: crate::window_policy::AdmitHeavyPolicy {
-            heavy_windows: policy.heavy_windows,
-            heavy_memory_mib: policy.heavy_memory_mib,
-            heavy_unsized_memory_mib_per_core: policy.heavy_unsized_memory_mib_per_core,
-            minimum_available_memory_mib: policy.minimum_available_memory_mib,
-            minimum_free_disk_gib: policy.minimum_free_disk_gib,
-            minimum_home_free_disk_gib: policy.minimum_home_free_disk_gib,
-            maximum_external_disk_used_percent: policy.maximum_external_disk_used_percent,
-            whole_host_idle_percent: policy.whole_host_idle_percent,
-            priority_aging_secs: policy.priority_aging_secs,
-            priority_aging_step: policy.priority_aging_step,
-            priority_aging_ceiling: policy.priority_aging_ceiling,
-            heavy_backfill_secs: policy.heavy_backfill_secs,
-            quiet_admits_narrow: policy.quiet_admits_narrow,
-            quiet_exclusive_drain_secs: policy.quiet_exclusive_drain_secs,
-            quiet_noise_hold_secs: policy.quiet_noise_hold_secs,
+        policy: admission_policy(
+            policy,
             idle_heavy_lend_ms,
             idle_heavy_sample_ms,
-            heavy_limits: policy.heavy_limits,
             live_agents,
-        },
+        ),
     };
     let verdict = crate::window_policy::admit_heavy(&rule_state, admit_heavy_entry(me))?;
     let decision = match verdict.decision {
@@ -2820,6 +2840,20 @@ pub fn summarize(
             + emulator_heavy,
         heavy_reserved_cores: reserved_heavy_cores(state, now_ms, settings, cpu_idle_percent),
         heavy_waiting: waiting.len() as u32,
+        heavy_queue: (!waiting.is_empty()).then(|| {
+            let mut queue = admission_queue(state);
+            // resolve scope conflicts here so neither commands nor scope names leave the host.
+            queue.pending = waiting
+                .iter()
+                .map(|entry| admit_heavy_entry(entry))
+                .collect();
+            for entry in queue.grants.iter_mut().chain(&mut queue.pending) {
+                entry.command = "heavy work";
+                entry.session = None;
+                entry.scopes = &[];
+            }
+            serde_json::json!(queue)
+        }),
         heavy_waiting_cores: waiting
             .iter()
             .map(|entry| entry.cores)
