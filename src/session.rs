@@ -754,28 +754,31 @@ impl SessionGuard {
             _ => exit_code,
         };
 
-        if record.harness.has_conversation_turns() && effective_exit_code == 0 {
+        // self-finish can stop the harness with a nonzero status. the startup copy predates that mark.
+        let finished = record.finished_at_ms.is_some() && !record.finish_backstop;
+        if record.harness.has_conversation_turns() && !finished {
             let events = crate::events::read_all(&record.events_path).unwrap_or_default();
-            let turns = crate::turns::build_turns(&events);
-            let has_agent_work = turns.iter().any(|t| t.has_agent_work());
-            if !has_agent_work {
+            let empty = effective_exit_code == 0
+                && !crate::turns::build_turns(&events)
+                    .iter()
+                    .any(|t| t.has_agent_work());
+            if empty {
                 effective_exit_code = 1;
-                if record.exit_reason.is_none() {
+            }
+            if record.exit_reason.is_none() && (record.headless || empty) {
+                record.exit_reason =
+                    crate::pty::classify_silent_exit(&record, &events, effective_exit_code)
+                        .or_else(|| {
+                            empty.then(|| {
+                                format!(
+                                    "{} session exited with zero conversation turns completed",
+                                    record.harness.as_str()
+                                )
+                            })
+                        });
+                if let Some(reason) = &record.exit_reason {
                     record.startup_failed = true;
-                    let classified = crate::pty::classify_silent_exit(
-                        record.harness,
-                        &record.pty_log_path,
-                        &record.events_path,
-                        effective_exit_code,
-                        record.started_at_ms,
-                        record.pty_attempt_start_offset,
-                    );
-                    record.exit_reason = classified.or_else(|| {
-                        Some(format!(
-                            "{} session exited with zero conversation turns completed",
-                            record.harness.as_str()
-                        ))
-                    });
+                    crate::tm_eprintln!("worker {} exited early: {reason}", record.id);
                 }
             }
         }
@@ -7727,11 +7730,27 @@ mod tests {
         }
 
         {
-            for (id, harness, did_work, prior_code, expected_code) in [
-                ("ab-empty-agent", Harness::Codex, false, None, 1),
-                ("ab-prior-failure", Harness::Codex, false, Some(42), 42),
-                ("ab-empty-shell", Harness::Shell, false, None, 0),
-                ("ab-agent-work", Harness::Codex, true, None, 0),
+            for (id, harness, did_work, prior_code, finish_exit, expected_code) in [
+                ("ab-empty-agent", Harness::Codex, false, None, None, 1),
+                (
+                    "ab-prior-failure",
+                    Harness::Codex,
+                    false,
+                    Some(42),
+                    None,
+                    42,
+                ),
+                ("ab-empty-shell", Harness::Shell, false, None, None, 0),
+                ("ab-agent-work", Harness::Codex, true, None, None, 0),
+                ("ab-finish-stop", Harness::Codex, true, None, Some(1), 1),
+                (
+                    "ab-finish-before-flush",
+                    Harness::Codex,
+                    false,
+                    None,
+                    Some(0),
+                    0,
+                ),
             ] {
                 with_temp_team_machine_home(|_home| {
                     let cwd = tempfile::tempdir().expect("cwd");
@@ -7754,8 +7773,10 @@ mod tests {
                     if let Some(code) = prior_code {
                         record.exit_code = Some(code);
                         record.exit_reason = Some("custom failure".to_string());
-                        write_record(&record).expect("write record");
                     }
+                    record.headless = true;
+                    record.finished_at_ms = finish_exit.map(|_| now_ms());
+                    write_record(&record).expect("write record");
                     if did_work {
                         crate::events::append(
                             &record.events_path,
@@ -7774,13 +7795,19 @@ mod tests {
                         .expect("append event");
                     }
 
-                    guard.finalize(0).expect("finalize");
+                    guard.finalize(finish_exit.unwrap_or(0)).expect("finalize");
 
                     let archived_path = paths::archived_record_path("repo", id).expect("path");
                     let archived =
                         read_record_file(&archived_path, Some(id)).expect("read archived");
                     assert_eq!(archived.exit_code, Some(expected_code), "{id}");
-                    assert_eq!(archived.exit_reason.is_some(), expected_code != 0, "{id}");
+                    let failure = finish_exit.is_none() && expected_code != 0;
+                    assert_eq!(archived.exit_reason.is_some(), failure, "{id}");
+                    assert_eq!(
+                        archived.startup_failed,
+                        failure && prior_code.is_none(),
+                        "{id}"
+                    );
                 });
             }
         }

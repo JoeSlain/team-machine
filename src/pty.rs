@@ -746,25 +746,6 @@ pub fn run(
         execution.finish(exit_code, signal.clone())?;
     }
 
-    // the output proxy has joined, so the pty log is flushed. name a fast or silent death (a codex startup gate: self-update, trust, login; or any exit within seconds) so a coordinator sees why a worker vanished. headless only: an interactive user watched their own session. emit-only: never changes exit_code or control flow.
-    let exit_reason = if record.headless && harness.has_conversation_turns() {
-        classify_silent_exit(
-            harness,
-            &record.pty_log_path,
-            &record.events_path,
-            exit_code,
-            record.started_at_ms,
-            record.pty_attempt_start_offset,
-        )
-    } else {
-        None
-    };
-    if let Some(reason) = &exit_reason {
-        // plain eprintln (not `note!`) so it always surfaces in run.log, which the spawning coordinator reads.
-        crate::tm_eprintln!("worker {} exited early: {reason}", record.id);
-        session_guard.record.exit_reason = Some(reason.clone());
-        session_guard.record.startup_failed = true;
-    }
     if terminal_close.expired() {
         session_guard.record.startup_failed = false;
         session_guard.record.exit_reason = Some(format!(
@@ -1084,21 +1065,20 @@ pub(crate) fn pty_log_head(record: &session::SessionRecord) -> u64 {
         .unwrap_or(0)
 }
 
-/// names why a worker died fast or without doing work, from the tail of its pty log. a detached codex worker hitting an interactive startup gate (self-update, workspace-trust or login prompt) exits 0 with an empty run log, which reads as "the machine is broken". emit-only: never changes the exit path. `None` for a normal exit (over a minute, or a fast exit with no recognizable gate signature).
+/// diagnose only the current launch, even when a resume shares the prior PTY log.
 pub(crate) fn classify_silent_exit(
-    harness: Harness,
-    pty_log: &std::path::Path,
-    events_path: &std::path::Path,
+    record: &session::SessionRecord,
+    events: &[crate::events::Event],
     exit_code: i32,
-    started_at_ms: u64,
-    attempt_start: u64,
 ) -> Option<String> {
-    if !harness.has_conversation_turns() {
-        return None;
-    }
-    let tail = read_attempt_pty_tail_stripped(pty_log, attempt_start, 16 * 1024);
+    let harness = record.harness;
+    let tail = read_attempt_pty_tail_stripped(
+        &record.pty_log_path,
+        record.pty_attempt_start_offset,
+        16 * 1024,
+    );
     if let Some(auth_or_startup) =
-        detect_auth_or_startup_failure(harness, &tail, &typed_segments(events_path))
+        detect_auth_or_startup_failure(harness, &tail, &typed_segments_from_events(events))
     {
         return Some(format!(
             "{} worker failed auth or startup gate: {}",
@@ -1106,7 +1086,7 @@ pub(crate) fn classify_silent_exit(
             crate::redaction::redact(&auth_or_startup)
         ));
     }
-    let ran_ms = now_ms().saturating_sub(started_at_ms);
+    let ran_ms = now_ms().saturating_sub(record.started_at_ms);
     if ran_ms > 60_000 {
         return None;
     }
