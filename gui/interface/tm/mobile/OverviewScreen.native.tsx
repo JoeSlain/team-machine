@@ -38,6 +38,7 @@ import { shellHeaderMenu, type ShellMenu } from './next/shellMenu'
 import type { ShellSelectionActions } from './next/shellSelectionActions'
 import { Alert } from '~/interface/platform/alert'
 import { ChatsTabActive } from './next/shellListMargin'
+import { useSidePane } from './next/sidePane'
 import { DockSheetColumn, setDockColumnHidden } from './next/dockSheetColumn'
 import {
   useTeamMachineBoardState,
@@ -1624,10 +1625,20 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
   // closes the list over the chat, and the overlay closing returns to automatic.
   const restingVisibility: SplitVisibility = wide ? 'all' : 'automatic'
   const [columnVisibility, setColumnVisibility] = useState<SplitVisibility>(restingVisibility)
+  // the chat and what is beside it take the whole window.
+  const { open: paneOpen, controls: paneControls } = useSidePane()
+  const paneShown = paneOpen ? paneControls : undefined
   const handleColumnVisibility = useStableCallback((next: SplitVisibility) => {
     // folded, the split shows one column and reports the other as hidden. with the app away
     // the system lays it out at other sizes and reports the list hidden at those
     if (!detailShown || One.AppState.current() !== 'active') return
+    if (paneOpen) {
+      // on the Duo a swipe from the edge slides the list over both and back. an iPad's button
+      // tiles the list, and there is no room for all three.
+      if (foldable) setColumnVisibility(next)
+      else if (next !== 'detailOnly') paneShown?.showAsCard()
+      return
+    }
     if (next === 'detailOnly') listHiddenAt.current = Date.now()
     setColumnVisibility(next === 'detailOnly' && !wide ? 'automatic' : next)
   })
@@ -1635,7 +1646,24 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
   // as a tap on the toggle, so coming back undoes it.
   const listHiddenAt = useRef(0)
   const showList = useStableCallback(() => setColumnVisibility('all'))
-  const restoreList = useStableCallback(() => setColumnVisibility(restingVisibility))
+  // the list steps aside for what is beside the chat, and is then as it was before
+  const listBeforePane = useRef<SplitVisibility>(undefined)
+  const setAside = useStableCallback(() => {
+    listBeforePane.current = columnVisibility
+    setColumnVisibility('detailOnly')
+  })
+  useLayoutEffect(() => {
+    if (!paneOpen) return
+    setAside()
+    return () => {
+      setColumnVisibility(listBeforePane.current!)
+      listBeforePane.current = undefined
+    }
+  }, [paneOpen, setAside])
+  const restoreList = useStableCallback(() => {
+    if (listBeforePane.current) listBeforePane.current = restingVisibility
+    setColumnVisibility(listBeforePane.current ? 'detailOnly' : restingVisibility)
+  })
   useEffect(() => {
     let leftAt = Infinity
     return One.AppState.subscribe((state) => {
@@ -1646,9 +1674,9 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
       }
     })
   }, [restoreList])
-  useLayoutEffect(() => setColumnVisibility(restingVisibility), [detailShown, restingVisibility, wideChatSessionId])
+  useLayoutEffect(() => restoreList(), [detailShown, restingVisibility, restoreList, wideChatSessionId])
   // upright, anything but automatic is the list open over the chat.
-  const listOverChat = !wide && detailShown && columnVisibility !== 'automatic'
+  const listOverChat = !wide && detailShown && columnVisibility !== 'automatic' && columnVisibility !== 'detailOnly'
   const listShown = wide ? columnVisibility !== 'detailOnly' : listOverChat
   useLayoutEffect(() => setDockColumnHidden(detailShown && !listShown), [detailShown, listShown])
   useLayoutEffect(() => {
@@ -2274,6 +2302,9 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
   // the Duo keeps the split while folded, collapsed to its list, so folding and
   // unfolding resize the list instead of rebuilding it.
   const splitHeld = detailShown || foldable
+  // the system's list button takes a bar across the top of the open Duo's chat. its side
+  // column has room for one, and beside the chat Show as Card already brings the list back.
+  const listButtonAside = detailShown && foldable && (paneOpen || (wide && columnVisibility === 'detailOnly'))
   const shellSplit = useMemo(
     () => splitHeld ? (
       <Swift.NavigationSplitView
@@ -2295,6 +2326,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
             ...(detailShown
               ? { searchable: { value: searchText, onChange: setSearchText } }
               : { toolbarVisibility: { visibility: 'hidden', bars: 'navigationBar' } }),
+            ...(listButtonAside && { toolbarWithRemoving: 'sidebarToggle' }),
             // the bar and the search field were two rows. the
             // system's minimized search is one button in the bar that opens the
             // field in place.
@@ -2317,14 +2349,14 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
         </Swift.NavigationSplitView.Sidebar>
         <Swift.NavigationSplitView.Detail swiftStyle={FOCUSED_CHAT_BAR_STYLE}>
           {/* its own stack, so a page opened from the sheet over the list slides in over the chat */}
-          <Swift.NavigationStack swiftStyle={FOCUSED_CHAT_BAR_STYLE}>
-            {focusedChatToolbar(wideChatController, chatVoice, foldable ? showFeedPanel : undefined)}
+          <Swift.NavigationStack swiftStyle={listButtonAside ? ASIDE_BAR_STYLE : FOCUSED_CHAT_BAR_STYLE}>
+            {focusedChatToolbar(wideChatController, chatVoice, foldable ? showFeedPanel : undefined, paneShown, listButtonAside && !paneShown ? showList : undefined)}
             <FocusedChatDetail chat={wideChatController} active={detailActive} onShowList={detailShown && !wide ? showList : undefined} />
           </Swift.NavigationStack>
         </Swift.NavigationSplitView.Detail>
       </Swift.NavigationSplitView>
     ) : null,
-    [boardColumn, columnVisibility, detailActive, detailShown, foldable, handleColumnVisibility, listShown, listToolbar, searchText, setSearchText, showList, splitHeld, wide, wideChatController, chatVoice]
+    [boardColumn, columnVisibility, detailActive, detailShown, foldable, handleColumnVisibility, listButtonAside, listShown, listToolbar, paneShown, searchText, setSearchText, showList, splitHeld, wide, wideChatController, chatVoice]
   )
 
   return (
@@ -2431,6 +2463,7 @@ const DEMO_EXIT_BUTTON = { buttonStyle: 'plain', controlSize: 'small', foregroun
 // how long after hiding the list a closing Duo can take to send the app away
 const FOLD_LEAVE_MS = 1500
 const columnMeasure = { ...overlayAbsoluteFill, pointerEvents: 'none' } as const
+const ASIDE_BAR_STYLE = { ...FOCUSED_CHAT_BAR_STYLE, toolbarWithRemoving: 'sidebarToggle' } as const
 type SplitVisibility = NonNullable<ComponentProps<typeof Swift.NavigationSplitView>['columnVisibility']>
 // a menu trigger hosted in the shell's toolbar, square like the system's own items.
 // the native sidebar's selected cell: secondarySystemFill in a rounded rect

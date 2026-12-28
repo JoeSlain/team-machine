@@ -265,10 +265,13 @@ export function TaskDetailView({
   task,
   onOpenTask,
   onLeaveCard,
+  titled = !onLeaveCard,
 }: {
   task?: TaskRow
   onOpenTask: (id: string, zoom?: string) => void
   onLeaveCard?: () => void
+  // a card names the task in its own header, except beside the chat, where it has none
+  titled?: boolean
 }) {
   const [editing, setEditing] = useState({ visit: 0, open: false })
   const openEdit = useCallback(() => setEditing(({ visit }) => ({ visit: visit + 1, open: true })), [])
@@ -288,7 +291,7 @@ export function TaskDetailView({
       {!onLeaveCard && <Stack.Screen options={header} />}
       {task && (
         <TaskDetail
-          task={task} tasks={tasks.rows} sessions={sessions.rows} sessionById={sessionById}
+          task={task} titled={titled} tasks={tasks.rows} sessions={sessions.rows} sessionById={sessionById}
           onOpenTask={onOpenTask} onLeaveCard={onLeaveCard} onEdit={openEdit}
         />
       )}
@@ -669,6 +672,7 @@ function TransparentTaskSection({ children, ...props }: ComponentProps<typeof Sw
 
 function TaskDetail({
   task,
+  titled,
   tasks,
   sessions,
   sessionById,
@@ -677,6 +681,7 @@ function TaskDetail({
   onEdit,
 }: {
   task: TaskRow
+  titled: boolean
   tasks: readonly CompactTaskRow[]
   sessions: readonly SessionRow[]
   sessionById: Map<string, SessionRow>
@@ -780,12 +785,12 @@ function TaskDetail({
       }}
     >
       <TransparentTaskSection>
-        {onLeaveCard ? null : (
+        {titled ? (
           <Swift.Text
             text={task.title}
             swiftStyle={{ textStyle: 'title3', fontWeight: 'semibold', textSelection: 'enabled', listRowSeparator: { visibility: 'hidden', edges: 'top' } }}
           />
-        )}
+        ) : null}
         <Swift.HStack spacing={6} swiftStyle={{ listRowSeparator: { visibility: 'hidden', edges: 'all' } }}>
           <Swift.Image systemName={statusSymbol(task.status)} swiftStyle={{ font: 'subheadline', foregroundColor: STATUS_COLOR[task.status] ?? 'secondary' }} />
           <Swift.Text text={taskSubtitle(task, sessionById)} swiftStyle={{ font: 'subheadline', foregroundColor: 'secondary', lineLimitWithOptionalInt: 1 }} />

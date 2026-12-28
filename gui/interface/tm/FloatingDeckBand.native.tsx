@@ -50,6 +50,7 @@ export const FloatingDeckBand = memo(function FloatingDeckBand({
   onArchive,
   onClearAll,
   onRestoreLast,
+  onBeside,
   cardId,
 }: {
   screen: Screen
@@ -63,6 +64,7 @@ export const FloatingDeckBand = memo(function FloatingDeckBand({
   onArchive: (id: string, durable: boolean) => void
   onClearAll?: () => void
   onRestoreLast?: () => void
+  onBeside?: (id: string) => void
   cardId: string
 }) {
   const commands = useTeamMachineCommands()
@@ -288,6 +290,7 @@ export const FloatingDeckBand = memo(function FloatingDeckBand({
             onSave={actions.onSave}
             saved={actions.saved}
             onOpenChat={chatSessionId ? openChat : undefined}
+            onBeside={onBeside && (() => onBeside(cardId))}
             onClearAll={onClearAll}
             browser={actions.browser}
           />

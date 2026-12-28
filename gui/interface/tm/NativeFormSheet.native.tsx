@@ -1,6 +1,6 @@
 import { systemColor, type SFSymbolName } from 'one'
 import { iOS } from 'one/ios'
-import { startTransition, useCallback, useEffect, useState, type ReactNode } from 'react'
+import { startTransition, useCallback, useEffect, useState, type ComponentProps, type ReactNode } from 'react'
 import { useHeldValue } from './mobile/useStableMenuActions'
 import { SheetSides } from '~/interface/platform/SheetSides'
 
@@ -11,6 +11,8 @@ const DETENTS = {
   compact: [{ height: 260 }, 'large'],
   large: ['large'],
 } as const
+
+type Detent = ComponentProps<typeof Swift.Sheet>['selectedDetent']
 
 type SheetContent = {
   title: string
@@ -34,6 +36,7 @@ export function NativeFormSheet({
   onDismiss,
   title,
   size = 'form',
+  grouped = size !== 'large',
   principal,
   dismiss = 'cancel',
   closeLabel = 'Cancel',
@@ -49,6 +52,8 @@ export function NativeFormSheet({
   onDismiss?: () => void
   title: string
   size?: keyof typeof DETENTS
+  // the content is a form of cards.
+  grouped?: boolean
   // replaces the bar's title, as a title menu does.
   principal?: ReactNode
   dismiss?: 'cancel' | 'done'
@@ -62,8 +67,10 @@ export function NativeFormSheet({
 }) {
   const [presentation, setPresentation] = useState({ open, revision: 0 })
   const { revision } = presentation
+  const [detent, setDetent] = useState<Detent>(DETENTS[size][0])
   if (open !== presentation.open) {
     setPresentation({ open, revision: open ? revision + 1 : revision })
+    if (open) setDetent(DETENTS[size][0])
   }
   // the native dismissal can commit before the caller's close update.
   const [dismissedRevision, setDismissedRevision] = useState(-1)
@@ -88,6 +95,7 @@ export function NativeFormSheet({
   }, [dismissed, finishDismissal, onDismiss, waitingForDismiss])
   if (!active) return null
   const close = () => onOpenChange(false, 'user')
+  const selected = size === 'large' ? 'large' : detent
   return (
     <Swift.Sheet
       isPresented={open}
@@ -95,10 +103,15 @@ export function NativeFormSheet({
       onIsPresentedChange={(next) => onOpenChange(next, 'presented')}
       onDismiss={finishDismissal}
       presentationDetents={DETENTS[size]}
+      selectedDetent={selected}
+      onSelectedDetentChange={setDetent}
+      // glass sets the cards off until the sheet is full height, where the system turns it white
+      presentationBackground={grouped && selected === 'large' ? systemColor.systemGroupedBackground : undefined}
       presentationDragIndicator="visible"
       presentationContentInteraction="scrolls"
     >
-      <SheetSides />
+      {/* the closed Duo stands icon buttons in its side column, so a form with any stays clear of it */}
+      {active.dismiss === 'done' && !active.onBack && !active.leading && !active.confirm ? <SheetSides /> : null}
       <Swift.NavigationStack
         style={{ flex: 1 }}
         swiftStyle={{

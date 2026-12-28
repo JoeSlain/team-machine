@@ -20,6 +20,7 @@ export function InviteSheet() {
       onOpenChange={(open) => { if (!open) close() }}
       title="Invitation"
       size="compact"
+      grouped={false}
       dismiss="done"
       closeLabel="Done"
       leading={leave ? { label: 'Leave', systemImage: 'trash', onPress: leave } : undefined}

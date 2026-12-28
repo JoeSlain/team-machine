@@ -18,6 +18,7 @@ import {
   Ellipsis,
   MessageSquare,
   Mic,
+  PanelRight,
   RefreshCw,
   Bookmark,
   SquareArrowOutUpRight,
@@ -211,6 +212,7 @@ export const PipControlBand = memo(function PipControlBand({
   onSave,
   saved = false,
   onOpenChat,
+  onBeside,
   onClearAll,
   browser,
 }: {
@@ -236,6 +238,8 @@ export const PipControlBand = memo(function PipControlBand({
   saved?: boolean
   // the chat that shared this card.
   onOpenChat?: () => void
+  // fill the half of a wide window beside the chat with this card's content.
+  onBeside?: () => void
   browser?: PipDeckActions['browser']
 }) {
   const compact = compactRow || bar
@@ -308,6 +312,11 @@ export const PipControlBand = memo(function PipControlBand({
     >
       <MinusIcon size={CELL_ICON} color={ink as never} />
     </ActionCell>,
+    ...(onBeside ? [
+      <ActionCell key="beside" bottomRow compact={compact} label="Beside" onPress={onBeside} accessibilityLabel="Show beside the chat">
+        <PanelRight size={CELL_ICON} color={ink as never} />
+      </ActionCell>,
+    ] : []),
     <ActionCell
       key="chat"
       bottomRow

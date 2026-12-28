@@ -132,6 +132,7 @@ export const FloatingPipCard = memo(function FloatingPipCard({
   screen,
   dockInsets,
   beside,
+  hidden = false,
   pos,
   stackCount = 1,
   stackDepth = 0,
@@ -205,12 +206,13 @@ export const FloatingPipCard = memo(function FloatingPipCard({
   const dark = scheme === 'dark' ? 1 : 0
   const { color12 } = themes[scheme]
   const ef = useMemo(() => deckExpandedFrame(screen, dockInsets, beside), [screen, dockInsets, beside])
-  const expandedTitle = bandTitle ?? compactTitle
+  const pane = beside === 'pane'
+  const expandedTitle = pane ? undefined : bandTitle ?? compactTitle
   const headerH = expandedTitle ? deckHeaderHeight(screen) : 0
   const frameTop = ef.y - headerH
   const bodyBottom = headerH + ef.h
   const actionH = deckActionsHeight(screen)
-  const footerH = actionH + deckSheetFoot(screen)
+  const footerH = pane ? 0 : actionH + deckSheetFoot(screen)
   const frameH = bodyBottom + footerH
   const miniScale = Math.min(MINI_W / ef.w, MINI_H / bodyBottom)
   const miniWidth = ef.w * miniScale
@@ -370,7 +372,7 @@ export const FloatingPipCard = memo(function FloatingPipCard({
   const save = useStableCallback(() => onSaveRef.current?.())
 
   const { rowPan, archive: close } = useFloatingPipRow({
-    enabled: stackActive,
+    enabled: stackActive && !pane,
     fullCard: overscrollMinimize,
     stackKey,
     pos,
@@ -925,13 +927,13 @@ export const FloatingPipCard = memo(function FloatingPipCard({
   const pullPan = useMemo(
     () =>
       createPipPullGesture({
-        enabled: stackActive && !minimized && overscrollMinimize,
+        enabled: stackActive && !minimized && overscrollMinimize && !pane,
         bodyBottom,
         isLocked: isTrashLocked,
         onPull: handlePull,
         onRelease: handlePullRelease,
       }),
-    [bodyBottom, handlePull, handlePullRelease, isTrashLocked, minimized, overscrollMinimize, stackActive]
+    [bodyBottom, handlePull, handlePullRelease, isTrashLocked, minimized, overscrollMinimize, pane, stackActive]
   )
   const pageRef = useGesture(Gestures.exclusive(pullPan, rowPan))
   const setFill = useCallback(
@@ -1169,7 +1171,7 @@ export const FloatingPipCard = memo(function FloatingPipCard({
     const bodyHeight = subtract(ef.h, cutoff)
     const sheetHeight = subtract(frameH, cutoff)
     const tuckedSheetHeight = subtract(sheetHeight, multiply(pullTuck, headerTuck + footerTuck))
-    const radius = add(PIP_BODY_RADIUS, multiply(pullProgress, 22))
+    const radius = pane ? value(0) : add(PIP_BODY_RADIUS, multiply(pullProgress, 22))
     const chromeOpacity = multiply(presented, expanded)
     const notDropped = derive(() => Number(droppedKey.get() !== stackKey))
     // a right throw (or either way in a two-card deck) returns the outgoing
@@ -1190,11 +1192,11 @@ export const FloatingPipCard = memo(function FloatingPipCard({
             add(multiply(subtract(finalScale, 1), frameH / 2), multiply(pop, multiply(sheetHeight, -0.5))))
         ),
         scale: finalScale,
-        rotate: add(
+        rotate: pane ? value(0) : add(
           multiply(multiply(pxNorm, THROW_TILT), expanded),
           multiply(behindActive, multiply(expanded, STACK_PEEK_TILT)),
         ),
-        rotateY: multiply(multiply(pxNorm, THROW_TILT_Y), expanded),
+        rotateY: pane ? value(0) : multiply(multiply(pxNorm, THROW_TILT_Y), expanded),
         rotateX: multiply(multiply(pyNorm, -THROW_TILT_X), expanded),
         opacity,
       },
@@ -1269,6 +1271,7 @@ export const FloatingPipCard = memo(function FloatingPipCard({
     order,
     pageX,
     pageY,
+    pane,
     pullX,
     pullY,
     returningPeekBlend,
@@ -1374,11 +1377,11 @@ export const FloatingPipCard = memo(function FloatingPipCard({
   // screen it uncovers lands there, as after a native zoom dismissal.
   const live = minimized || returning ? 'none' : 'auto'
   const contentLive = contentArmed && !returning ? 'auto' : 'none'
-  const viewportStyle = { left: dockInsets.left, right: dockInsets.dockRight }
+  const viewportStyle = { left: dockInsets.left, right: pane ? dockInsets.right : dockInsets.dockRight }
   const cardStyle = { width: ef.w, height: frameH }
   const sheetStyle = { height: frameH, borderRadius: DECK_SHEET_RADIUS, overflow: 'hidden' } as const
   const headerStyle = { height: headerH }
-  const surfaceStyle = { top: headerH, height: ef.h, borderRadius: PIP_BODY_RADIUS }
+  const surfaceStyle = { top: headerH, height: ef.h, borderRadius: pane ? 0 : PIP_BODY_RADIUS }
   const compactHeader = deckActionsCompact(screen)
   const deckHeader = expandedHeader && expandedTitle ? (
     <PipDeckHeader
@@ -1415,7 +1418,7 @@ export const FloatingPipCard = memo(function FloatingPipCard({
   const card = (
     <div
       className="tm-pip-host"
-      style={{ zIndex: baseZ - stackDepth, pointerEvents: returning ? 'none' : undefined }}
+      style={{ zIndex: baseZ - stackDepth, pointerEvents: returning ? 'none' : undefined, visibility: hidden ? 'hidden' : undefined }}
       motion={motion.dropped}
       aria-modal={!beside && !minimized && stackActive}
     >
@@ -1434,7 +1437,7 @@ export const FloatingPipCard = memo(function FloatingPipCard({
       <div className="tm-pip-viewport" style={viewportStyle}>
         <div className="tm-pip-card" style={cardStyle} motion={motion.card}>
           <div className="tm-pip-entry" style={genie?.kind === 'rect' ? { transformOrigin: 'top center' } : undefined} motion={enterMotion}>
-            {clipping && entryShadowMotion ? (
+            {pane ? null : clipping && entryShadowMotion ? (
               <div style={ENTRY_SHADOWS} motion={entryClipMotion}>
                 <div
                   className="tm-pip-sheet"
@@ -1452,7 +1455,7 @@ export const FloatingPipCard = memo(function FloatingPipCard({
               motion={clipping ? entryClipMotion : undefined}
             >
             <div ref={setFill} className="tm-pip-fill" style={clipping ? { bottom: 'auto', height: frameH } : undefined}>
-              <div
+              {pane ? null : <div
                 className="tm-pip-sheet"
                 style={{
                   ...sheetStyle,
@@ -1464,13 +1467,13 @@ export const FloatingPipCard = memo(function FloatingPipCard({
                 motion={motion.sheet}
               >
                 {showSheet ? <PipSheetGlass /> : null}
-              </div>
+              </div>}
               {expandedTitle && showSheet ? (
                 <div className="tm-pip-sheet-header" style={headerStyle} motion={motion.header} aria-hidden={!stackActive}>
                   {deckHeader ?? <PipDockedHeader title={expandedTitle} compact={compactHeader} />}
                 </div>
               ) : null}
-              {expandedHeader ? (
+              {expandedHeader && !pane ? (
                 <div className="tm-pip-sheet" style={{ ...sheetStyle, zIndex: 2 }}>
                   <div className="tm-pip-content-surface" style={surfaceStyle} motion={motion.bodySurface} />
                 </div>
@@ -1501,7 +1504,7 @@ export const FloatingPipCard = memo(function FloatingPipCard({
                 </div>
               ) : null}
               {!stackActive && expandedHeader ? <div className="tm-pip-scrim" style={{ top: headerH }} motion={motion.scrim} /> : null}
-              {stackActive ? (
+              {stackActive && !pane ? (
                 <>
                   <div className="tm-pip-sheet-footer" style={{ top: bodyBottom, height: footerH }} motion={motion.footer}>
                     {expandedTree ? (

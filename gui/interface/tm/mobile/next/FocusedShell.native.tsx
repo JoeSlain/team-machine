@@ -64,6 +64,7 @@ import { useRecentChats } from '../mobileChatHistory'
 import { useStableValue } from '../useStableMenuActions'
 import { useCoverDisplay, useFoldable } from '../coverDisplay'
 import { FeedPanel } from './FeedPanel'
+import { setSidePane } from './sidePane'
 import { closeFeedPanel, openFeedPanel, setCardsBeside } from './feedPanelState'
 import { OVERVIEW_HEADER_OPTIONS, OverviewScreen } from '../OverviewScreen.native'
 import { BoardTasks } from './BoardTasks.native'
@@ -253,6 +254,7 @@ const FocusedShellChrome = memo(function FocusedShellChrome({
   usePipBottomAvoidance(bottomOffset, avoidBottomBar)
   useMiniToastBottomOffset(chatsSelected && !hideTabBar ? bottomOffset : BOTTOM_CONTROL_ROW_HEIGHT, avoidBottomBar)
   useLayoutEffect(() => setFocusedShellWide(detailShown), [detailShown])
+  useLayoutEffect(() => setSidePane({ room: wide && detailShown }), [detailShown, wide])
   useLayoutEffect(() => setCardsBeside(feedInPanel && detailShown), [detailShown, feedInPanel])
   useLayoutEffect(() => setFocusedShellCoverDisplay(coverDisplay), [coverDisplay])
 

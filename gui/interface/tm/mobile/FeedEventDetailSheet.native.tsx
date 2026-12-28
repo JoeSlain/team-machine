@@ -83,6 +83,7 @@ function FeedEventDetailPresentation({ detail, open, onDismiss }: {
       }}
       title={title}
       size={useLargeSheet ? 'large' : 'form'}
+      grouped={!activeTask && !detail?.filePath}
       dismiss="done"
       onBack={taskTrail.length > 1 ? popTask : undefined}
       leading={detail && taskTrail.length <= 1 ? {

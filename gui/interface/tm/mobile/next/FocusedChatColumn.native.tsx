@@ -58,6 +58,9 @@ import { backFocusedChat, openFocusedChat, stepFocusedChat } from './openFocused
 import { useForkChat } from '../../useForkChat'
 import { ChatsTabActive } from './shellListMargin'
 import { useChatSidePage } from './chatSidePage'
+import { setSidePane, useSidePane, type SidePaneControls } from './sidePane'
+import { sidePaneToolbarItems } from './SidePaneToolbar.native'
+import { sidePaneLeft } from '../../floatingPipStack'
 import { ChatSidePages } from './SheetStack.native'
 
 const Swift = iOS
@@ -254,7 +257,7 @@ export const FOCUSED_CHAT_BAR_STYLE = {
 // flip trails. the chat's session actions live in the composer's menu, as on the phone.
 // every item carries a title and a symbol so the system can show it as a label
 // in a side column or fold it into the overflow menu.
-export function focusedChatToolbar(chat: FocusedChatController | undefined, voice: VoiceMode | undefined, onFeed?: () => void) {
+export function focusedChatToolbar(chat: FocusedChatController | undefined, voice: VoiceMode | undefined, onFeed?: () => void, pane?: SidePaneControls, onShowList?: () => void) {
   return (
     <Swift.Toolbar>
       <Swift.Toolbar.Content>
@@ -268,6 +271,12 @@ export function focusedChatToolbar(chat: FocusedChatController | undefined, voic
             <Swift.Button label={voice.muted ? 'Unmute' : 'Mute'} systemImage={voice.muted ? 'mic.slash.fill' : voice.speaking ? 'waveform' : 'mic.fill'} onPress={() => toggleVoiceMute(voice)} />
             <Swift.Button label="Stop Voice Mode" systemImage="xmark" onPress={stopVoiceMode} />
           </Swift.ToolbarItemGroup>
+        ) : null}
+        {pane ? sidePaneToolbarItems(pane) : null}
+        {onShowList ? (
+          <Swift.ToolbarItem key="list" placement="topBarTrailing">
+            <Swift.Button label="Show Chats" systemImage="sidebar.leading" onPress={onShowList} />
+          </Swift.ToolbarItem>
         ) : null}
         {onFeed ? (
           <Swift.ToolbarItem key="feed" placement="topBarTrailing">
@@ -298,7 +307,10 @@ export const FocusedChatDetail = memo(function FocusedChatDetail({ chat, active:
   // the system background, as a native detail column draws it: black in dark
   // runs on into the Duo's side column with no seam.
   const ground = systemColor.systemBackground
-  const { width: windowWidth } = useWindowSize()
+  const { width: windowWidth, height: windowHeight } = useWindowSize()
+  const { open: paneOpen } = useSidePane()
+  const paneLeft = paneOpen ? sidePaneLeft({ w: windowWidth, h: windowHeight }) : undefined
+  useLayoutEffect(() => setSidePane({ covered: !active }), [active])
   const sides = useSideInsets()
   const windowBottom = useSafeAreaInsets().bottom
   // the column reaches every edge of the window, its sidebar floating over its
@@ -307,7 +319,13 @@ export const FocusedChatDetail = memo(function FocusedChatDetail({ chat, active:
   return (
     <UI.SafeArea.Provider style={{ ...overlayAbsoluteFill, backgroundColor: ground }}>
       {/* the detail page owns the feed, terminal and composer host for one chat. */}
-      {chat ? <FocusedChatPage key={chat.session.id} chat={chat} ground={ground} active={active} windowWidth={windowWidth} windowBottom={windowBottom} sides={sides} onShowList={onShowList} /> : null}
+      {/* its own provider ends where the pane beside it starts, so the chat reads the insets of its half. */}
+      {chat ? (
+        <UI.SafeArea.Provider style={{ ...overlayAbsoluteFill, right: paneLeft === undefined ? 0 : windowWidth - paneLeft }}>
+          <FocusedChatPage key={chat.session.id} chat={chat} ground={ground} active={active} windowWidth={windowWidth} windowBottom={windowBottom} sides={sides} onShowList={onShowList} />
+        </UI.SafeArea.Provider>
+      ) : null}
+      {paneLeft === undefined ? null : <div {...dividerLine} style={{ left: paneLeft }} aria-hidden />}
       {DIVIDER}
       <ChatSidePages ground={ground} divider={DIVIDER} />
     </UI.SafeArea.Provider>

@@ -65,9 +65,17 @@ export function deckHeaderHeight(screen: Screen) {
 // feed's narrower shape against the edge it is docked on.
 export const BESIDE_CARD_W = 340
 const BESIDE_MARGIN = 16
-export type CardSide = 'left' | 'right'
+// 'pane' is no card at all: the content fills the window's right half beside the chat,
+// flat on the chat's own ground, clear of the system's bar and side column.
+export type CardSide = 'left' | 'right' | 'pane'
+export const sidePaneLeft = (screen: Screen) => Math.round(screen.w / 2)
 export function deckExpandedFrame(screen: Screen, insets: Insets, beside?: CardSide): Rect {
   const bottom = insets.safeBottom ?? insets.bottom
+  if (beside === 'pane') {
+    const x = sidePaneLeft(screen)
+    const y = insets.safeTop ?? insets.top
+    return { x, y, w: screen.w - x - insets.right, h: screen.h - y }
+  }
   if (beside) {
     const y = Math.max(insets.safeTop ?? insets.top, BESIDE_MARGIN) + deckHeaderHeight(screen)
     return {
@@ -491,6 +499,8 @@ export type FloatingPipStackProps = {
   dockInsets: Insets
   // the edge an open card sits against on the open Duo, leaving the app usable beside it.
   beside?: CardSide
+  // the pane beside the chat, while another page covers the chat.
+  hidden?: boolean
   pos: FloatingPipStackPosition
   onArchive: () => void
   onClose: () => void

@@ -43,6 +43,7 @@ const isDeckPlacement = (stored: unknown): stored is DeckPlacement =>
 export const sharePlacement = uiState<DeckPlacement>('pipDeck.share', { corner: 'br', hidden: HIDDEN_NONE }, isDeckPlacement)
 export const savedPlacement = uiState<DeckPlacement>('pipDeck.savedDeck', { corner: 'tr', hidden: HIDDEN_NONE }, isDeckPlacement)
 export const sessionPlacement = uiState<DeckPlacement>('pipDeck.session', { corner: 'br', hidden: HIDDEN_NONE }, isDeckPlacement)
+export const panePlacement = uiState<DeckPlacement>('pipDeck.pane', { corner: 'tr', hidden: HIDDEN_NONE }, isDeckPlacement)
 
 export type DeckKind = 'share' | 'saved' | 'session'
 

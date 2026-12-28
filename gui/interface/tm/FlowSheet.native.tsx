@@ -17,6 +17,7 @@ export function FlowSheet({ open, step, provider, onClose, title = '', confirm, 
     <NativeFormSheet
       open={open}
       title={step ? '' : title}
+      grouped={!step}
       dismiss={step?.done ? 'done' : 'cancel'}
       closeLabel={step?.done ? 'Done' : 'Cancel'}
       confirm={!step && confirm ? { label: confirm.label, disabled: !confirm.run, onPress: () => confirm.run?.() } : undefined}

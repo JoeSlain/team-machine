@@ -16,6 +16,7 @@ export function FolderBrowser({ machineId, initialPath, onChoose, onCancel }: Fo
     <NativeFormSheet
       open
       size="large"
+      grouped
       onOpenChange={(next) => {
         if (!next) onCancel()
       }}
