@@ -13,6 +13,7 @@ import {
   resolveConnectionEndpoint,
   resolveConnectionEndpointDetailed,
   type ConnectionProfile,
+  type ResolvedEndpoint,
 } from "./connectionProfile";
 import { fleetMachineForUrl } from "./fleetEndpoints";
 import { isLoopbackDaemonUrl } from "./localDaemonToken";
@@ -323,6 +324,35 @@ export function useTeamMachineConnectionRuntime({
     };
   }, [client, clientRef, connection.status, disconnected, updateConnectionScopeWarning]);
 
+  const applyResolvedEndpoint = useCallback(
+    (ep: ResolvedEndpoint) => {
+      const cur = clientRef.current;
+      const same =
+        ep.baseUrl === cur.baseUrl &&
+        (ep.token || undefined) === (cur.token || undefined) &&
+        (ep.pin || undefined) === (cur.pin || undefined);
+      if (same) return;
+      recordDiagnosticEvent("conn.reresolved", { from: cur.baseUrl, to: ep.baseUrl });
+      if (ep.machine?.role === "participant" && cur.baseUrl !== ep.baseUrl) {
+        recordDiagnosticEvent("conn.fallback", {
+          from: cur.baseUrl,
+          to: ep.baseUrl,
+          transport: ep.transport,
+          role: ep.machine?.role,
+          label: ep.machine?.label,
+          degraded: true,
+        });
+      }
+      // Every endpoint in one saved profile reaches the same paired machine.
+      // A LAN/tailnet/tunnel failover must not erase its hydrated chat cache.
+      configureConnection(
+        { baseUrl: ep.baseUrl, token: ep.token, pin: ep.pin },
+        { preserveModel: true },
+      );
+    },
+    [clientRef, configureConnection],
+  );
+
   // while the active endpoint is unreachable, re-resolve against the saved profile
   // and switch to whichever candidate answers now (LAN⇄tailnet at home/away, or
   // local⇄tunnel). this is what makes ONE saved pairing work everywhere: a cold
@@ -356,29 +386,7 @@ export function useTeamMachineConnectionRuntime({
       )
         .then((ep) => {
           if (cancelled || !ep) return;
-          const cur = clientRef.current;
-          const same =
-            ep.baseUrl === cur.baseUrl &&
-            (ep.token || undefined) === (cur.token || undefined) &&
-            (ep.pin || undefined) === (cur.pin || undefined);
-          if (same) return;
-          recordDiagnosticEvent("conn.reresolved", { from: cur.baseUrl, to: ep.baseUrl });
-          if (ep.machine?.role === "participant" && cur.baseUrl !== ep.baseUrl) {
-            recordDiagnosticEvent("conn.fallback", {
-              from: cur.baseUrl,
-              to: ep.baseUrl,
-              transport: ep.transport,
-              role: ep.machine?.role,
-              label: ep.machine?.label,
-              degraded: true,
-            });
-          }
-          // Every endpoint in one saved profile reaches the same paired machine.
-          // A LAN/tailnet/tunnel failover must not erase its hydrated chat cache.
-          configureConnection(
-            { baseUrl: ep.baseUrl, token: ep.token, pin: ep.pin },
-            { preserveModel: true },
-          );
+          applyResolvedEndpoint(ep);
         })
         .finally(() => {
           profileResolveBusyRef.current = false;
@@ -390,7 +398,7 @@ export function useTeamMachineConnectionRuntime({
       cancelled = true;
       clearInterval(interval);
     };
-  }, [clientRef, configReady, configureConnection, connection.status, disconnected]);
+  }, [applyResolvedEndpoint, clientRef, configReady, connection.status, disconnected]);
 
   // while on a fallback, periodically probe for the coordinator and return to it
   // without an app restart: from a participant (degraded scope: "Connected to X
@@ -498,6 +506,7 @@ export function useTeamMachineConnectionRuntime({
   }, [client.baseUrl, clientRef, configReady, configureConnection, connection.scopeWarning, connection.status, disconnected]);
 
   return {
+    applyResolvedEndpoint,
     configureConnection,
     disconnect,
     releaseInitialLoad,

@@ -98,7 +98,7 @@ export function validators(actions: Record<string, unknown>, kinds: Kinds = {}) 
   return {
     target,
     publish(input: unknown): WidgetPublish {
-      if (Buffer.byteLength(JSON.stringify(input)) > 32 * 1024) throw Error('plugin values exceed 32 KB')
+      if (Buffer.byteLength(JSON.stringify(input)) > 96 * 1024) throw Error('plugin values exceed 96 KB')
       if (!envelope(input)) throw Error('expected plugin values and optional sources')
       const data = input as WidgetPublish
       for (const [key, value] of Object.entries(data.values)) {

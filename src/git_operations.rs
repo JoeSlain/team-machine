@@ -4420,24 +4420,7 @@ pub fn list_managed_for_repo(repo_root: &Path) -> Result<Vec<ManagedWorktree>> {
 }
 
 fn managed_ledger_dir(repo_root: &Path) -> Result<PathBuf> {
-    // placement reads this ledger for every project per request window, so the common-dir lookup is
-    // bounded: a timeout degrades to no managed rows at the caller instead of hanging placement.
-    let output = crate::git::git_output(
-        repo_root,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?;
-    if !output.status.success() {
-        bail!(
-            "git rev-parse --git-common-dir failed in {}: {}",
-            repo_root.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    let common_dir = String::from_utf8(output.stdout)?.trim().to_string();
-    if common_dir.is_empty() {
-        bail!("git rev-parse --git-common-dir returned an empty value");
-    }
-    Ok(Path::new(&common_dir).join("team-machine/git-operations/worktrees"))
+    Ok(crate::git::common_dir(repo_root)?.join("team-machine/git-operations/worktrees"))
 }
 
 /// a projection's view of the ledger lives this long without a re-read when the ledger directory has

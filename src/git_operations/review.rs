@@ -114,7 +114,7 @@ impl GitOperations {
         forge: bool,
     ) -> Result<GitReview> {
         let store = self.review_store(at)?;
-        let head = crate::git::head_fresh(at);
+        let head = crate::git::head(at);
         let branch = branch(at);
         let remote = branch.as_deref().and_then(|name| push_target(at, name));
         let refs = git_text(
@@ -241,7 +241,7 @@ fn perform(at: &Path, action: ReviewAction) -> Result<String> {
             message,
             session_id,
         } => {
-            if head != crate::git::head_fresh(at) || expected_branch != branch(at) {
+            if head != crate::git::head(at) || expected_branch != branch(at) {
                 bail!("Checkout changed. Refresh the review before committing.");
             }
             if paths.is_empty()
@@ -281,13 +281,13 @@ fn perform(at: &Path, action: ReviewAction) -> Result<String> {
             args.push("--");
             args.extend(selected);
             checked(at, &args, input.into(), WRITE)?;
-            crate::git::head_fresh(at).context("commit finished but HEAD could not be read")
+            crate::git::head(at).context("commit finished but HEAD could not be read")
         }
         ReviewAction::Push {
             head,
             branch: expected_branch,
         } => {
-            if crate::git::head_fresh(at).as_deref() != Some(&head)
+            if crate::git::head(at).as_deref() != Some(&head)
                 || branch(at).as_deref() != Some(&expected_branch)
             {
                 bail!("Checkout changed. Refresh the review before pushing.");

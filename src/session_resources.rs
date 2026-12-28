@@ -152,7 +152,7 @@ pub fn read_sim_claims() -> anyhow::Result<Vec<SimClaim>> {
         .map(|(index, line)| {
             let parts: Vec<_> = line.split('\t').collect();
             anyhow::ensure!(
-                parts.len() == 5,
+                parts.len() == 5 || (parts.len() == 6 && tm_policy::is_lab_device_id(parts[0])),
                 "malformed simulator claim row {}",
                 index + 1
             );

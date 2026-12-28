@@ -253,6 +253,6 @@ export function useNativeZero(options: {
     }
   }, [key, retryNonce])
   const client = ready?.key === key ? ready?.client : undefined
-  useEffect(() => client?.setServer(server), [client, server])
+  useEffect(() => client?.setServer(server, auth), [client, server, auth])
   return client && !client.closed ? client : undefined
 }

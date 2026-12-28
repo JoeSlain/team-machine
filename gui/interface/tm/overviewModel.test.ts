@@ -765,41 +765,6 @@ assert(
     filterChats(mCards, { project: ['gone-workspace'], machine: ['mac-self'] }).length === 0,
     'a project lens with no members still excludes the machine lens matches',
   )
-
-  // ── the machine lens keeps cross-machine families whole ──────────────────
-  const hSessions: SessionRow[] = [
-    fakeSession('h-parent', { project_id: 'mp', machine_id: 'mac-self', started_at_ms: 10 }),
-    fakeSession('h-child-peer', {
-      project_id: 'mp',
-      machine_id: 'mac-peer',
-      parent_id: 'h-parent',
-      started_at_ms: 11,
-    }),
-    fakeSession('h-grandchild-self', {
-      project_id: 'mp',
-      machine_id: 'mac-self',
-      parent_id: 'h-child-peer',
-      started_at_ms: 12,
-    }),
-    fakeSession('h-other', { project_id: 'mp', machine_id: 'mac-peer', started_at_ms: 13 }),
-  ]
-  const hCards = buildOverview(hSessions, mProjects, [], mMachines)
-  const hSelfIds = filterChats(hCards, { machine: ['mac-self'] }).map((card) => card.sessionId)
-  assert(
-    hSelfIds.includes('h-parent') &&
-      hSelfIds.includes('h-child-peer') &&
-      hSelfIds.includes('h-grandchild-self'),
-    'selecting the parent machine keeps its cross-machine descendants',
-  )
-  assert(
-    !hSelfIds.includes('h-other'),
-    'an unrelated session on an unselected machine stays filtered out',
-  )
-  const hPeerIds = filterChats(hCards, { machine: ['mac-peer'] }).map((card) => card.sessionId)
-  assert(
-    hPeerIds.includes('h-child-peer') && hPeerIds.includes('h-parent'),
-    'selecting the child machine keeps its off-machine ancestors so the tree has a root',
-  )
 }
 
 assert(machineIdleStatus(60) === 'gray', 'idle at the peer ceiling is gray')
@@ -854,7 +819,7 @@ assert(formatCpuIdleShort(null) === '', 'unknown short idle formats as empty')
     'cloud-projected sessions with no local activity keep the old text',
   )
 
-  // coordinator singleton and filter-preservation tests
+  // a pinned profile's session
   const coordSession = fakeSession('operations-session', {
     agent: 'global:ops',
     started_at_ms: 100,
@@ -867,18 +832,6 @@ assert(formatCpuIdleShort(null) === '', 'unknown short idle formats as empty')
   const coordCard = built.find((c) => c.sessionId === 'operations-session')
   assert(coordCard !== undefined && coordCard.pinned, 'coordinator session recognized from its profile')
   assert(coordCard?.title === 'Operations', 'pinned card titled from its profile')
-
-  const filteredByWorkspace = filterChats(built, { project: [built.find((card) => card.sessionId === 's1')!.workspaceGroupKey] })
-  assert(
-    filteredByWorkspace.some((c) => c.sessionId === 'operations-session'),
-    'filtering preserves coordinator card when filtering by workspace',
-  )
-
-  const filteredByMachine = filterChats(built, { machine: ['m-other'] })
-  assert(
-    filteredByMachine.some((c) => c.sessionId === 'operations-session'),
-    'filtering preserves coordinator card when filtering by machine',
-  )
 
   if (coordCard) {
     const idleCoord = { ...coordCard, status: 'idle' as const, awaiting: false }

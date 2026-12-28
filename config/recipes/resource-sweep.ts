@@ -133,9 +133,10 @@ function simulatorClaims(): { udid: string; owner: string; claimedAt: number }[]
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
     throw error
   }
-  return data.trimEnd().split('\n').filter(Boolean).map((line) => {
+  return data.split('\n').filter(Boolean).map((line) => {
     const [udid, , owner, , stamp, ...extra] = line.split('\t').map((field) => field.trim())
-    if (extra.length || !udid || !owner || !stamp || !/^\d+$/.test(stamp)) {
+    const labNote = udid && extra.length === 1 && /^[0-9a-f]{8}-[0-9a-f]{16}$/i.test(udid)
+    if ((extra.length && !labNote) || !udid || !owner || !stamp || !/^\d+$/.test(stamp)) {
       throw new Error('malformed simulator claim')
     }
     return { udid: udid.toUpperCase(), owner, claimedAt: Number(stamp) }

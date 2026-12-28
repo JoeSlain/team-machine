@@ -176,11 +176,12 @@ export async function createNativeTeamMachineZero(options: {
     dispose()
     return remove()
   }
-  const setServer = (next: string) => {
-    if (next === server) return
+  const setServer = (next: string, nextAuth: string | undefined) => {
+    if (next === server && nextAuth === auth) return
     server = next
     orez = route(next)
-    void recovery.reconnect(auth).catch(() => {})
+    // change credentials before the pending journal or wake socket can use the new route.
+    void recovery.reconnect(nextAuth ?? '').catch(() => {})
   }
   const reconnect = (next?: string) => {
     setForeground()

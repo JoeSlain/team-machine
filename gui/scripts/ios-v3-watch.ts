@@ -140,7 +140,7 @@ type InstalledOTA = {
 }
 
 type PushClock = { sha: string; observedAt: number; pushedAt?: number }
-type DeliveryProblem = 'refs' | 'framework' | 'build' | 'delivery' | 'stall' | 'device-service'
+type DeliveryProblem = 'refs' | 'framework' | 'build' | 'delivery' | 'stall' | 'device-service' | 'contrast'
 type State = {
   observed?: string
   observedAt?: number
@@ -846,6 +846,22 @@ async function syncFrameworkBranchWithLanding() {
   )
 }
 
+// Contrast installs on the same phone from its own delivered builds; its script does nothing until there is a newer one.
+function updateContrast() {
+  const contrastDir = join(dir, 'contrast')
+  const checked = join(contrastDir, 'checked')
+  const now = new Date()
+  if (now.getTime() - (statSync(checked, { throwIfNoEntry: false })?.mtimeMs ?? 0) < 5 * 60_000) return
+  mkdirSync(contrastDir, { recursive: true, mode: 0o700 })
+  writeFileSync(checked, '')
+  const update = spawnSync(process.execPath, [
+    '--env-file=.env.production', 'scripts/ops/contrast-phone-update.ts', '--device', device, '--dir', contrastDir,
+  ], { cwd: framework.repo, env: gitEnv, stdio: ['ignore', 'inherit', 'inherit'], timeout: 25 * 60_000 })
+  if (update.status !== 0)
+    reportDeliveryProblem('contrast', now.toISOString().slice(0, 10), `Contrast phone update failed (${update.error?.message ?? update.signal ?? `exit ${update.status}`}). See ${updatesLog} on ${hostname()}. Contrast owns the fix: @contrast-lead`)
+}
+
+updateContrast()
 const updateStarted = performance.now()
 await syncFrameworkBranchWithLanding().catch((error) => {
   console.error(`Framework branch sync with origin/landing failed: ${error}`)

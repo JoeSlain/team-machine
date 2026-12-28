@@ -534,7 +534,37 @@ function useTeamMachineStoreRuntime({
     [discardSessionDraft, sendWs]
   )
 
+  const {
+    applyResolvedEndpoint,
+    configureConnection,
+    disconnect,
+    releaseInitialLoad,
+    refresh,
+    reconnect,
+    refreshConnectionProfile,
+  } = useTeamMachineConnectionRuntime({
+    client,
+    connection,
+    configReady,
+    disconnected,
+    setInitialLoadDeferred,
+    setConfigReady,
+    setDisconnected,
+    setClient,
+    setConnection,
+    setModel,
+    setRefreshToken,
+    clientRef,
+    hasLoadedLiveRef,
+    subscribedSessionRef,
+    pendingWsFramesRef,
+    wsFlushTimerRef,
+    wsRef,
+    refreshResolversRef,
+  })
+
   const probeLiveness = useTeamMachineLivenessPoll({
+    applyResolvedEndpoint,
     fixtureOnly: FIXTURE_ONLY,
     fixtureModelOverride: conformanceFixtureModel,
     allowFixture: ALLOW_FIXTURE,
@@ -788,34 +818,6 @@ function useTeamMachineStoreRuntime({
     setModel,
     setSpeechConfig: savedSpeechConfig.set,
     dropTerminalInputLane,
-  })
-
-  const {
-    configureConnection,
-    disconnect,
-    releaseInitialLoad,
-    refresh,
-    reconnect,
-    refreshConnectionProfile,
-  } = useTeamMachineConnectionRuntime({
-    client,
-    connection,
-    configReady,
-    disconnected,
-    setInitialLoadDeferred,
-    setConfigReady,
-    setDisconnected,
-    setClient,
-    setConnection,
-    setModel,
-    setRefreshToken,
-    clientRef,
-    hasLoadedLiveRef,
-    subscribedSessionRef,
-    pendingWsFramesRef,
-    wsFlushTimerRef,
-    wsRef,
-    refreshResolversRef,
   })
 
   const diagnostics = useTeamMachineDiagnostics({

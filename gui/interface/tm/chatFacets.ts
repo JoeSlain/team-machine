@@ -1,6 +1,6 @@
 import type { AttentionEntry } from './needsAttention'
 import { sessionCompany, sessionModel } from './modelLogoData'
-import { overviewParents, retainOverviewFamilies, sessionAccountName, type OverviewCard } from './overviewModel'
+import { overviewParents, sessionAccountName, type OverviewCard } from './overviewModel'
 
 // what a chat can be grouped by and filtered by. one list, so whatever does one does both
 export const CHAT_FACETS = [
@@ -101,15 +101,8 @@ export function toggleChatFilter(filters: ChatFilters, facet: ChatFacetId, value
   return { ...filters, [facet]: picked.includes(value) ? picked.filter((id) => id !== value) : [...picked, value] }
 }
 
-// a match keeps the chats above and below it, so a helper never loses its lead
+// only the chats that match. one whose lead is filtered out moves to the top of the list
 export function filterChats(cards: OverviewCard[], filters: ChatFilters, read: ReadChatFacet = readChatFacets(cards)): OverviewCard[] {
-  let kept = cards
-  for (const { id: facet } of CHAT_FACETS) {
-    const picked = filters[facet]
-    if (!picked?.length) continue
-    const matches = kept.filter((card) => picked.includes(read(facet, card).id)).map((card) => card.sessionId)
-    const families = retainOverviewFamilies(kept, new Set(matches))
-    kept = kept.filter((card) => card.pinned || families.has(card.sessionId))
-  }
-  return kept
+  const picked = CHAT_FACETS.filter(({ id }) => filters[id]?.length)
+  return cards.filter((card) => picked.every(({ id }) => filters[id]!.includes(read(id, card).id)))
 }

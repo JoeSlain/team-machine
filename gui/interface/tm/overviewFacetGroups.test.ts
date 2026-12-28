@@ -33,7 +33,7 @@ test('chats group and filter by the same values, helpers stay with their lead', 
   const kept = (filters: Parameters<typeof filterChats>[1]) => filterChats(cards, filters, read).map(({ sessionId }) => sessionId)
   expect(kept({ status: ['working'] })).toEqual(['lead', 'helper'])
   expect(kept({ status: ['done', 'needs-you'] })).toEqual(['read', 'asks'])
-  expect(kept({ machine: ['mini'] })).toEqual(['read', 'lead', 'helper', 'unread'])
+  expect(kept({ machine: ['mini'] })).toEqual(['read', 'helper', 'unread'])
   expect(kept({ machine: ['studio'], status: ['needs-you'] })).toEqual(['asks'])
   expect(kept({ project: ['gone'] })).toEqual([])
 })

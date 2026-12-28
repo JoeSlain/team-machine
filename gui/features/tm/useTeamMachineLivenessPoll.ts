@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useEffectEvent, useRef, type Dispatch, type MutableRefObject, type RefObject, type SetStateAction } from "react";
 import { One } from "one";
-import { TeamMachineClient, TeamMachineHttpError } from "./api";
+import { subscribeTeamMachineConfig, TeamMachineClient, TeamMachineHttpError } from "./api";
 import { frozenDemo } from './frozenDemo'
 import type { TeamMachineConnection, TeamMachineViewModel } from "./types";
 import {
@@ -17,13 +17,17 @@ import { setAppFeedbackTarget } from "./appFeedback";
 import type { CloudConnectionMode, CloudSyncState } from "./cloud/cloudConnectionRuntime";
 import { useZeroConnectionState } from "./zeroClient";
 import { isAppInUse } from "./appInUse";
-import { loadConnectionProfile, resolveConnectionEndpointDetailed } from "./connectionProfile";
+import { isReresolvableProfile, loadConnectionProfile, resolveConnectionEndpointDetailed, type ResolvedEndpoint } from "./connectionProfile";
+import { isolatedBackendUrl } from "./isolatedBackend";
+import { isLoopbackDaemonUrl } from "./localDaemonToken";
 
 const INITIAL_VERSION_TIMEOUT_MS = 2_000;
 const LIVE_VERSION_TIMEOUT_MS = 5_000;
 const LIVENESS_RETRY_MS = 8_000;
+const FOREGROUND_HEAD_START_MS = 150;
 
 export function useTeamMachineLivenessPoll({
+  applyResolvedEndpoint,
   fixtureOnly,
   fixtureModelOverride,
   allowFixture,
@@ -41,6 +45,7 @@ export function useTeamMachineLivenessPoll({
   hasLoadedLiveRef,
   refreshResolversRef,
 }: {
+  applyResolvedEndpoint: (endpoint: ResolvedEndpoint) => void;
   fixtureOnly: boolean;
   fixtureModelOverride?: TeamMachineViewModel;
   allowFixture: boolean;
@@ -64,10 +69,29 @@ export function useTeamMachineLivenessPoll({
   const zeroConnected = useZeroConnectionState().name === "connected";
   const readZeroConnected = useEffectEvent(() => zeroConnected);
   const readHasSessionRows = useEffectEvent(() => hasSessionRows);
-  // away from home the private route can sleep for seconds after the app returns. this only records when each route answers.
-  const recordRoutesOnReturn = useEffectEvent(() => {
-    const profile = recordingPerformance ? loadConnectionProfile() : null;
-    if (profile) void resolveConnectionEndpointDetailed(profile, undefined, 6, { targetRole: "coordinator" });
+  const checkRoutesOnReturn = useEffectEvent(() => {
+    if (isolatedBackendUrl || isLoopbackDaemonUrl(baseUrl)) return;
+    const profile = loadConnectionProfile();
+    if (!profile || !isReresolvableProfile(profile)) return;
+    const probe = () => resolveConnectionEndpointDetailed(profile, LIVE_VERSION_TIMEOUT_MS, 1, {
+      targetRole: "coordinator",
+      firstReachable: true,
+    });
+    // record from foreground, but give a healthy current route time to answer before switching.
+    const recorded = recordingPerformance ? probe() : undefined;
+    let stopped = false;
+    const timer = setTimeout(async () => {
+      const { endpoint } = await (recorded ?? probe());
+      if (!stopped && endpoint) applyResolvedEndpoint(endpoint);
+    }, FOREGROUND_HEAD_START_MS);
+    // a manual route selection can replace the saved profile before it changes the client.
+    function stop() {
+      stopped = true;
+      clearTimeout(timer);
+      unsubscribe();
+    }
+    const unsubscribe = subscribeTeamMachineConfig(stop);
+    return stop;
   });
   const updateRetryRef = useRef<() => void>(undefined);
   const probeLivenessRef = useRef<() => void>(undefined);
@@ -231,6 +255,7 @@ export function useTeamMachineLivenessPoll({
     });
     let active = shouldPoll && isAppInUse();
     let running = false;
+    let stopReturnProbe: (() => void) | undefined;
     let retry: ReturnType<typeof setTimeout> | undefined;
     function updateRetry() {
       clearTimeout(retry);
@@ -244,6 +269,8 @@ export function useTeamMachineLivenessPoll({
       running = true;
       await load();
       running = false;
+      stopReturnProbe?.();
+      stopReturnProbe = undefined;
       if (cancelled) return;
       const resolvers = refreshResolversRef.current;
       refreshResolversRef.current = [];
@@ -263,7 +290,8 @@ export function useTeamMachineLivenessPoll({
         const nextActive = isAppInUse(state);
         const resumed = !active && nextActive;
         active = nextActive;
-        if (resumed) recordRoutesOnReturn();
+        if (!active) stopReturnProbe?.();
+        if (resumed) stopReturnProbe = checkRoutesOnReturn();
         if (resumed && !running) {
           clearTimeout(retry);
           void runLoad();
@@ -276,6 +304,7 @@ export function useTeamMachineLivenessPoll({
     return () => {
       cancelled = true;
       controller.abort();
+      stopReturnProbe?.();
       updateRetryRef.current = undefined;
       probeLivenessRef.current = undefined;
       unsubscribe?.();

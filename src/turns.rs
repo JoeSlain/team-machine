@@ -1342,7 +1342,7 @@ pub(crate) fn worktree_target_change_set(
         return worktree_change_set(worktree_id, path, patches, selected_path);
     };
     let head = if committed_only {
-        Some(crate::git::head_fresh(&repo).context("checkout has no commit")?)
+        Some(crate::git::head(&repo).context("checkout has no commit")?)
     } else {
         None
     };
@@ -1375,7 +1375,7 @@ pub(crate) fn worktree_target_change_set(
         turn_id: None,
         scope: ChangeSetScope::WorkingTree,
         base: Some(base),
-        head: head.or_else(|| crate::git::head_fresh(&repo)),
+        head: head.or_else(|| crate::git::head(&repo)),
         files,
     })
 }
@@ -1533,7 +1533,7 @@ fn resolve_target_base(repo: &Path, target_branch: Option<&str>) -> Option<Strin
             }
         }
     }
-    crate::git::head_fresh(repo)
+    crate::git::head(repo)
 }
 
 #[derive(Debug, Clone)]

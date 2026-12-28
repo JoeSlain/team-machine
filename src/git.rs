@@ -14,14 +14,8 @@ pub(crate) fn command() -> Command {
     tm_machine::git::command("git")
 }
 
-/// how long a checkout-shape read (toplevel, primary worktree, branch) stays cached; checkouts change
-/// rarely.
+/// how long a read only git can answer stays cached; checkouts change rarely.
 pub(crate) const CHECKOUT_TTL: Duration = Duration::from_secs(30);
-
-/// how long a `HEAD` read stays cached. a burst of concurrent placements must not each fork
-/// `rev-parse`, and readers already race a concurrent commit, so a seconds-wide window adds no new
-/// kind of staleness.
-const HEAD_TTL: Duration = Duration::from_secs(5);
 
 /// how long one git metadata read may block. a stalled volume hangs forever (a getcwd stall once
 /// stranded launches behind `rev-parse --show-toplevel`), so fail fast and let callers fall back.
@@ -103,7 +97,109 @@ fn has_repository(repo: &Path) -> bool {
     crate::scope::in_git_project(repo) || repo.join("HEAD").is_file()
 }
 
+/// a checkout as git's own files describe it. the daemon asks this of every session, server and
+/// project it lists, so it must not start a process; what these files cannot say is git's to answer.
+struct Checkout {
+    root: PathBuf,
+    git_dir: PathBuf,
+    common_dir: PathBuf,
+}
+
+enum Head {
+    Branch(String),
+    Detached(String),
+}
+
+fn is_object_id(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+impl Checkout {
+    fn find(path: &Path) -> Option<Self> {
+        let path = std::fs::canonicalize(path).ok()?;
+        for dir in path.ancestors() {
+            // a git directory or a bare repository has no checkout around it
+            if dir.join("HEAD").is_file()
+                && dir.join("objects").is_dir()
+                && dir.join("refs").is_dir()
+            {
+                return None;
+            }
+            let marker = dir.join(".git");
+            let Ok(stat) = std::fs::metadata(&marker) else {
+                continue;
+            };
+            let git_dir = if stat.is_dir() {
+                marker
+            } else {
+                let pointer = std::fs::read_to_string(&marker).ok()?;
+                dir.join(pointer.trim().strip_prefix("gitdir:")?.trim())
+            };
+            // git looks past an empty `.git` directory, but not past a broken pointer
+            if !git_dir.join("HEAD").is_file() {
+                if stat.is_dir() {
+                    continue;
+                }
+                return None;
+            }
+            let git_dir = std::fs::canonicalize(git_dir).ok()?;
+            let common_dir = match std::fs::read_to_string(git_dir.join("commondir")) {
+                Ok(common) => std::fs::canonicalize(git_dir.join(common.trim())).ok()?,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => git_dir.clone(),
+                Err(_) => return None,
+            };
+            return Some(Self {
+                root: dir.to_path_buf(),
+                git_dir,
+                common_dir,
+            });
+        }
+        None
+    }
+
+    fn head(&self) -> Option<Head> {
+        let raw = std::fs::read_to_string(self.git_dir.join("HEAD")).ok()?;
+        let raw = raw.trim();
+        match raw.strip_prefix("ref: refs/heads/") {
+            Some(branch) => Some(Head::Branch(branch.to_string())),
+            None => is_object_id(raw).then(|| Head::Detached(raw.to_string())),
+        }
+    }
+
+    /// the commit `HEAD` names. a loose ref is newer than its packed copy, and packing writes the
+    /// packed copy before it removes the loose one.
+    fn commit(&self) -> Option<String> {
+        let branch = match self.head()? {
+            Head::Detached(commit) => return Some(commit),
+            Head::Branch(branch) => format!("refs/heads/{branch}"),
+        };
+        if let Ok(loose) = std::fs::read_to_string(self.common_dir.join(&branch)) {
+            let loose = loose.trim();
+            return is_object_id(loose).then(|| loose.to_string());
+        }
+        std::fs::read_to_string(self.common_dir.join("packed-refs"))
+            .ok()?
+            .lines()
+            .filter_map(|line| line.split_once(' '))
+            .find(|(commit, name)| *name == branch && is_object_id(commit))
+            .map(|(commit, _)| commit.to_string())
+    }
+
+    /// `None` for a submodule or a worktree of a bare repository, whose primary only git knows
+    fn primary(&self) -> Option<&Path> {
+        if self.git_dir == self.root.join(".git") {
+            return Some(&self.root);
+        }
+        (self.git_dir != self.common_dir && self.common_dir.ends_with(".git"))
+            .then(|| self.common_dir.parent())
+            .flatten()
+    }
+}
+
 pub(crate) fn common_dir(repo: &Path) -> Result<PathBuf> {
+    if let Some(checkout) = Checkout::find(repo) {
+        return Ok(checkout.common_dir);
+    }
     if !has_repository(repo) {
         bail!("not a git repository: {}", repo.display());
     }
@@ -256,24 +352,7 @@ pub(crate) fn git_output(repo: &Path, args: &[&str]) -> Result<std::process::Out
 }
 
 pub fn toplevel(path: &Path) -> Option<PathBuf> {
-    toplevel_observed(path, &mut |_| {})
-}
-
-pub(crate) fn toplevel_observed(
-    path: &Path,
-    observe: &mut impl FnMut(&Result<std::process::Output>),
-) -> Option<PathBuf> {
-    cached_read(
-        format!("toplevel\0{}", path.display()),
-        CHECKOUT_TTL,
-        || {
-            crate::scope::git_toplevel(path)?;
-            git_observed(path, &["rev-parse", "--show-toplevel"], observe)
-                .ok()
-                .filter(|s| !s.is_empty())
-        },
-    )
-    .map(PathBuf::from)
+    Checkout::find(path).map(|checkout| checkout.root)
 }
 
 /// the primary checkout for a repository, even from inside a linked worktree. a failed lookup reads
@@ -299,33 +378,26 @@ pub(crate) fn try_primary_worktree_observed(
     path: &Path,
     observe: &mut impl FnMut(&Result<std::process::Output>),
 ) -> Result<Option<PathBuf>> {
+    if let Some(primary) = Checkout::find(path).as_ref().and_then(Checkout::primary) {
+        return Ok(Some(primary.to_path_buf()));
+    }
     let mut failure = None;
-    let primary = cached_read(format!("primary\0{}", path.display()), CHECKOUT_TTL, || {
-        let marker = path.join(".git");
-        // git verifies the checkout; a normal primary's own git
-        // directory needs no scan of its linked worktrees.
-        if marker.symlink_metadata().is_ok_and(|stat| stat.is_dir())
-            && marker
-                .join("commondir")
-                .symlink_metadata()
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-            && let Some(root) = toplevel_observed(path, observe)
-            && root == path
-        {
-            return Some(root.to_string_lossy().into_owned());
-        }
-        match git_observed(path, &["worktree", "list", "--porcelain"], observe) {
-            Ok(listing) => listing
-                .lines()
-                .find_map(|line| line.strip_prefix("worktree "))
-                .filter(|value| !value.is_empty())
-                .map(str::to_string),
-            Err(error) => {
-                failure = Some(error);
-                None
-            }
-        }
-    });
+    let primary =
+        cached_read(
+            format!("primary\0{}", path.display()),
+            CHECKOUT_TTL,
+            || match git_observed(path, &["worktree", "list", "--porcelain"], observe) {
+                Ok(listing) => listing
+                    .lines()
+                    .find_map(|line| line.strip_prefix("worktree "))
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string),
+                Err(error) => {
+                    failure = Some(error);
+                    None
+                }
+            },
+        );
     match failure {
         Some(error) => Err(error),
         None => Ok(primary.map(PathBuf::from)),
@@ -396,18 +468,20 @@ pub fn root_commit(repo: &Path) -> Option<String> {
     }
     // trailing `--`: a file named HEAD in the worktree would otherwise make the revision ambiguous and
     // silently rekey the project's identity.
-    let root = git(repo, &["rev-list", "--max-parents=0", &head, "--"])
-        .ok()
-        .and_then(|out| out.lines().next().map(str::to_string))
-        .filter(|s| !s.is_empty())?;
-    // no stat means no way to tell instances apart, and a shallow clone's
-    // first root is its depth boundary, which unshallowing replaces with the
-    // real root while HEAD stays put; answer either without caching.
-    let shallow = git(repo, &["rev-parse", "--is-shallow-repository"])
-        .map_or(true, |out| out.trim() != "false");
-    let Some(instance) = instance.filter(|_| !shallow) else {
-        return Some(root);
+    let read = || {
+        git(repo, &["rev-list", "--max-parents=0", &head, "--"])
+            .ok()
+            .and_then(|out| out.lines().next().map(str::to_string))
+            .filter(|s| !s.is_empty())
     };
+    // no stat means no way to tell instances apart, and a shallow clone's first root is its depth
+    // boundary, which unshallowing replaces with the real root while HEAD stays put; keep either
+    // answer only briefly.
+    let shallow = common_dir(repo).map_or(true, |dir| dir.join("shallow").exists());
+    let Some(instance) = instance.filter(|_| !shallow) else {
+        return cached_read(format!("root\0{key}\0{head}"), CHECKOUT_TTL, read);
+    };
+    let root = read()?;
     let entry = RootCommitEntry {
         root: root.clone(),
         instance,
@@ -481,36 +555,33 @@ pub(crate) fn porcelain_status_rows(raw: &str) -> impl Iterator<Item = (&str, &s
     })
 }
 
-pub(crate) fn head_fresh(repo: &Path) -> Option<String> {
+pub fn head(repo: &Path) -> Option<String> {
+    if let Some(commit) = Checkout::find(repo).and_then(|checkout| checkout.commit()) {
+        return Some(commit);
+    }
     git(repo, &["rev-parse", "--verify", "HEAD^{commit}"])
         .ok()
         .filter(|s| !s.is_empty())
 }
 
-pub fn head(repo: &Path) -> Option<String> {
-    cached_read(format!("head\0{}", repo.display()), HEAD_TTL, || {
-        head_fresh(repo)
-    })
-}
-
 pub(crate) fn detached_head(repo: &Path) -> Option<String> {
-    let out = git_output(repo, &["symbolic-ref", "-q", "HEAD"]).ok()?;
-    if out.status.code() != Some(1) {
-        return None;
+    match Checkout::find(repo)?.head()? {
+        Head::Detached(commit) => Some(commit),
+        Head::Branch(_) => None,
     }
-    git(repo, &["rev-parse", "--verify", "HEAD"])
-        .ok()
-        .filter(|s| !s.is_empty())
 }
 
-/// the current branch name; `"HEAD"` when detached. cached like the other checkout-shape reads: only
-/// inventory display consumes it, never an action base.
+/// the current branch name, `None` when detached or before the first commit.
 pub fn branch(repo: &Path) -> Option<String> {
-    cached_read(format!("branch\0{}", repo.display()), CHECKOUT_TTL, || {
-        git(repo, &["rev-parse", "--abbrev-ref", "HEAD"])
-            .ok()
-            .filter(|s| !s.is_empty() && s != "HEAD")
-    })
+    let checkout = Checkout::find(repo)?;
+    match checkout.head() {
+        Some(Head::Detached(_)) => return None,
+        Some(Head::Branch(branch)) if checkout.commit().is_some() => return Some(branch),
+        _ => {}
+    }
+    git(repo, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .ok()
+        .filter(|s| !s.is_empty() && s != "HEAD")
 }
 
 /// the `origin` remote's URL. uncached beyond one [`with_origin_memo`] scope: model selection reads it
@@ -801,8 +872,120 @@ mod tests {
         }
     }
 
-    /// the three cached reads share one map, so their keys must not collide (`root_commit` must not
-    /// return what `toplevel` cached for the same path), and two repos must stay distinct.
+    /// reading git's files must answer what git answers, in every shape of checkout the fleet has.
+    #[test]
+    fn checkout_files_agree_with_git() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let ask = |at: &Path, args: &[&str]| {
+            let out = command()
+                .arg("-C")
+                .arg(at)
+                .args(args)
+                .output()
+                .expect("git");
+            out.status
+                .success()
+                .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+        let main = base.join("main");
+        let main_text = main.to_string_lossy().into_owned();
+        ask(&base, &["init", "-q", "-b", "trunk", &main_text]).unwrap();
+        assert_eq!(head(&main), None, "no commit yet");
+        assert_eq!(branch(&main), None, "no commit yet");
+        std::fs::create_dir(main.join("sub")).unwrap();
+        std::fs::write(main.join("sub/a.txt"), "seed").unwrap();
+        ask(&main, &["add", "."]).unwrap();
+        let commit = [
+            "-c",
+            "user.name=T",
+            "-c",
+            "user.email=t@t.test",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "--no-verify",
+            "-m",
+            "seed",
+        ];
+        ask(&main, &commit).unwrap();
+        for args in [
+            &["worktree", "add", "-q", "-b", "team/linked", "../linked"][..],
+            &["worktree", "add", "-q", "--detach", "../detached"],
+            &[
+                "clone",
+                "-q",
+                "--depth",
+                "1",
+                "--no-local",
+                ".",
+                "../shallow",
+            ],
+            &["clone", "-q", "--bare", ".", "../bare.git"],
+        ] {
+            ask(&main, args).unwrap();
+        }
+        let agree = || {
+            for name in [
+                "main",
+                "main/sub",
+                "linked",
+                "linked/sub",
+                "detached",
+                "shallow",
+                "bare.git",
+                "main/.git",
+                ".",
+            ] {
+                let at = base.join(name);
+                assert_eq!(
+                    toplevel(&at),
+                    ask(&at, &["rev-parse", "--show-toplevel"]).map(PathBuf::from),
+                    "toplevel of {name}"
+                );
+                assert_eq!(
+                    head(&at),
+                    ask(&at, &["rev-parse", "-q", "--verify", "HEAD"]),
+                    "head of {name}"
+                );
+                assert_eq!(
+                    common_dir(&at).ok(),
+                    ask(
+                        &at,
+                        &["rev-parse", "--path-format=absolute", "--git-common-dir"]
+                    )
+                    .map(PathBuf::from),
+                    "common directory of {name}"
+                );
+                if toplevel(&at).is_some() {
+                    assert_eq!(
+                        branch(&at),
+                        ask(&at, &["rev-parse", "--abbrev-ref", "HEAD"])
+                            .filter(|name| name != "HEAD"),
+                        "branch of {name}"
+                    );
+                    let primary = ask(&at, &["worktree", "list", "--porcelain"]).and_then(|list| {
+                        list.lines()
+                            .next()?
+                            .strip_prefix("worktree ")
+                            .map(PathBuf::from)
+                    });
+                    assert_eq!(primary_worktree(&at), primary, "primary of {name}");
+                }
+            }
+        };
+        agree();
+        ask(&main, &["pack-refs", "--all"]).unwrap();
+        agree();
+        std::fs::write(main.join("sub/a.txt"), "next").unwrap();
+        ask(&main, &["add", "."]).unwrap();
+        ask(&main, &commit).unwrap();
+        agree();
+    }
+
+    /// `root_commit` must not return what another read cached for the same path, and two repos must
+    /// stay distinct.
     #[test]
     fn cached_reads_do_not_collide_across_keys_or_repos() {
         let make = |name: &str| {

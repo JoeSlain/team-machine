@@ -378,9 +378,7 @@ fn checkout_proving_claimed_root(
             if !path.is_dir() {
                 return None;
             }
-            let toplevel = crate::git::toplevel_observed(&path, &mut |result| {
-                diagnostic.observe("toplevel", &path, &["rev-parse", "--show-toplevel"], result);
-            })?;
+            let toplevel = crate::git::toplevel(&path)?;
             let root = crate::git::primary_worktree_observed(&toplevel, &mut |result| {
                 diagnostic.observe(
                     "primary",

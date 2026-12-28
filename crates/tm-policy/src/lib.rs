@@ -8205,6 +8205,17 @@ pub fn lab_device_refusal_here(args: &[String]) -> Option<String> {
     lab_device_refusal(name, rest, &owners, &ancestor_pids(), &claims)
 }
 
+pub fn is_lab_device_id(id: &str) -> bool {
+    id.len() == 25
+        && id.char_indices().all(|(at, ch)| {
+            if at == 8 {
+                ch == '-'
+            } else {
+                ch.is_ascii_hexdigit()
+            }
+        })
+}
+
 /// installing on, driving or profiling a real device takes a claim on its udid. two phones can
 /// share a name, so a name is refused.
 pub fn lab_device_refusal(
@@ -8214,16 +8225,6 @@ pub fn lab_device_refusal(
     ancestors: &[u32],
     claims: &str,
 ) -> Option<String> {
-    let real = |id: &str| {
-        id.len() == 25
-            && id.char_indices().all(|(at, ch)| {
-                if at == 8 {
-                    ch == '-'
-                } else {
-                    ch.is_ascii_hexdigit()
-                }
-            })
-    };
     let after = |flags: &[&str]| {
         args.iter().enumerate().find_map(|(at, arg)| {
             flags.iter().find_map(|flag| match arg.strip_prefix(flag)? {
@@ -8240,7 +8241,7 @@ pub fn lab_device_refusal(
         after(&["-destination"])?
             .split(',')
             .find_map(|part| part.trim().strip_prefix("id=").map(str::to_string))
-            .filter(|id| real(id))?
+            .filter(|id| is_lab_device_id(id))?
     } else {
         match (word(0)?, word(1)?) {
             ("devicectl", "device") if word(2) != Some("info") => after(&["--device", "-d"])?,
@@ -8250,7 +8251,7 @@ pub fn lab_device_refusal(
             _ => return None,
         }
     };
-    if !real(&device) {
+    if !is_lab_device_id(&device) {
         return Some(format!(
             "name a real device by its udid, not `{device}`; `~/team-machine/scripts/sim-claim.sh devices` lists them"
         ));
