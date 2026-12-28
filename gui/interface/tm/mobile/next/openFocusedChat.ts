@@ -1,5 +1,5 @@
 import { IS_MOBILE } from '~/features/tm/platform'
-import { type Href, One, router, routerStore } from 'one'
+import { type Href, router, routerStore } from 'one'
 import { useSyncExternalStore } from 'react'
 import { markChatTap, setChatBesideList } from '~/features/tm/perfProbe'
 import { uiState } from '../../uiState'
@@ -7,7 +7,7 @@ import { dismissExpandedPipCards } from '../pipDismiss'
 import { closeChatSidePage } from './chatSidePage'
 import { closeFeedPanel } from './feedPanelState'
 import { stepChatHistory } from '../mobileChatHistory'
-import { openPhoneChatRead, releasePhoneChatRead } from '../mobileChatOpenIntent'
+import { openPhoneChatRead, phoneChatHref, releasePhoneChatRead } from '../mobileChatOpenIntent'
 import {
   getMobileOverviewSelectedSessionId,
   setMobileOverviewSelectedSessionId,
@@ -28,7 +28,6 @@ export const isShellHome = (pathname: string | undefined) => pathname === '/' ||
 export const openChat = uiState('openChat', '', (stored): stored is string => typeof stored === 'string')
 
 let wide = false
-let coverDisplay = false
 let history: readonly string[] = []
 const listeners = new Set<() => void>()
 
@@ -45,12 +44,6 @@ function setHistory(next: readonly string[]) {
 export function setFocusedShellWide(next: boolean) {
   wide = next
   setChatBesideList(next)
-}
-
-// on the iPhone Duo's folded cover display, chats push inside the chats tab's
-// stack so the side-rail tabs and native back button stay visible.
-export function setFocusedShellCoverDisplay(next: boolean) {
-  coverDisplay = next
 }
 
 export function isFocusedShellWide() {
@@ -127,9 +120,7 @@ export async function openFocusedChat(sessionId: string) {
   }
   // a notification for the chat already showing leaves it in place.
   if (isFocusedChatVisible(sessionId)) return
-  const href = (coverDisplay
-    ? `/duo-chat/${encodeURIComponent(sessionId)}`
-    : `/session/${encodeURIComponent(sessionId)}`) as Href
+  const href = phoneChatHref(sessionId) as Href
   if (!IS_MOBILE || sessionId.startsWith('pending-session-')) {
     return router.push(href)
   }

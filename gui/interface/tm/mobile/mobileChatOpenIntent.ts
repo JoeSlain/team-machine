@@ -65,11 +65,24 @@ type PhoneChatRead = {
 
 type CardPreparationPhase = 'prepare' | 'ready' | 'cancel'
 
+let coverDisplay = false
+
+export function setFocusedShellCoverDisplay(next: boolean) {
+  if (coverDisplay === next) return
+  if (phoneChatRead && !phoneChatRead.opening) releasePhoneChatRead(phoneChatRead)
+  coverDisplay = next
+}
+
+// the folded Duo pushes inside the chats tab to keep the side rail and back button.
+export function phoneChatHref(sessionId: string) {
+  return `/${coverDisplay ? 'duo-chat' : 'session'}/${encodeURIComponent(sessionId)}`
+}
+
 export function preparePhoneChatCard(sessionId: string, phase: CardPreparationPhase) {
   const prepare = (globalThis as typeof globalThis & {
     __oneStageNativeCard?: (href: string, phase: CardPreparationPhase) => void
   }).__oneStageNativeCard
-  prepare?.(`/session/${encodeURIComponent(sessionId)}`, phase)
+  prepare?.(phoneChatHref(sessionId), phase)
 }
 
 let phoneChatRead: PhoneChatRead | undefined

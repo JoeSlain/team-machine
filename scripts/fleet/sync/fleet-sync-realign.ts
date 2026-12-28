@@ -61,8 +61,14 @@ function entry(path: string) {
   }
 }
 
+// relative PATH entries resolve in the child checkout.
+function resolveCommand(command: string, path: string | undefined) {
+  if (process.platform !== 'darwin' || !path || command.includes('/') || path.split(':').some(dir => !dir.startsWith('/'))) return command
+  return Bun.which(command, { PATH: path }) ?? command
+}
+
 function processRun(command: string[], cwd: string | undefined, env: Env, input?: string | Buffer, timeout?: number): Outcome {
-  const result = spawnSync(command[0], command.slice(1), { cwd, env, input, timeout, maxBuffer: Infinity, killSignal: 'SIGTERM' })
+  const result = spawnSync(resolveCommand(command[0], env.PATH), command.slice(1), { cwd, env, input, timeout, maxBuffer: Infinity, killSignal: 'SIGTERM' })
   if (result.error) {
     const code = (result.error as NodeJS.ErrnoException).code
     return { code: code === 'ETIMEDOUT' ? 124 : 127, stdout: result.stdout ?? Buffer.alloc(0),
@@ -129,7 +135,10 @@ class Checkout {
   readonly root: string
   readonly up: string
   salvage?: Salvage
+  priorOwners?: string
   private dispositionHead?: string
+  private _dirs?: { gd: string; common: string; top: string }
+  private readonly trees = new Map<string, string[]>()
   private readonly archives = new Set<string>()
   private readonly patchIds = new Map<string, string>()
   private readonly ahead = new Map<string, string[]>()
@@ -156,9 +165,27 @@ class Checkout {
     return this.git(args, { env: { GIT_INDEX_FILE: index }, input })
   }
   ancestor(a: string, b: string) { return this.git(['merge-base', '--is-ancestor', a, b]).code === 0 }
+  private dirs() {
+    if (!this._dirs) {
+      const [gd, common, top] = lines(this.gitText('rev-parse', '--absolute-git-dir', '--path-format=absolute', '--git-common-dir', '--show-toplevel'))
+      requireOk(gd && common && top, 'git directories unreadable')
+      this._dirs = { gd, common, top }
+    }
+    return this._dirs
+  }
+  private treePaths(target: string) {
+    if (oid(target)) {
+      const cached = this.trees.get(target)
+      if (cached) return cached
+      const listed = this.paths('ls-tree', '-r', '--name-only', '-z', target)
+      this.trees.set(target, listed)
+      return listed
+    }
+    return this.paths('ls-tree', '-r', '--name-only', '-z', target)
+  }
   get branch() { return this.probe('branch', '--show-current') }
   get head() { return this.gitText('rev-parse', 'HEAD') }
-  get gd() { return this.gitText('rev-parse', '--absolute-git-dir') }
+  get gd() { return this.dirs().gd }
   get index() { return join(this.gd, 'index') }
   get blocked() { return join(stateDir, this.repo + '.blocked-since') }
   get salvageFailed() { return join(stateDir, this.repo + '.salvage-failed-at') }
@@ -284,7 +311,11 @@ class Checkout {
   }
 
   asideIncoming(up: string, ignore: boolean) {
-    const incoming = this.paths('ls-tree', '-r', '--name-only', '-z', up).filter(path => {
+    const upOid = oid(up) ? up : this.gitText('rev-parse', '--verify', `${up}^{commit}`)
+    // ls-files -o only reports paths absent from the index; skip tracked paths before lstat and batching.
+    const cached = new Set(this.paths('ls-files', '--cached', '-z'))
+    const incoming = this.treePaths(upOid).filter(path => {
+      if (cached.has(path)) return false
       const st = entry(this.file(path))
       return st && !st.isDirectory()
     })
@@ -413,22 +444,27 @@ class Checkout {
 
   private rangeGuard(head: string, target: string, index: string) {
     const fail = 'range untracked or ignored collision'
-    const incoming = this.paths('ls-tree', '-r', '--name-only', '-z', target)
+    const incoming = this.treePaths(target)
     const tracked = new Set(nul(data(this.indexGit(index, ['ls-files', '--cached', '-z']))))
+    const checkedParents = new Set<string>()
     for (const path of incoming) {
-      for (const parent of [...parentsOf(path), path]) {
+      for (const parent of parentsOf(path)) {
+        if (checkedParents.has(parent)) continue
+        checkedParents.add(parent)
         const st = entry(this.file(parent))
-        if (!st) continue
-        if (!st.isDirectory()) requireOk(tracked.has(parent), fail)
-        else if (parent === path) requireOk(!this.paths('--literal-pathspecs', 'ls-files', '--others', '-z', '--', path).length, fail)
+        if (st && !st.isDirectory()) requireOk(tracked.has(parent), fail)
       }
+      const st = entry(this.file(path))
+      if (!st) continue
+      if (!st.isDirectory()) requireOk(tracked.has(path), fail)
+      else requireOk(!this.paths('--literal-pathspecs', 'ls-files', '--others', '-z', '--', path).length, fail)
     }
     const carry = this.indexGit(index, ['read-tree', '-n', '-m', '-u', head, target])
     requireOk(!carry.code, `range dirty carry conflict: ${lineError(commandText(carry))}`)
   }
 
   private transaction(command: string, reason: string, prepareSeconds: number) {
-    const child = spawn('git', ['update-ref', '--stdin', '-m', reason], { cwd: this.root, env: this.env, stdio: 'pipe' })
+    const child = spawn(resolveCommand('git', this.env.PATH), ['update-ref', '--stdin', '-m', reason], { cwd: this.root, env: this.env, stdio: 'pipe' })
     let out = ''
     let err = ''
     let ready: () => void
@@ -494,6 +530,7 @@ class Checkout {
   }
 
   private async savepoint(up: string, gd: string, head: string, why: string, attempt: number) {
+    this.priorOwners ??= this.owners()
     let branch = `tm/salvage-${host}-${this.repo}-${stamp().slice(0, -2)}${attempt === 1 ? '' : '-retry' + attempt}`
     const dirt = this.snapshot(join(gd, 'index'), `chore(salvage): preserve ${host} ~/${this.repo} primary before realign
 
@@ -583,7 +620,7 @@ Validation: none (preservation only)`)
         if (expectedHead) requireOk(this.head === expectedHead && this.probe('rev-parse', upName) === up, 'range identity changed after savepoint')
         ;({ target, reverted } = this.keptTree(gd, head, up, dirt, scratch, attempt))
       }
-      const newOid = this.gitText('rev-parse', up)
+      const newOid = oid(up) ? up : this.gitText('rev-parse', up)
       try {
         lock = openSync(ilock, 'wx')
       } catch (error) {
@@ -616,7 +653,7 @@ Validation: none (preservation only)`)
         copyIndex(original, work)
         if (expectedHead) {
           const checkoutDir = join(scratch, 'checkout')
-          const common = this.gitText('rev-parse', '--path-format=absolute', '--git-common-dir')
+          const common = this.dirs().common
           mkdirSync(checkoutDir)
           writeFileSync(join(checkoutDir, 'HEAD'), head + '\n')
           writeFileSync(join(checkoutDir, 'commondir'), common + '\n')
@@ -699,7 +736,7 @@ Validation: none (preservation only)`)
   }
 
   async advanceInPlace(target: string, head: string) {
-    const sha = this.gitText('rev-parse', target)
+    const sha = oid(target) ? target : this.gitText('rev-parse', target)
     const pin = `refs/fleet-sync/pins/${sha}`
     data(this.git(['update-ref', pin, sha]))
     try {
@@ -936,6 +973,7 @@ Validation: none (preservation only)`)
       const receipt = this.remoteTip(`refs/heads/${branch}`)
       requireOk(!receipt.code && text(receipt.stdout).split('\t')[0] === saved, `preserve verify failed (${branch} ${saved})`)
       this.salvage = { branch, tip: saved, repeat: 0 }
+      this.priorOwners ??= this.owners()
       const variables = { gd, head, main, origin, up: this.up, ilock, td: scratch }
       this.hook('DETACHED_RACE', variables)
       guard()
@@ -974,7 +1012,7 @@ Validation: none (preservation only)`)
   }
 
   ensurePackIndex() {
-    const dir = resolve(this.root, this.gitText('rev-parse', '--git-common-dir'), 'objects/pack')
+    const dir = join(this.dirs().common, 'objects/pack')
     const entries = existsSync(dir) ? readdirSync(dir) : []
     // rebuilding a partial clone's index can change which promisor pack serves an object.
     if (entries.some(name => name.endsWith('.promisor')) ||
@@ -1010,10 +1048,9 @@ Validation: none (preservation only)`)
 
   checkStatCache(record = false) {
     try {
-      const gd = this.gd
-      const root = this.gitText('rev-parse', '--show-toplevel')
+      const { gd, top: root } = this.dirs()
       const known = join(gd, 'fleet-warm-known-dirty')
-      const hash = createHash('sha256').update(readFileSync(resolve(root, this.gitText('rev-parse', '--git-path', 'index'))))
+      const hash = createHash('sha256').update(readFileSync(resolve(root, this.env.GIT_INDEX_FILE ?? join(gd, 'index'))))
       let sampled = 0
       let relocated = 0
       let zero = 0
@@ -1445,12 +1482,24 @@ working sha256 ${spec.working_sha256} saved blob ${saved}; HEAD and origin blob 
     try { aside = this.asideIncoming(this.up, false) } catch { return answer('realign failed: untracked preservation refused') }
     try {
       if (behind !== '0' && dirty) {
-        for (const path of this.paths('diff', '-z', '--name-only', '--diff-filter=M', 'HEAD', '--')) {
-          if (!this.git(['--literal-pathspecs', 'diff', '--quiet', this.up, '--', path]).code) {
-            this.git(['--literal-pathspecs', 'add', '--', path])
+        const modified = this.paths('diff', '-z', '--name-only', '--diff-filter=M', 'HEAD', '--')
+        let stagedAny = false
+        if (modified.length) {
+          const toStage: string[] = []
+          for (const batch of batches(modified)) {
+            const diff = this.git(['--literal-pathspecs', 'diff', '--name-only', '-z', this.up, '--', ...batch])
+            if (diff.code) continue
+            const differing = new Set(nul(diff.stdout))
+            for (const path of batch) if (!differing.has(path)) toStage.push(path)
+          }
+          if (toStage.length) {
+            this.git(['--literal-pathspecs', 'add', '--pathspec-from-file=-', '--pathspec-file-nul'], { input: rawPaths(toStage) })
+            stagedAny = true
           }
         }
-        try { dirty = this.status() } catch { return answer('checkout unreadable: status failed') }
+        if (stagedAny) {
+          try { dirty = this.status() } catch { return answer('checkout unreadable: status failed') }
+        }
       }
       let blocker = ''
       let collision = false
@@ -1468,8 +1517,10 @@ working sha256 ${spec.working_sha256} saved blob ${saved}; HEAD and origin blob 
           collision = paths.length > 0 && paths.every(path => this.git(['cat-file', '-e', `HEAD:${path}`]).code !== 0)
         }
       }
-      let keep: number
-      try { keep = this.aheadCommits(this.up, this.want).length } catch { return answer('checkout unreadable: patch evidence unreadable') }
+      let keep = 0
+      if (ahead !== '0') {
+        try { keep = this.aheadCommits(this.up, this.want).length } catch { return answer('checkout unreadable: patch evidence unreadable') }
+      }
       if (same) keep = 0
       const landed = keep > 0 && this.aheadUnlanded(this.up, this.want) === 0
       if (landed) keep = 0
@@ -1518,7 +1569,9 @@ working sha256 ${spec.working_sha256} saved blob ${saved}; HEAD and origin blob 
       let behindAfter: string
       try { [behindAfter] = this.counts(`${target}...${this.want}`) } catch { return answer('checkout unreadable after move: rev-list failed') }
       let unmerged: number
-      try { unmerged = lines(this.status()).filter(line => /^(UU|AA|DU|UD)/.test(line)).length } catch { return answer('checkout unreadable after move: status failed') }
+      try {
+        unmerged = new Set(this.paths('ls-files', '-u', '-z').map(row => row.slice(row.indexOf('\t') + 1))).size
+      } catch { return answer('checkout unreadable after move: status failed') }
       if (rc || unmerged || behindAfter !== '0') {
         if (detail.includes('range identity changed')) return answer(`realign failed rc=${rc} uu=${unmerged}: ${detail}`)
         const due = this.blockedLongEnough()
@@ -1561,7 +1614,7 @@ function reportHeld(checkout: Checkout) {
   try { [behind, ahead] = checkout.counts() } catch {}
   try { dirty = String(lines(checkout.status()).length) } catch {}
   const result = 'report only' + (cur === want ? '' : `; off branch (on ${cur || 'detached'})`) + (hold ? `; hold: ${hold}` : '')
-  reportRow({ repo, cur, want, behind, ahead, dirty, age_min: checkout.age(), owners: checkout.owners(), result,
+  reportRow({ repo, cur, want, behind, ahead, dirty, age_min: behind === '0' ? 0 : checkout.age(), owners: ahead === '0' ? '' : checkout.owners(), result,
     salvage_ref: '', salvage_tip: '', retained_tip: '' })
 }
 
@@ -1609,7 +1662,6 @@ async function report(checkout: Checkout, warmers: (() => Promise<void>)[], warm
     return
   }
 
-  const priorOwners = checkout.owners()
   for (const [name, preserve] of [['FLEET_SYNC_DISPOSITIONS', false], ['FLEET_SYNC_PRESERVE_DISPOSITIONS', true]] as const) {
     let specs: Json[]
     try { specs = policy(name, repo) } catch {
@@ -1648,10 +1700,10 @@ async function report(checkout: Checkout, warmers: (() => Promise<void>)[], warm
     ahead = counts[1]
     dirty = String(lines(checkout.status()).length)
   } catch { return reportRow({ repo, want, unreached: `checkout unreadable: ${result.slice(0, 40)}` }) }
-  let owners = checkout.owners()
+  let owners = ahead === '0' ? '' : checkout.owners()
   const receipt = checkout.salvage
   const salvage = receipt && receipt.branch.startsWith('tm/salvage-') && oid(receipt.tip) ? receipt : null
-  if (salvage) owners = [...new Set([priorOwners, owners].join(',').split(',').filter(Boolean))].sort().join(',')
+  if (salvage) owners = [...new Set([checkout.priorOwners ?? '', owners].join(',').split(',').filter(Boolean))].sort().join(',')
   let retainedTip = ''
   if (/^(current|realigned |retained unique ahead;)/.test(result) && cur === want && behind === '0' && ahead !== '0' && !salvage) {
     try {
@@ -1661,7 +1713,7 @@ async function report(checkout: Checkout, warmers: (() => Promise<void>)[], warm
       }
     } catch {}
   }
-  reportRow({ repo, cur, want, behind, ahead, dirty, age_min: checkout.age(), owners, result,
+  reportRow({ repo, cur, want, behind, ahead, dirty, age_min: behind === '0' ? 0 : checkout.age(), owners, result,
     salvage_ref: salvage ? 'refs/heads/' + salvage.branch : '', salvage_tip: salvage?.tip || '',
     salvage_repeat: salvage?.repeat || 0, retained_tip: retainedTip })
 }
@@ -1743,7 +1795,7 @@ Validation: none (preservation only)`)
 }
 
 async function boundedRefresh(cwd: string, env: Env, input: Buffer, timeout: number): Promise<Outcome> {
-  const git = spawn('git', ['--literal-pathspecs', 'add', '--refresh', '--pathspec-from-file=-', '--pathspec-file-nul'],
+  const git = spawn(resolveCommand('git', env.PATH), ['--literal-pathspecs', 'add', '--refresh', '--pathspec-from-file=-', '--pathspec-file-nul'],
     { cwd, env, detached: true, stdio: 'pipe' })
   const stdout: Buffer[] = []
   const stderr: Buffer[] = []
@@ -1844,7 +1896,6 @@ async function fastForward(checkouts: Checkout[]) {
     if (!present(checkout) || reportOnly(checkout)) { console.log(`${repo} skipped`); continue }
     try { checkout.setSsh() } catch (error) { console.error(`${repo} ${errorMessage(error)}`); code = 1; continue }
     if (checkout.checkStatCache()) { console.log(`${repo} left to the full pass: stat cache warming pending`); continue }
-    const owners = checkout.owners()
     try {
       const outcome = await checkout.realign(true)
       if (outcome.code) { console.error(`${repo} ${outcome.result}`); code = 1 }
@@ -1854,7 +1905,7 @@ async function fastForward(checkouts: Checkout[]) {
       code = 1
     }
     const receipt = checkout.salvage
-    if (receipt) reportRow({ repo, owners, salvage_ref: 'refs/heads/' + receipt.branch, salvage_tip: receipt.tip, salvage_repeat: receipt.repeat })
+    if (receipt) reportRow({ repo, owners: checkout.priorOwners ?? '', salvage_ref: 'refs/heads/' + receipt.branch, salvage_tip: receipt.tip, salvage_repeat: receipt.repeat })
   }
   return code
 }

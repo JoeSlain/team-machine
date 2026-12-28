@@ -712,10 +712,11 @@ pub(crate) fn run_shell_hook_if_needed(
     let encoded = serde_json::to_vec(payload).map_err(|error| error.to_string())?;
     let output = child.spawn().and_then(|mut proc| {
         use std::io::Write;
-        let sent = proc.stdin.take().map(|mut stdin| stdin.write_all(&encoded));
-        let output = proc.wait_with_output()?;
-        sent.transpose()?;
-        Ok(output)
+        // a hook may answer without reading its input, so its exit and output decide
+        if let Some(mut stdin) = proc.stdin.take() {
+            let _ = stdin.write_all(&encoded);
+        }
+        proc.wait_with_output()
     });
     let stdout = match output {
         Ok(output) if output.status.success() => output.stdout,
@@ -1742,7 +1743,11 @@ esac
                 let out = bash(cmd).expect("routed");
                 assert!(out.contains(r#""command":"routed""#), "out: {out}");
             };
-            routed("cd sub && cargo check>log; echo done");
+            // the hook answers without reading this, which is more than a pipe holds
+            routed(&format!(
+                "cd sub && cargo check>log; echo {}",
+                "x".repeat(1 << 17)
+            ));
             assert_eq!(std::fs::read_to_string(&calls).unwrap(), "1\n");
 
             let mark = |state: &str| {

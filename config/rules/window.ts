@@ -995,10 +995,34 @@ function evaluateHeavyCore(
     const aheadFits = fitsUnder(ahead.cores)
     const smallerFits = ahead.cores > me.cores && meFits && !aheadFits
     const viewHeavy = countedHeavy(viewGrants)
+    const fitsBesideAfterRelease = (fits: (extra: number) => boolean) => {
+      const afterBase = aheadCores + afterReleaseCores
+      if (fits(afterBase + me.cores)) {
+        afterReleaseCores += ahead.cores
+        return true
+      }
+      return afterBase > 0 && !fits(afterBase) && fits(aheadCores + me.cores)
+    }
     if (smallerFits) {
       if (!patient) return true
       if (quietAllows) {
-        if (viewHeavy.every((grant) => grant.service)) return true
+        const drainable = viewHeavy.filter((grant) => !grant.service)
+        // an overdue head can start on nominal cores even when outside CPU stays busy.
+        // preserve that opening now or after even the smallest grant releases.
+        if (overdue(ahead)) {
+          const needed = nominalHeld + ahead.cores
+          const release = needed > measured.cores && drainable.length > 0
+            ? Math.min(...drainable.map((g) => g.cores))
+            : 0
+          const spare = measured.cores + release - needed
+          if (fitsBesideAfterRelease((extra) => extra <= spare)) return true
+          if (
+            spare >= 0
+            && memoryWait(viewGrants, ahead, policy) === undefined
+            && heavyBlocker(measured, policy, ahead, 0, 100, 0, ahead.cores) === undefined
+          ) return false
+        }
+        if (drainable.length === 0) return true
         const releasableCores = viewHeavy.reduce(
           (sum, grant) => sum + Math.max(measuredHeavyCores(idleSamples, grant, nowMs) ?? 0, grant.cores),
           0,
@@ -1019,28 +1043,10 @@ function evaluateHeavyCore(
       }
       const largestIdle = idleSamples[largestGrant.id]?.idle_since_ms != null
       const freed = measuredHeavyCores(idleSamples, largestGrant, nowMs) ?? (largestIdle ? 0 : largestGrant.cores)
-      let spare: number | undefined
-      if (overdue(ahead)) {
-        const needed = nominalHeld + ahead.cores
-        const release = needed > measured.cores
-          ? Math.min(...viewHeavy.map((g) => g.cores))
-          : 0
-        if (measured.cores + release >= needed) spare = measured.cores + release - needed
-      }
       const nominalAfter = Math.max(0, nominalHeld - largestGrant.cores)
-      const fitsAfter = (extraCores: number) => {
-        if (spare !== undefined && extraCores <= spare) return true
-        return nominalOvercommitBlocker(nominalAfter + extraCores, ahead.cores, measured.cores) === undefined
-          && fitsAfterRelease(freed, extraCores, Math.max(0, heldCores - largestCharge))
-      }
-      const afterBase = aheadCores + afterReleaseCores
-      if (fitsAfter(afterBase + me.cores)) {
-        afterReleaseCores += ahead.cores
-        return true
-      }
-      if (afterBase > 0 && !fitsAfter(afterBase) && fitsAfter(aheadCores + me.cores)) {
-        return true
-      }
+      return fitsBesideAfterRelease((extra) =>
+        nominalOvercommitBlocker(nominalAfter + extra, ahead.cores, measured.cores) === undefined
+        && fitsAfterRelease(freed, extra, Math.max(0, heldCores - largestCharge)))
     }
     const beside = (!patient || quietAllows)
       && memoryBeside
