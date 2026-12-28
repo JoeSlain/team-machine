@@ -105,6 +105,12 @@ pub struct IndependentWindow {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct QuietBlocker {
+    pub id: String,
+    pub since_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WindowEntry {
     pub id: String,
     pub kind: WindowKind,
@@ -159,6 +165,8 @@ pub struct WindowEntry {
     pub command_started_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub waiting_for: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) quiet_blocker: Option<QuietBlocker>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quiet_wait: Option<QuietWait>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -578,6 +586,15 @@ impl WindowState {
 }
 
 impl WindowEntry {
+    pub(crate) fn record_quiet_blocker(&mut self, id: Option<String>, now_ms: u64) {
+        if self.quiet_blocker.as_ref().map(|b| &b.id) != id.as_ref() {
+            self.quiet_blocker = id.map(|id| QuietBlocker {
+                id,
+                since_ms: now_ms,
+            });
+        }
+    }
+
     pub(crate) fn command_preview(&self) -> String {
         let prefix: String = self.command.chars().take(121).collect();
         let (preview, _) = crate::mailbox::truncate_preview(&prefix, 120);
@@ -871,21 +888,6 @@ pub(crate) fn record_quiet_yield(
     }
 }
 
-fn quiet_blocks_later_heavy(
-    state: &WindowState,
-    quiet: &WindowEntry,
-    heavy: &WindowEntry,
-    policy: &MachinePolicy,
-    now_ms: u64,
-) -> bool {
-    // a full-size job still holds the quiet request back, so a short one beside it costs the measurement nothing.
-    let full_size_held = counted_heavy(&state.grants).any(|grant| {
-        !light_heavy(grant) && !grant.service && quiet.successor_of.as_deref() != Some(&grant.id)
-    });
-    !(light_heavy(heavy) && (quiet.noise_wait || full_size_held))
-        && (heavy.movable || !quiet_yields_to_heavy(state, quiet, policy, now_ms))
-}
-
 /// maintenance has its own capacity admission but must join the gate so an active quiet measurement blocks it.
 pub(crate) struct BackgroundWindow(WindowEntry, BackgroundMode);
 
@@ -1069,6 +1071,7 @@ impl BackgroundWindow {
             borrowed_quiet: false,
             command_started_ms: Some(now),
             waiting_for: None,
+            quiet_blocker: None,
             quiet_wait: None,
             noise_wait: false,
             alone_since_ms: None,
@@ -1270,6 +1273,7 @@ pub(crate) struct HeavyAdmitOutcome {
     pub waits_on_cpu_idle: bool,
     pub beside_idle: bool,
     pub draining_whole_host_head: Option<String>,
+    pub quiet_blocker: Option<String>,
 }
 
 impl HeavyAdmitOutcome {
@@ -1279,6 +1283,7 @@ impl HeavyAdmitOutcome {
             waits_on_cpu_idle: false,
             beside_idle: false,
             draining_whole_host_head: None,
+            quiet_blocker: None,
         }
     }
 }
@@ -1415,6 +1420,7 @@ pub(crate) fn decide_heavy_full(
         waits_on_cpu_idle: verdict.waits_on_cpu_idle,
         beside_idle: !verdict.lend_from.is_empty(),
         draining_whole_host_head: verdict.draining_whole_host_head,
+        quiet_blocker: verdict.quiet_blocker,
     })
 }
 
@@ -3848,6 +3854,7 @@ mod tests {
             borrowed_quiet: false,
             command_started_ms: None,
             waiting_for: None,
+            quiet_blocker: None,
             quiet_wait: None,
             noise_wait: false,
             alone_since_ms: None,

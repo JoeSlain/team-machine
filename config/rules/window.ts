@@ -330,6 +330,7 @@ export type AdmitHeavyDecision = {
   lend_from: string[]
   waits_on_cpu_idle?: boolean
   draining_whole_host_head?: string | null
+  quiet_blocker?: string
 }
 
 const HEAVY_CPU_AVERAGE_MS = 120_000
@@ -802,10 +803,7 @@ function heavyLimitBlocker(
   }
 }
 
-type CoreVerdict = {
-  decision: 'allow' | 'wait' | 'refuse' | 'unavailable'
-  reason: string
-  charged_cores: number
+type CoreVerdict = Pick<AdmitHeavyDecision, 'decision' | 'reason' | 'charged_cores' | 'quiet_blocker'> & {
   heavyLimitReached?: boolean
   scopeBlocked?: boolean
 }
@@ -902,6 +900,7 @@ function evaluateHeavyCore(
     return {
       decision: 'wait',
       reason: earlierQuietReason(viewGrants, quietBlocker, policy, nowMs),
+      quiet_blocker: quietBlocker.id,
       charged_cores: heldCores,
     }
   }
@@ -1153,6 +1152,7 @@ export function decideAdmitHeavy(
     lend_from: lendFrom,
     waits_on_cpu_idle: waitsOnCpuIdle,
     draining_whole_host_head: drainingWholeHostHead,
+    quiet_blocker: result.quiet_blocker,
   }
 }
 

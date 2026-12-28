@@ -408,6 +408,8 @@ pub(crate) struct AdmitHeavyDecision {
     pub waits_on_cpu_idle: bool,
     #[serde(default)]
     pub draining_whole_host_head: Option<String>,
+    #[serde(default)]
+    pub quiet_blocker: Option<String>,
 }
 
 fn is_legacy_admit_heavy_reply(value: &serde_json::Value) -> bool {
@@ -781,6 +783,7 @@ export default defineRule<'window'>((_ctx, request) =>
                 borrowed_quiet: false,
                 command_started_ms: None,
                 waiting_for: None,
+                quiet_blocker: None,
                 quiet_wait: None,
                 noise_wait: false,
                 alone_since_ms: None,

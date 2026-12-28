@@ -1040,6 +1040,7 @@ fn run_in_window_terms(
         borrowed_quiet: false,
         command_started_ms: None,
         waiting_for: None,
+        quiet_blocker: None,
         quiet_wait: (kind == WindowKind::Quiet).then(|| windows::QuietWait::new(timeout)),
         noise_wait: false,
         alone_since_ms: None,
@@ -1441,6 +1442,7 @@ fn run_in_window_terms(
                 heavy_waits_on_cpu_idle,
                 heavy_beside_idle,
                 heavy_draining_head,
+                heavy_quiet_blocker,
                 scope_blocker,
                 lent,
                 view,
@@ -1473,6 +1475,7 @@ fn run_in_window_terms(
                     outcome.waits_on_cpu_idle,
                     outcome.beside_idle,
                     outcome.draining_whole_host_head,
+                    outcome.quiet_blocker,
                     None,
                     std::collections::HashSet::new(),
                     state.clone(),
@@ -1492,6 +1495,7 @@ fn run_in_window_terms(
                     queued_decision,
                     false,
                     false,
+                    None,
                     None,
                     scope_blocker,
                     lent,
@@ -1696,6 +1700,10 @@ fn run_in_window_terms(
                 Decision::Wait(reason) | Decision::Drain(reason) => {
                     if let Some(entry) = state.pending.iter_mut().find(|entry| entry.id == me.id) {
                         entry.waiting_for = Some(reason.clone());
+                        entry.record_quiet_blocker(
+                            heavy_quiet_blocker.filter(|_| decision == queued_decision),
+                            measured.now_ms,
+                        );
                         entry.noise_wait = noise_wait;
                         entry.alone_since_ms = alone_since_ms;
                         entry.unavailable = unavailable;
@@ -3568,18 +3576,30 @@ fn rank_windows<'a>(
                 if let Some(reason) = crate::admission::heavy_blocker(reading, floors, capacity) {
                     return wait(reason);
                 }
+                let mut cores = crate::admission::available_cores(idle, floors, capacity);
                 if !need.narrow {
-                    let priority = need.priority.unwrap_or_else(|| default_heavy_priority(requested, policy));
                     let reported = windows.heavy_hold.as_ref().filter(|_| !local);
                     for hold in reported.into_iter().chain(decision.heavy_hold().as_ref()) {
-                        if hold.pass_priority.is_none_or(|min| priority < min)
-                            && hold.pass_cores.is_none_or(|max| requested > max)
-                        {
+                        // callers size the actual build from the score. a small probe's
+                        // default priority does not carry over to a wider build.
+                        let mut limit = hold.pass_cores.unwrap_or(0);
+                        if let Some(min) = hold.pass_priority {
+                            if need.priority.unwrap_or(HEAVY_PRIORITY) >= min {
+                                continue;
+                            }
+                            if need.priority.is_none()
+                                && let Some(narrow) = policy.exec_narrow_cores
+                                && default_heavy_priority(narrow.get(), policy) >= min
+                            {
+                                limit = limit.max(narrow.get());
+                            }
+                        }
+                        if requested > limit {
                             return wait(hold.reason.clone());
                         }
+                        cores = cores.min(f64::from(limit));
                     }
                 }
-                let cores = crate::admission::available_cores(idle, floors, capacity);
                 return verdict(
                     Disposition::Admit,
                     Some(cores),

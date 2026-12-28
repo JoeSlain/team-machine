@@ -91,22 +91,20 @@ pub(crate) fn contended_wait(
     if head.id != quiet.id {
         return None;
     }
-    let mut blocked = queue.filter(|entry| {
-        entry.kind == WindowKind::Heavy
-            && !entry.unavailable
-            && entry.successor_of.is_none()
-            && !super::light_heavy(entry)
-            && super::quiet_blocks_later_heavy(state, head, entry, policy, now)
-    });
-    let oldest = blocked.next()?;
-    let waited = now.saturating_sub(oldest.since_ms);
-    if waited < policy.quiet_patience_secs.saturating_mul(1000) {
+    // only time actually spent waiting on this head counts against its patience.
+    let blocked = queue
+        .filter(|entry| entry.heavy_barrier() && entry.successor_of.is_none())
+        .filter_map(|entry| entry.quiet_blocker.as_ref())
+        .filter(|blocker| blocker.id == head.id)
+        .map(|blocker| blocker.since_ms);
+    let oldest = blocked.clone().min()?;
+    if now.saturating_sub(oldest) < policy.quiet_patience_secs.saturating_mul(1000) {
         return None;
     }
-    let count = 1 + blocked.count();
+    let count = blocked.count();
     Some(format!(
         "Removed a pending quiet request blocking {count} later heavy requests for up to {}. Retry on a quieter host. {}",
-        age(now, oldest.since_ms),
+        age(now, oldest),
         wait_message(head, state, policy, now, reason),
     ))
 }
@@ -282,18 +280,24 @@ mod tests {
         let first = entry("first", WindowKind::Quiet);
         let second = entry("second", WindowKind::Quiet);
         let heavy = entry("heavy", WindowKind::Heavy);
-        let now = heavy.since_ms + 60_000;
         let mut state = WindowState {
             pending: vec![first.clone(), second.clone(), heavy],
             ..Default::default()
         };
-
-        assert!(contended_wait(&state, &second, &policy, now, "sampling").is_none());
-        assert!(contended_wait(&state, &first, &policy, now, "sampling").is_some());
+        let blocked = |s: &WindowState, q: &WindowEntry, now| {
+            contended_wait(s, q, &policy, now, "sampling").is_some()
+        };
+        assert!(!blocked(&state, &first, 60_000));
+        state.pending[2].record_quiet_blocker(Some(first.id.clone()), 0);
+        state.pending[2].record_quiet_blocker(Some(first.id.clone()), 59_000);
+        assert!(!blocked(&state, &second, 60_000));
+        assert!(blocked(&state, &first, 60_000));
         state.grants.push(state.pending.remove(0));
-        assert!(contended_wait(&state, &second, &policy, now, "sampling").is_none());
+        assert!(!blocked(&state, &second, 60_000));
         state.grants.clear();
-        assert!(contended_wait(&state, &second, &policy, now, "sampling").is_some());
+        state.pending[1].record_quiet_blocker(Some(second.id.clone()), 60_000);
+        assert!(!blocked(&state, &second, 60_000));
+        assert!(blocked(&state, &second, 120_000));
     }
 
     #[test]

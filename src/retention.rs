@@ -2375,6 +2375,7 @@ esac
             borrowed_quiet: false,
             command_started_ms: Some(crate::events::now_ms()),
             waiting_for: None,
+            quiet_blocker: None,
             quiet_wait: None,
             noise_wait: false,
             alone_since_ms: None,
