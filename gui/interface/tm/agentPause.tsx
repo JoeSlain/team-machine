@@ -1,15 +1,11 @@
-import { One, style } from 'one'
-import * as UI from 'one/ui'
+import { One } from 'one'
 import { createContext, memo, useCallback, useContext, useLayoutEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react'
-import { column } from '~/interface/layout'
 import { Alert } from '~/interface/platform/alert'
 import { useTeamMachineCommands, type TeamMachineCommands } from '~/features/tm/store'
 import type { SessionRow } from '~/features/tm/zeroSchema'
 import type { OverviewCard } from './overviewModel'
 
 export type AgentPauseCard = Pick<OverviewCard, 'sessionId' | 'title'> & { session: SessionRow }
-
-const pauseButton = style(column, { position: 'relative', alignItems: 'center', justifyContent: 'center', '--one-hit-slop': 12 })
 
 export type AgentPauseControl = { paused: boolean; toggle: () => void }
 
@@ -23,7 +19,7 @@ type PauseCards = {
 const NO_PAUSE_CARDS: PauseCards = { cards: new Map(), listeners: new Set(), subscribe: () => () => {} }
 const AgentPauseContext = createContext<{ store: PauseCards; toggle: TogglePause } | null>(null)
 
-// the pause or play control for one live session row.
+// the pause control for one live session row's swipe and menu.
 export function useAgentPauseControl(sessionId: string, row?: AgentPauseCard): AgentPauseControl | undefined {
   const context = useContext(AgentPauseContext)
   const store = context?.store ?? NO_PAUSE_CARDS
@@ -71,8 +67,8 @@ export function setSessionPaused(
   ])
 }
 
-// every live session pauses in place: the session stays up and its row keeps
-// the play control, while the daemon holds what would reach it. an agent's
+// every live session pauses in place: the session stays up and its row dims,
+// while the daemon holds what would reach it. an agent's
 // pause is keyed by the agent, so a relaunch stays paused too.
 export const AgentPauseProvider = memo(function AgentPauseProvider({ cards, children }: { cards: readonly AgentPauseCard[]; children: ReactNode }) {
   const { pauseSession, sendToSession } = useTeamMachineCommands()
@@ -101,29 +97,7 @@ export const AgentPauseProvider = memo(function AgentPauseProvider({ cards, chil
   return <AgentPauseContext.Provider value={value}>{children}</AgentPauseContext.Provider>
 })
 
-export function AgentPauseButton({ sessionId, title, control }: { sessionId: string; title: string; control: AgentPauseControl }) {
-  return (
-    <UI.Button
-      {...pauseButton}
-      data-testid={`overview-agent-pause:${sessionId}`}
-      aria-label={control.paused ? `Resume ${title}` : `Pause ${title}`}
-      onClick={control.toggle}
-    >
-      {control.paused ? <PlayGlyph size={16} color="#34c759" /> : <PauseGlyph size={13} color="var(--color9)" />}
-    </UI.Button>
-  )
-}
-
-// flat, filled pause and play marks.
-export function PauseGlyph({ size, color }: { size: number; color: string }) {
-  return (
-    <svg width={size} height={size} viewBox="0 0 24 24" style={{ color }} aria-hidden>
-      <rect x="5" y="3.5" width="5" height="17" rx="1.5" fill="currentColor" />
-      <rect x="14" y="3.5" width="5" height="17" rx="1.5" fill="currentColor" />
-    </svg>
-  )
-}
-
+// a flat, filled play mark.
 export function PlayGlyph({ size, color }: { size: number; color: string }) {
   return (
     <svg width={size} height={size} viewBox="0 0 24 24" style={{ color }} aria-hidden>

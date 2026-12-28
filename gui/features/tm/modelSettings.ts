@@ -1,11 +1,13 @@
-import { useMemo, useState } from 'react'
+import { useCallback, useMemo, useState } from 'react'
 import { useMachineConfigCatalogRow } from '~/features/workspace/useWorkspace'
 import { effortDisplayLabel } from './effort'
 import type { ModelListing, TreeSetting } from './fleetPolicy'
 import { TeamMachineClient } from './api'
 import { activeCloudBootstrapMachineID, cloudConnectionMode, sendActiveCloudMachineCommand } from './cloud/cloudConnectionRuntime'
 import { nextCloudCommandID } from './cloud/commandID'
+import { useFixtureRows } from './conformanceScenarioContext'
 import { useTeamMachineConnectionValue, useTeamMachineMachineRowsSelector } from './store'
+import { observeMutation, zero } from './zeroClient'
 import type { MachineRow } from './zeroSchema'
 
 export type ModelEffort = { id: string; label: string; offered: boolean }
@@ -18,26 +20,52 @@ function toSetting(name: string, listing: ModelListing): ModelSetting {
   return { name, provider: listing.provider, label: listing.label, enabled: listing.enabled, efforts: (listing.efforts ?? []).map(level => ({ ...level, label: effortDisplayLabel(level.id, level.label) ?? level.label })), startsAt: listing.starts_at }
 }
 
-export function useModelSettings() {
+const sendCloudSetting = (machineID: string, name: string, change: TreeSetting) => sendActiveCloudMachineCommand({
+  machineID,
+  kind: 'model-setting-save',
+  commandID: nextCloudCommandID(machineID, 'model-setting-save'),
+  payload: { name, change },
+})
+
+// queues a bot's icon and reports only a refusal: the publish behind it can take a minute
+export function useSaveBotIcon() {
+  const fixture = !!useFixtureRows()
+  return useCallback((name: string, icon: string, onRefused: (error: { message: string }) => void) => {
+    if (fixture) return
+    const machineID = cloudConnectionMode() === 'edge' ? activeCloudBootstrapMachineID() : undefined
+    if (machineID) {
+      void sendCloudSetting(machineID, name, { icon }).catch((cause: unknown) => onRefused(cause instanceof Error ? cause : new Error(String(cause))))
+    } else {
+      void observeMutation(zero.mutate.machine.setAgentIcon({ name, icon }), onRefused)
+    }
+  }, [fixture])
+}
+
+// saves one setting where the machine that owns the config writes it
+function useSaveTreeSetting() {
   const connection = useTeamMachineConnectionValue()
+  const fixture = !!useFixtureRows()
+  return useCallback(async (name: string, change: TreeSetting) => {
+    if (fixture) return
+    const machineID = cloudConnectionMode() === 'edge' ? activeCloudBootstrapMachineID() : undefined
+    if (machineID) {
+      await sendCloudSetting(machineID, name, change)
+      return
+    }
+    const client = new TeamMachineClient({ baseUrl: connection.url, token: connection.token, pin: connection.pin })
+    await client.saveTreeSetting('models', name, change)
+  }, [connection.pin, connection.token, connection.url, fixture])
+}
+
+export function useModelSettings() {
+  const saveSetting = useSaveTreeSetting()
   const self = useTeamMachineMachineRowsSelector(selfMachine)
-  const edge = cloudConnectionMode() === 'edge'
-  const machineId = edge ? activeCloudBootstrapMachineID() : self
+  const machineId = cloudConnectionMode() === 'edge' ? activeCloudBootstrapMachineID() : self
   const [error, setError] = useState<string>()
   async function save(name: string, change: TreeSetting) {
     setError(undefined)
     try {
-      if (edge && machineId) {
-        await sendActiveCloudMachineCommand({
-          machineID: machineId,
-          kind: 'model-setting-save',
-          commandID: nextCloudCommandID(machineId, 'model-setting-save'),
-          payload: { name, change },
-        })
-      } else {
-        const client = new TeamMachineClient({ baseUrl: connection.url, token: connection.token, pin: connection.pin })
-        await client.saveTreeSetting('models', name, change)
-      }
+      await saveSetting(name, change)
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : 'Could not save model settings.')
     }

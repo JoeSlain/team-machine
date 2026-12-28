@@ -26,6 +26,7 @@ pub enum DaemonMutation {
     MachineAccountStatus(MachineAccountStatus),
     Access(AccessMutation),
     MachineAppendFleetPolicy(MachineAppendFleetPolicy),
+    MachineSetAgentIcon(MachineSetAgentIcon),
     WorktreeSpawn(WorktreeSpawn),
     TaskCreate(TaskCreate),
     TaskUpdate(TaskUpdate),
@@ -188,6 +189,13 @@ pub struct MachineAppendFleetPolicy {
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct MachineSetAgentIcon {
+    pub name: String,
+    pub icon: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WorktreeSpawn {
     pub operation_id: String,
     pub tree_id: String,
@@ -308,6 +316,7 @@ impl DaemonMutation {
             | DaemonMutation::MachineAccountStatus(_)
             | DaemonMutation::Access(_)
             | DaemonMutation::MachineAppendFleetPolicy(_)
+            | DaemonMutation::MachineSetAgentIcon(_)
             | DaemonMutation::TaskUpdate(_)
             | DaemonMutation::TaskLink(_)
             | DaemonMutation::TaskSetSlots(_)
@@ -376,6 +385,11 @@ impl DaemonMutation {
                 session_id: None,
                 client_id: Some(input.draft.id.clone()),
             },
+            DaemonMutation::MachineSetAgentIcon(input) => MutationSubject {
+                name: "machine|setAgentIcon",
+                session_id: None,
+                client_id: Some(input.name.clone()),
+            },
             DaemonMutation::WorktreeSpawn(input) => MutationSubject {
                 name: "worktree|spawn",
                 session_id: None,
@@ -426,6 +440,7 @@ pub fn parse(name: &str, args: &Value) -> Result<DaemonMutation, String> {
         "message|discard" => decode(input).map(DaemonMutation::MessageDiscard),
         "machine|setAccountStatus" => decode(input).map(DaemonMutation::MachineAccountStatus),
         "machine|access" => decode(input).map(DaemonMutation::Access),
+        "machine|setAgentIcon" => decode(input).map(DaemonMutation::MachineSetAgentIcon),
         "machine|appendFleetPolicy" => {
             let mut policy: MachineAppendFleetPolicy = decode(input)?;
             if policy.machine_id.trim().is_empty() {

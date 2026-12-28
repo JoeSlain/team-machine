@@ -1,7 +1,6 @@
 import { One, style, systemColor, useIsFocused, useRouter, type Href, type SFSymbolName } from 'one'
 import { iOS } from 'one/ios'
 import { Activity, useCallback, useLayoutEffect, useRef, useState } from 'react'
-import * as UI from 'one/ui'
 import { DOCK_SHEET_MIN, DOCK_SHEET_MIN_HEIGHT, DockSheetContent, setDockSheetDetent, useDockSheetDetent } from './DockSheet.native'
 import { column, fill, row } from '~/interface/layout'
 import { useDockBesideChat } from './dockSheetColumn'
@@ -143,14 +142,13 @@ export function HomeDockSheet({ current, raise }: { current: DockId; raise: { id
           {/* at rest Chats is the page underneath, so no icon reads as selected */}
           <DockRow selected={raised ? view : undefined} onPressStart={onPressStart} onPress={onPress} />
         </div>
-        {/* over the open Duo's list the sheet clears the side column, so its panes read their own insets */}
-        <UI.SafeArea.Provider {...paneArea}>
+        <div {...paneArea}>
           {mounted.map((id) => (
             <Activity key={id} mode={id === view ? 'visible' : 'hidden'}>
               <DockPane id={id} active={raised && id === view} />
             </Activity>
           ))}
-        </UI.SafeArea.Provider>
+        </div>
       </div>
     </DockSheetContent>
   )

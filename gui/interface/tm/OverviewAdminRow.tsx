@@ -1,8 +1,7 @@
 import { Check, ChevronDown, ChevronRight, GitBranch, Terminal, Users } from '~/interface/icons/lucide'
 import { grantsFor, useAccess } from '~/features/tm/access/access'
 import { IS_MACOS, IS_WEB } from '~/features/tm/platform'
-import { AgentPauseButton, useAgentPauseControl } from './agentPause'
-import { ParkedResumeButton } from './parkedResume'
+import { useAgentPauseControl } from './agentPause'
 import { createContext, memo, useCallback, useContext, useMemo, useState, type ReactNode } from 'react'
 import { One, style, systemColor, type SFSymbolName } from 'one'
 import { Skinned } from 'one/skin'
@@ -10,6 +9,8 @@ import * as UI from 'one/ui'
 import { Gestures, useGesture } from 'one/gestures'
 import { column, fill, pointerOnly, row, singleLine, textSize, touchOnly } from '~/interface/layout'
 import { OverviewRowMenu } from './OverviewRowMenu'
+import { BotIconButton } from './BotIconButton'
+import { openBotIcon } from './botIconEdit'
 import { OverviewChatTitle, overviewTitleStyle } from './OverviewChatTitle'
 import { usePendingHandoff } from '~/features/tm/pendingSessionLaunch'
 import { removeMultipleSession, selectMultipleSession, useMultipleSelectionMark } from './mobile/multiSelection'
@@ -105,6 +106,8 @@ export const OverviewAdminRow = memo(function OverviewAdminRow({
   onStartVoice,
   onAddSession,
   childrenCollapsed = false,
+  childCount = 0,
+  needs,
   onToggleChildren,
   listHandlesSelection = false,
   multiSelecting = false,
@@ -141,7 +144,7 @@ export const OverviewAdminRow = memo(function OverviewAdminRow({
   const agentPause = useAgentPauseControl(card.sessionId, card)
   const pendingHandoff = usePendingHandoff(card.sessionId)
   const handingOff = !!pendingHandoff && !pendingHandoff.error
-  const paused = NATIVE_TOUCH && card.session.paused === true
+  const paused = card.session.paused === true
   const { handleLongPress, handleRowPress, handleRowPressIn, handleRowPressOut } = useOverviewRowPress({
     longPressTitle,
     onLongPressSession,
@@ -159,16 +162,15 @@ export const OverviewAdminRow = memo(function OverviewAdminRow({
     [handleLongPress, needsLongPressGesture],
   )
   const rowLongPress = useGesture(rowPressGesture)
+  const changeIcon = useCallback(() => {
+    if (card.bot) openBotIcon({ bot: card.bot, name: card.title, icon: card.profileIcon })
+  }, [card.bot, card.profileIcon, card.title])
 
   const row = useMemo(
     () => {
       const now = nowMs()
       const timeLabel = formatOverviewTimeLabel(card.startedAtMs, card.statusSinceMs, card.status, now)
       const title = rowTitle === 'id' ? card.sessionId : card.title
-      const accessory = <>
-        {IS_MACOS && agentPause ? <AgentPauseButton sessionId={card.sessionId} title={card.title} control={agentPause} /> : null}
-        {card.isParked && isClosed ? <ParkedResumeButton session={card.session} title={card.title} /> : null}
-      </>
       const rowAriaLabel = `${[workspace, card.treeLabel, card.title].filter(Boolean).join(', ')} (${card.sessionId})${paused ? ', incoming paused' : ''}${attentionMark ? `, ${ATTENTION_REASON[attentionMark].toLowerCase()}` : ''}${card.hasUnseenMessage ? ', unread message' : ''}, ${summaryPreview}, ${statusLabel}, ${overviewTimeAccessibilityLabel(timeLabel)}, ${card.agentLabel}${modelEffort ? `, ${modelEffort}` : ''}`
       return (
         <OverviewRowTrigger sessionId={card.sessionId} swipeable={swipeable} multiSelecting={multiSelecting}>
@@ -209,12 +211,18 @@ export const OverviewAdminRow = memo(function OverviewAdminRow({
               {...(retro ? retroTimelineRowFrame : selected || listHandlesSelection ? rowFrame : interactiveRowFrame)}
               style={retro ? { opacity: reparentState === 'invalid' ? 0.35 : undefined } : {
                 ...(sidebar && { marginLeft: sidebar.inset, marginRight: sidebar.inset, borderRadius: sidebar.radius, paddingLeft: 8 + TOUCH_DISCLOSURE_COLUMN, paddingRight: 8 }),
+                ...(card.bot && { paddingLeft: ROW_EDGE + BOT_ICON + BOT_ICON_GAP }),
                 backgroundColor: selectedBg,
                 opacity: reparentState === 'invalid' ? 0.35 : paused ? 0.5 : undefined,
               }}
             >
               {onToggleChildren && (retro || OVERVIEW_TOUCH_ROWS) ? (
-                <SessionDisclosure sessionId={card.sessionId} collapsed={childrenCollapsed} onToggle={onToggleChildren} left={retro ? 0 : (sidebar ? 8 : 12) + TOUCH_DISCLOSURE_COLUMN} touch={!retro} />
+                <SessionDisclosure sessionId={card.sessionId} collapsed={childrenCollapsed} onToggle={onToggleChildren} count={childCount} left={retro ? 0 : (sidebar || card.bot ? 8 : 12) + TOUCH_DISCLOSURE_COLUMN} touch={!retro} />
+              ) : null}
+              {card.bot && !retro ? (
+                <div {...botIconCell} style={{ opacity: isClosed && !OVERVIEW_TOUCH_ROWS ? 0.5 : undefined }} {...(OVERVIEW_TOUCH_ROWS ? undefined : iconPresses)}>
+                  <BotIconButton target={{ bot: card.bot, name: card.title, icon: card.profileIcon }} size={BOT_ICON} />
+                </div>
               ) : null}
               {retro ? (
                 <RetroTimelineCells
@@ -223,7 +231,7 @@ export const OverviewAdminRow = memo(function OverviewAdminRow({
                   summary={attention ? ATTENTION_REASON[attention] : summaryPreview}
                   time={formatStatusDuration(card.statusSinceMs, now) || statusLabel}
                   attention={attentionMark}
-                >{accessory}</RetroTimelineCells>
+                 />
               ) : <SessionRowCells
                 card={card}
                 jobs={jobs}
@@ -233,7 +241,7 @@ export const OverviewAdminRow = memo(function OverviewAdminRow({
                 title={
                   <OverviewChatTitle
                     text={title}
-                    icon={card.profileIcon}
+                    icon={card.bot ? undefined : card.profileIcon}
                     attention={attentionMark}
                     handingOff={handingOff}
                     font={NATIVE_TOUCH ? rowTitleFont.none : rowTitleFont[dim]}
@@ -245,10 +253,9 @@ export const OverviewAdminRow = memo(function OverviewAdminRow({
                 }
                 summaryCell={rowSummaryCell}
                 summaryText={rowSummaryText[dim]}
-                disclosure={onToggleChildren && !OVERVIEW_TOUCH_ROWS ? <SessionDisclosure sessionId={card.sessionId} collapsed={childrenCollapsed} onToggle={onToggleChildren} /> : undefined}
-              >
-                {accessory}
-              </SessionRowCells>}
+                disclosure={onToggleChildren && !OVERVIEW_TOUCH_ROWS ? <SessionDisclosure sessionId={card.sessionId} collapsed={childrenCollapsed} onToggle={onToggleChildren} count={childCount} /> : undefined}
+                needs={needs}
+              />}
             </Skinned>
           </div>
         </OverviewRowTrigger>
@@ -285,13 +292,15 @@ export const OverviewAdminRow = memo(function OverviewAdminRow({
       sidebar,
       onToggleChildren,
       childrenCollapsed,
+      childCount,
+      needs,
       onDoubleTapSession,
       onStartVoice,
       listHandlesSelection,
     ]
   )
   const rowWithMenu = !getSessionMenuActions ? row : (
-    <OverviewRowMenu session={card.session} chatTarget={chatTarget} getSessionMenuActions={getSessionMenuActions}>
+    <OverviewRowMenu session={card.session} chatTarget={chatTarget} getSessionMenuActions={getSessionMenuActions} onChangeIcon={card.bot && !retro ? changeIcon : undefined}>
       {row}
     </OverviewRowMenu>
   )
@@ -370,6 +379,7 @@ export const OverviewChildRow = memo(function OverviewChildRow({
   jobs,
   attentionMark,
   depth,
+  underBot = false,
   selected,
   chatTarget = false,
   onSelectSession,
@@ -380,6 +390,8 @@ export const OverviewChildRow = memo(function OverviewChildRow({
   onStartVoice,
   onAddSession,
   childrenCollapsed = false,
+  childCount = 0,
+  needs,
   onToggleChildren,
   listHandlesSelection = false,
   multiSelecting = false,
@@ -402,6 +414,8 @@ export const OverviewChildRow = memo(function OverviewChildRow({
   | 'onStartVoice'
   | 'onAddSession'
   | 'childrenCollapsed'
+  | 'childCount'
+  | 'needs'
   | 'onToggleChildren'
   | 'listHandlesSelection'
   | 'multiSelecting'
@@ -410,6 +424,7 @@ export const OverviewChildRow = memo(function OverviewChildRow({
   | 'scheme'
 > & {
   depth: number
+  underBot?: boolean
 }) {
   const summary = overviewSummaryPreviewText(card)
   const isShellJob = card.session.harness === 'shell'
@@ -425,7 +440,7 @@ export const OverviewChildRow = memo(function OverviewChildRow({
   const agentPause = useAgentPauseControl(card.sessionId, card)
   const pendingHandoff = usePendingHandoff(card.sessionId)
   const handingOff = !!pendingHandoff && !pendingHandoff.error
-  const paused = NATIVE_TOUCH && card.session.paused === true
+  const paused = card.session.paused === true
   const { handleRowPress, handleRowPressIn, handleRowPressOut } = useOverviewRowPress({
     longPressTitle: card.session.title || card.title || card.sessionId,
     onOpenSession,
@@ -452,7 +467,7 @@ export const OverviewChildRow = memo(function OverviewChildRow({
   const childTitle = (
     <OverviewChatTitle
       text={rowTitle === 'id' ? card.sessionId : card.title}
-      icon={card.profileIcon}
+      icon={card.bot ? undefined : card.profileIcon}
       attention={attentionMark}
       handingOff={handingOff}
       font={(touchNested ? nestedTitleFont : childTitleFont)[NATIVE_TOUCH || !idle ? 'none' : 'idle']}
@@ -513,7 +528,7 @@ export const OverviewChildRow = memo(function OverviewChildRow({
           }}
         >
           {!retro && depth ? (
-            <div {...frame.gutter} style={sidebar ? { width: touchOutlineGutter(depth, sidebar.inset) } : undefined} />
+            <div {...frame.gutter} style={{ ...(sidebar && { width: touchOutlineGutter(depth, sidebar.inset) }), ...(underBot && { marginRight: BOT_NAME_INSET }) }} />
           ) : null}
           {retro && depth && onToggleChildren ? (
             <SessionDisclosure
@@ -530,7 +545,8 @@ export const OverviewChildRow = memo(function OverviewChildRow({
               sessionId={card.sessionId}
               collapsed={childrenCollapsed}
               onToggle={onToggleChildren}
-              left={touchOutlineGutter(depth, sidebar?.inset) + CHILD_TITLE_GAP}
+              count={childCount}
+              left={touchOutlineGutter(depth, sidebar?.inset) + CHILD_TITLE_GAP + (underBot ? BOT_NAME_INSET : 0)}
               touch
             />
           ) : null}
@@ -568,11 +584,11 @@ export const OverviewChildRow = memo(function OverviewChildRow({
                 title={childTitle}
                 summaryCell={POINTER_ROWS || touchNested ? null : rowSummaryCell}
                 summaryText={rowSummaryText.none}
-                disclosure={depth && onToggleChildren && !OVERVIEW_TOUCH_ROWS ? <SessionDisclosure sessionId={card.sessionId} collapsed={childrenCollapsed} onToggle={onToggleChildren} /> : undefined}
+                disclosure={depth && onToggleChildren && !OVERVIEW_TOUCH_ROWS ? <SessionDisclosure sessionId={card.sessionId} collapsed={childrenCollapsed} onToggle={onToggleChildren} count={childCount} /> : undefined}
+                needs={needs}
               />
             </div>
           )}
-          {IS_MACOS && agentPause ? <AgentPauseButton sessionId={card.sessionId} title={card.title} control={agentPause} /> : null}
         </Skinned>
       </div>
     </OverviewRowTrigger>
@@ -664,16 +680,15 @@ function SessionRowCells({
   summaryCell,
   summaryText,
   disclosure,
-  children,
-}: Pick<OverviewAdminRowProps, 'card' | 'jobs' | 'attention'> & {
+  needs,
+}: Pick<OverviewAdminRowProps, 'card' | 'jobs' | 'attention' | 'needs'> & {
   scheme: ShadowScheme
   project?: string
   title: ReactNode
   summaryCell: ReturnType<typeof style> | null
   summaryText: ReturnType<typeof style>
-  // a parent's chevron, right after its title
+  // a parent's fold control, beside the chip, where every row's sits in one column
   disclosure?: ReactNode
-  children?: ReactNode
 }) {
   const density = useDensity()
   const shared = grantsFor(useAccess(), card.sessionId).length > 0
@@ -682,7 +697,6 @@ function SessionRowCells({
       <div {...rowTitleCell}>
         {title}
         {shared ? <Users size={SHARED_GLYPH} color={GLYPH_COLOR} style={FIXED_GLYPH} aria-label="Shared" /> : null}
-        {disclosure}
         {/* a Needs attention row says Needs approval on its status line instead */}
         {POINTER_ROWS && !attention && card.session.awaiting_answer && card.session.pending_question?.approval && !card.session.exited_at_ms && (
           <span {...approvalStatus}>Approval</span>
@@ -690,22 +704,22 @@ function SessionRowCells({
       </div>
       <div {...(summaryCell ? rowChipCell : oneLineChipCell)}>
         {card.tasks.length ? <TaskCount tasks={card.tasks} /> : null}
+        {disclosure}
         {/* a source list shows only the account, model and effort mark, no chip; a natural one only the logo */}
         {POINTER_ROWS ? <SessionMarks session={card.session} logoOnly={density === 'natural'} /> : <SessionRowMeta card={card} scheme={scheme} age={CHIP_AGE} />}
       </div>
       {summaryCell ? (
         <div {...summaryCell}>
           <div {...summaryText}>
-            <SessionStatusLine
+            {needs ? <span {...needsText}>{needs}</span> : NATIVE_TOUCH && card.bot && card.headline ? <span {...branchText}>{card.headline}</span> : <SessionStatusLine
               // the reason a row needs attention stands alone on its status line
               branch={attention && POINTER_ROWS ? undefined : NATIVE_TOUCH && project ? [project, card.treeLabel].filter(Boolean).join(', ') : card.treeLabel}
               activity={NATIVE_TOUCH || attention ? undefined : project ? [project, card.headline].filter(Boolean).join(', ') : card.headline}
               role={attention ? ATTENTION_REASON[attention] : undefined}
               jobs={POINTER_ROWS ? undefined : jobs}
               age={NATIVE_TOUCH ? undefined : <SessionRowMeta card={card} compactSidebar scheme={scheme} />}
-            />
+            />}
           </div>
-          {children}
         </div>
       ) : null}
     </>
@@ -761,8 +775,8 @@ const TaskCount = memo(function TaskCount({ tasks }: { tasks: readonly TaskAssig
   )
 })
 
-// the chevron owns the column before the title for the row's full height; pressing
-// it shows or hides the children without selecting the row
+// the chevron that shows or hides the sessions under a row, with how many there are where it
+// sits beside the chip. a press on it never selects the row
 const SessionDisclosure = memo(function SessionDisclosure({
   sessionId,
   collapsed,
@@ -770,6 +784,7 @@ const SessionDisclosure = memo(function SessionDisclosure({
   left,
   centered = false,
   touch = false,
+  count,
 }: {
   sessionId: string
   collapsed: boolean
@@ -778,8 +793,9 @@ const SessionDisclosure = memo(function SessionDisclosure({
   left?: number
   // a one-line row centres the glyph on its height rather than on a first line
   centered?: boolean
-  // a touch row's chevron, in the column that ends where the title starts, at `left`
+  // a touch row's chevron, in the column that ends where the row's content starts, at `left`
   touch?: boolean
+  count?: number
 }) {
   const toggle = useCallback((event: { stopPropagation: () => void }) => {
     event.stopPropagation()
@@ -791,14 +807,19 @@ const SessionDisclosure = memo(function SessionDisclosure({
       style={left === undefined ? undefined : { left: touch ? left - TOUCH_DISCLOSURE_LEAD : left }}
       data-testid={`overview-row-disclosure:${sessionId}`}
       role="button"
-      aria-label={collapsed ? 'Show child sessions' : 'Hide child sessions'}
+      aria-label={`${collapsed ? 'Show' : 'Hide'} ${count ?? ''} child sessions`.replace('  ', ' ')}
       aria-expanded={!collapsed}
       onClick={toggle}
       onPointerDown={stopPress}
       onPointerUp={stopPress}
     >
       {left === undefined || touch ? (
-        <ChevronRight size={INLINE_DISCLOSURE_GLYPH} strokeWidth={2.25} color={DISCLOSURE_COLOR} style={collapsed ? CLOSED_CHEVRON : OPEN_CHEVRON} />
+        <>
+        {count && !touch ? <span {...disclosureCount}>{count}</span> : null}
+        <div {...inlineDisclosureGlyph}>
+          <ChevronRight size={INLINE_DISCLOSURE_GLYPH} strokeWidth={2.25} color={DISCLOSURE_COLOR} style={collapsed ? CLOSED_CHEVRON : OPEN_CHEVRON} />
+        </div>
+        </>
       ) : (
         <div {...(centered ? centeredDisclosureGlyph : disclosureGlyph)}>
           {collapsed
@@ -811,6 +832,8 @@ const SessionDisclosure = memo(function SessionDisclosure({
 })
 
 const stopPress = (event: { stopPropagation: () => void }) => event.stopPropagation()
+// the icon's editor is its child, so what happens in it stays off the row
+const iconPresses = { onClick: stopPress, onPointerDown: stopPress, onPointerUp: stopPress, onKeyDown: stopPress, onDoubleClick: stopPress }
 
 // the lead before a nested row's text. a source list indents each level by one
 // outline column, the disclosure's included; a touch row steps 15 points a level.
@@ -910,20 +933,23 @@ const disclosureTarget = style(column, pointerOnly, {
 // native macOS disclosure chevron orientation (right=closed, down=open) with crisp secondary contrast
 const DISCLOSURE_GLYPH = 10
 // a parent's chevron sits after its title, turning down when the children show
-const INLINE_DISCLOSURE_GLYPH = 12
+// an SF chevron fills its size; lucide draws one at half of it
+const INLINE_DISCLOSURE_GLYPH = IS_MACOS ? 8 : 12
 const CLOSED_CHEVRON = { transform: 'rotate(0deg)', transition: 'transform 220ms ease-out' }
 const OPEN_CHEVRON = { ...CLOSED_CHEVRON, transform: 'rotate(90deg)' }
-const inlineDisclosure = style(column, {
-  width: 20, height: 20, marginLeft: -4, flexShrink: 0, alignItems: 'center', justifyContent: 'center',
+const inlineDisclosure = style(row, {
+  minWidth: 20, height: { default: 20, touch: 28 }, paddingInline: { default: 4, touch: 6 }, gap: 2, marginInline: { default: -4, touch: 0 }, marginBlock: { default: 0, touch: -4 }, flexShrink: 0, alignItems: 'center', justifyContent: 'center',
   borderRadius: 5, userSelect: 'none', '--one-hit-slop': { default: 6, touch: 12 },
   backgroundColor: { default: 'transparent', hover: 'var(--color4)' },
 })
-// the row's full height, from its edge to just inside the title
+// the row's full height, from its edge to just inside its content
 const TOUCH_DISCLOSURE_LEAD = TOUCH_DISCLOSURE_COLUMN + 12
 const touchDisclosureTarget = style(column, {
   position: 'absolute', top: 0, bottom: 0, width: TOUCH_DISCLOSURE_LEAD + 6, paddingLeft: 11, zIndex: 1,
   alignItems: 'flex-start', justifyContent: 'center', userSelect: 'none',
 })
+// the box a turned chevron stays centred in, so its gap to the count holds open or closed
+const inlineDisclosureGlyph = style(column, { width: 12, height: 12, alignItems: 'center', justifyContent: 'center', flexShrink: 0 })
 const DISCLOSURE_COLOR = IS_MACOS ? systemColor.secondaryLabel : 'color10'
 const disclosureGlyph = style(column, {
   width: RETRO_DISCLOSURE_COLUMN, height: 16, marginTop: 6, alignItems: 'center', justifyContent: 'center',
@@ -936,6 +962,9 @@ const rowQuietColor = ink.tertiary
 const rowText = IS_MACOS ? style(textSize.true, { fontFamily: 'system-ui' }) : textSize.true
 const smallRowText = IS_MACOS ? style(textSize[2], { fontFamily: 'system-ui' }) : textSize[2]
 // a source list's small print is the mono label; a touch row's is quiet row text
+const disclosureCount = style(rowText, singleLine, {
+  fontSize: { default: 11, touch: 13 }, lineHeight: { default: '14px', touch: '16px' }, fontVariant: 'tabular-nums', color: { default: rowDetailColor, touch: rowQuietColor },
+})
 const smallInfoText = style(rowText, singleLine, {
   flexShrink: 0,
   fontFamily: IS_MACOS ? 'Menlo' : { default: 'system-ui', touch: 'var(--f-family)' },
@@ -954,6 +983,7 @@ const branchText = style(rowText, singleLine, {
 })
 const jobsText = style(branchText)
 const statusText = style(branchText, { flexShrink: 0 })
+const needsText = style(branchText, { color: 'var(--orange10)' })
 const activityText = style(branchText, { display: { default: 'block', touch: 'none' } })
 const BRANCH_GLYPH = IS_MACOS ? 9 : NATIVE_TOUCH ? 11 : 10
 const SHARED_GLYPH = IS_MACOS ? 11 : NATIVE_TOUCH ? 14 : 12
@@ -998,6 +1028,13 @@ const rowFrame = style(rowCells, {
   marginRight: { default: POINTER_ROW_INSET, touch: 0 },
   borderRadius: { default: 8, touch: 0 },
 })
+// a bot's icon stands before both of its lines, on the edge the chat titles share
+const ROW_EDGE = OVERVIEW_TOUCH_ROWS ? 8 + TOUCH_DISCLOSURE_COLUMN : POINTER_ROW_PADDING
+const BOT_ICON = OVERVIEW_TOUCH_ROWS ? 22 : 20
+const BOT_ICON_GAP = 12
+// how much further in a bot's name starts than a chat's
+const BOT_NAME_INSET = BOT_ICON + BOT_ICON_GAP
+const botIconCell = style(column, { position: 'absolute', top: 0, bottom: 0, left: ROW_EDGE, justifyContent: 'center' })
 const interactiveRowFrame = style(rowFrame, rowPointerFill, { backgroundColor: { active: sidebarRowPress } })
 const rowTitleCell = style(row, { gridRowStart: 1, gridColumnStart: 1, alignItems: 'center', gap: 'var(--c-space-2)', minWidth: 0 })
 const approvalStatus = style({ fontSize: 11, color: 'var(--color10)', flexShrink: 0 })

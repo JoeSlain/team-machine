@@ -176,6 +176,8 @@ export type DemoChat = {
   headline: string
   parent?: string
   speed?: 'fast' | 'ultrafast'
+  // the standing agent it runs
+  agent?: string
 }
 
 const chat = (
@@ -241,6 +243,13 @@ export const DEMO_CHATS: DemoChat[] = [
   chat('queue-depth-alerts', 'relay', 'studio', 4, 2880, 'idle', 'Alerts fire above 2k queued'),
   chat('voice-notes', 'field-notes', 'studio', 3, 2600, 'idle', 'Recording and transcript in one note'),
   chat('tenant-billing-export', 'relay', 'studio', 1, 2100, 'idle', 'Monthly CSV per tenant'),
+  { ...chat('release-captain', 'atlas', 'studio', 0, 6, 'working', 'Building Atlas 2.4'), agent: 'global:release-captain' },
+  chat('ios-release-build', 'atlas', 'studio', 1, 5, 'working', 'Archiving the 2.4 build', 'release-captain'),
+  chat('store-screenshots', 'atlas', 'mbp', 2, 18, 'idle', 'Six new screenshots at every size', 'release-captain'),
+  { ...chat('support-triage', 'field-notes', 'linux', 0, 11, 'idle', '4 new tickets sorted'), agent: 'global:support-triage' },
+  chat('refund-bug', 'field-notes', 'linux', 1, 10, 'waiting', 'Wants to rerun the billing tests', 'support-triage'),
+  chat('login-loop-report', 'field-notes', 'mbp', 0, 40, 'idle', 'Reproduced on Safari only', 'support-triage'),
+  { ...chat('night-watch', 'relay', 'linux', 3, 600, 'closed', 'Nothing broke overnight'), agent: 'global:night-watch' },
 ]
 
 export const DEMO_QUESTION = {

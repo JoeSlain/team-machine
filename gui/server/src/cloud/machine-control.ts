@@ -367,7 +367,8 @@ export function createDaemonMachineClient(options: {
           case 'model-setting-save':
             return call({
               method: 'PUT',
-              path: '/api/config/models/' + encodeURIComponent(String(payload.name)),
+              // an icon belongs to an agent; every other setting is a model's
+              path: `/api/config/${isRecord(payload.change) && 'icon' in payload.change ? 'agents' : 'models'}/${encodeURIComponent(String(payload.name))}`,
               requestingDeviceID,
               payload: payload.change,
               result: true,

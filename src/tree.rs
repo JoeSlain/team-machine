@@ -260,17 +260,46 @@ pub(crate) enum Setting {
     Effort { effort: String, offered: bool },
     Start { starts_at: String },
     NewChat { new_chat: bool },
+    Icon { icon: String },
 }
 
-fn set_model(name: &str, change: Setting) -> Result<bool> {
+fn edit_registry(edit: impl FnOnce(&mut Value) -> Result<()>) -> Result<bool> {
     let _lock = crate::global_context::ContextLock::acquire("git")?;
-    let listings = models()?;
-    let model = listings.get(name).context("Unknown model.")?;
     let (path, _) = crate::global_context::edit_tree_path(Path::new(
         crate::account_credentials::REGISTRY_SOURCE,
     ))?;
     let mut registry: Value =
         crate::paths::read_json_opt(&path)?.unwrap_or_else(|| serde_json::json!({}));
+    edit(&mut registry)?;
+    let bytes = serde_json::to_vec_pretty(&registry)?;
+    if crate::global_context::manifest_path()?.try_exists()? {
+        crate::global_context::publish_registry_change_locked(&[(path, Some(bytes))])?;
+    } else {
+        crate::paths::atomic_write_private(&path, &bytes)?;
+    }
+    forget();
+    Ok(false)
+}
+
+fn set_agent_icon(name: &str, icon: String) -> Result<bool> {
+    anyhow::ensure!(
+        !icon.is_empty() && icon.len() <= 64 && !icon.contains(char::is_control),
+        "Choose a symbol or an emoji."
+    );
+    edit_registry(|registry| {
+        anyhow::ensure!(global()?.agents.contains_key(name), "Unknown agent.");
+        registry["agent_settings"][name]["icon"] = icon.into();
+        Ok(())
+    })
+}
+
+fn set_model(name: &str, change: Setting) -> Result<bool> {
+    edit_registry(|registry| change_model(registry, name, change))
+}
+
+fn change_model(registry: &mut Value, name: &str, change: Setting) -> Result<()> {
+    let listings = models()?;
+    let model = listings.get(name).context("Unknown model.")?;
     let settings = &mut registry["model_settings"];
     let item = &mut settings["models"][name];
     match change {
@@ -325,15 +354,9 @@ fn set_model(name: &str, change: Setting) -> Result<bool> {
                 .map(|e| Value::String(e.id.clone()))
                 .collect();
         }
+        Setting::Icon { .. } => bail!("A model has no icon to set."),
     }
-    let bytes = serde_json::to_vec_pretty(&registry)?;
-    if crate::global_context::manifest_path()?.try_exists()? {
-        crate::global_context::publish_registry_change_locked(&[(path, Some(bytes))])?;
-    } else {
-        crate::paths::atomic_write_private(&path, &bytes)?;
-    }
-    forget();
-    Ok(false)
+    Ok(())
 }
 
 pub(crate) fn models() -> Result<BTreeMap<String, ModelListing>> {
@@ -349,6 +372,12 @@ pub(crate) fn models() -> Result<BTreeMap<String, ModelListing>> {
 pub(crate) fn save_setting(folder: &str, name: &str, change: Setting) -> Result<bool> {
     if folder == "models" {
         return set_model(name, change);
+    }
+    if folder == "agents" {
+        let Setting::Icon { icon } = change else {
+            bail!("expected an icon")
+        };
+        return set_agent_icon(name, icon);
     }
     let Setting::Enabled { enabled } = change else {
         bail!("expected an on/off setting")

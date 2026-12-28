@@ -92,6 +92,10 @@ export type OverviewAdminRowProps = {
   retro?: boolean
   childrenCollapsed?: boolean
   onToggleChildren?: (sessionId: string) => void
+  // how many sessions sit under the row
+  childCount?: number
+  // why a session folded away under the row needs the person
+  needs?: string
   // the session's shell jobs, summarized for its accessory line.
   jobs?: string
   // the session needs the person and the board marks it in place
@@ -170,6 +174,10 @@ export type OverviewListCardItem = {
   type: 'card'
   card: OverviewCardModel
   hasChildren?: boolean
+  childCount?: number
+  needs?: string
+  // the sessions folded away under the row, until the board has read what they need
+  folded?: OverviewCardModel[]
   childrenCollapsed?: boolean
   // the session's shell jobs, summarized for its accessory line.
   jobs?: string
@@ -186,7 +194,12 @@ export type OverviewListCardItem = {
 export type OverviewListChildItem = {
   type: 'child'
   card: OverviewCardModel
+  // its root is a bot, whose name starts past its icon
+  underBot?: boolean
   hasChildren?: boolean
+  childCount?: number
+  needs?: string
+  folded?: OverviewCardModel[]
   childrenCollapsed?: boolean
   depth: number
   jobs?: string

@@ -2,6 +2,7 @@ import { requestMachineChats } from '../machineChatFilter'
 import { onTabReselect } from '../tabReselect'
 import { openFocusedChat, showShellChats } from './openFocusedChat'
 import { type Href, One, Stack, style, systemColor, useIsFocused, useRouter, useSafeAreaInsets, useWindowSize, type VirtualListHandle } from 'one'
+import { useFoldable } from '../coverDisplay'
 import { Skinned } from 'one/skin'
 import * as UI from 'one/ui'
 import { iOS } from 'one/ios'
@@ -302,7 +303,10 @@ const DashboardContent = memo(function DashboardContent({
   })
   // a phone's width, or the open Duo's list, fits a tile's figures only two across
   const beside = useDockBesideChat() && !inTab
-  const tileColumns = useWindowSize().width - insets.left - insets.right < 400 || beside ? 2 : 3
+  // the closed Duo keeps two, so the tiles stay put as its sheet narrows beside the clock
+  const { width } = useWindowSize()
+  const closedDuo = useFoldable() && width < 600
+  const tileColumns = width - insets.left - insets.right < 400 || beside || closedDuo ? 2 : 3
   const items = useMemo((): DashboardListItem[] => {
     if (initialRead === 'loading') return []
     const result: DashboardListItem[] = [{ kind: 'heading', key: 'machines', title: 'Machines' }]

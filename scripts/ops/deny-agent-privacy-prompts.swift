@@ -409,7 +409,14 @@ func unattendedSystemKeychainRequest(_ tree: String, _ processes: [String]) -> B
 
 // securityagent names the tool, not its pid. allow anonymous fallback only if every live match is a managed build.
 func packageRequesters(_ processes: [String], tool: String) -> (managed: Bool, summary: String) {
-  let matches = processes.filter { $0.hasSuffix("/\(tool)") || $0.hasSuffix(" \(tool)") }
+  // ps reports the SwiftPM symlink used by the driver. SecurityAgent names its signed target.
+  let names: Set<Substring> = tool == "swift-package"
+    ? ["swift-package", "swift-run", "swift-build", "swift-test", "swift-sdk", "swift-experimental-sdk",
+       "swift-package-collection", "swift-package-registry"] : [Substring(tool)]
+  let matches = processes.filter { line in
+    guard let separator = line.lastIndex(where: { $0 == "/" || $0 == " " }) else { return false }
+    return names.contains(line[line.index(after: separator)...])
+  }
   if matches.isEmpty { return (true, "") }
   let home = NSHomeDirectory()
   let url = URL(fileURLWithPath: home).appendingPathComponent(".team-machine/windows/state.json")

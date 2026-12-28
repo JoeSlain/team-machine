@@ -12,6 +12,7 @@ import { closeFeedPanel } from './feedPanelState'
 import { WidgetPageOpen, type OpenWidgetPage } from '../../widgets/widgetData'
 import { widgetPageAt } from '../../widgets/WidgetPage'
 import { WidgetPageList } from './widgets/WidgetPageScreen.native'
+import { SheetSides } from '~/interface/platform/SheetSides'
 
 const Swift = iOS
 
@@ -110,6 +111,7 @@ function SheetLevel({ children }: { children: ReactNode }) {
   }, [id, moved, split])
   return (
     <div {...level} ref={measure}>
+      <SheetSides />
       <PushPage.Provider value={push}>
         <WidgetPageOpen.Provider value={openWidget}>
           <PageOpen.Provider value={open || openBeside}>{children}</PageOpen.Provider>

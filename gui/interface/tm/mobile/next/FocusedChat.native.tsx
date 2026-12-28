@@ -118,6 +118,7 @@ import { setMainSurfacePref, useMainSurfacePref } from '~/features/session/mainS
 import { markSessionViewed, readSessionViewCursors, useSessionViewCursorsHydrated } from '../sessionViewCursor'
 import { nowMs } from '~/features/tm/now'
 import { settleAttention } from '../../useNeedsAttention'
+import { SheetSides } from '~/interface/platform/SheetSides'
 import { AgentPauseProvider, type AgentPauseCard } from '../../agentPause'
 import { pendingChatRequest, useChatNoticesTail, withoutRequestRow, type ChatRequest } from '../../ChatRequest'
 
@@ -644,6 +645,7 @@ export function FocusedChatScreen({ routeId, cover = false }: { routeId: string;
           presentationDragIndicator="hidden"
           presentationContentInteraction="scrolls"
         >
+          <SheetSides />
           <StartupDockLayout.Provider value={startup ? onDockLayout : undefined}>
             <DockPressStart.Provider value={pressView}>
               <NextBoardHost

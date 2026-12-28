@@ -782,7 +782,9 @@ async function sendActiveCloudCommandWithResult(options: {
         ? 1_800_000
         : options.kind === 'respawn'
           ? 220_000
-          : CLOUD_COMMAND_RESULT_DEADLINE_MS,
+          : options.kind === 'model-setting-save'
+            ? 120_000 // the owning machine publishes the config before it answers
+            : CLOUD_COMMAND_RESULT_DEADLINE_MS,
   })
 }
 

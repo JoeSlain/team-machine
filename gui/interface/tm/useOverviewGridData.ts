@@ -1,5 +1,5 @@
 import { useCallback, useMemo, useState } from 'react'
-import type { OverviewCard } from './overviewModel'
+import { overviewParents, type OverviewCard } from './overviewModel'
 import {
   DEFAULT_COLLAPSED_GROUP_IDS,
   overviewListItemKey,
@@ -7,6 +7,7 @@ import {
   sessionChildrenCollapseId,
   withAttentionMarks,
   withAttentionSection,
+  withFoldedNeeds,
 } from './overviewGridNativeModel'
 import type { OverviewGridProps, OverviewListItem, OverviewListSlotItem } from './overviewGridNativeTypes'
 import { useHeldOverviewCards } from './useHeldOverviewCards'
@@ -20,6 +21,11 @@ import { putAwayBefore, usePutAwayDays } from './putAwayPref'
 import { nowMs } from '~/features/tm/now'
 import { useSharedLinks } from '~/features/tm/access/links'
 import { sharedOverviewItems } from './sharedOverviewItems'
+import { uiState } from './uiState'
+
+// a bot starts folded and stays as the person leaves it, across restarts of the app and the bot
+const openBots = uiState<string[]>('openBots', [], (stored): stored is string[] => Array.isArray(stored) && stored.every((id) => typeof id === 'string'))
+const useOpenBots = openBots.use
 
 function sameOverviewListItem(a: OverviewListItem, b: OverviewListItem): boolean {
   if (a === b) return true
@@ -31,6 +37,8 @@ function sameOverviewListItem(a: OverviewListItem, b: OverviewListItem): boolean
         a.card === o.card &&
         a.hasChildren === o.hasChildren &&
         a.childrenCollapsed === o.childrenCollapsed &&
+        a.childCount === o.childCount &&
+        a.needs === o.needs &&
         a.jobs === o.jobs &&
         a.dimmed === o.dimmed &&
         a.opacity === o.opacity &&
@@ -45,7 +53,10 @@ function sameOverviewListItem(a: OverviewListItem, b: OverviewListItem): boolean
         a.card === o.card &&
         a.hasChildren === o.hasChildren &&
         a.childrenCollapsed === o.childrenCollapsed &&
+        a.childCount === o.childCount &&
+        a.needs === o.needs &&
         a.depth === o.depth &&
+        a.underBot === o.underBot &&
         a.jobs === o.jobs &&
         a.attentionMark === o.attentionMark
       )
@@ -180,9 +191,22 @@ export function useOverviewGridData({
       return next
     })
   }, [])
+  const opened = useOpenBots()
+  const botBySession = useMemo(() => {
+    const parents = overviewParents(heldCards)
+    return new Map(heldCards.flatMap((card) => (card.bot && !parents.get(card.sessionId) ? [[card.sessionId, card.bot] as const] : [])))
+  }, [heldCards])
   const toggleSessionChildren = useCallback((id: string) => {
-    toggleGroupCollapsed(sessionChildrenCollapseId(id))
-  }, [toggleGroupCollapsed])
+    const bot = botBySession.get(id)
+    if (!bot) return toggleGroupCollapsed(sessionChildrenCollapseId(id))
+    const now = openBots.get()
+    openBots.set(now.includes(bot) ? now.filter((other) => other !== bot) : [...now, bot])
+  }, [botBySession, toggleGroupCollapsed])
+  const foldedBots = [...botBySession].filter(([, bot]) => !opened.includes(bot)).map(([id]) => sessionChildrenCollapseId(id)).join('\n')
+  const foldedIds = useMemo<ReadonlySet<string>>(
+    () => (foldedBots ? new Set([...collapsedGroupIds, ...foldedBots.split('\n')]) : collapsedGroupIds),
+    [collapsedGroupIds, foldedBots],
+  )
 
   const isFiltered = !!hasChatFilters(filters)
   const readFacet = useMemo(() => readChatFacets(heldCards, attention), [attention, heldCards])
@@ -203,7 +227,7 @@ export function useOverviewGridData({
     [emptyProjects, isFiltered, searchQuery],
   )
   // a search shows every group open
-  const effectiveCollapsed = searchQuery.trim() ? undefined : collapsedGroupIds
+  const effectiveCollapsed = searchQuery.trim() ? undefined : foldedIds
   const attentionPlacement = useAttentionPlacement()
   const grouping = useChatGrouping()
   const putAwayDays = usePutAwayDays()
@@ -215,7 +239,7 @@ export function useOverviewGridData({
     return attention.filter((entry) => allowed.has(entry.card.sessionId))
   }, [attention, filtered, isFiltered, searchQuery])
   const held = useHeldValue<{ items: OverviewListItem[]; collapsed?: ReadonlySet<string>; toggled: boolean }>((previous) => {
-    const items = sectionedOverviewItems(
+    let items = sectionedOverviewItems(
       visible,
       visibleRecentlyClosed,
       visibleStuckCards,
@@ -224,7 +248,7 @@ export function useOverviewGridData({
       grouping === 'project' ? visibleEmptyProjects : [],
       putAwayBefore(putAwayDays, nowMs()),
     )
-    let nextItems = items
+    let nextItems = items = withFoldedNeeds(items, attention ?? [])
     if (!isFiltered && !searchQuery.trim()) {
       // a lane's next open seat sits under its lead's chat; running workers
       // already show as chats, and configuring the seat reveals the one after.
@@ -280,7 +304,7 @@ export function useOverviewGridData({
       // this change opened or closed a group, so the list animates it
       toggled: !!previous && previous.collapsed !== effectiveCollapsed,
     }
-  }, [attentionPlacement, effectiveCollapsed, grouping, heldCards, isFiltered, readFacet, putAwayDays, sharedLinks, visibleAttention, visibleRecentlyClosed, visible, visibleStuckCards, searchQuery, slotLanes, visibleEmptyProjects])
+  }, [attention, attentionPlacement, effectiveCollapsed, grouping, heldCards, isFiltered, readFacet, putAwayDays, sharedLinks, visibleAttention, visibleRecentlyClosed, visible, visibleStuckCards, searchQuery, slotLanes, visibleEmptyProjects])
   const listItems = held.items
 
   return {

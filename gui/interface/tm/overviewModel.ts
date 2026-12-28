@@ -110,6 +110,8 @@ export type OverviewCard = {
   // a parked agent's ended session, kept in its section dimmed with resume
   // instead of dropping into recently closed.
   isParked?: boolean
+  // the standing agent this session runs, when there is one copy of it to keep
+  bot?: string
   // a close that has not landed after its grace period.
   isStuck?: boolean
 }
@@ -313,6 +315,7 @@ export type OverviewAgentPresentation = {
   pinned: boolean
   icon?: string
   parentProfileId?: string
+  bot?: boolean
 }
 export type OverviewAgentPresentations = ReadonlyMap<string, OverviewAgentPresentation>
 const NO_AGENT_PRESENTATIONS: OverviewAgentPresentations = new Map()
@@ -329,10 +332,17 @@ export function overviewAgentPresentations(
         pinned: agent.lifecycle.activation === 'always' || agent.presentation.pinned,
         icon: agent.presentation.icon?.trim() || undefined,
         parentProfileId: agent.parent_profile_id ?? undefined,
+        bot: isBot(agent),
       })
     }
   }
   return out
+}
+
+// a bot is one standing agent, for the fleet or a machine or simply not offered as a new
+// chat; every other agent is a role that many chats take
+export function isBot(agent: ApiAgent): boolean {
+  return agent.lifecycle.placement !== 'project' || !agent.presentation.create_session
 }
 
 const NO_TASKS: readonly TaskAssignmentRow[] = []
@@ -448,7 +458,8 @@ function overviewDisplay(
 
 export function refreshOverviewCard(card: OverviewCard, session: SessionRow, viewedAt: number | undefined): OverviewCard {
   if (session === card.session) return card
-  const fixedTitle = card.pinned
+  // these wear their agent's name, which a session update does not carry
+  const fixedTitle = card.pinned || !!card.bot
   return {
     ...card,
     ...overviewDisplay(
@@ -535,7 +546,7 @@ export function buildOverview(
     const card = cachedCard(
       session,
       [
-        title, pinned, agent?.icon, agent?.label, parentProfileId, parentProfileLabel, projectId, projectName, workspaceGroupKey, workspaceLabel, treeLabel,
+        title, pinned, agent?.bot, agent?.icon, agent?.label, parentProfileId, parentProfileLabel, projectId, projectName, workspaceGroupKey, workspaceLabel, treeLabel,
         machine?.machine_id, machine?.label, machineShortLabel, multiMachine, hasUnseenMessage,
         marks.isParked, marks.isStuck, ...sessionTasks,
       ],
@@ -545,6 +556,7 @@ export function buildOverview(
           ...marks,
           pinned,
           profileIcon: agent?.icon,
+          bot: agent?.bot ? session.agent ?? undefined : undefined,
           parentProfile: parentProfileId
             ? { id: parentProfileId, label: parentProfileLabel ?? parentProfileId.replace(/^[^:]+:/, '') }
             : undefined,
@@ -642,7 +654,7 @@ export function profileSessionTitle(session: SessionRow, agents: OverviewAgentPr
   if (session.agent) {
     const profile = agents.get(session.agent)
     const profileSlug = session.agent.slice(session.agent.indexOf(':') + 1)
-    if (profile?.pinned && (!session.slug || session.slug === profileSlug)) return profile.label
+    if ((profile?.pinned || profile?.bot) && (!session.slug || session.slug === profileSlug)) return profile.label
   }
   return sessionDisplaySlug(session)
 }
@@ -1132,11 +1144,14 @@ export function sessionAccountName(session?: {
 
 export function overviewParents(cards: readonly OverviewCard[]): Map<string, string | undefined> {
   const parentById = new Map<string, string | undefined>()
+  const bots = new Set(cards.flatMap((card) => (card.bot ? [card.sessionId] : [])))
   for (const card of cards) {
     const sessionParent = card.session.parent_id?.trim() || undefined
+    // a bot leaves the chat that started it for the Bots section, unless that chat is a bot too
+    const leads = !!card.bot && !bots.has(sessionParent ?? '')
     // respect the session's actual parent_id so detaching a profile session moves it to root;
     // only parked sessions and parentless pins force root placement.
-    const keepParent = !card.isParked && (!card.pinned || !!card.parentProfile?.id)
+    const keepParent = !leads && !card.isParked && (!card.pinned || !!card.parentProfile?.id)
     parentById.set(card.sessionId, keepParent ? sessionParent : undefined)
   }
   return parentById

@@ -14,7 +14,7 @@ import { envValue } from './env'
 import { FIXTURE_NOW_MS } from './mock'
 import { fixtureSampleFiles, FRAME_CHART_DIMENSIONS } from './fixtureShareAssets'
 import type { Machine, Project, Session, Tree } from './types'
-import type { ApiAgentCatalog, ApiWorkflowCatalog } from './api'
+import type { ApiAgent, ApiAgentCatalog, ApiWorkflowCatalog } from './api'
 import type {
   InboxItemRow,
   LocalServerRow,
@@ -138,25 +138,25 @@ const FIXTURE_AGENT_CATALOG: ApiAgentCatalog = {
   agents: [{
     id: 'global:lead', name: 'lead', source: 'global', permissions: 'global:manager',
     runners: ['fixture-claude'], default_runner: 'fixture-claude', option_defaults: {},
-    lifecycle: { activation: 'manual', placement: 'machine', restart: 'never', auto_reap: false, project_activity: false },
+    lifecycle: { activation: 'manual', placement: 'project', restart: 'never', auto_reap: false, project_activity: false },
     presentation: { label: 'Lead', create_session: true, pinned: false, parked: false },
     runtime: { running: false, session_ids: [], stopped: false },
   }, {
     id: 'global:coordinator', name: 'coordinator', source: 'global', permissions: 'global:admin',
     runners: ['fixture-claude'], default_runner: 'fixture-claude', option_defaults: {},
-    lifecycle: { activation: 'manual', placement: 'machine', restart: 'never', auto_reap: false, project_activity: false },
+    lifecycle: { activation: 'manual', placement: 'project', restart: 'never', auto_reap: false, project_activity: false },
     presentation: { label: 'Coordinator', create_session: true, pinned: false, parked: false },
     runtime: { running: false, session_ids: [], stopped: false },
   }, {
     id: 'global:daily-sweep', name: 'daily-sweep', source: 'global', permissions: 'global:worker',
     runners: ['fixture-claude'], default_runner: 'fixture-claude', option_defaults: {},
-    lifecycle: { activation: 'manual', placement: 'machine', restart: 'never', auto_reap: false, project_activity: false },
+    lifecycle: { activation: 'manual', placement: 'project', restart: 'never', auto_reap: false, project_activity: false },
     presentation: { label: 'Daily sweep', create_session: true, pinned: false, parked: false },
     runtime: { running: false, session_ids: [], stopped: false },
   }, {
     id: 'global:monthly-sweep', name: 'monthly-sweep', source: 'global', permissions: 'global:worker',
     runners: ['fixture-claude'], default_runner: 'fixture-claude', option_defaults: {},
-    lifecycle: { activation: 'manual', placement: 'machine', restart: 'never', auto_reap: false, project_activity: false },
+    lifecycle: { activation: 'manual', placement: 'project', restart: 'never', auto_reap: false, project_activity: false },
     presentation: { label: 'Monthly sweep', create_session: true, pinned: false, parked: false },
     runtime: { running: false, session_ids: [], stopped: false },
   }, {
@@ -169,14 +169,24 @@ const FIXTURE_AGENT_CATALOG: ApiAgentCatalog = {
     option_defaults: {},
     lifecycle: {
       activation: 'manual',
-      placement: 'machine',
+      placement: 'project',
       restart: 'never',
       auto_reap: false,
       project_activity: false,
     },
     presentation: { label: 'Codex', create_session: false, pinned: false, parked: false },
     runtime: { running: false, session_ids: [], stopped: false },
-  }],
+  }, ...([
+    ['release-captain', 'Release captain', 'rocket/orange'],
+    ['support-triage', 'Support triage', 'message-circle/green'],
+    ['night-watch', 'Night watch', 'moon/yellow'],
+  ] as const).map(([name, label, icon]): ApiAgent => ({
+    id: `global:${name}`, name, source: 'global', permissions: 'global:manager',
+    runners: ['fixture-claude'], default_runner: 'fixture-claude', option_defaults: {},
+    lifecycle: { activation: 'manual', placement: 'network', restart: 'never', auto_reap: false, project_activity: false },
+    presentation: { label, icon, create_session: false, pinned: false, parked: true },
+    runtime: { running: false, session_ids: [], stopped: false },
+  }))],
 }
 
 const FIXTURE_WORKFLOW_CATALOG: ApiWorkflowCatalog = {

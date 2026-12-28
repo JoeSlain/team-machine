@@ -549,7 +549,7 @@ pub(super) async fn tree_enabled_save_handler(
     axum::Json(body): axum::Json<crate::tree::Setting>,
 ) -> Result<axum::Json<serde_json::Value>, ApiError> {
     require_automation_operator(&state, &actor)?;
-    if folder == "models"
+    if matches!(folder.as_str(), "models" | "agents")
         && let Ok(writer) = crate::global_context::credential_writer()
         && writer != state.machine_id.as_ref()
     {
@@ -558,17 +558,27 @@ pub(super) async fn tree_enabled_save_handler(
             crate::authorization::Action::PolicyWrite,
             &crate::authorization::Resource::machine(&writer),
         )?;
-        let payload = cloud_command(
+        // the writer publishes to git before it answers. an icon is already on screen, so once
+        // it is queued it is saved, and it stays queued while the writer is away.
+        let icon = matches!(body, crate::tree::Setting::Icon { .. });
+        let sent = cloud_command_with_expiry(
             &state,
             writer,
             None,
             crate::fleet::CommandKind::ModelSettingSave,
             serde_json::json!({ "name":name, "change":body }),
             None,
+            icon.then(|| crate::session::now_ms() + 24 * 60 * 60 * 1_000),
         )
-        .await
-        .map_err(fleet_error_to_api)?;
-        return Ok(axum::Json(payload));
+        .await;
+        return match sent {
+            Err(error)
+                if icon && error.code == crate::fleet::FleetErrorCode::EnqueuedUnacknowledged =>
+            {
+                Ok(axum::Json(serde_json::json!({ "publish_required": false })))
+            }
+            sent => sent.map(axum::Json).map_err(fleet_error_to_api),
+        };
     }
     let publish_required =
         tokio::task::spawn_blocking(move || crate::tree::save_setting(&folder, &name, body))

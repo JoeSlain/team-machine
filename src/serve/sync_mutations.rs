@@ -620,6 +620,15 @@ pub(super) async fn apply_sync_mutation(
             )
             .await?;
         }
+        DaemonMutation::MachineSetAgentIcon(input) => {
+            let _ = tree_enabled_save_handler(
+                State(state),
+                Extension(actor),
+                Path(("agents".into(), input.name)),
+                axum::Json(crate::tree::Setting::Icon { icon: input.icon }),
+            )
+            .await?;
+        }
         DaemonMutation::WorktreeSpawn(_) => unreachable!("worktree actions use the journal worker"),
         // the failed row was deleted inside the push transaction (`sync::mutation::seed_rows`). a queued
         // app send comes back out of the mailbox first; one already on its way lands and settles as sent.

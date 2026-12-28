@@ -147,114 +147,48 @@ export function sessionMenuActions({
     })
   }
 
-  if (IS_MOBILE && isLive(session) && session.harness !== 'shell') {
-    actions.push({
-      id: 'people',
-      title: 'People…',
-      onSelect: () => openPeopleSheet({
-        id: sessionId,
-        title: sessionTitle(session),
-        kind: session.launch_receipt?.holder ? 'bot' : 'chat',
-        helpers: getSessions().some(row => row.parent_id === sessionId),
-      }),
-    })
-  }
-
-  actions.push({
-    id: 'copy-session-id',
-    title: 'Copy Session ID',
-    onSelect: () => {
-      void One.Clipboard.setString(sessionId)
-      void One.Haptics.impact('soft')
-    },
-  })
-
-  if (handoffSheet) {
-    actions.push({
-      kind: 'submenu',
-      id: 'handoff-session',
-      title: 'Handoff',
-      items: [
-        {
-          id: 'handoff-quick',
-          title: 'Quick Handoff',
-          onSelect: () => {
-            void One.Haptics.impact('soft')
-            startQuickHandoff(sessionId, async (requestId) =>
-              (await commands.handoffReplaceSession(session, { requestId }, 'summary', '')).sessionId,
-            )
-          },
-        },
-        { id: 'handoff-replacement', title: 'Replace', onSelect: handoffSheet.onReplacement },
-        { id: 'handoff-additional', title: 'Fork', onSelect: handoffSheet.onAdditional },
-      ],
-    })
-  }
-
+  const organize: MenuAction[] = []
   if (onOrganize) {
-    actions.push({
-      kind: 'submenu',
-      id: 'organize-session',
-      title: 'Organize',
-      items: [
-        {
-          id: 'detach-session',
-          title: 'Detach',
-          disabled: !session.parent_id?.trim(),
-          onSelect: () => {
-            runSessionActionWithFeedback(() => commands.detachSession(sessionId), 'Could not detach session')
-          },
+    organize.push(
+      {
+        id: 'detach-session',
+        title: 'Detach',
+        disabled: !session.parent_id?.trim(),
+        onSelect: () => {
+          runSessionActionWithFeedback(() => commands.detachSession(sessionId), 'Could not detach session')
         },
-        { id: 'reparent-session', title: 'Reparent', onSelect: onOrganize },
-        {
-          id: 'rename-session',
-          title: 'Rename',
-          onSelect: () => {
-            Alert.prompt(
-              'Rename session',
-              undefined,
-              [
-                { text: 'Cancel', style: 'cancel' },
-                {
-                  text: 'Rename',
-                  onPress: (name?: string) => {
-                    const trimmed = (name ?? '').trim()
-                    if (!trimmed) return
-                    runSessionActionWithFeedback(
-                      () => commands.renameSession(sessionId, trimmed),
-                      'Could not rename session'
-                    )
-                  },
-                },
-              ],
-              'plain-text',
-              sessionDisplaySlug(session)
-            )
-          },
-        },
-      ],
-    })
-  }
-
-  if (isLive(session)) {
-    const keepWorking = (id: string, title: string, goal: string, until: string) => ({
-      id: `keep-working-${id}`,
-      title,
-      onSelect: () => {
-        askAgent(sessionId, `Keep working until this account ${goal}, then stop. \`tm wait --usage ${until}\` wakes you then.`)
-        onAsked?.()
       },
-    })
-    actions.push({
-      kind: 'submenu',
-      id: 'keep-working',
-      title: 'Keep Working',
-      items: [
-        keepWorking('pace', 'Until on Pace', 'is on pace', 'pace'),
-        ...[50, 30, 10].map((left) => keepWorking(`${left}`, `Until ${left}% Left`, `has ${left}% of its limit left`, `${left}`)),
-      ],
-    })
-    actions.push({
+      { id: 'reparent-session', title: 'Reparent', onSelect: onOrganize },
+      {
+        id: 'rename-session',
+        title: 'Rename',
+        onSelect: () => {
+          Alert.prompt(
+            'Rename session',
+            undefined,
+            [
+              { text: 'Cancel', style: 'cancel' },
+              {
+                text: 'Rename',
+                onPress: (name?: string) => {
+                  const trimmed = (name ?? '').trim()
+                  if (!trimmed) return
+                  runSessionActionWithFeedback(
+                    () => commands.renameSession(sessionId, trimmed),
+                    'Could not rename session'
+                  )
+                },
+              },
+            ],
+            'plain-text',
+            sessionDisplaySlug(session)
+          )
+        },
+      },
+    )
+  }
+  if (isLive(session)) {
+    organize.push({
       kind: 'submenu',
       id: 'move-to-machine',
       title: 'Move to Machine',
@@ -278,7 +212,7 @@ export function sessionMenuActions({
 
   // a chat with no checkout started outside any project, and can continue inside one.
   if (session.cwd?.trim() && !session.worktree_id) {
-    actions.push({
+    organize.push({
       kind: 'submenu',
       id: 'move-to-project',
       title: 'Move to Project',
@@ -300,6 +234,105 @@ export function sessionMenuActions({
     })
   }
 
+  if (organize.length) {
+    actions.push({ kind: 'submenu', id: 'organize-session', title: 'Organize', items: organize })
+  }
+
+  if (handoffSheet) {
+    actions.push({
+      kind: 'submenu',
+      id: 'handoff-session',
+      title: 'Handoff',
+      items: [
+        {
+          id: 'handoff-quick',
+          title: 'Quick Handoff',
+          onSelect: () => {
+            void One.Haptics.impact('soft')
+            startQuickHandoff(sessionId, async (requestId) =>
+              (await commands.handoffReplaceSession(session, { requestId }, 'summary', '')).sessionId,
+            )
+          },
+        },
+        { id: 'handoff-replacement', title: 'Replace', onSelect: handoffSheet.onReplacement },
+        { id: 'handoff-additional', title: 'Fork', onSelect: handoffSheet.onAdditional },
+      ],
+    })
+  }
+
+  const more: MenuAction[] = []
+  if (IS_MOBILE && isLive(session) && session.harness !== 'shell') {
+    more.push({
+      id: 'people',
+      title: 'People…',
+      onSelect: () => openPeopleSheet({
+        id: sessionId,
+        title: sessionTitle(session),
+        kind: session.launch_receipt?.holder ? 'bot' : 'chat',
+        helpers: getSessions().some(row => row.parent_id === sessionId),
+      }),
+    })
+  }
+
+  if (isLive(session)) {
+    const keepWorking = (id: string, title: string, goal: string, until: string) => ({
+      id: `keep-working-${id}`,
+      title,
+      onSelect: () => {
+        askAgent(sessionId, `Keep working until this account ${goal}, then stop. \`tm wait --usage ${until}\` wakes you then.`)
+        onAsked?.()
+      },
+    })
+    more.push({
+      kind: 'submenu',
+      id: 'keep-working',
+      title: 'Keep Working',
+      items: [
+        keepWorking('pace', 'Until on Pace', 'is on pace', 'pace'),
+        ...[50, 30, 10].map((left) => keepWorking(`${left}`, `Until ${left}% Left`, `has ${left}% of its limit left`, `${left}`)),
+      ],
+    })
+  }
+
+  more.push({
+    id: 'copy-session-id',
+    title: 'Copy Session ID',
+    onSelect: () => {
+      void One.Clipboard.setString(sessionId)
+      void One.Haptics.impact('soft')
+    },
+  })
+
+  if (!isClosed && canRestart) more.push({
+    id: 'restart-session',
+    title: 'Restart Session',
+    onSelect: () => {
+      Alert.alert(
+        'Restart session',
+        'This restarts the agent in place with its conversation and context.',
+        [
+          { text: 'Cancel', style: 'cancel' },
+          {
+            text: 'Restart',
+            onPress: () => {
+              void One.Haptics.impact('soft')
+              commands.restartSession(session).then(
+                (result) => {
+                  onAfterRestart?.(result.new_id)
+                },
+                (err) => {
+                  Alert.alert('Could not restart session', err instanceof Error ? err.message : String(err))
+                }
+              )
+            },
+          },
+        ]
+      )
+    },
+  })
+
+  actions.push({ kind: 'submenu', id: 'more-session', title: 'More', items: more })
+
   if (isClosed) {
     actions.push({
       id: 'resume-session',
@@ -315,33 +348,6 @@ export function sessionMenuActions({
       },
     })
   } else {
-    if (canRestart) actions.push({
-      id: 'restart-session',
-      title: 'Restart Session',
-      onSelect: () => {
-        Alert.alert(
-          'Restart session',
-          'This restarts the agent in place with its conversation and context.',
-          [
-            { text: 'Cancel', style: 'cancel' },
-            {
-              text: 'Restart',
-              onPress: () => {
-                void One.Haptics.impact('soft')
-                commands.restartSession(session).then(
-                  (result) => {
-                    onAfterRestart?.(result.new_id)
-                  },
-                  (err) => {
-                    Alert.alert('Could not restart session', err instanceof Error ? err.message : String(err))
-                  }
-                )
-              },
-            },
-          ]
-        )
-      },
-    })
     actions.push({
       id: 'close-session',
       title: 'End Session',

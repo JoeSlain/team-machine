@@ -1,5 +1,6 @@
 import { One, style, useSafeAreaInsets } from 'one'
 import { iOS } from 'one/ios'
+import * as UI from 'one/ui'
 import { useCallback, useLayoutEffect, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { column, fill } from '~/interface/layout'
 import { useWhatsNewOpen } from '~/interface/platform/ota-update-notification'
@@ -11,6 +12,7 @@ import { useStableCallback } from '~/interface/tm/useStableCallback'
 import { dismissExpandedPipCards } from '../pipDismiss'
 import { useDockBesideChat } from './dockSheetColumn'
 import { useDockSheetPlacement } from './dockSheetPlacement'
+import { SheetSides } from '~/interface/platform/SheetSides'
 
 // the phone's one bottom sheet. it is presented once above the root stack, so
 // moving between Home's places and a chat never dismisses or re-presents it:
@@ -87,7 +89,9 @@ export function DockSheetContent({ name, initial, openRoute, children }: DockOwn
   }, [name, open, start])
   return (
     <Portal hostName={`${HOST}:${name}`} name={`dock-sheet:${name}`} style={content}>
-      {children}
+      {/* the sheet keeps its own edges, not the window's: at half height it clears the Duo's side
+          column, and over the open Duo's list it never meets it */}
+      <UI.SafeArea.Provider {...page}>{children}</UI.SafeArea.Provider>
     </Portal>
   )
 }
@@ -140,6 +144,7 @@ export function DockSheet() {
       presentationContentInteraction="scrolls"
     >
       <div {...page} data-testid="dock-sheet">
+        <SheetSides />
         <PortalHost name={`${HOST}:${shown}`} style={content} />
       </div>
     </Swift.Sheet>

@@ -55,6 +55,7 @@ import { nowMs } from '~/features/tm/now'
 import { InsetListRow } from './InsetListRow.native'
 import { column, fill } from '~/interface/layout'
 import { pushWithViewTransition, taskTransitionName, useActiveViewTransition } from './viewTransition'
+import { SheetSides } from '~/interface/platform/SheetSides'
 
 const Swift = iOS
 const ROW_INDENT = 22
@@ -928,6 +929,7 @@ function TaskDetail({
       presentationDragIndicator="visible"
       presentationContentInteraction="scrolls"
     >
+      <SheetSides />
       <Swift.NavigationStack
         style={{ flex: 1 }}
         swiftStyle={{ navigationTitleWithText: 'Send to Agent', navigationBarTitleDisplayMode: 'inline' }}

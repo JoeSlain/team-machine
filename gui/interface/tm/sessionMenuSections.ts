@@ -1,7 +1,7 @@
 import { loadMenuActions, type MenuAction } from './menuActions'
 
 const CONTROL_ACTION_IDS = new Set(['final-updates', 'session-effort', 'session-speed', 'toggle-fast-mode'])
-const LIFECYCLE_ACTION_IDS = new Set(['restart-session', 'resume-session', 'close-session'])
+const LIFECYCLE_ACTION_IDS = new Set(['resume-session', 'close-session'])
 
 // a session's actions as every session menu groups them: everyday actions, then
 // controls, then lifecycle last, as menus end on their destructive item. a menu opening upward from a bottom bar passes reverse, so the

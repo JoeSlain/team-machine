@@ -543,6 +543,7 @@ export function buildDemoFixture() {
       projectId: project.id, cwd: project.path, harness, model, runner: `fixture-${harness}`, participantIds: [harness], runnerOptions: chat.speed ? { 'service-tier': chat.speed } : {},
       agentCommands: harness === 'agy' ? GEMINI_COMMANDS : undefined,
       parentId: chat.parent ? idBySlug.get(chat.parent) : undefined,
+      agent: chat.agent,
       awaitingAnswer,
       pendingQuestion,
       launchAccount: {

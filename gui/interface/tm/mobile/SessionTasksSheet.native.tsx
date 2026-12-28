@@ -2,6 +2,7 @@ import { useIsFocused } from 'one'
 import { iOS } from 'one/ios'
 import { memo, useState, type ReactElement } from 'react'
 import { BoardTasks } from './next/BoardTasks.native'
+import { SheetSides } from '~/interface/platform/SheetSides'
 
 const Swift = iOS
 
@@ -25,6 +26,7 @@ export const SessionTasksSheet = memo(function SessionTasksSheet({
         presentationDetents={['medium', 'large']}
         presentationDragIndicator="visible"
       >
+        <SheetSides />
         {open ? <BoardTasks sessionId={sessionId} /> : null}
       </Swift.Sheet>
     </>

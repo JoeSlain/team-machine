@@ -1,13 +1,11 @@
-- See what an agent says it is doing, and what each command is for.
-- Mark up a picture before you send it.
-- Snooze a chat until a time you pick, and fold old chats away.
-- Start a chat without a project, and move it into one later.
-- A chat shows its pull request, and its agent can watch it for you.
-- Ask an agent to keep working until it reaches a usage limit.
-- Use an API key as an account, and see how fast each account is being used.
-- Paste a key into a message and Team Machine offers to hide it.
-- Dictation can be tidied by a model you choose. It's off until you turn it on.
-- Dashboard widgets open into full pages.
-- Swiping back from a page inside a page now takes one swipe.
-- Fixed the chat list jumping when you return to it.
+- Bots have their own section, each with an icon you can change.
+- Group and filter chats by what they need.
+- Commits show the agent and model that made them, and open the chat.
+- Holding a chat or a bot opens a shorter menu.
+- On a closed iPhone Duo, sheets use the full width.
+- The dashboard fits its sheet, with Edit under the last widget.
+- A finished background job is one quiet line in a chat.
+- Code stays drawn when you scroll a commit fast to its end.
+- Fixed Home jumping to the bottom, and rows moving while closed agents reload.
+- Fixed the app opening on the wrong screen after unfolding.
 - Some of these need the latest Team Machine on your Mac.

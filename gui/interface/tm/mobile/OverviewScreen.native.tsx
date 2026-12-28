@@ -47,7 +47,7 @@ import {
   useTeamMachineConnection,
   useTeamMachineOnboardingSyncLoaded,
 } from '~/features/tm/store'
-import { parkedAgents, spawnIntentForSession } from '~/features/tm/spawnModel'
+import { spawnIntentForSession } from '~/features/tm/spawnModel'
 import {
   cloudSyncPresentation,
   useCloudTransportStatus,
@@ -110,7 +110,7 @@ import { dismissMobileKeyboard } from '~/interface/tm/mobile/keyboardControl'
 import { hasTerminal, isLive, isStopping, isTerminalOnly, isWorker, SESSION_STOPPING } from '~/features/tm/sessionView'
 import type { SessionRow } from '~/features/tm/zeroSchema'
 import { pullHttpPullTransports, useQuery } from '~/features/tm/zeroClient'
-import { mobileParkedSessionRoster } from '~/features/tm/data/session/queries'
+import { useParkedRows } from '../useParkedRows'
 import { sessionDisplaySlug } from '../workspaceModel'
 import { descendantSessionIds, machineMoveTargets, organizeCandidateTargets } from './sessionPlacementTargets'
 import { openMobileIssueReporter } from './mobileDiagnostics'
@@ -696,44 +696,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
     setOwnerStatusOpen(true)
   }, [])
   const agentPresentations = useOverviewAgentPresentations(machineConfigCatalogs.rows)
-  // parked agents keep their latest ended session on the board: ids from the
-  // published catalogs, rows from the windowless parked roster query. an
-  // agent with a live session shows that row, never its parked history.
-  const parkedAgentIds = useMemo(() => parkedAgents(machineConfigCatalogs.rows), [machineConfigCatalogs.rows])
-  const [parkedRoster, parkedResult] = useQuery(mobileParkedSessionRoster, { agents: parkedAgentIds }, { enabled: boardActive && parkedAgentIds.length > 0 })
-  // coming back to the board asks again. until the whole answer is in, the last one stands:
-  // a partial one drops a closed agent's row and sends the chats under it to another group.
-  const parkedAsking = parkedAgentIds.length > 0 && parkedResult.type === 'unknown'
-  const parkedAnswer = useHeldValue<typeof parkedRoster>(
-    (previous) => previous?.length && parkedAsking ? previous : parkedRoster,
-    [parkedAsking, parkedRoster],
-  )
-  const parkedRows = useHeldValue<readonly SessionRow[]>(
-    (previous) => {
-      if (previous && !boardActive) return previous
-      if (!parkedAnswer?.length) return NO_SESSION_ROWS
-      const liveAgents = new Set<string>()
-      for (const session of sessions.liveRows) {
-        const agent = session.agent?.trim()
-        if (agent) liveAgents.add(agent)
-      }
-      const seen = new Set<string>()
-      const rows: SessionRow[] = []
-      for (const row of parkedAnswer) {
-        const session: SessionRow = row.metadata
-        const agent = session.agent?.trim()
-        if (!agent || seen.has(agent) || liveAgents.has(agent)) continue
-        seen.add(agent)
-        rows.push(session)
-      }
-      if (!rows.length) return NO_SESSION_ROWS
-      if (previous && previous.length === rows.length && rows.every((row, i) => row === previous[i])) {
-        return previous
-      }
-      return rows
-    },
-    [boardActive, parkedAnswer, sessions.liveRows],
-  )
+  const { parkedRows, parkedAsking } = useParkedRows(machineConfigCatalogs.rows, sessions.liveRows, boardActive)
   const parkedRowIds = useMemo(() => new Set(parkedRows.map((row) => row.id)), [parkedRows])
   const builtCards = useHeldOverviewBuild(
     boardActive,

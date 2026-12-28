@@ -1266,8 +1266,8 @@ export class TeamMachineClient {
     return this.put<ApiSpeechConfig>('/api/config/speech', config)
   }
 
-  // turns a shipped schedule or a model on or off in the config tree
-  async saveTreeSetting(folder: 'schedules' | 'models', name: string, change: import('./fleetPolicy').TreeSetting) {
+  // saves one setting of a schedule, model or agent in the config tree
+  async saveTreeSetting(folder: 'schedules' | 'models' | 'agents', name: string, change: import('./fleetPolicy').TreeSetting) {
     return this.put<{ publish_required: boolean }>(`/api/config/${folder}/${encodeURIComponent(name)}`, change)
   }
 

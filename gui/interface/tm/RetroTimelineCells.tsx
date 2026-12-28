@@ -30,14 +30,13 @@ const age = style(detail, { flexShrink: 0, marginLeft: 'auto', fontVariantNumeri
 const body = style(lines[2], { fontSize: 14, lineHeight: '17px' })
 const unread = style({ width: 6, height: 6, flexShrink: 0, borderRadius: 3, backgroundColor: '#408ee0', alignSelf: 'center' })
 
-export function RetroTimelineCells({ card, title, summary, time, attention, nested = false, children }: {
+export function RetroTimelineCells({ card, title, summary, time, attention, nested = false }: {
   card: OverviewCard
   nested?: boolean
   title: string
   summary: string
   time: string
   attention?: AttentionKind
-  children?: ReactNode
 }) {
   const tone = harnessBrand(card.session.harness)?.tile ?? '#526981'
   return (
@@ -59,7 +58,6 @@ export function RetroTimelineCells({ card, title, summary, time, attention, nest
         </div>
         <Skinned as="span" skin="retro.timeline.body" {...body}>{summary}</Skinned>
       </div>
-      {children}
     </>
   )
 }

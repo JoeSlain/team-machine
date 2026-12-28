@@ -2,6 +2,7 @@ import { systemColor, type SFSymbolName } from 'one'
 import { iOS } from 'one/ios'
 import { startTransition, useCallback, useEffect, useState, type ReactNode } from 'react'
 import { useHeldValue } from './mobile/useStableMenuActions'
+import { SheetSides } from '~/interface/platform/SheetSides'
 
 const Swift = iOS
 const ACTIVE_LEADING_STYLE = { buttonStyle: 'borderedProminent', tint: systemColor.systemBlue } as const
@@ -97,6 +98,7 @@ export function NativeFormSheet({
       presentationDragIndicator="visible"
       presentationContentInteraction="scrolls"
     >
+      <SheetSides />
       <Swift.NavigationStack
         style={{ flex: 1 }}
         swiftStyle={{
@@ -104,8 +106,9 @@ export function NativeFormSheet({
           navigationBarTitleDisplayMode: 'inline',
           // one runs a presented sheet's content under the home indicator and gives a
           // form that reaches into it a bottom content margin, but the stack lays its
-          // root out inside the safe area, so the form would stop above the indicator.
-          ignoresSafeAreaWithRegionsAndEdgesAndAlignment: { regions: 'container', edges: 'bottom', alignment: null },
+          // root out inside the safe area, so the form would stop above the indicator, and
+          // short of the bar's buttons beside a side strip.
+          ignoresSafeAreaWithRegionsAndEdgesAndAlignment: { regions: 'container', edges: 'all', alignment: null },
         }}
       >
         <Swift.Toolbar>

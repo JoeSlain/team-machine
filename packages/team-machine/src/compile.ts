@@ -291,12 +291,14 @@ export async function compile(roots: string[], machine: { id: string; label: str
 
   const registries: Obj[] = []
   let preferences: Obj = {}
+  let agentSettings: Obj = {}
   for (const root of roots) {
     const path = join(root, 'fleet.json')
     if (!existsSync(path)) continue
     sources.add(path)
-    const { access, model_settings, ...registry } = JSON.parse(readFileSync(path, 'utf8')) ?? {}
+    const { access, model_settings, agent_settings, ...registry } = JSON.parse(readFileSync(path, 'utf8')) ?? {}
     if (model_settings) preferences = merge(preferences, model_settings, true)
+    if (agent_settings) agentSettings = merge(agentSettings, agent_settings, true)
     registries.push(registry)
   }
 
@@ -475,7 +477,9 @@ export async function compile(roots: string[], machine: { id: string; label: str
     if (!id.startsWith('agents/')) continue
     const name = id.slice('agents/'.length)
     sources.add(file)
-    const spec: AgentSpec = await load(file, 'agent')
+    const loaded: AgentSpec = await load(file, 'agent')
+    // the icon a person picked in the app wins over the one in the agent's file
+    const spec = { ...loaded, icon: agentSettings[name]?.icon ?? loaded.icon }
     const instructionsFile = basename(file) === 'agent.ts' ? join(file, '..', 'instructions.md') : null
     const instructions = instructionsFile && existsSync(instructionsFile) ? readFileSync(instructionsFile, 'utf8') : ''
     if (instructionsFile && existsSync(instructionsFile)) sources.add(instructionsFile)

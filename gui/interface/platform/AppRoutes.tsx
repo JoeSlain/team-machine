@@ -31,6 +31,7 @@ import { useRegularWidth } from '~/interface/tm/mobile/foldable'
 import { ChatsStartup } from '~/interface/tm/mobile/next/ChatsStartup'
 import { AccessProvider } from '~/features/tm/access/access'
 import { PeopleSheetHost } from '~/interface/tm/access/PeopleSheet'
+import { BotIconSheetHost } from '~/interface/tm/BotIconButton'
 import { DockSheet } from '~/interface/tm/mobile/next/DockSheet'
 import { openChat, openFocusedChat } from '~/interface/tm/mobile/next/openFocusedChat'
 import { MainChatReturnSelectionContext, mainChatReturnSelection } from '~/interface/tm/mobile/mainChatOrder'
@@ -146,6 +147,7 @@ const AppRouteStack = memo(function AppRouteStack({ chatsStartup }: { chatsStart
                 <RootRouteStack />
                 <DockSheet />
                 <PeopleSheetHost />
+                <BotIconSheetHost />
               </SiteCardProvider>
             </FloatingPipProvider>
           </SharedMobileComposerProvider>
