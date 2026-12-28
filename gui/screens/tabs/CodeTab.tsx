@@ -11,7 +11,7 @@ import * as UI from 'one/ui'
 import { useWorkspaceWide } from '~/interface/tm/useWorkspaceWindow'
 import { IS_ANDROID, IS_MACOS, IS_MOBILE, IS_WEB } from '~/features/tm/platform'
 import { useWorkspaceRoute } from '~/interface/tm/workspace/useWorkspaceRoute'
-import { useSessions } from '~/features/session/useSession'
+import { useSession, useSessions } from '~/features/session/useSession'
 import { type ApiChangeSet, type ApiGitCommitSummary, type ApiWorktreeGitOverview } from '~/features/tm/api'
 import { cloudConnectionMode, fetchActiveCloudWorktreeJSON } from '~/features/tm/cloud/cloudConnectionRuntime'
 import { changeSetToFiles } from '~/features/workspace/changeModel'
@@ -67,6 +67,8 @@ import { clearingTabBar, column, fill, quietScroll, row, scrollY, singleLine, te
 import { useMountAsScrolled } from '~/interface/useMountAsScrolled'
 import { ink } from '~/interface/ink'
 import { codeDetailSubtitle, FolderRows, PressRow, StatusLine, type Tone } from '~/interface/tm/codeRows'
+import { SessionMention } from '~/interface/tm/MentionText'
+import { SessionMarks } from '~/interface/tm/SessionModelChip'
 
 const codeSidebar = style(column, {
   flexShrink: 0, height: '100%', minHeight: 0, overflow: 'hidden', backgroundColor: 'var(--color1)',
@@ -169,6 +171,8 @@ const codeDetailColumn = style(column, fill, {
 })
 
 const codeDetailText = style(textSize[5], singleLine, { fontWeight: '600' })
+
+const codeDetailChat = style(row, textSize[2], { minWidth: 0 })
 
 const emptyDetailColumn = style(column, fill, {
   alignItems: 'center',
@@ -1006,16 +1010,9 @@ function CommitRows({
           {group.rows.map((row) => {
             const selected = selection?.kind === 'commit' && selection.sha === row.sha
             return (
-              <PressRow
+              <CommitRow
                 key={row.sha}
-                label={row.subject}
-                detail={[row.author, clockTime(commitStamp(row))].filter(Boolean).join(', ')}
-                lines={2}
-                trailing={
-                  <span {...(selected ? selectedCommitRowsText : commitRowsText)}>
-                    {row.short_sha}
-                  </span>
-                }
+                commit={row}
                 selected={selected}
                 onPress={() => onSelect({ kind: 'commit', sha: row.sha })}
               />
@@ -1024,6 +1021,22 @@ function CommitRows({
         </div>
       ))}
     </>
+  )
+}
+
+// who made a commit: its chat's name and model, or the git author when no chat did.
+function CommitRow({ commit, selected, onPress }: { commit: ApiGitCommitSummary; selected: boolean; onPress: () => void }) {
+  const chat = useSession(commit.sessions?.[0]).session
+  return (
+    <PressRow
+      label={commit.subject}
+      detail={[clockTime(commitStamp(commit)), chat?.slug ?? commit.author].filter(Boolean).join(', ')}
+      mark={chat ? <SessionMarks session={chat} /> : null}
+      lines={2}
+      trailing={<span {...(selected ? selectedCommitRowsText : commitRowsText)}>{commit.short_sha}</span>}
+      selected={selected}
+      onPress={onPress}
+    />
   )
 }
 
@@ -1082,6 +1095,7 @@ export function CodeSelectionDetail({
   )
   const diff = useCommitDiff(sha, projectId, IS_WEB)
   const files = diff.status === 'ready' ? diff.diff.files : []
+  const commitChat = useSession(diff.status === 'ready' ? diff.diff.sessions?.[0] : undefined).session
   const title = detailTitle(selection, diff)
   const subtitle = detailSubtitle(selection, diff, change, repoName)
   const header = (
@@ -1093,9 +1107,14 @@ export function CodeSelectionDetail({
       ) : null}
       <div {...codeDetailColumn}>
         <span {...codeDetailText}>{title}</span>
+        {commitChat ? (
+          <div {...codeDetailChat}>
+            <SessionMention id={commitChat.id} label={commitChat.slug ?? commitChat.id} marks={commitChat} />
+          </div>
+        ) : null}
         {subtitle ? <span {...codeDetailSubtitle}>{subtitle}</span> : null}
       </div>
-      {chatId ? (
+      {chatId && !commitChat ? (
         <IconButton label="Open chat" onPress={() => onOpenSession(chatId)}>
           <MessageCircle size={16} color="color11" />
         </IconButton>

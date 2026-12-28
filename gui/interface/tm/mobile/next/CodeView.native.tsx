@@ -18,6 +18,8 @@ import { askAboutCheck, askToWatch, readPullRequest, type PullRequest } from '~/
 import { useReviewRead } from '~/features/tm/useReviewRead'
 import { openExternalUrl } from '~/interface/platform/siteActions'
 import { askAgent } from '../../askAgent'
+import { SessionMarks, sessionModelEffortLabel } from '../../SessionModelChip'
+import { openMobileChat } from '../openMobileChat'
 import { cloudConnectionMode, fetchActiveCloudWorktreeJSON } from '~/features/tm/cloud/cloudConnectionRuntime'
 import { changeSetFilesToFiles, changeSetToFiles } from '~/features/workspace/changeModel'
 import {
@@ -487,7 +489,6 @@ const CodeViewContent = memo(function CodeViewContent({
         ) : (
           <CommitRow
             {...item}
-            sha={item.shortSha}
             knownSlug={item.session ? sessionById.get(item.session)?.slug : undefined}
           />
         )}
@@ -1229,19 +1230,22 @@ const landedAt = (ms: number, now?: number) => `${dayHeading(ms, now)} ${clockTi
 
 const CodeTabActiveContext = createContext(true)
 
-function UnknownCommitAgent({
-  scope,
-  session,
-  author,
-}: {
+// who made a commit: its chat's name and model, or the git author when no chat did.
+function CommitBy({ scope, session, author, knownSlug }: {
   scope?: string
-  session: string
+  session?: string
   author?: string | null
+  knownSlug?: string | null
 }) {
   const active = useContext(CodeTabActiveContext)
   const row = useSession(active ? session : undefined).session
-  const by = row?.slug ?? session ?? author
-  return <div {...commitBy}>{[scope, by].filter(Boolean).join(', ')}</div>
+  const by = row?.slug ?? knownSlug ?? author
+  return (
+    <div {...commitWho}>
+      <div {...commitBy}>{[scope, by].filter(Boolean).join(', ')}</div>
+      {row ? <SessionMarks session={row} /> : null}
+    </div>
+  )
 }
 
 const CommitRow = memo(function CommitRow({
@@ -1249,31 +1253,23 @@ const CommitRow = memo(function CommitRow({
   when,
   session,
   author,
-  sha,
   knownSlug,
 }: {
   subject: string
   when: string
   session?: string
   author?: string | null
-  sha: string
   knownSlug?: string | null
 }) {
   const kind = commitKind(subject)
-  const by = knownSlug ?? author
   return (
     <div {...commitRow}>
       <HostedSymbol name={kind.symbol} size={17} color={kind.color} alignment="leading" box={22} />
       <div {...codeRowLines}>
         <div {...commitTitle}>{kind.title}</div>
         <div {...commitMeta}>
-          {session && !knownSlug ? (
-            <UnknownCommitAgent scope={kind.scope} session={session} author={author} />
-          ) : (
-            <div {...commitBy}>{[kind.scope, by].filter(Boolean).join(', ')}</div>
-          )}
+          <CommitBy scope={kind.scope} session={session} author={author} knownSlug={knownSlug} />
           <div {...branchAge}>{when}</div>
-          <div {...commitSha}>{sha.slice(0, 7)}</div>
         </div>
       </div>
     </div>
@@ -1283,8 +1279,8 @@ const CommitRow = memo(function CommitRow({
 const commitRow = style(row, { alignItems: 'flex-start', gap: 12 })
 const commitTitle = style(lines[2], { fontFamily: 'var(--f-family)', fontSize: 17, lineHeight: '22px', color: systemColor.label })
 const commitMeta = style(row, { alignItems: 'center', gap: 6 })
-const commitBy = style(singleLine, fill, { fontFamily: 'var(--f-family)', fontSize: 13, lineHeight: '16px', color: systemColor.secondaryLabel })
-const commitSha = style(singleLine, { flexShrink: 0, fontFamily: 'ui-monospace, Menlo, monospace', fontSize: 13, lineHeight: '16px', color: systemColor.tertiaryLabel })
+const commitWho = style(row, fill, { alignItems: 'center', gap: 5, minWidth: 0 })
+const commitBy = style(singleLine, { flexShrink: 1, minWidth: 0, fontFamily: 'var(--f-family)', fontSize: 13, lineHeight: '16px', color: systemColor.secondaryLabel })
 
 // a conventional subject, "fix(gui): keep the bar", reads as its sentence under
 // a symbol for its kind, with the scope beside its author.
@@ -1358,7 +1354,7 @@ function CommitDiff({ sha, projectId, top: headerHeight }: { sha: string; projec
     )
   }
   if (state.status === 'error') return <div {...diffStatus} style={{ ...edges, paddingTop: top + 20, color: systemColor.systemRed }}>{state.message}</div>
-  const { files, subject } = state.diff
+  const { files, subject, sessions } = state.diff
   return (
     <DiffList
       files={files}
@@ -1366,10 +1362,30 @@ function CommitDiff({ sha, projectId, top: headerHeight }: { sha: string; projec
       header={(
         <div {...commitSubject} style={edges}>
           {subject}
+          <CommitChat session={sessions?.[0]} />
           {files.length ? null : <span {...worktreeDiffNotice}>No changes</span>}
         </div>
       )}
     />
+  )
+}
+
+// the chat that made the commit. a tap opens it.
+function CommitChat({ session }: { session?: string }) {
+  const chat = useSession(session).session
+  if (!chat) return null
+  return (
+    <CodeRow
+      testID="commit-chat"
+      chevron="chevron.right"
+      trailing={<div {...commitModel}>{sessionModelEffortLabel(chat)}</div>}
+      onPress={() => void openMobileChat(chat.id)}
+    >
+      <div {...commitChatName}>
+        <div {...commitChatSlug}>{chat.slug ?? chat.title}</div>
+        <SessionMarks session={chat} />
+      </div>
+    </CodeRow>
   )
 }
 
@@ -1379,5 +1395,8 @@ const DISC_SYMBOL = { ...CONTROL_ROW_SYMBOL, frameWithWidthAndHeightAndAlignment
 const SHEET_FETCHING = { controlSize: 'small', padding: 9 } as const
 
 const commitSubject = style(column, { gap: 8, fontSize: 17, lineHeight: '22px', fontWeight: '600', color: systemColor.label, paddingTop: 8, paddingBottom: 6 })
+const commitChatName = style(row, { alignItems: 'center', gap: 6, minWidth: 0, minHeight: 36 })
+const commitChatSlug = style(singleLine, { flexShrink: 1, minWidth: 0, fontSize: 15, lineHeight: '20px', fontWeight: 400, color: systemColor.label })
+const commitModel = style(singleLine, { flexShrink: 0, fontSize: 15, lineHeight: '20px', fontWeight: 400, color: systemColor.secondaryLabel })
 const DISC_SIZE = { width: 34, height: 34 }
 const disc = style({ width: 34, height: 34, borderRadius: 17, backgroundColor: systemColor.tertiarySystemFill })

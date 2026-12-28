@@ -45,6 +45,7 @@ const pressRowColumn = style(column, fill, { minWidth: 0 })
 const selectedPressRowLabel = style(pressRowLabel, { color: ink.label })
 const selectedSingleLinePressRowLabel = style(singleLinePressRowLabel, { color: ink.label })
 const selectedCodeDetailSubtitle = style(codeDetailSubtitle, { color: ink.secondary })
+const pressRowDetail = style(row, { alignItems: 'center', gap: 6, minWidth: 0 })
 const statusLineText = style(textSize[3], {
   paddingTop: 'var(--c-space-3)',
   paddingBottom: 'var(--c-space-3)',
@@ -55,6 +56,7 @@ const statusLineText = style(textSize[3], {
 export function PressRow({
   label,
   detail,
+  mark,
   icon,
   trailing,
   selected = false,
@@ -63,6 +65,8 @@ export function PressRow({
 }: {
   label: string
   detail?: string
+  // follows the detail on its line
+  mark?: ReactNode
   icon?: ReactNode
   trailing?: ReactNode
   selected?: boolean
@@ -88,9 +92,12 @@ export function PressRow({
           {label}
         </span>
         {detail ? (
-          <span {...(selected ? selectedCodeDetailSubtitle : codeDetailSubtitle)}>
-            {detail}
-          </span>
+          <div {...pressRowDetail}>
+            <span {...(selected ? selectedCodeDetailSubtitle : codeDetailSubtitle)}>
+              {detail}
+            </span>
+            {mark}
+          </div>
         ) : null}
       </div>
       {trailing}

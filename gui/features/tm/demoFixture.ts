@@ -419,6 +419,7 @@ function demoReads(commits: DemoCommit[], trees: Record<string, Tree>, sessions:
     const diff: ApiCommitDiff = {
       sha: commit.sha,
       subject: commit.subject,
+      sessions: Object.values(sessions).filter((session) => session.slug === commit.slug).map((session) => session.id),
       repo_root: '/workspaces/atlas',
       files: [{
         path: commit.path!, status: patch.startsWith('@@ -0,0') ? 'added' : 'modified', ...lineCounts(patch),
