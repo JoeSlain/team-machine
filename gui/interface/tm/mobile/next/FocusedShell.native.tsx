@@ -1,7 +1,9 @@
 import {
   Tabs,
   One,
+  Split,
   Stack,
+  type StackScreenOptions,
   style,
   systemColor,
   useIsFocused,
@@ -72,11 +74,12 @@ import { CodeView } from './CodeView.native'
 import { FeedList, type FeedFilter } from './FeedList.native'
 import { useDock, type DockEntry } from './FocusedChat.native'
 import { Fleet } from './Fleet.native'
+import { changeChatColumns, useChatColumns } from './chatBeside'
 import { ChatsStartup } from './ChatsStartup'
 import { useDockColumnHidden } from './dockSheetColumn'
 import { reselectTab } from '../tabReselect'
 import { mainChatReturnSelection } from '../mainChatOrder'
-import { openFocusedChat, setFocusedShellCoverDisplay, setFocusedShellWide, useListOverChat } from './openFocusedChat'
+import { CHAT_BESIDE_HREF, isShellHome, openFocusedChat, setFocusedShellCoverDisplay, setFocusedShellWide, useListOverChat } from './openFocusedChat'
 import { ChatsTabActive, ShellBottomInset } from './shellListMargin'
 import { usePipBottomAvoidance } from '../../FloatingPip'
 import { BOTTOM_CONTROL_ROW_HEIGHT } from '../bottomControlRow'
@@ -113,15 +116,45 @@ type FocusedShellShared = {
 
 const FocusedShellContext = createContext<FocusedShellShared | null>(null)
 
-// the chats tab keeps one stack at every width: another navigator for the open Duo
-// would rebuild the whole tab on each fold. the list's page draws its own split view.
+// whether the tab itself is showing. beside a chat, the list's own route is not the current one
+const ChatsLayoutFocused = createContext(true)
+// near the Duo's fold, and wide enough for the list's bar
+const DUO_LIST_WIDTH = { min: 330, ideal: 345, max: 560 }
+const BESIDE_OPTIONS = {
+  headerShown: true, headerTransparent: true, headerShadowVisible: false, headerTitle: '', animation: 'none',
+} as const satisfies StackScreenOptions
+
 export function ChatsTabLayout() {
   const sides = useSideInsets()
   const scheme = useShadowScheme()
   const skinGround = useAppSkinGround(scheme)
+  const foldable = useFoldable()
+  const regular = useSizeClass().horizontal === 'regular'
+  // a window that can show both columns keeps the split for good, so a fold moves pages between
+  // its columns and never rebuilds the list
+  const [splits, setSplits] = useState(foldable || regular)
+  if (!splits && (foldable || regular)) setSplits(true)
+  const shell = useContext(FocusedShellContext)
+  const detailShown = !!shell?.detailShown
+  const columns = useChatColumns()
+  const focused = useIsFocused()
+  const pathname = usePathname()
+  const router = useRouter()
+  useLayoutEffect(() => {
+    if (detailShown && focused && pathname === '/') void router.navigate(CHAT_BESIDE_HREF as Href)
+  }, [detailShown, focused, pathname, router])
+  const Layout = splits ? Split : Stack
   return (
-    <>
-      <Stack initialRouteName="index">
+    <ChatsLayoutFocused.Provider value={focused}>
+      <Layout
+        initialRouteName="index"
+        {...(splits && {
+          sidebar: 'index',
+          columnVisibility: columns,
+          onColumnVisibilityChange: changeChatColumns,
+          sidebarWidth: foldable ? DUO_LIST_WIDTH : undefined,
+        })}
+      >
         {/* pausing the covered list would restart all its effects on the first frame of a back swipe */}
         <Stack.Screen name="index" options={{ title: 'Chats', inactive: 'keep' }} />
         <Stack.Screen
@@ -141,14 +174,15 @@ export function ChatsTabLayout() {
             },
           }}
         />
-      </Stack>
+        <Stack.Screen name="beside" options={BESIDE_OPTIONS} />
+      </Layout>
       <FeedPanel tab="chats" />
-    </>
+    </ChatsLayoutFocused.Provider>
   )
 }
 
 function isTabPath(path: string): boolean {
-  return path === '/' || path === '/feed' || path === '/dashboard' || path === '/tasks' || path === '/code' || path === '/fleet'
+  return isShellHome(path) || path === '/feed' || path === '/dashboard' || path === '/tasks' || path === '/code' || path === '/fleet'
 }
 
 function selectShellRoster({ liveRows }: ReturnType<typeof useTeamMachineSessions>) {
@@ -587,7 +621,9 @@ const barAccessoryRow = style(row, { height: 52, alignItems: 'center' })
 
 export const FocusedChatsTab = memo(function FocusedChatsTab() {
   const shared = useContext(FocusedShellContext)
-  const isFocused = useIsFocused()
+  const routeFocused = useIsFocused()
+  const layoutFocused = useContext(ChatsLayoutFocused)
+  const isFocused = shared?.detailShown ? layoutFocused : routeFocused
   const [visited, setVisited] = useState(isFocused)
   if (isFocused && !visited) setVisited(true)
   useEffect(() => {

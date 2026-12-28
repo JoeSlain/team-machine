@@ -998,14 +998,24 @@ impl LoadGovernor {
                 .iter()
                 .map(|machine| {
                     let load = machine.load.as_ref();
-                    serde_json::json!({
+                    let windows = load.and_then(|load| load.windows.as_ref());
+                    let mut row = serde_json::json!({
                         "machine_id": machine.machine_id,
                         "label": machine.label,
                         "online": machine.online,
                         "sampled_at_ms": load.and_then(|load| load.sampled_at_ms),
                         "cpu_idle_percent": load.and_then(|load| load.cpu_idle_percent),
-                        "heavy_waiting": load.and_then(|load| load.windows.as_ref()).map(|windows| windows.heavy_waiting),
-                    })
+                        "heavy_waiting": windows.map(|w| w.heavy_waiting),
+                    });
+                    if let Some(w) = windows.filter(|w| w.heavy_waiting > 0) {
+                        row["cores"] = serde_json::json!(load.map(|l| l.cores));
+                        row["heavy_reserved_cores"] = w.heavy_reserved_cores.into();
+                        row["heavy_waiting_cores"] = w.heavy_waiting_cores.into();
+                        if !w.heavy_wait_reasons.is_empty() {
+                            row["heavy_wait_reasons"] = serde_json::json!(w.heavy_wait_reasons);
+                        }
+                    }
+                    row
                 })
                 .collect();
             let result = (|| -> anyhow::Result<()> {

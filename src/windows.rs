@@ -2823,6 +2823,60 @@ impl WorktreeDiskGuard {
     }
 }
 
+// a wait message can contain another user's command. only fixed labels leave this host.
+fn heavy_wait_reason(reason: Option<&str>) -> &'static str {
+    let Some(reason) = reason else {
+        return "pending";
+    };
+    let rest = reason.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.');
+    if rest.starts_with(" cores free (CPU ") {
+        return "core_fit";
+    }
+    if rest.starts_with(" cores reserved ") {
+        return "core_reservation";
+    }
+    if rest.starts_with(" MiB reserved ") {
+        return "memory_reservation";
+    }
+    if rest.starts_with(" processes are stalled in disk wait") {
+        return "disk_stall";
+    }
+    match reason {
+        r if r.starts_with("an earlier heavy request")
+            || r.starts_with("a higher-priority heavy request") =>
+        {
+            "queue_order"
+        }
+        r if r.starts_with("an earlier quiet request")
+            || r.starts_with("a quiet ")
+            || r.starts_with("quiet windows ") =>
+        {
+            "quiet"
+        }
+        r if r.starts_with("available memory ") || r.starts_with("memory pressure ") => "memory",
+        r if r.starts_with("CPU ") => "cpu",
+        r if r.starts_with("1m load ") => "load",
+        r if r.starts_with("beast2 disk stall ") || r.starts_with("the drive stalls ") => {
+            "disk_stall"
+        }
+        r if r.starts_with("free disk ")
+            || r.starts_with("HOME free disk ")
+            || r.starts_with("external volume") =>
+        {
+            "disk_space"
+        }
+        "a release or gate holds this Mac"
+        | "release parts hold this machine"
+        | "a whole-host release waits for this machine" => "release",
+        "a landing check waits for room here" | "yielding to a CI lane waiter short of CPU" => {
+            "ci_priority"
+        }
+        "publishing holds its share of this builder"
+        | "low priority builds hold their share of this builder" => "builder_share",
+        _ => "other",
+    }
+}
+
 /// `emulator_heavy` slots held by claimed emulators count as held heavy windows, so placement reads the same occupancy as admission.
 pub fn summarize(
     state: &WindowState,
@@ -2839,7 +2893,13 @@ pub fn summarize(
         .iter()
         .find(|grant| grant.kind == WindowKind::Quiet);
     let waiting: Vec<_> = state.heavy_queue().collect();
+    let mut heavy_wait_reasons = std::collections::BTreeMap::new();
+    for entry in &waiting {
+        let reason = heavy_wait_reason(entry.waiting_for.as_deref());
+        *heavy_wait_reasons.entry(reason.to_owned()).or_default() += 1;
+    }
     WindowSummary {
+        heavy_wait_reasons,
         governor_paused_jobs,
         heavy_hold: None,
         heavy_held: heavy_slots_used(

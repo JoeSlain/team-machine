@@ -250,6 +250,17 @@ pub(super) fn read_many<'a>(
         .as_ref()
         .map(|lane| git_logs(lane, &archived))
         .unwrap_or_default();
+    if let Some(lane) = &lane
+        && let Some(remote) = lane.remote.as_deref()
+        && archived
+            .iter()
+            .any(|record| moved_since_fetch(lane, remote, record, logs.get(&record.id)))
+    {
+        match fetch_moved(lane, remote) {
+            Ok(()) => logs = git_logs(lane, &archived),
+            Err(error) => tracing::debug!("task notes fetch failed: {error:#}"),
+        }
+    }
     for record in archived {
         let log = if lane.is_some() {
             merge_archived(
@@ -264,6 +275,32 @@ pub(super) fn read_many<'a>(
         notes.insert(record.id.clone(), log);
     }
     Ok(notes)
+}
+
+/// a writer moves a note from the row to its notes ref, so every other machine sees the row name a
+/// note its own ref lacks until it fetches. only a note moved since the last fetch is worth one.
+fn moved_since_fetch(
+    lane: &GitTaskLane,
+    remote: &str,
+    record: &TaskRecord,
+    log: Option<&BTreeMap<String, String>>,
+) -> bool {
+    const CLOCK_SKEW_MS: u64 = 5_000;
+    let fetched = notes_fetch_marker_age(lane, remote)
+        .map(|age| now_ms().saturating_sub(age.as_millis() as u64));
+    record.field_marks.iter().any(|(key, moved)| {
+        key.strip_prefix(TASK_NOTE_FLUSHED_PREFIX)
+            .is_some_and(|id| log.is_none_or(|log| !log.contains_key(id)))
+            && fetched.is_none_or(|fetched| moved + CLOCK_SKEW_MS >= fetched)
+    })
+}
+
+fn fetch_moved(lane: &GitTaskLane, remote: &str) -> Result<()> {
+    let _deadline = TaskWriteDeadline::fresh(Duration::from_secs(10));
+    fetch_notes_oneshot(lane, remote)?;
+    reconcile_notes(lane, remote, &notes_shard(remote)?.1)?;
+    mark_notes_fetch(lane, remote);
+    Ok(())
 }
 
 fn merge_archived(

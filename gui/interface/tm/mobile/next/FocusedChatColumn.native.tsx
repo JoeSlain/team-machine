@@ -2,14 +2,13 @@ import { deliverReply } from '../../replyDelivery'
 import { stopVoiceMode, type VoiceMode } from '~/features/voice/voiceMode'
 import { toggleVoiceMute } from '../../VoiceModeControl'
 import { resolvedPendingSessionId, usePendingSessionLaunch, useResolvedPendingSessionId } from '~/features/tm/pendingSessionLaunch'
-import { type Href, One, style, systemColor, useRouter } from 'one'
+import { type Href, One, type SFSymbolName, Stack, type StackScreenOptions, style, systemColor, useRouter, useScreen } from 'one'
 import { column, fill } from '~/interface/layout'
 import { CONVERSATION_GUTTER, CONVERSATION_MAX_WIDTH } from '../../style'
 import { Activity, memo, useCallback, useContext, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import { useWindowSize } from 'one'
 import { useSafeAreaFrame, useSafeAreaInsets } from 'one'
 import * as UI from 'one/ui'
-import { iOS } from 'one/ios'
 import { Gestures, useGesture } from 'one/gestures'
 import { PortalHost } from '~/interface/platform/overlayPortals'
 import { overlayAbsoluteFill } from '~/interface/platform/overlayAbsoluteFill'
@@ -60,11 +59,11 @@ import { useForkChat } from '../../useForkChat'
 import { ChatsTabActive } from './shellListMargin'
 import { useChatSidePage } from './chatSidePage'
 import { setSidePane, useSidePane, type SidePaneControls } from './sidePane'
-import { sidePaneToolbarItems } from './SidePaneToolbar.native'
+import { changeChatColumns, useChatBeside, useChatColumns } from './chatBeside'
+import { showFeedPanel } from './feedPanelState'
 import { sidePaneLeft } from '../../floatingPipStack'
 import { ChatSidePages } from './SheetStack.native'
 
-const Swift = iOS
 const EMPTY_ACTIVITY: ActivityItem[] = []
 const selectMachineRows = (rows: readonly MachineRow[]) => rows
 const selectSelfMachineId = (rows: readonly MachineRow[]) =>
@@ -249,52 +248,74 @@ export function useFocusedChatController(
 }
 
 // the detail column's bar holds only buttons: the chat names itself on the same glass
-// capsule as on the phone. the column reaches every edge, so the chat's ground runs
-// under its bar and the Duo's side column.
-export const FOCUSED_CHAT_BAR_STYLE = {
-  navigationBarTitleDisplayMode: 'inline',
-  ignoresSafeAreaWithSafeAreaRegions: 'container',
-} as const
+// capsule as on the phone. the last-chat back leads and the chat/terminal flip trails. the
+// chat's session actions live in the composer's menu, as on the phone. every item carries a
+// title and a symbol so the system can show it as a label in a side column or fold it into
+// the overflow menu.
+type HeaderButton = { id: string; label: string; symbol: SFSymbolName; onPress: () => void }
+const headerButton = ({ id, label, symbol, onPress }: HeaderButton) => ({
+  type: 'button' as const, identifier: id, label, icon: { type: 'sfSymbol' as const, name: symbol }, onClick: onPress,
+})
 
-// the detail column's toolbar: the last-chat back leads and the chat/terminal
-// flip trails. the chat's session actions live in the composer's menu, as on the phone.
-// every item carries a title and a symbol so the system can show it as a label
-// in a side column or fold it into the overflow menu.
-export function focusedChatToolbar(chat: FocusedChatController | undefined, voice: VoiceMode | undefined, onFeed?: () => void, pane?: SidePaneControls, onShowList?: () => void) {
+function besideBar({ chat, voice, pane, onFeed, onList, listAside }: {
+  chat?: FocusedChatController
+  voice?: VoiceMode
+  pane?: SidePaneControls
+  onFeed?: () => void
+  onList?: () => void
+  listAside: boolean
+}): StackScreenOptions {
+  const list = onList && { id: 'show-chats', label: 'Show Chats', symbol: 'sidebar.leading', onPress: onList } satisfies HeaderButton
+  const left: HeaderButton[] = [
+    ...(list && !listAside ? [list] : []),
+    ...(chat?.canGoBack ? [{ id: 'last-chat', label: 'Last Chat', symbol: 'chevron.left', onPress: chat.goBack } as const] : []),
+  ]
+  const browser = pane?.actions?.browser
+  const right: HeaderButton[] = [
+    ...(voice ? [
+      { id: 'voice-mute', label: voice.muted ? 'Unmute' : 'Mute', symbol: voice.muted ? 'mic.slash.fill' : voice.speaking ? 'waveform' : 'mic.fill', onPress: () => toggleVoiceMute(voice) },
+      { id: 'voice-stop', label: 'Stop Voice Mode', symbol: 'xmark', onPress: stopVoiceMode },
+    ] as const : []),
+    // what fills the half beside the chat is closed and made a card again from here
+    ...(pane ? [
+      { id: 'pane-close', label: 'Close', symbol: 'xmark', onPress: pane.close },
+      { id: 'pane-card', label: 'Show as Card', symbol: 'pip.enter', onPress: pane.showAsCard },
+    ] as const : []),
+    ...(browser?.canGoBack ? [{ id: 'pane-back', label: 'Back', symbol: 'chevron.backward', onPress: browser.onBack } as const] : []),
+    ...(list && listAside ? [list] : []),
+    ...(onFeed ? [{ id: 'chat-feed', label: 'Feed', symbol: 'newspaper', onPress: onFeed } as const] : []),
+    ...(chat?.canOpenTerminal ? [{ id: 'chat-terminal', label: chat.terminalShown ? 'Chat' : 'Terminal', symbol: chat.terminalShown ? 'bubble.left' : 'terminal', onPress: chat.openTerminal } as const] : []),
+  ]
+  return {
+    unstable_headerLeftItems: () => left.map(headerButton),
+    unstable_headerRightItems: () => right.map(headerButton),
+  }
+}
+
+// the page beside the list. folded there is no beside, so it gives the window back to the list
+export function ChatBesidePage() {
+  const { chat, voice, active, columns, onShowList } = useChatBeside()
+  const foldable = useFoldable()
+  const { open: paneOpen, controls } = useSidePane()
+  const pane = paneOpen ? controls : undefined
+  const collapsed = !!useScreen().split?.collapsed
+  const router = useRouter()
+  useLayoutEffect(() => {
+    if (collapsed) void router.navigate('/')
+  }, [collapsed, router])
+  const options = useMemo(() => besideBar({
+    chat, voice, pane, onFeed: foldable ? showFeedPanel : undefined, listAside: foldable,
+    onList: columns === 'detailOnly' && !(foldable && pane) ? showChatList : undefined,
+  }), [chat, columns, foldable, pane, voice])
   return (
-    <Swift.Toolbar>
-      <Swift.Toolbar.Content>
-        {chat?.canGoBack ? (
-          <Swift.ToolbarItem key="last-chat" placement="cancellationAction">
-            <Swift.Button label="Last Chat" systemImage="chevron.left" onPress={chat.goBack} />
-          </Swift.ToolbarItem>
-        ) : null}
-        {voice ? (
-          <Swift.ToolbarItemGroup key="voice" placement="topBarTrailing">
-            <Swift.Button label={voice.muted ? 'Unmute' : 'Mute'} systemImage={voice.muted ? 'mic.slash.fill' : voice.speaking ? 'waveform' : 'mic.fill'} onPress={() => toggleVoiceMute(voice)} />
-            <Swift.Button label="Stop Voice Mode" systemImage="xmark" onPress={stopVoiceMode} />
-          </Swift.ToolbarItemGroup>
-        ) : null}
-        {pane ? sidePaneToolbarItems(pane) : null}
-        {onShowList ? (
-          <Swift.ToolbarItem key="list" placement="topBarTrailing">
-            <Swift.Button label="Show Chats" systemImage="sidebar.leading" onPress={onShowList} />
-          </Swift.ToolbarItem>
-        ) : null}
-        {onFeed ? (
-          <Swift.ToolbarItem key="feed" placement="topBarTrailing">
-            <Swift.Button label="Feed" systemImage="newspaper" onPress={onFeed} />
-          </Swift.ToolbarItem>
-        ) : null}
-        {chat?.canOpenTerminal ? (
-          <Swift.ToolbarItem key="terminal" placement="topBarTrailing">
-            <Swift.Button label={chat.terminalShown ? 'Chat' : 'Terminal'} systemImage={chat.terminalShown ? 'bubble.left' : 'terminal'} onPress={chat.openTerminal} />
-          </Swift.ToolbarItem>
-        ) : null}
-      </Swift.Toolbar.Content>
-    </Swift.Toolbar>
+    <>
+      <Stack.Screen options={options} />
+      {collapsed ? null : <FocusedChatDetail chat={chat} active={active} onShowList={onShowList} />}
+    </>
   )
 }
+
+const showChatList = () => changeChatColumns('all')
 
 // the chat's page in the detail column. the composer floats above the whole app
 // on glass, so the page reports its window frame and the composer takes the
@@ -340,8 +361,7 @@ const DIVIDER = <DividerLine />
 // the split view draws nothing between its columns. the line marks where they
 // meet, which is also what a finger drags to resize them.
 function DividerLine() {
-  const { left } = useSafeAreaInsets()
-  return left > 0 ? <div {...dividerLine} style={{ left }} aria-hidden /> : null
+  return useChatColumns() === 'detailOnly' ? null : <div {...dividerLine} style={{ left: 0 }} aria-hidden />
 }
 
 function FocusedChatPage({

@@ -783,7 +783,11 @@ impl CommandKind {
             | Self::MessengerPost
             | Self::LandingCheck
             | Self::WorktreeAuthority => 30_000,
-            Self::WorktreeAdopt | Self::WorktreeRelease | Self::WorktreeRemove => 120_000,
+            // the machine that keeps the settings publishes them to git before it answers
+            Self::ModelSettingSave
+            | Self::WorktreeAdopt
+            | Self::WorktreeRelease
+            | Self::WorktreeRemove => 120_000,
             Self::Respawn => 220_000,
             _ => 10_000,
         }

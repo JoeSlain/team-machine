@@ -1,6 +1,6 @@
 //! stable per-machine identity persisted at `~/.team-machine/machine.json` (mode 0600).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
@@ -387,6 +387,9 @@ pub struct WindowSummary {
     pub heavy_reserved_cores: u32,
     /// full-size requests waiting on capacity. the raw queue also includes scope conflicts.
     pub heavy_waiting: u32,
+    /// Last observed admission blockers for the same capacity queue, grouped on the owning host.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub heavy_wait_reasons: BTreeMap<String, u32>,
     /// cores requested by those waiters.
     #[serde(default)]
     pub heavy_waiting_cores: u32,

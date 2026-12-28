@@ -41,6 +41,7 @@ import type { ShellSelectionActions } from './next/shellSelectionActions'
 import { Alert } from '~/interface/platform/alert'
 import { ChatsTabActive } from './next/shellListMargin'
 import { useSidePane } from './next/sidePane'
+import { changeChatColumns, setChatBeside } from './next/chatBeside'
 import { DockSheetColumn, setDockColumnHidden } from './next/dockSheetColumn'
 import {
   useTeamMachineBoardState,
@@ -89,9 +90,6 @@ import { filterChats, readChatFacets, type ChatFilters } from '../chatFacets'
 import { chatViewHeaderItem, useChatFilters, useChatGrouping, useChatView } from '../chatView'
 import { SavedSheet } from './SavedSheet.native'
 import {
-  FocusedChatDetail,
-  FOCUSED_CHAT_BAR_STYLE,
-  focusedChatToolbar,
   useFocusedChatController,
 } from './next/FocusedChatColumn.native'
 import { ClockScope, useClockScope, useNowTick } from '../useNowTick'
@@ -310,7 +308,7 @@ export const OverviewScreen = memo(function OverviewScreen(props: OverviewScreen
   const routeFocused = useIsFocused()
   useZeroSlideReturn(useNavigation(), routeFocused)
   const chatsTabActive = useContext(ChatsTabActive)
-  const isFocused = routeFocused && chatsTabActive
+  const isFocused = (routeFocused || props.detailShown) && chatsTabActive
   const pipCovering = usePipOverlayModal(isFocused && !props.wide && !props.detailShown)
   const boardFocused = isFocused && !pipCovering
   useEffect(() => {
@@ -2026,9 +2024,44 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
   // the cover display's side rail holds the native header items, so new chat and more
   // stand there and leave the bottom bar to the recent chats
   const coverRail = useCoverDisplay()
+  // held so a tick that changes no menu input does not rebuild the toolbar's
+  // more-menu node and re-walk its native menu.
+  const listMoreMenu = useMemo(
+    () => (
+      <OverviewMoreMenu
+          // a chat beside the list has its own menu in its composer.
+          sessionActions={besideChat ? NO_MENU_ACTIONS : selectedSessionMenuActions}
+          appActions={[
+            { id: 'owner-status', title: statusLabel, onSelect: openOwnerStatus },
+            { id: 'saved', title: 'Saved', onSelect: openSaved },
+          ]}
+          onOpenConnect={openConnect}
+          onOpenSettings={openSettings}
+          onOpenHelp={openHelp}
+          onOpenFleet={setFleetPanel}
+          onRefresh={handleRefresh}
+          reconnectMenuSubtitle={reconnectMenuSubtitle}
+          reconnectMenuTitle={reconnectMenuTitle}
+      />
+    ),
+    [handleRefresh, openConnect, openHelp, openSettings, reconnectMenuSubtitle, reconnectMenuTitle, besideChat, selectedSessionMenuActions, openOwnerStatus, openSaved, statusLabel]
+  )
+  const besideHeader = useMemo<StackScreenOptions>(() => ({
+    unstable_headerLeftItems: () => [
+      ...(wide ? [] : [{ type: 'custom' as const, element: logoMenu, hidesSharedBackground: true }]),
+      { type: 'button' as const, identifier: 'shell-new-chat', label: 'New Chat', icon: { type: 'sfSymbol' as const, name: 'square.and.pencil' as const }, onClick: handleCreateSessionShortcut },
+    ],
+    // the column fits these two beside Search and the split's own hide button
+    unstable_headerRightItems: () => [
+      { type: 'custom', element: workspaceFilter },
+      { type: 'custom', element: listMoreMenu },
+    ],
+  }), [handleCreateSessionShortcut, listMoreMenu, logoMenu, wide, workspaceFilter])
   const headerOptions = useMemo<StackScreenOptions>(() => ({
     ...OVERVIEW_HEADER_OPTIONS,
-    headerShown: showNativeHeader,
+    headerShown: showNativeHeader || detailShown,
+    // the options merge, so a fold has to clear what the wide bar set
+    unstable_headerLeftItems: () => [],
     ...(IS_ANDROID && { headerTitle: view.summary || 'Team Machine', headerStyle: { backgroundColor: paneBg } }),
     ...(retroHeader && {
       ...RETRO_HEADER_OPTIONS,
@@ -2091,8 +2124,9 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
         { type: 'button', label: 'Search', icon: { type: 'sfSymbol', name: 'magnifyingglass' }, onClick: () => setKeyedSearchOpen(true) },
       ]),
     }),
+    ...(detailShown && besideHeader),
     // the system's search button morphs its glass capsule into the field
-    headerSearchBarOptions: showNativeHeader && (!keyedHeader || keyedSearchOpen) ? {
+    headerSearchBarOptions: detailShown || (showNativeHeader && (!keyedHeader || keyedSearchOpen)) ? {
       ref: headerSearch,
       placeholder: 'Search',
       placement: keyedHeader ? 'stacked' : 'integratedButton',
@@ -2106,51 +2140,8 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
       onBlur: handleHeaderSearchEnd,
       onClose: closeHeaderSearch,
     } : undefined,
-  }), [closeHeaderSearch, coverRail, view.actions, view.summary, handleCreateSessionShortcut, handleHeaderSearchEnd, handleHeaderSearchFocus, keyedHeader, keyedSearchOpen, openOwnerStatus, openSaved, paneBg, retroHeader, retroLogoMenu, setSearchText, shellMenu, showNativeHeader, statusLabel, statusSymbol, workspaceFilter])
+  }), [besideHeader, closeHeaderSearch, coverRail, detailShown, view.actions, view.summary, handleCreateSessionShortcut, handleHeaderSearchEnd, handleHeaderSearchFocus, keyedHeader, keyedSearchOpen, openOwnerStatus, openSaved, paneBg, retroHeader, retroLogoMenu, setSearchText, shellMenu, showNativeHeader, statusLabel, statusSymbol, workspaceFilter])
 
-  // held so a tick that changes no menu input does not rebuild the toolbar's
-  // more-menu node and re-walk its native menu.
-  const listMoreMenu = useMemo(
-    () => (
-      <Swift.Slot width={42} height={30}>
-        <OverviewMoreMenu
-          // a chat beside the list has its own menu in its composer.
-          sessionActions={besideChat ? NO_MENU_ACTIONS : selectedSessionMenuActions}
-          appActions={[
-            { id: 'owner-status', title: statusLabel, onSelect: openOwnerStatus },
-            { id: 'saved', title: 'Saved', onSelect: openSaved },
-          ]}
-          onOpenConnect={openConnect}
-          onOpenSettings={openSettings}
-          onOpenHelp={openHelp}
-          onOpenFleet={setFleetPanel}
-          onRefresh={handleRefresh}
-          reconnectMenuSubtitle={reconnectMenuSubtitle}
-          reconnectMenuTitle={reconnectMenuTitle}
-        />
-      </Swift.Slot>
-    ),
-    [handleRefresh, openConnect, openHelp, openSettings, reconnectMenuSubtitle, reconnectMenuTitle, besideChat, selectedSessionMenuActions, openOwnerStatus, openSaved, statusLabel]
-  )
-  const listToolbar = useMemo(
-    () => detailShown ? (
-      <Swift.Toolbar>
-        <Swift.Toolbar.Content>
-          <Swift.ToolbarItemGroup placement="topBarLeading">
-            {wide ? null : <Swift.Slot width={LOGO_SLOT_WIDTH} height={TOOLBAR_SLOT_SIZE}>{logoMenu}</Swift.Slot>}
-            <Swift.Button label="New Chat" systemImage="square.and.pencil" onPress={handleCreateSessionShortcut} />
-          </Swift.ToolbarItemGroup>
-          <Swift.ToolbarItemGroup placement="topBarTrailing">
-            {/* the column fits these two beside Search. the system would hide a third, and
-                one that is not a plain button would not even reach its overflow menu */}
-            <Swift.Slot width={TOOLBAR_SLOT_SIZE} height={TOOLBAR_SLOT_SIZE}>{workspaceFilter}</Swift.Slot>
-            {listMoreMenu}
-          </Swift.ToolbarItemGroup>
-        </Swift.Toolbar.Content>
-      </Swift.Toolbar>
-    ) : null,
-    [detailShown, handleCreateSessionShortcut, listMoreMenu, logoMenu, wide, workspaceFilter],
-  )
   // held on the board's inputs: the bars drive the insets, and the board and
   // pill only rebuild when their own props move, not on each tick.
   const demoBanner = useCallback((top: number) =>
@@ -2289,67 +2280,16 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
     [barFocused, chromeTopHeader, cloudPill, compactHeader, dark, demoBanner, detailShown, feedCards, hardwareSkin, homeHeader, isChrome, openOwnerStatus, openSaved, openSettings, renderBoard, retroHeader, statusLabel, statusSymbol, wide, dockInset, workspaceFilter]
   )
   const detailActive = isFocused && wideChatController !== undefined
-  // held: the split view wrapper re-renders its native view on each new element,
-  // so a tick must not hand it one unless its own props moved.
-  // the Duo keeps the split while folded, collapsed to its list, so folding and
-  // unfolding resize the list instead of rebuilding it.
-  const splitHeld = detailShown || foldable
-  // the system's list button takes a bar across the top of the open Duo's chat. its side
-  // column has room for one, and beside the chat Show as Card already brings the list back.
-  const listButtonAside = detailShown && foldable && (paneOpen || (wide && columnVisibility === 'detailOnly'))
-  const shellSplit = useMemo(
-    () => splitHeld ? (
-      <Swift.NavigationSplitView
-        style={SHELL_SPLIT}
-        // the system hides the list as it folds; a value that moves on opening brings it back
-        columnVisibility={detailShown ? columnVisibility : 'detailOnly'}
-        onColumnVisibilityChange={handleColumnVisibility}
-        preferredCompactColumn="sidebar"
-      >
-        <Swift.NavigationSplitView.Sidebar
-          swiftStyle={{
-            // no title: the tab names the page, and the bar's six controls fill it.
-            navigationBarTitleDisplayMode: 'inline',
-            // the column hosts the board inside the safe area unless told not to.
-            ignoresSafeAreaWithSafeAreaRegions: 'container',
-            // the field's focus stays native: echoing it through react raced the
-            // system's own focus changes (a menu taking first responder) and
-            // opened and closed the field over and over.
-            ...(detailShown
-              ? { searchable: { value: searchText, onChange: setSearchText } }
-              : { toolbarVisibility: { visibility: 'hidden', bars: 'navigationBar' } }),
-            ...(listButtonAside && { toolbarWithRemoving: 'sidebarToggle' }),
-            // the bar and the search field were two rows. the
-            // system's minimized search is one button in the bar that opens the
-            // field in place.
-            searchToolbarBehavior: 'minimize',
-            // the person drags the open Duo's divider, which the system remembers.
-            // last, since the modifiers above hide the width from the split view.
-            ...(wide && foldable && { navigationSplitViewColumnWidthWithMinAndIdealAndMax: DUO_LIST_WIDTH }),
-          }}
-        >
-          {listToolbar}
-          {/* the column runs the board under its translucent bars. its own provider
-              reads the bars' insets off the hosting view, so the rows start below
-              them and scroll beneath, and stay clear of the Duo's side column.
-              it fills the column absolutely: flex 1 under the column's absolute
-              slot grew to the content height, leaving the list nothing to scroll. */}
-          {boardColumn}
-          <UI.SafeArea.Provider style={columnMeasure}>
-            <DockSheetColumn shown={listShown} />
-          </UI.SafeArea.Provider>
-        </Swift.NavigationSplitView.Sidebar>
-        <Swift.NavigationSplitView.Detail swiftStyle={FOCUSED_CHAT_BAR_STYLE}>
-          {/* its own stack, so a page opened from the sheet over the list slides in over the chat */}
-          <Swift.NavigationStack swiftStyle={listButtonAside ? ASIDE_BAR_STYLE : FOCUSED_CHAT_BAR_STYLE}>
-            {focusedChatToolbar(wideChatController, chatVoice, foldable ? showFeedPanel : undefined, paneShown, listButtonAside && !paneShown ? showList : undefined)}
-            <FocusedChatDetail chat={wideChatController} active={detailActive} onShowList={detailShown && !wide ? showList : undefined} />
-          </Swift.NavigationStack>
-        </Swift.NavigationSplitView.Detail>
-      </Swift.NavigationSplitView>
-    ) : null,
-    [boardColumn, columnVisibility, detailActive, detailShown, foldable, handleColumnVisibility, listButtonAside, listShown, listToolbar, paneShown, searchText, setSearchText, showList, splitHeld, wide, wideChatController, chatVoice]
-  )
+  useLayoutEffect(() => {
+    setChatBeside({
+      chat: wideChatController,
+      voice: chatVoice,
+      active: detailActive,
+      columns: detailShown && (columnVisibility !== 'automatic' || wide) ? columnVisibility : 'detailOnly',
+      onColumns: handleColumnVisibility,
+      onShowList: detailShown && !wide ? showList : undefined,
+    })
+  }, [chatVoice, columnVisibility, detailActive, detailShown, handleColumnVisibility, showList, wide, wideChatController])
 
   return (
     <AgentPauseProvider cards={cards}>
@@ -2366,7 +2306,10 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
           />
         ) : (
           <>
-            {splitHeld ? shellSplit : boardColumn}
+            {boardColumn}
+            <UI.SafeArea.Provider style={columnMeasure}>
+              <DockSheetColumn shown={listShown} />
+            </UI.SafeArea.Provider>
 
             {/* the dictation bar hangs over the composer, so it lives on the screen
                 itself: inside the board pane it would be clipped at the seam, which
@@ -2455,8 +2398,7 @@ const DEMO_EXIT_BUTTON = { buttonStyle: 'plain', controlSize: 'small', foregroun
 // how long after hiding the list a closing Duo can take to send the app away
 const FOLD_LEAVE_MS = 1500
 const columnMeasure = { ...overlayAbsoluteFill, pointerEvents: 'none' } as const
-const ASIDE_BAR_STYLE = { ...FOCUSED_CHAT_BAR_STYLE, toolbarWithRemoving: 'sidebarToggle' } as const
-type SplitVisibility = NonNullable<ComponentProps<typeof Swift.NavigationSplitView>['columnVisibility']>
+type SplitVisibility = Parameters<typeof changeChatColumns>[0]
 // a menu trigger hosted in the shell's toolbar, square like the system's own items.
 // the native sidebar's selected cell: secondarySystemFill in a rounded rect
 // inset from the column edges (DuoReference capture), here level with the
@@ -2476,8 +2418,6 @@ const SPLIT_SIDEBAR_ROWS = {
 const PHONE_SIDEBAR_ROWS = { ...SPLIT_SIDEBAR_ROWS, inset: 8 }
 const TOOLBAR_SLOT_SIZE = 36
 const NAV_BAR_HEIGHT = 54
-const SHELL_SPLIT = { flex: 1 }
-const DUO_LIST_WIDTH = { min: 330, ideal: 345, max: 560 }
 
 const logoImage = style({ display: 'block', width: 30, height: 20, objectFit: 'contain' })
 const logoUpdating = style(logoImage, { opacity: 0.45 })

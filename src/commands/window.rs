@@ -3880,6 +3880,12 @@ pub(crate) struct PoolSelection {
     pub reason: String,
 }
 
+fn placement_can_change(verdicts: &[WindowVerdict]) -> bool {
+    verdicts
+        .iter()
+        .any(|v| matches!(v.disposition, Disposition::Wait | Disposition::Skip))
+}
+
 fn pick_pool_verdict(
     verdicts: &[WindowVerdict],
     window: WindowKind,
@@ -3947,9 +3953,7 @@ pub(crate) fn select_pool_machine(
             .map(|verdict| format!("{}: {}", verdict.label, verdict.reason))
             .collect::<Vec<_>>()
             .join("; ");
-        let can_retry = verdicts
-            .iter()
-            .any(|verdict| matches!(verdict.disposition, Disposition::Wait | Disposition::Skip));
+        let can_retry = placement_can_change(&verdicts);
         if can_retry
             && let Some(left) = deadline.and_then(|end| end.checked_duration_since(Instant::now()))
         {
@@ -4013,9 +4017,12 @@ fn place(
         (false, _) => None,
     };
     let local = crate::machine::Machine::load_or_init().context("loading machine identity")?;
+    let mut pinned: Option<(String, WindowVerdict)> = None;
     loop {
         let mut snapshot = crate::commands::network::daemon_fleet_state()?;
-        if let Some(name) = machine {
+        if let Some((id, _)) = &pinned {
+            snapshot.machines.retain(|m| m.machine_id == *id);
+        } else if let Some(name) = machine {
             snapshot
                 .machines
                 .retain(|m| m.label.eq_ignore_ascii_case(name) || m.machine_id == name);
@@ -4026,10 +4033,33 @@ fn place(
         } else if let Some(pool) = pool {
             snapshot.restrict_to_pool(pool)?;
         }
-        let verdicts = rank_window(&snapshot, window, local.id(), &need)?;
+        let verdicts = if let Some((_, missing)) = &pinned
+            && snapshot.machines.is_empty()
+        {
+            vec![missing.clone()]
+        } else {
+            rank_window(&snapshot, window, local.id(), &need)?
+        };
         let best = verdicts.first().filter(|verdict| verdict.score.is_some());
-        if best.is_none() && deadline.is_some_and(|end| Instant::now() < end) {
-            std::thread::sleep(Duration::from_secs(1));
+        if best.is_none()
+            && placement_can_change(&verdicts)
+            && let Some(left) = deadline.and_then(|end| end.checked_duration_since(Instant::now()))
+        {
+            // a partial snapshot can omit a previously resolved host. never borrow
+            // its old capacity or follow its label to a different machine.
+            if machine.is_some()
+                && pinned.is_none()
+                && let [target] = snapshot.machines.as_slice()
+                && let [verdict] = verdicts.as_slice()
+            {
+                let mut missing = verdict.clone();
+                missing.disposition = Disposition::Skip;
+                missing.reason = "machine absent from latest fleet snapshot".into();
+                missing.queued_priority = None;
+                missing.quiet_queue_rank = None;
+                pinned = Some((target.machine_id.clone(), missing));
+            }
+            std::thread::sleep(Duration::from_secs(1).min(left));
             continue;
         }
         if json {
@@ -4318,6 +4348,7 @@ mod tests {
             heavy_hold: None,
             heavy_reserved_cores: heavy_held,
             heavy_waiting,
+            heavy_wait_reasons: Default::default(),
             heavy_waiting_cores: heavy_waiting,
             heavy_queue: None,
             heavy_waiting_priority: None,

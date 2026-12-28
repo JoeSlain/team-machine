@@ -20,6 +20,10 @@ import {
 // split view, so opening one selects it there; `history` holds the chats
 // opened before it for the toolbar's last-chat back.
 
+// a chat beside the list has a page of its own in the tab's split; which chat is kept here
+export const CHAT_BESIDE_HREF = '/beside'
+export const isShellHome = (pathname: string | undefined) => pathname === '/' || pathname === CHAT_BESIDE_HREF
+
 // a reload reopens the last phone chat when the router has no saved route.
 export const openChat = uiState('openChat', '', (stored): stored is string => typeof stored === 'string')
 
@@ -29,7 +33,7 @@ let history: readonly string[] = []
 const listeners = new Set<() => void>()
 
 export function showShellChats() {
-  return router.navigate('/')
+  return router.navigate((wide ? CHAT_BESIDE_HREF : '/') as Href)
 }
 
 function setHistory(next: readonly string[]) {
@@ -60,7 +64,7 @@ const listOverChatListeners = new Set<() => void>()
 
 export function isFocusedChatVisible(sessionId: string) {
   const pathname = routerStore.routeInfo?.pathname
-  if (wide && pathname === '/') {
+  if (wide && isShellHome(pathname)) {
     return !listOverChat && getMobileOverviewSelectedSessionId() === sessionId
   }
   return /^\/(?:session|duo-chat)\/[^/]+$/.test(pathname ?? '') && openChat.get() === sessionId
@@ -101,9 +105,9 @@ function selectBesideList(sessionId: string) {
 // the folded Duo pushes its chat as a page. unfolded, or restored unfolded, that chat
 // belongs beside the list, so it becomes the split's selection.
 // this can run as the app launches, before the global router is ready, so it takes the page's own.
-export function unfoldFocusedChat(sessionId: string, navigation: Pick<typeof router, 'navigate'>) {
+export function unfoldFocusedChat(sessionId: string, navigation: Pick<typeof router, 'replace'>) {
   selectBesideList(sessionId)
-  void navigation.navigate('/')
+  void navigation.replace(CHAT_BESIDE_HREF as Href)
 }
 
 // a chat opened from a chat (a parent, a restart), another tab, a notification
@@ -114,7 +118,7 @@ export async function openFocusedChat(sessionId: string) {
   if (wide) {
     closeFeedPanel()
     closeChatSidePage()
-    if (routerStore.routeInfo?.pathname !== '/') void showShellChats()
+    if (routerStore.routeInfo?.pathname !== CHAT_BESIDE_HREF) void showShellChats()
     const current = getMobileOverviewSelectedSessionId()
     if (sessionId === current) return
     setHistory(current ? [...history, current] : [])

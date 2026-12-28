@@ -78,7 +78,10 @@ if [ "$1" = -x ] && [ "$2" = -k ] && [ "$3" = -d ] && [ "$4" = 1 ] && [ $# -gt 4
       echo 'Team Machine deferred du: a quiet measurement window is waiting or running on this host. Retry after it ends.' >&2
       exit 75
     fi
-    /usr/bin/du -x -k -d 1 "$@" &
+    # a depth limit bounds output, but a single mount can still take millions of reads.
+    set -- /usr/bin/du -x -k -d 1 "$@"
+    if [ -x /usr/bin/ionice ]; then set -- /usr/bin/ionice -c 3 "$@"; fi
+    "$@" &
     scan=$!
     trap 'kill -CONT "$scan" 2>/dev/null; kill "$scan" 2>/dev/null; exit 143' INT TERM HUP
     stopped=

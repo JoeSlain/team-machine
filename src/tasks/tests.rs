@@ -2155,7 +2155,7 @@ fn a_task_with_thousands_of_flushed_notes_moves_lanes_whole_and_under_the_record
     git(&source, &["update-ref", "-d", NOTES_REF]);
     notes::copy_archive(&lane, &destination, &archived).unwrap();
 
-    sync_notes_for_lane(&reader, "origin").unwrap();
+    // the reader has never fetched the notes the row names, so the read fetches them.
     let reader_dir = lane_cache_dir(&reader);
     ensure_lane_marker(&reader_dir, &reader).unwrap();
     let read = notes::read(&reader_dir, &archived).unwrap();
