@@ -163,6 +163,29 @@ export function encodeWhoFallbacks(entries: readonly WhoFallbackEntry[], catalog
     .filter((value): value is string => !!value)
 }
 
+// read a configured `who` list back into the entries that encode to it.
+export function decodeWhoFallbacks(who: readonly string[], effortLevel: string | undefined, catalog: ApiAgentCatalog): WhoFallbackEntry[] {
+  return who.map((selector): WhoFallbackEntry => {
+    if (selector.startsWith('group:')) {
+      return { id: newFallbackId(), kind: 'group', groupId: selector.slice(6), effort: effortLevel || 'standard' }
+    }
+    const name = selector.replace(/^model:/, '')
+    const runner = catalog.runners.runners.find((item) => item.id === name)
+    if (runner) {
+      const { model, effort } = runner.defaults
+      return {
+        id: newFallbackId(), kind: 'model', providerId: runner.presentation.provider,
+        modelId: typeof model === 'string' ? model : undefined,
+        effort: typeof effort === 'string' ? effort : undefined,
+      }
+    }
+    const split = name.lastIndexOf(':')
+    const modelId = split < 0 ? name : name.slice(0, split)
+    const provider = launchProviders(catalog).find((item) => launchModels(catalog, item.id).some((model) => model.id === modelId))
+    return { id: newFallbackId(), kind: 'model', providerId: provider?.id ?? modelId, modelId, effort: split < 0 ? undefined : name.slice(split + 1) }
+  })
+}
+
 export type FallbackRowDisplay = {
   title: string
   kindLabel: string

@@ -21,6 +21,8 @@ import type { MachineCapabilityAuthority } from './capability-authority'
 import { assertOwnerOnly, writeOwnerOnlyJSON } from './owner-file'
 
 const COMMAND_RESULT_MAX_BYTES = 262_144
+// what the app sets on an agent; every other setting is a model's
+const AGENT_SETTINGS: ReadonlySet<string> = new Set(['icon', 'label', 'who', 'effort_level', 'always'])
 
 export type DaemonMachineClient = {
   applyCommand(
@@ -367,8 +369,7 @@ export function createDaemonMachineClient(options: {
           case 'model-setting-save':
             return call({
               method: 'PUT',
-              // an icon belongs to an agent; every other setting is a model's
-              path: `/api/config/${isRecord(payload.change) && 'icon' in payload.change ? 'agents' : 'models'}/${encodeURIComponent(String(payload.name))}`,
+              path: `/api/config/${isRecord(payload.change) && Object.keys(payload.change).every((key) => AGENT_SETTINGS.has(key)) ? 'agents' : 'models'}/${encodeURIComponent(String(payload.name))}`,
               requestingDeviceID,
               payload: payload.change,
               result: true,
@@ -946,12 +947,13 @@ function parseLocalCommandPayload(kind: CloudCommandKind, value: CloudCommandJSO
       }
       return body
     case 'respawn':
-      exactKeys(body, [...launchSpecKeys, 'resume', 'resume_mode', 'cwd', 'keep_original', 'request_id', 'idle', 'handoff', 'account_authority', 'reroute', 'confirm_model_change', 'confirm_resume', 'fork_before', 'target_machine', 'cloud_origin'])
+      exactKeys(body, [...launchSpecKeys, 'resume', 'resume_mode', 'cwd', 'keep_original', 'request_id', 'idle', 'handoff', 'account_authority', 'reroute', 'confirm_model_change', 'confirm_resume', 'fork_before', 'at_turn_end', 'target_machine', 'cloud_origin'])
       if (
         typeof body.resume !== 'boolean' ||
         (body.cloud_origin !== undefined && (typeof body.cloud_origin !== 'string' || !body.cloud_origin || body.cloud_origin.length > 16_384)) ||
         (body.resume_mode !== undefined && (!body.resume || !['check', 'summary'].includes(String(body.resume_mode)))) ||
         (body.idle !== undefined && typeof body.idle !== 'boolean') ||
+        (body.at_turn_end !== undefined && !['summary', 'full', 'cancel'].includes(String(body.at_turn_end))) ||
         (body.reroute !== undefined && typeof body.reroute !== 'boolean') ||
         (body.confirm_model_change !== undefined && typeof body.confirm_model_change !== 'boolean') ||
         (body.confirm_resume !== undefined && typeof body.confirm_resume !== 'boolean') ||

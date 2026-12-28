@@ -4,6 +4,7 @@ import { FeedProvider } from '~/features/tm/feed/useFeed'
 import { usePendingSessionLaunch } from '~/features/tm/pendingSessionLaunch'
 import { IS_MACOS } from '~/features/tm/platform'
 import { TeamMachineProvider } from '~/features/tm/store'
+import { BotSettingsSheet } from '~/interface/tm/BotSettingsSheet'
 import { FloatingPipProvider } from '~/interface/tm/FloatingPip'
 import { SessionMetaHintHost } from '~/interface/tm/SessionMetaHint'
 import { MacShellLifecycle } from './MacShellLifecycle'
@@ -52,6 +53,7 @@ export function DesktopAppRoutes() {
           {/* app/@modal: settings opened from the workspace, over it */}
           <NamedSlot name="modal" />
           <SessionMetaHintHost />
+          <BotSettingsSheet />
         </FloatingPipProvider>
       </FeedProvider>
     </TeamMachineProvider>

@@ -283,6 +283,9 @@ export type ApiAgent = {
   runners: string[]
   default_runner?: string | null
   option_defaults: Record<string, ApiRunnerOptionValue>
+  // what its own definition names to run on, in order; absent from a daemon that cannot save it
+  who?: string[]
+  effort_level?: string | null
   lifecycle: {
     activation: string
     placement: string
@@ -705,6 +708,8 @@ export type ApiSpawnSessionResponse = {
   pending?: boolean
 }
 export type ApiRespawnRequest = ApiLaunchSpec & {
+  // the session's machine holds the replacement until this turn ends, or drops the one it holds
+  atTurnEnd?: ApiHandoffFidelity | 'cancel'
   resumeMode?: 'check' | 'summary'
   resume: boolean
   // carry on in a new chat from just before the message at this position. the new
@@ -753,6 +758,7 @@ export function apiRespawnSessionBody(options: ApiRespawnRequest) {
     ...(options.confirmResume ? { confirm_resume: true } : null),
     ...(options.forkBefore === undefined ? null : { fork_before: options.forkBefore }),
     ...(options.keepOriginal ? { keep_original: true } : null),
+    ...(options.atTurnEnd ? { at_turn_end: options.atTurnEnd } : null),
     ...(options.handoff ? { handoff: options.handoff } : null),
     ...(options.idle ? { idle: true } : null),
     ...(options.targetMachine ? { target_machine: options.targetMachine } : null),

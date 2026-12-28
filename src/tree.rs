@@ -260,7 +260,24 @@ pub(crate) enum Setting {
     Effort { effort: String, offered: bool },
     Start { starts_at: String },
     NewChat { new_chat: bool },
-    Icon { icon: String },
+    Agent(AgentChange),
+}
+
+/// what a person changes about an agent in the app, over what its file says.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentChange {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+    /// tried in order
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    who: Option<Vec<crate::launch_shorthand::LaunchSelector>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    always: Option<bool>,
 }
 
 fn edit_registry(edit: impl FnOnce(&mut Value) -> Result<()>) -> Result<bool> {
@@ -281,14 +298,32 @@ fn edit_registry(edit: impl FnOnce(&mut Value) -> Result<()>) -> Result<bool> {
     Ok(false)
 }
 
-fn set_agent_icon(name: &str, icon: String) -> Result<bool> {
+fn set_agent(name: &str, change: AgentChange) -> Result<bool> {
+    anyhow::ensure!(change != AgentChange::default(), "Nothing to change.");
+    let short = |text: &Option<String>| {
+        text.as_ref().is_none_or(|text| {
+            !text.trim().is_empty() && text.len() <= 64 && !text.contains(char::is_control)
+        })
+    };
+    anyhow::ensure!(short(&change.icon), "Choose a symbol or an emoji.");
+    anyhow::ensure!(short(&change.label), "Choose a shorter name.");
     anyhow::ensure!(
-        !icon.is_empty() && icon.len() <= 64 && !icon.contains(char::is_control),
-        "Choose a symbol or an emoji."
+        change.who.as_ref().is_none_or(|who| !who.is_empty()),
+        "Choose a model."
     );
+    let Value::Object(change) = serde_json::to_value(change)? else {
+        unreachable!("a struct serializes to an object")
+    };
     edit_registry(|registry| {
         anyhow::ensure!(global()?.agents.contains_key(name), "Unknown agent.");
-        registry["agent_settings"][name]["icon"] = icon.into();
+        let settings = &mut registry["agent_settings"][name];
+        // an effort belongs to the models it was chosen with
+        if change.contains_key("who") {
+            settings["effort_level"] = Value::Null;
+        }
+        for (key, value) in change {
+            settings[key] = value;
+        }
         Ok(())
     })
 }
@@ -354,7 +389,7 @@ fn change_model(registry: &mut Value, name: &str, change: Setting) -> Result<()>
                 .map(|e| Value::String(e.id.clone()))
                 .collect();
         }
-        Setting::Icon { .. } => bail!("A model has no icon to set."),
+        Setting::Agent(_) => bail!("expected a model setting"),
     }
     Ok(())
 }
@@ -374,10 +409,10 @@ pub(crate) fn save_setting(folder: &str, name: &str, change: Setting) -> Result<
         return set_model(name, change);
     }
     if folder == "agents" {
-        let Setting::Icon { icon } = change else {
-            bail!("expected an icon")
+        let Setting::Agent(change) = change else {
+            bail!("expected an agent setting")
         };
-        return set_agent_icon(name, icon);
+        return set_agent(name, change);
     }
     let Setting::Enabled { enabled } = change else {
         bail!("expected an on/off setting")

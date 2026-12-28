@@ -2474,12 +2474,7 @@ fn handle_control_line(mut stream: UnixStream, line: &str, ctx: StreamCtx<'_>) -
         session::enrich_delivery_state_from_events(&mut current);
         let rows = events::read_all_shared(&current.events_path)?;
         session::enrich_live_activity(&mut current, &rows);
-        // a stalled-turn continue is the one action an open turn must not
-        // refuse: the open turn is the defect it repairs. the epoch and
-        // idle-since pins below still prove nothing moved since the daemon
-        // measured the stall.
-        if (crate::idle_sessions::has_open_turn(&rows)
-            && *action != crate::idle_sessions::IdleAction::StalledTurn)
+        if crate::idle_sessions::has_open_turn(&rows)
             || current.finished_at_ms.is_some()
             || !crate::idle_sessions::eligible(&current)
             || current.state != state::State::Idle
@@ -2498,18 +2493,8 @@ fn handle_control_line(mut stream: UnixStream, line: &str, ctx: StreamCtx<'_>) -
                 enter: true,
                 actor: Some(events::ActionActor::system("idle_maintenance")),
             },
-            crate::idle_sessions::IdleAction::Nudge
-            | crate::idle_sessions::IdleAction::FinishRefused
-            | crate::idle_sessions::IdleAction::StalledTurn => ControlMessage::Send {
-                text: match action {
-                    crate::idle_sessions::IdleAction::FinishRefused => {
-                        crate::idle_sessions::finish_refused_text(&current)
-                    }
-                    crate::idle_sessions::IdleAction::StalledTurn => {
-                        crate::idle_sessions::STALLED.into()
-                    }
-                    _ => crate::idle_sessions::NUDGE.into(),
-                },
+            crate::idle_sessions::IdleAction::FinishRefused => ControlMessage::Send {
+                text: crate::idle_sessions::finish_refused_text(&current),
                 enter: true,
                 source_session: None,
                 source_slug: None,

@@ -7,8 +7,10 @@ pub(super) async fn session_manager_loop(state: AppState) {
     let mut last_waits = None;
     let mut machine_resources = None;
     let mut next_placement_refresh = Instant::now();
+    let handing_off = Default::default();
     loop {
         interval.tick().await;
+        held_respawn::run_due(&state, &handing_off).await;
         if let Err(err) = reconcile_fanouts(
             &state,
             &mut last_waits,
@@ -79,7 +81,10 @@ async fn reconcile_fanouts(
             records,
             versions,
             recent_exited,
-            crate::commands::wait::active_waits(),
+            crate::commands::wait::active_waits().map(|mut waits| {
+                waits.extend(held_respawn::waits());
+                waits
+            }),
         ))
     })
     .await

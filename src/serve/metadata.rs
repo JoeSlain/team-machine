@@ -558,9 +558,9 @@ pub(super) async fn tree_enabled_save_handler(
             crate::authorization::Action::PolicyWrite,
             &crate::authorization::Resource::machine(&writer),
         )?;
-        // the writer publishes to git before it answers. an icon is already on screen, so once
-        // it is queued it is saved, and it stays queued while the writer is away.
-        let icon = matches!(body, crate::tree::Setting::Icon { .. });
+        // the writer publishes to git before it answers. an agent's change is already on
+        // screen, so once it is queued it is saved, and it stays queued while the writer is away.
+        let agent = matches!(body, crate::tree::Setting::Agent(_));
         let sent = cloud_command_with_expiry(
             &state,
             writer,
@@ -568,12 +568,12 @@ pub(super) async fn tree_enabled_save_handler(
             crate::fleet::CommandKind::ModelSettingSave,
             serde_json::json!({ "name":name, "change":body }),
             None,
-            icon.then(|| crate::session::now_ms() + 24 * 60 * 60 * 1_000),
+            agent.then(|| crate::session::now_ms() + 24 * 60 * 60 * 1_000),
         )
         .await;
         return match sent {
             Err(error)
-                if icon && error.code == crate::fleet::FleetErrorCode::EnqueuedUnacknowledged =>
+                if agent && error.code == crate::fleet::FleetErrorCode::EnqueuedUnacknowledged =>
             {
                 Ok(axum::Json(serde_json::json!({ "publish_required": false })))
             }

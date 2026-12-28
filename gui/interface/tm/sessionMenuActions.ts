@@ -11,6 +11,7 @@ import type { FloatingPipApi } from './FloatingPip'
 import { sessionDisplaySlug } from './workspaceModel'
 import { hideFeedback, showFeedback } from '~/interface/platform/toastFeedback'
 import { askAgent } from './askAgent'
+import { chooseHandoff } from './handoffChoice'
 import { closeSessions } from './closeSessions'
 import { setSessionPaused } from './agentPause'
 import { machineMoveTargets, projectMoveTargets } from './mobile/sessionPlacementTargets'
@@ -77,6 +78,8 @@ export type SessionMenuOptions = {
   // the Handoff submenu: Quick runs here, the other two open the launch sheet.
   handoffSheet?: { onReplacement: () => void; onAdditional: () => void }
   addChildAction?: SessionMenuTopAction
+  // a bot's own settings, for a chat that is one
+  configureBot?: () => void
   relaunchAvailable?: boolean
   // all visible sessions, read when the menu needs them, so a row's menu
   // does not change when the fleet does.
@@ -99,6 +102,7 @@ export function sessionMenuActions({
   taskAction,
   handoffSheet,
   addChildAction,
+  configureBot,
   relaunchAvailable = false,
   getSessions,
   getMachines,
@@ -137,6 +141,8 @@ export function sessionMenuActions({
       onSelect: () => setSessionPaused(commands, sessionId, sessionTitle(session), !paused),
     })
   }
+
+  if (configureBot) actions.push({ id: 'configure-bot', title: 'Configure…', onSelect: configureBot })
 
   // live sessions only: a child of an ended session would be an orphan.
   if (addChildAction && isLive(session)) {
@@ -248,10 +254,13 @@ export function sessionMenuActions({
           id: 'handoff-quick',
           title: 'Quick Handoff',
           onSelect: () => {
-            void One.Haptics.impact('soft')
-            startQuickHandoff(sessionId, async (requestId) =>
-              (await commands.handoffReplaceSession(session, { requestId }, 'summary', '')).sessionId,
-            )
+            const handOff = () => {
+              void One.Haptics.impact('soft')
+              startQuickHandoff(sessionId, async (requestId) =>
+                (await commands.handoffReplaceSession(session, { requestId }, 'summary', '')).sessionId,
+              )
+            }
+            chooseHandoff(session, commands, { now: handOff, held: async () => ({ resume: false, atTurnEnd: 'summary' }) })
           },
         },
         { id: 'handoff-replacement', title: 'Replace', onSelect: handoffSheet.onReplacement },

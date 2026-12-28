@@ -54,7 +54,6 @@
       "default": {
         "idle_reap_minutes": 0,
         "idle_compact_minutes": 0,
-        "idle_nudge_minutes": 0,
         "terminal_close_grace": "indefinite",
         "agent_nice": 0
       }
@@ -5163,12 +5162,6 @@
           "default": 0
         },
         "idle_compact_minutes": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0,
-          "default": 0
-        },
-        "idle_nudge_minutes": {
           "type": "integer",
           "format": "uint64",
           "minimum": 0,

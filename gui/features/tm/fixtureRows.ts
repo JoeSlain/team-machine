@@ -177,11 +177,12 @@ const FIXTURE_AGENT_CATALOG: ApiAgentCatalog = {
     presentation: { label: 'Codex', create_session: false, pinned: false, parked: false },
     runtime: { running: false, session_ids: [], stopped: false },
   }, ...([
-    ['release-captain', 'Release captain', 'rocket/orange'],
-    ['support-triage', 'Support triage', 'message-circle/green'],
-    ['night-watch', 'Night watch', 'moon/yellow'],
-  ] as const).map(([name, label, icon]): ApiAgent => ({
+    ['release-captain', 'Release captain', 'rocket/orange', 'model:claude-opus-5-5:high'],
+    ['support-triage', 'Support triage', 'message-circle/green', 'model:gemini-4-neon:medium'],
+    ['night-watch', 'Night watch', 'moon/yellow', 'model:claude-opus-5-5:medium'],
+  ] as const).map(([name, label, icon, who]): ApiAgent => ({
     id: `global:${name}`, name, source: 'global', permissions: 'global:manager',
+    who: [who],
     runners: ['fixture-claude'], default_runner: 'fixture-claude', option_defaults: {},
     lifecycle: { activation: 'manual', placement: 'network', restart: 'never', auto_reap: false, project_activity: false },
     presentation: { label, icon, create_session: false, pinned: false, parked: true },

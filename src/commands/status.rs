@@ -63,6 +63,12 @@ pub fn run_launch_token(token: &str, repair: bool, as_record: bool) -> Result<i3
         });
     }
     if !as_record && let Some(receipt) = crate::execution_receipt::read(token)? {
+        if repair
+            && receipt.finished_at_ms.is_some()
+            && crate::launch_attempt::peek(token)?.is_some()
+        {
+            crate::launch_attempt::settle(token, std::time::Duration::ZERO)?;
+        }
         return crate::execution_receipt::print(&receipt);
     }
     // pending preparation cannot be resolved by reading unrelated history

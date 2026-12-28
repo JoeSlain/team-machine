@@ -197,9 +197,9 @@ export function NativePair({ children }: NativePairProps) {
   return <>{children}</>
 }
 
-export function NativeTextField({ prompt, text, onChange }: NativeTextFieldProps) {
+export function NativeTextField({ label, prompt, text, onChange }: NativeTextFieldProps) {
   return (
-    <NativeFormRow>
+    <NativeFormRow label={label}>
       <DialogField>
         <input
           className="tm-form-input"

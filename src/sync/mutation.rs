@@ -26,7 +26,7 @@ pub enum DaemonMutation {
     MachineAccountStatus(MachineAccountStatus),
     Access(AccessMutation),
     MachineAppendFleetPolicy(MachineAppendFleetPolicy),
-    MachineSetAgentIcon(MachineSetAgentIcon),
+    MachineSetAgent(MachineSetAgent),
     WorktreeSpawn(WorktreeSpawn),
     TaskCreate(TaskCreate),
     TaskUpdate(TaskUpdate),
@@ -189,9 +189,9 @@ pub struct MachineAppendFleetPolicy {
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct MachineSetAgentIcon {
+pub struct MachineSetAgent {
     pub name: String,
-    pub icon: String,
+    pub change: crate::tree::AgentChange,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -316,7 +316,7 @@ impl DaemonMutation {
             | DaemonMutation::MachineAccountStatus(_)
             | DaemonMutation::Access(_)
             | DaemonMutation::MachineAppendFleetPolicy(_)
-            | DaemonMutation::MachineSetAgentIcon(_)
+            | DaemonMutation::MachineSetAgent(_)
             | DaemonMutation::TaskUpdate(_)
             | DaemonMutation::TaskLink(_)
             | DaemonMutation::TaskSetSlots(_)
@@ -385,8 +385,8 @@ impl DaemonMutation {
                 session_id: None,
                 client_id: Some(input.draft.id.clone()),
             },
-            DaemonMutation::MachineSetAgentIcon(input) => MutationSubject {
-                name: "machine|setAgentIcon",
+            DaemonMutation::MachineSetAgent(input) => MutationSubject {
+                name: "machine|setAgent",
                 session_id: None,
                 client_id: Some(input.name.clone()),
             },
@@ -440,7 +440,7 @@ pub fn parse(name: &str, args: &Value) -> Result<DaemonMutation, String> {
         "message|discard" => decode(input).map(DaemonMutation::MessageDiscard),
         "machine|setAccountStatus" => decode(input).map(DaemonMutation::MachineAccountStatus),
         "machine|access" => decode(input).map(DaemonMutation::Access),
-        "machine|setAgentIcon" => decode(input).map(DaemonMutation::MachineSetAgentIcon),
+        "machine|setAgent" => decode(input).map(DaemonMutation::MachineSetAgent),
         "machine|appendFleetPolicy" => {
             let mut policy: MachineAppendFleetPolicy = decode(input)?;
             if policy.machine_id.trim().is_empty() {

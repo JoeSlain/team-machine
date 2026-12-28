@@ -148,6 +148,15 @@ fn summary_resume_prompt(record: &SessionRecord) -> Result<String> {
     ))
 }
 
+/// what a held replacement hands over, or `cancel` for the one already held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum HeldRespawn {
+    Summary,
+    Full,
+    Cancel,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub(crate) struct RespawnDaemonRequest {
     #[serde(flatten)]
@@ -206,6 +215,10 @@ pub(crate) struct RespawnDaemonRequest {
     /// new one takes over its name, tasks, mail and children.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fork_before: Option<u64>,
+    /// Hold this until the session's turn ends, then replace it with a summary of
+    /// the finished work; `handoff` becomes a note in that summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_turn_end: Option<HeldRespawn>,
     /// return once the new session runs instead of once its harness is ready: a
     /// fork retires nothing and waits for the person.
     #[serde(skip)]
@@ -251,6 +264,7 @@ impl RespawnDaemonRequest {
             "stop_first",
             "target_machine",
             "fork_before",
+            "at_turn_end",
         ];
         let defaults = [
             ("tier_authority", serde_json::Value::Null),
@@ -474,6 +488,7 @@ fn respawn_resolved(request: &RespawnRequest, record: SessionRecord) -> Result<R
                 })
                 .transpose()?,
             fork_before: None,
+            at_turn_end: None,
             return_early: false,
         },
     )?;
@@ -721,6 +736,7 @@ fn healing_handoff_request(
         stop_first: false,
         target_machine: None,
         fork_before: None,
+        at_turn_end: None,
         return_early: false,
     }
 }
@@ -1202,6 +1218,7 @@ fn reboot_restore_request(
         stop_first: false,
         target_machine: None,
         fork_before: None,
+        at_turn_end: None,
         return_early: false,
     })
 }
@@ -1433,6 +1450,7 @@ fn restore_stopped_children(
             stop_first: false,
             target_machine: None,
             fork_before: None,
+            at_turn_end: None,
             return_early: false,
         };
         if let Err(error) = respawn_record_on_daemon(&child, request, actor) {

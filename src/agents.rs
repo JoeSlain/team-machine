@@ -119,6 +119,11 @@ pub struct AgentCatalogEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_runner: Option<String>,
     pub option_defaults: std::collections::BTreeMap<String, crate::config_engine::OptionValue>,
+    /// what the definition itself names to run on, in order
+    #[serde(default)]
+    pub who: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_level: Option<String>,
     pub lifecycle: AgentLifecycleCatalog,
     pub presentation: AgentPresentationCatalog,
     pub runtime: AgentRuntimeStatus,
@@ -984,6 +989,25 @@ fn catalog_static_build(
                     runners,
                     default_runner,
                     option_defaults,
+                    who: definition
+                        .who
+                        .iter()
+                        .map(ToString::to_string)
+                        .chain(
+                            definition
+                                .runner
+                                .iter()
+                                .chain(&definition.runners)
+                                .map(|runner| format!("model:{runner}")),
+                        )
+                        .chain(
+                            definition
+                                .group
+                                .iter()
+                                .map(|group| format!("group:{group}")),
+                        )
+                        .collect(),
+                    effort_level: definition.effort_level.clone(),
                     lifecycle: AgentLifecycleCatalog {
                         activation: definition.lifecycle.activation.as_str().to_string(),
                         placement: definition.lifecycle.placement.as_str().to_string(),

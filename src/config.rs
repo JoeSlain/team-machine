@@ -369,8 +369,6 @@ pub struct SessionConfig {
     pub idle_reap_minutes: u64,
     #[serde(default)]
     pub idle_compact_minutes: u64,
-    #[serde(default)]
-    pub idle_nudge_minutes: u64,
     /// Idle time before telling a session that its finish was refused. Omit to skip the reminder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finish_refused_idle_ms: Option<u64>,
@@ -392,7 +390,6 @@ impl Default for SessionConfig {
         Self {
             idle_reap_minutes: 0,
             idle_compact_minutes: 0,
-            idle_nudge_minutes: 0,
             finish_refused_idle_ms: None,
             idle_refusal_limit: None,
             terminal_close_grace: default_terminal_close_grace(),

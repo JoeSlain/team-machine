@@ -25,7 +25,7 @@ export type Automation = {
   always: boolean
 }
 
-export type TreeSetting = { enabled: boolean } | { effort: string; offered: boolean } | { starts_at: string } | { new_chat: true } | { icon: string }
+export type TreeSetting = { enabled: boolean } | { effort: string; offered: boolean } | { starts_at: string } | { new_chat: true } | import('./botSettingsModel').BotChange
 
 export type ModelListing = {
   provider: string

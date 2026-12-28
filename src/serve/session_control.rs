@@ -3990,6 +3990,7 @@ async fn safe_send_inner(
             stop_first: false,
             target_machine: None,
             fork_before: None,
+            at_turn_end: None,
             return_early: false,
         };
         if let Err(error) = resume_for_send(state, &record, resume, actor.clone()).await {

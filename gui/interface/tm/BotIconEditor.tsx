@@ -1,16 +1,12 @@
 import { style } from 'one'
 import * as UI from 'one/ui'
-import { useState } from 'react'
 import { IS_MACOS } from '~/features/tm/platform'
 import { BOT_SYMBOLS } from '~/interface/icons/botSymbols'
 import { ink } from '~/interface/ink'
 import { column, row } from '~/interface/layout'
-import { BOT_COLORS, botColor, readBotIcon, type BotColor } from './botIcon'
-import { pickBotIcon, useBotIcon, type BotIconTarget } from './botIconEdit'
+import { BOT_COLORS, botColor } from './botIcon'
+import { BOT_ICON_PROMPT, useBotIconEditor, type BotIconEditorProps } from './useBotIconEditor'
 
-const EMOJI = /\p{Extended_Pictographic}(?:\p{Emoji_Modifier}|\uFE0F|\u200D\p{Extended_Pictographic})*/u
-export const BOT_ICON_PROMPT = 'Search symbols or type an emoji'
-const NAMES = Object.keys(BOT_SYMBOLS)
 
 // a popover's glass swallows the system fills, so the Mac names its own, as its Saved panel does
 const fill = IS_MACOS ? 'light-dark(rgba(0, 0, 0, 0.06), rgba(255, 255, 255, 0.1))' : ink.hover
@@ -35,34 +31,9 @@ const colors = style(row, { justifyContent: 'space-between', marginInline: { def
 const colorButton = style(column, { width: { default: 28, touch: 40 }, height: { default: 28, touch: 40 }, alignItems: 'center', justifyContent: 'center', borderRadius: 999 })
 const DOT = { width: 20, height: 20, borderRadius: 999 } as const
 
-// what the search field and the two pickers share on every platform
-export function useBotIconEditor(target: BotIconTarget) {
-  const value = readBotIcon(useBotIcon(target.bot, target.icon))
-  const [query, setQuery] = useState('')
-  const [color, setColor] = useState('color' in value ? value.color : 'orange')
-  const symbol = 'symbol' in value ? value.symbol : undefined
-  const words = query.trim().toLowerCase()
-  return {
-    query,
-    symbol,
-    color,
-    matches: words && !EMOJI.test(words) ? NAMES.filter((name) => name.includes(words.replaceAll(' ', '-'))) : NAMES,
-    search(next: string) {
-      setQuery(next)
-      const emoji = EMOJI.exec(next)?.[0]
-      if (emoji) pickBotIcon(target, emoji)
-    },
-    pickSymbol: (name: string) => pickBotIcon(target, `${name}/${color}`),
-    pickColor(name: BotColor) {
-      setColor(name)
-      if (symbol) pickBotIcon(target, `${symbol}/${name}`)
-    },
-  }
-}
-
 // a symbol and its color, or any emoji typed into the search field
-export function BotIconEditor({ target }: { target: BotIconTarget }) {
-  const { query, symbol, color, matches, search, pickSymbol, pickColor } = useBotIconEditor(target)
+export function BotIconEditor(props: BotIconEditorProps) {
+  const { query, symbol, color, matches, search, pickSymbol, pickColor } = useBotIconEditor(props)
   return (
     <div {...page}>
       <input

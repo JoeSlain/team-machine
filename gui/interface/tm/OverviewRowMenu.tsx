@@ -23,24 +23,16 @@ export const OverviewRowMenu = memo(function OverviewRowMenu({
   session,
   chatTarget = false,
   getSessionMenuActions,
-  onChangeIcon,
   children,
 }: {
   session: SessionRow
   chatTarget?: boolean
   getSessionMenuActions?: (session: SessionRow, chatTarget: boolean) => readonly MenuAction[] | undefined
-  // a bot's row can change its icon
-  onChangeIcon?: () => void
   children: ReactElement
 }) {
   const { open, root, trigger } = useMenuOpen()
   if (!getSessionMenuActions) return children
-  const sessionActions = open ? getSessionMenuActions(session, chatTarget) : undefined
-  const actions = sessionActions && onChangeIcon
-    ? sessionActions.map((action) => action.kind === 'submenu' && action.id === 'organize-session'
-      ? { ...action, items: [...action.items, { id: 'change-icon', title: 'Change Icon…', onSelect: onChangeIcon }] }
-      : action)
-    : sessionActions
+  const actions = open ? getSessionMenuActions(session, chatTarget) : undefined
   return (
     <UI.ContextMenu.Root {...root}>
       <UI.ContextMenu.Trigger {...rowTrigger} {...trigger}>{children}</UI.ContextMenu.Trigger>

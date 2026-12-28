@@ -5,8 +5,8 @@ const writePermission = serverWhere('machine', () => true)
 
 export const mutate = mutations('machine', writePermission, {
   access: async (_ctx, _input: { revision: number; edit: import('../../access/levels').AccessEdit }) => {},
-  // the catalog brings the icon back once the machine that owns the config publishes it
-  setAgentIcon: async (_ctx, _input: { name: string; icon: string }) => {},
+  // the catalog brings the change back once the machine that owns the config publishes it
+  setAgent: async (_ctx, _input: { name: string; change: import('../../botSettingsModel').BotChange }) => {},
   setAccountStatus: async (ctx, input: {
     operationId: string
     machineId: string

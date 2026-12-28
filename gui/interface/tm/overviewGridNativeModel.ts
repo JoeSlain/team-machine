@@ -617,10 +617,6 @@ export function sessionHierarchy(
 
   for (let i = 0; i < cards.length; i++) {
     const card = cards[i]!
-    if (card.pinned || card.isParked) {
-      roots.push(card)
-      continue
-    }
     const parentId = parentById.get(card.sessionId)
     if (!parentId || parentId === card.sessionId || !parentById.has(parentId) || cyclic?.has(card.sessionId)) {
       roots.push(card)

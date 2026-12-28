@@ -677,9 +677,6 @@ impl HookBridge {
                             display.update(batch, &turn);
                         }
                     }
-                    HookQueueItem::Flush(done) => {
-                        let _ = done.send(());
-                    }
                     HookQueueItem::Work(work) => {
                         if work.payload.agent_id.is_none()
                             && matches!(
@@ -706,26 +703,15 @@ impl HookBridge {
         let listener_hook_tx = hook_tx.clone();
         let listener_stop = Arc::clone(&transcript_stop);
         let listener_rides = Arc::clone(&rides);
-        let listener_tailer = Arc::clone(&tailer);
-        let listener_turn_state = Arc::clone(&turn_state);
-        let listener_activity_gate = Arc::clone(&activity_gate);
-        let listener_sink = sink.clone();
         let listener_thread = thread::spawn(move || {
             for stream in listener.incoming() {
                 if listener_stop.load(Ordering::Acquire) {
                     break;
                 }
                 match stream {
-                    Ok(stream) => handle_hook_stream(
-                        stream,
-                        &listener_hook_tx,
-                        &ctx,
-                        &listener_rides,
-                        &listener_tailer,
-                        &listener_turn_state,
-                        &listener_activity_gate,
-                        &listener_sink,
-                    ),
+                    Ok(stream) => {
+                        handle_hook_stream(stream, &listener_hook_tx, &ctx, &listener_rides)
+                    }
                     Err(_) => break,
                 }
             }
@@ -817,7 +803,6 @@ impl Drop for HookBridge {
 enum HookQueueItem {
     Work(Box<HookEventWork>),
     Display(DisplayBatch),
-    Flush(std::sync::mpsc::SyncSender<()>),
 }
 
 #[derive(Deserialize)]
@@ -887,16 +872,11 @@ struct HookEventWork {
 }
 
 /// answer before queuing transcript and activity work: the provider hook is on the tool's critical path and transcript processing can take far longer than the policy decision.
-#[allow(clippy::too_many_arguments)]
 fn handle_hook_stream(
     mut stream: UnixStream,
     work_tx: &std::sync::mpsc::Sender<HookQueueItem>,
     ctx: &PolicyCtx,
     rides: &HookRides,
-    tailer: &Mutex<TranscriptTailer>,
-    turn_state: &Mutex<TurnTracker>,
-    activity_gate: &Mutex<()>,
-    sink: &ActivitySink,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     let mut raw = Vec::new();
@@ -928,24 +908,6 @@ fn handle_hook_stream(
             .unwrap_or(0);
         (path, offset)
     });
-
-    // flush prior hook work and drain the transcript before evaluating Stop, so a wrap-up usage-limit row wedges the session before `untyped_turn_end` decides whether to block.
-    if payload.hook_event_name == "Stop" && !payload.stop_hook_active {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        if work_tx.send(HookQueueItem::Flush(tx)).is_ok() {
-            let _ = rx.recv_timeout(Duration::from_secs(2));
-        }
-        if let Some(transcript_path) = payload.transcript_path.as_deref() {
-            drain_hook_transcript(
-                Path::new(transcript_path),
-                activity_gate,
-                tailer,
-                turn_state,
-                sink,
-                &ctx.session_id,
-            );
-        }
-    }
 
     let verdict = evaluate_payload(ctx, &payload);
     let ride = claim_prompt_mail(ctx, &payload, transcript_baseline.as_ref());
@@ -1230,53 +1192,7 @@ fn evaluate_payload(ctx: &PolicyCtx, payload: &ClaudeHookPayload) -> Verdict {
         return Verdict::allow();
     }
     let cwd = payload.cwd.as_deref().map(Path::new).unwrap_or(&ctx.cwd);
-    let verdict = policy_verdict(&ctx.policy.current(cwd), &ctx.session_id, payload, cwd);
-    if payload.hook_event_name == "Stop" && !verdict.is_block() && untyped_turn_end(&ctx.session_id)
-    {
-        return Verdict {
-            action: Action::Block,
-            reason: Some(UNTYPED_TURN_END.to_string()),
-            message_to: None,
-        };
-    }
-    verdict
-}
-
-/// the stop continuation for a turn ending in none of the contract's states. it names the legal endings and never the offered action, so it grants nothing: approval stays with `tm share --question` and the pre-tool guards.
-const UNTYPED_TURN_END: &str = "Your turn is ending without finishing, waiting or asking, and nobody is attached to this session. Approved lane work continues now: do the next step yourself instead of offering it. A decision only the human can make (stable release, force-push to a protected branch, credentials, money, a shared mainline, a product choice) goes through `tm share --question`. A real wait is one `tm wait`. Finished work ends with `tm finish`.";
-
-/// true when a detached, unwatched session ends its turn in none of the contract's typed states (finished, open wait, pending question, provider wedge, agent session). a person attached, typing or messaging within the conversation window may be owed a plain answer, so those stops stand, as does anything unreadable.
-fn untyped_turn_end(session_id: &str) -> bool {
-    let Ok(record) = crate::session::load_record(session_id) else {
-        return false;
-    };
-    if !record.headless
-        || matches!(record.state, crate::state::State::Exited)
-        || record.finished_at_ms.is_some()
-        || record.awaiting_answer
-        || record.pending_question.is_some()
-        || record.provider_limit_wedge.is_some()
-    {
-        return false;
-    }
-    if record.agent.is_some() {
-        return false;
-    }
-    let now = crate::session::now_ms();
-    if crate::commands::wait::has_open_wait(&record.id, now) {
-        return false;
-    }
-    if record.socket_path.exists() {
-        match crate::control::probe_presence(&record.socket_path) {
-            Ok(presence) if presence.attached_clients == 0 && !presence.unsubmitted_input => {}
-            _ => return false,
-        }
-    }
-    let since = now.saturating_sub(crate::events::HUMAN_CONVERSATION_MS);
-    matches!(
-        crate::events::human_send_since(&record.events_path, since),
-        Ok(None)
-    )
+    policy_verdict(&ctx.policy.current(cwd), &ctx.session_id, payload, cwd)
 }
 
 /// non-block verdict effects: `message` delivers mailbox mail to the rule's target (agent id or session reference); `interrupt` injects the harness interrupt key. `block` is enforced by the shim; `warn`/`log`/`allow` are observation-only here.

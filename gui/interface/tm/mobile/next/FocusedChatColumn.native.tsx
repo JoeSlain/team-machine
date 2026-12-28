@@ -46,6 +46,7 @@ import { OverviewMoreMenu } from '../overview/OverviewMoreMenu'
 import { useSharedMobileComposerOccupiedHeight, useSharedMobileComposerSurface } from '../../SharedMobileComposer'
 import { sessionDisplaySlug, sessionDisplayTitle } from '../../workspaceModel'
 import { dismissMobileKeyboard } from '~/interface/tm/mobile/keyboardControl'
+import { useConfigureBot } from '~/interface/tm/useConfigureBot'
 import { sessionMenuActions } from '../../sessionMenuActions'
 import { useFloatingPip } from '../../FloatingPip'
 import { SiblingSheetHost, type SiblingSheetHandle, openLaunchedChat, useSpawnMenuItems } from '../SiblingSheetHost.native'
@@ -181,6 +182,7 @@ export function useFocusedChatController(
     dismissMobileKeyboard()
     router.push(`/session/${encodeURIComponent(resolvedSessionId)}/diff` as Href)
   }, [resolvedSessionId, router])
+  const configureBot = useConfigureBot()
   const rawMenuActions = useMemo(() => {
     if (!session) return []
     const diffFileCount = sessionFileCount
@@ -209,6 +211,7 @@ export function useFocusedChatController(
         onReplacement: openHandoffReplacement,
         onAdditional: openHandoffAdditional,
       },
+      configureBot: configureBot(session),
       addChildAction: {
         id: 'add-child-session',
         title: 'New Child Session',
@@ -220,7 +223,7 @@ export function useFocusedChatController(
     return parents.length > 0
       ? [{ kind: 'submenu' as const, id: 'parents', title: 'Parent Sessions', items: parents }, ...actions]
       : actions
-  }, [commands, openChildSession, openCloseReason, openDiff, openHandoffAdditional, openHandoffReplacement, parentEntries, readRows, session, sessionFileCount, stableMenuMachines])
+  }, [commands, configureBot, openChildSession, openCloseReason, openDiff, openHandoffAdditional, openHandoffReplacement, parentEntries, readRows, session, sessionFileCount, stableMenuMachines])
   // held by content, like the overview's row menus: a session tick elsewhere
   // must not hand the toolbar a new tree for an unchanged chat.
   const menuActions = useStableMenuActions(rawMenuActions, true)

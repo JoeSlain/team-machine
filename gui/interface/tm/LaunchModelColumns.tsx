@@ -47,14 +47,8 @@ const itemRow = style(row, {
   borderRadius: 7,
   backgroundColor: { default: 'transparent', hover: 'var(--color3)' },
 })
-const activeProviderRow = style(itemRow, {
+const activeRow = style(itemRow, {
   backgroundColor: { default: 'var(--color4)', hover: 'var(--color4)' },
-})
-const activeModelRow = style(itemRow, {
-  backgroundColor: {
-    default: 'color-mix(in srgb, var(--accent9) 14%, transparent)',
-    hover: 'color-mix(in srgb, var(--accent9) 18%, transparent)',
-  },
 })
 const dot = style({
   width: 6,
@@ -63,8 +57,7 @@ const dot = style({
   flexShrink: 0,
 })
 const itemLabel = style(textSize[2], singleLine, fill, { minWidth: 0, color: 'var(--color11)', fontWeight: '500' })
-const activeProviderLabel = style(itemLabel, { color: 'var(--color12)', fontWeight: '600' })
-const activeModelLabel = style(itemLabel, { color: 'var(--accent11)', fontWeight: '600' })
+const activeLabel = style(itemLabel, { color: 'var(--color12)', fontWeight: '600' })
 
 export function LaunchModelColumns({
   providers,
@@ -83,7 +76,7 @@ export function LaunchModelColumns({
           return (
             <div
               key={provider.id}
-              {...(active ? activeProviderRow : itemRow)}
+              {...(active ? activeRow : itemRow)}
               role="button"
               aria-label={`Select ${provider.label} provider`}
               aria-pressed={active}
@@ -92,7 +85,7 @@ export function LaunchModelColumns({
               onClick={provider.disabled ? undefined : () => onSelectProvider(provider.id)}
             >
               <span {...dot} style={{ backgroundColor: providerDotCssColor(provider.id) }} />
-              <span {...(active ? activeProviderLabel : itemLabel)}>{provider.label}</span>
+              <span {...(active ? activeLabel : itemLabel)}>{provider.label}</span>
               {active ? <ChevronRight size={12} color="color9" /> : null}
             </div>
           )
@@ -105,7 +98,7 @@ export function LaunchModelColumns({
           return (
             <div
               key={model.id || 'default'}
-              {...(active ? activeModelRow : itemRow)}
+              {...(active ? activeRow : itemRow)}
               role="button"
               aria-label={disabled ? 'Model default' : `Select model ${model.label}`}
               aria-pressed={active}
@@ -113,8 +106,8 @@ export function LaunchModelColumns({
               style={{ opacity: disabled ? 0.5 : undefined }}
               onClick={disabled ? undefined : () => onSelectModel(model.id || undefined)}
             >
-              <span {...(active ? activeModelLabel : itemLabel)}>{model.label}</span>
-              {active ? <Check size={13} color="accent10" /> : null}
+              <span {...(active ? activeLabel : itemLabel)}>{model.label}</span>
+              {active ? <Check size={13} color="color11" /> : null}
             </div>
           )
         })}

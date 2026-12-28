@@ -10,7 +10,7 @@ import { sameSessionMarks } from '../SessionModelChip'
 import { SessionMention } from '../MentionText'
 import { usePendingHandoff, usePendingSessionLaunch } from '~/features/tm/pendingSessionLaunch'
 import { CenteredChatStage, PendingChatState } from './PendingChatState'
-import { HandoffDividerRow, PendingHandoffRow } from './PendingHandoffRow'
+import { HandoffDividerRow, HeldHandoffRow, PendingHandoffRow } from './PendingHandoffRow'
 import { usePredecessorChatRows } from './predecessorChat'
 import { One, useSafeAreaInsets, useSystemScheme, style, systemColor, type Value, type VirtualListHandle, type VirtualListMotion, type VirtualListProps } from 'one'
 import * as UI from 'one/ui'
@@ -1346,7 +1346,7 @@ const SessionFeedBody = memo(function SessionFeedBody({
   const listFooter = useMemo(() => (
     <div {...column}>
       <RowsRenderedMark sessionId={sessionId} />
-      {pendingHandoff ? <PendingHandoffRow handoff={pendingHandoff} /> : null}
+      {pendingHandoff ? <PendingHandoffRow handoff={pendingHandoff} /> : sessionId ? <HeldHandoffRow sessionId={sessionId} /> : null}
       {quickReplies?.length && onPickQuickReply ? (
         <MobileComposerQuickReplies replies={quickReplies} onPick={onPickQuickReply} />
       ) : null}

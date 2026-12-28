@@ -620,12 +620,12 @@ pub(super) async fn apply_sync_mutation(
             )
             .await?;
         }
-        DaemonMutation::MachineSetAgentIcon(input) => {
+        DaemonMutation::MachineSetAgent(input) => {
             let _ = tree_enabled_save_handler(
                 State(state),
                 Extension(actor),
                 Path(("agents".into(), input.name)),
-                axum::Json(crate::tree::Setting::Icon { icon: input.icon }),
+                axum::Json(crate::tree::Setting::Agent(input.change)),
             )
             .await?;
         }

@@ -593,6 +593,13 @@ fn age_orphaned_pending(token: &str, path: &Path) -> Result<Attempt> {
     if is_reserved(token)? || !current.is_pending() {
         return Ok(current);
     }
+    // the executor names its session before the launch thread settles this receipt, and a
+    // wrapper torn down at startup can take that thread with it.
+    if let Some(session_id) = crate::execution_receipt::session_of(token)? {
+        let started = Attempt::Started { session_id };
+        write_attempt(path, &started)?;
+        return Ok(started);
+    }
     // a launch that can still start is resolved by its live record alone: the archive-wide absence proof takes tens of seconds on a long-lived machine, and held under this lock it stalls `register_wrapper` past the launch's announcement deadline.
     let may_still_start = !launch_proven_gone(&current, path);
     let record = if may_still_start {

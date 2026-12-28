@@ -1083,6 +1083,9 @@ fn cloud_respawn_body(body: &crate::commands::respawn::RespawnDaemonRequest) -> 
     if let Some(event_seq) = body.fork_before {
         value["fork_before"] = event_seq.into();
     }
+    if let Some(held) = body.at_turn_end {
+        value["at_turn_end"] = serde_json::to_value(held).expect("held respawn");
+    }
     if let Some(target) = &body.target_machine {
         value["target_machine"] = serde_json::Value::String(target.clone());
     }
@@ -1143,6 +1146,7 @@ mod cloud_respawn_body_tests {
             stop_first: false,
             target_machine: None,
             fork_before: None,
+            at_turn_end: None,
             return_early: false,
         }
     }
@@ -1489,6 +1493,12 @@ pub(super) async fn execute_local_respawn(
         .await
         .map_err(|error| ApiError::internal(error.to_string()))?
         .map_err(|error| ApiError::bad_request(format!("{error:#}")));
+    }
+    if let Some(held) = body.at_turn_end {
+        return tokio::task::spawn_blocking(move || held_respawn::hold(&id, body, actor, held))
+            .await
+            .map_err(|error| ApiError::internal(error.to_string()))?
+            .map_err(|error| ApiError::bad_request(format!("{error:#}")));
     }
     let gate =
         hold_launch_gate(state).map_err(|error| ApiError::bad_request(format!("{error:#}")))?;

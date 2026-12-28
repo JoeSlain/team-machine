@@ -6,7 +6,6 @@ import { launchGroups, launchModels, launchProviders } from '~/features/tm/catal
 import {
   compactEffortLabel,
   describeWhoFallback,
-  groupMembersPreview,
   moveFallback,
   orderedEffortLevels,
   type WhoFallbackEntry,
@@ -139,6 +138,7 @@ export function LaunchFallbackStack({
                           paddingBottom: 2,
                           background: BADGE_MUTED_BG,
                           cornerRadius: 5,
+                          fixedSizeWithNoArguments: true,
                         }}
                       />
                     </Swift.HStack>
@@ -196,18 +196,12 @@ export function LaunchFallbackStack({
                 {entry.kind === 'group' ? (
                   <>
                     <NativeChoice
-                      label="Size"
+                      label="Group"
                       options={groups.map((g) => ({ value: g.id, label: g.label }))}
                       selection={entry.groupId}
                       onSelect={(groupId) => updateEntry(entry.id, { ...entry, groupId })}
                       segmented={groups.length <= 4}
                     />
-                    {groupMembersPreview(catalog, entry.groupId) ? (
-                      <Swift.Text
-                        text={groupMembersPreview(catalog, entry.groupId)!}
-                        swiftStyle={{ fontSize: 12, foregroundStyle: systemColor.secondaryLabel }}
-                      />
-                    ) : null}
                     <NativeChoice
                       options={effortChoices}
                       selection={entry.effort ?? 'standard'}

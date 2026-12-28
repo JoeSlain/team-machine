@@ -10,6 +10,7 @@ mod federation_actions;
 mod federation_client;
 mod federation_server;
 mod fleet_reads;
+mod held_respawn;
 mod http;
 mod ingest;
 mod launch;

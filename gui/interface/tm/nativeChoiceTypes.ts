@@ -68,6 +68,8 @@ export type NativeSectionProps = { title?: string; footer?: string; hideRowSepar
 
 
 export type NativeTextFieldProps = {
+  // beside the field on web and Mac; an iPhone field shows its prompt while empty
+  label?: string
   prompt: string
   text: string
   onChange: (text: string) => void

@@ -52,6 +52,7 @@ import { useFixtureRows } from '~/features/tm/conformanceScenarioContext'
 import { sessionById } from '~/features/tm/data/session/queries'
 import { usePendingSessionChanges, withPendingSessionChanges } from '~/features/tm/pendingSessionChanges'
 import { useSingularQueryWithEquality } from '~/features/tm/zeroClient'
+import { useConfigureBot } from '~/interface/tm/useConfigureBot'
 import { useMachineConfigCatalogGlobals } from '~/features/workspace/useWorkspace'
 import {
   useSessionActivity,
@@ -1124,6 +1125,7 @@ const NextChat = memo(function NextChat({
   // handoff and child sessions open in the shared sibling sheet above this chat.
   const moveMachines = machineRows
   const readBoard = useTeamMachineBoardRowReader()
+  const configureBot = useConfigureBot()
   const rawSessionActions = useMemo(
     () =>
       menusReady && session
@@ -1139,6 +1141,7 @@ const NextChat = memo(function NextChat({
               onReplacement: openHandoffReplacement,
               onAdditional: openHandoffAdditional,
             },
+            configureBot: configureBot(session),
             addChildAction: {
               id: 'add-child-session',
               title: 'New Child Session',
@@ -1148,7 +1151,7 @@ const NextChat = memo(function NextChat({
             onAfterClose: onBack,
           })
         : [],
-    [commands, menusReady, moveMachines, openChildSession, openCloseReason, openHandoffAdditional, openHandoffReplacement, onBack, onOpen, readRows, session],
+    [commands, configureBot, menusReady, moveMachines, openChildSession, openCloseReason, openHandoffAdditional, openHandoffReplacement, onBack, onOpen, readRows, session],
   )
   const sessionActions = useStableMenuActions(rawSessionActions, true)
   const titleMenu = useMemo((): SessionMenuContent => ({

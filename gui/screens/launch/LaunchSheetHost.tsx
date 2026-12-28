@@ -5,6 +5,8 @@ import { useTasksByStatus } from '~/features/tasks/useTasks'
 import { TeamMachineClient, type ApiHandoffFidelity, type ApiLaunchSpec, type ApiSpawnRequest } from '~/features/tm/api'
 import { cloudConnectionMode } from '~/features/tm/cloud/cloudConnectionRuntime'
 import { encodeWhoFallbacks, type WhoFallbackEntry } from '~/features/tm/launchWho'
+import { randomID } from '~/features/tm/encryption/random'
+import { chooseHandoff } from '~/interface/tm/handoffChoice'
 import { startQuickHandoff, type PendingCheckout, type RunPendingLaunch } from '~/features/tm/pendingSessionLaunch'
 import { pendingLaunchSessionRow, spawnDraftSeedForSession, useSpawnDraft, type SpawnDraft } from '~/features/tm/spawnDraft'
 import { nextChildSlug } from '~/features/tm/spawnModel'
@@ -361,17 +363,16 @@ export function useLaunchForm({
       ? { treeId, createTree, intent, promptOverride, prepare: request.checkout }
       : undefined
     const inTree = plan && createPendingWorktreeLaunch({ commands, ...plan })
+    const replacement = async (requestId: string) => {
+      const tree = createTree
+        ? await commands.createLaunchWorktree({ ...createTree, requestId: `${requestId}-worktree` })
+        : undefined
+      return { ...intent, requestId, cwd: tree?.path ?? (moved || cwd !== source?.cwd ? cwd : undefined), inPlace: true }
+    }
     const launch: RunPendingLaunch = async (requestId, progress) => {
       const choices = { ...intent, requestId }
       if (replacing) {
-        const tree = createTree
-          ? await commands.createLaunchWorktree({ ...createTree, requestId: `${requestId}-worktree` })
-          : undefined
-        const destination = {
-          ...choices,
-          cwd: tree?.path ?? (moved || cwd !== source.cwd ? cwd : undefined),
-          inPlace: true,
-        }
+        const destination = await replacement(requestId)
         if (context === 'fresh') {
           return (await commands.respawnSession(source, {
             ...destination,
@@ -405,17 +406,40 @@ export function useLaunchForm({
       return sessionId
     }
     if (request.mode === 'new' && selectedWorkspaceId) writeNewChatProjectPref(selectedWorkspaceId)
-    onOpenChange(false)
     if (replacing) {
       const fromLabel = sessionModel(source)
       const toLabel = spawn.profile.model ? sessionModel({ model: spawn.profile.model }) : spawn.runner?.presentation.label
-      startQuickHandoff(source.id, launch, {
+      const now = () => startQuickHandoff(source.id, launch, {
         fromLabel: fromLabel === 'Other' ? undefined : fromLabel,
         toLabel: toLabel === 'Other' ? undefined : toLabel,
         fromHarness: source.harness ?? undefined,
         toHarness: spawn.runner?.adapter,
       })
+      if (context === 'fresh') {
+        onOpenChange(false)
+        now()
+        return
+      }
+      const effort = effectiveEffortLevel ?? runnerOptions.effort
+      chooseHandoff(source, commands, {
+        now,
+        held: async () => ({
+          ...await replacement(randomID()),
+          resume: false,
+          handoff: prompt || undefined,
+          targetMachine: moved,
+          atTurnEnd: context,
+        }),
+        flags: [
+          chosen?.length && `--who ${chosen.join(',')}`,
+          effort && `${effectiveEffortLevel ? '--effort-level' : '--effort'} ${effort}`,
+          intent.account && `--account ${intent.account}`,
+          moved && `--machine ${moved}`,
+        ].filter(Boolean).join(' '),
+        note: prompt,
+      }, () => onOpenChange(false))
     } else {
+      onOpenChange(false)
       onOpenLaunched(placeholder, launch, {
         ...request,
         prompt,

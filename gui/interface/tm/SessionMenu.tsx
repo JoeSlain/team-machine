@@ -11,6 +11,7 @@ import { useFloatingPip } from './FloatingPip'
 import { menuPopup, renderMenuActions, type MenuAction } from './menuActions'
 import { sessionMenuActions } from './sessionMenuActions'
 import { sessionMenuSections } from './sessionMenuSections'
+import { useConfigureBot } from './useConfigureBot'
 import { useLatestRef } from './useStableCallback'
 import { chatHref } from './workspace/chats/chatUrl'
 import './one-ui-menu.css'
@@ -51,6 +52,7 @@ export function useSessionMenuActionsBuilder(): (session: SessionRow) => MenuAct
   const machinesRef = useLatestRef(useTeamMachineMachineRows())
   const { openCloseReason } = useFloatingPip()
   const openLaunchSheet = useLaunchSheet()
+  const configureBot = useConfigureBot()
   return useCallback((session: SessionRow) => {
     const sessionId = session.id
     return sessionMenuActions({
@@ -65,6 +67,7 @@ export function useSessionMenuActionsBuilder(): (session: SessionRow) => MenuAct
         onReplacement: () => openLaunchSheet({ mode: 'handoff', sourceSessionId: sessionId, handoffMode: 'replace' }),
         onAdditional: () => openLaunchSheet({ mode: 'handoff', sourceSessionId: sessionId, handoffMode: 'additional' }),
       },
+      configureBot: configureBot(session),
       addChildAction: openLaunchSheet && {
         id: 'add-child-session',
         title: 'New Child Session',
@@ -73,7 +76,7 @@ export function useSessionMenuActionsBuilder(): (session: SessionRow) => MenuAct
       onAsked: () => void router.push(chatHref(sessionId)),
       onAfterRestart: (id) => void router.push(chatHref(id)),
     })
-  }, [commands, machinesRef, openCloseReason, openLaunchSheet, readBoard, readSessions])
+  }, [commands, configureBot, machinesRef, openCloseReason, openLaunchSheet, readBoard, readSessions])
 }
 
 // the chat's menu on web and the Mac, built by the same builder as the iPhone's

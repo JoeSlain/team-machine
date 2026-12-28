@@ -105,6 +105,11 @@ fn write(receipt: &Receipt) -> Result<()> {
     crate::paths::atomic_write_private(&path(&receipt.id)?, &serde_json::to_vec(receipt)?)
 }
 
+/// the session an executor recorded for this launch. takes no lock.
+pub(crate) fn session_of(token: &str) -> Result<Option<String>> {
+    Ok(read_stored(token)?.and_then(|receipt| receipt.session_id))
+}
+
 fn read_stored(token: &str) -> Result<Option<Receipt>> {
     let bytes = match std::fs::read(path(token)?) {
         Ok(bytes) => bytes,
@@ -659,6 +664,22 @@ mod tests {
             prune_at(&state, 10, base + Duration::from_secs(50)).unwrap();
             assert!(read_stored(token).unwrap().is_none());
             assert!(!path(token).unwrap().with_extension("lock").exists());
+        }
+
+        {
+            // the launch thread died before it settled its own receipt
+            let _home = crate::machine::TempStateHome::new();
+            let token = "lt-torn-down";
+            std::mem::forget(crate::launch_attempt::begin(token).unwrap());
+            let mut receipt = read_stored(token).unwrap().unwrap();
+            receipt.session_id = Some("p-torn-down".into());
+            write(&receipt).unwrap();
+            assert_eq!(
+                crate::launch_attempt::settle(token, Duration::ZERO).unwrap(),
+                crate::launch_attempt::Attempt::Started {
+                    session_id: "p-torn-down".into()
+                }
+            );
         }
 
         {

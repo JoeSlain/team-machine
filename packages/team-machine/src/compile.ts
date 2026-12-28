@@ -478,8 +478,14 @@ export async function compile(roots: string[], machine: { id: string; label: str
     const name = id.slice('agents/'.length)
     sources.add(file)
     const loaded: AgentSpec = await load(file, 'agent')
-    // the icon a person picked in the app wins over the one in the agent's file
-    const spec = { ...loaded, icon: agentSettings[name]?.icon ?? loaded.icon }
+    // what a person set in the app wins over the agent's file
+    const { who, effort_level, always, ...look } = agentSettings[name] ?? {}
+    const spec: AgentSpec = {
+      ...loaded,
+      ...look,
+      ...(who ? { model: who, size: undefined, effort: effort_level } : {}),
+      ...(always === undefined ? {} : always ? { start: 'always', restart: 'always' } : { standing: false, start: 'manual', restart: 'never' }),
+    }
     const instructionsFile = basename(file) === 'agent.ts' ? join(file, '..', 'instructions.md') : null
     const instructions = instructionsFile && existsSync(instructionsFile) ? readFileSync(instructionsFile, 'utf8') : ''
     if (instructionsFile && existsSync(instructionsFile)) sources.add(instructionsFile)

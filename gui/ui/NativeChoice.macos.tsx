@@ -212,9 +212,10 @@ export function NativeActionRow({ label, onPress }: NativeActionRowProps) {
   )
 }
 
-export function NativeTextField({ prompt, text, onChange }: NativeTextFieldProps) {
+export function NativeTextField({ label, prompt, text, onChange }: NativeTextFieldProps) {
   return (
     <Row>
+      {label ? <RowLabel>{label}</RowLabel> : null}
       <input
         {...textField}
         value={text}

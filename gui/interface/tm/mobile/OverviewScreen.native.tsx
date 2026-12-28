@@ -118,6 +118,7 @@ import { sessionDisplaySlug } from '../workspaceModel'
 import { descendantSessionIds, invalidParentIds, machineMoveTargets } from './sessionPlacementTargets'
 import { openMobileIssueReporter } from './mobileDiagnostics'
 import { closeSessions, useClosingSessionIds } from '../closeSessions'
+import { useConfigureBot } from '~/interface/tm/useConfigureBot'
 import { sessionMenuActions } from '../sessionMenuActions'
 import { useBoardCards } from './useBoardCards'
 import { sameOverviewRosterStructure, sameOverviewTaskAssignments } from './overviewRosterStructure'
@@ -1369,6 +1370,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
       onDismiss: cancel,
     })
   })
+  const configureBot = useConfigureBot()
   const buildSessionMenuActions = useCallback(
     (session: SessionRow, chatTarget: boolean, getSessions: () => readonly SessionRow[], getMachines: typeof readMenuMachines) => {
       const id = session.id
@@ -1397,6 +1399,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
           onReplacement: () => openSiblingSheet('handoff', '', id, 'replace'),
           onAdditional: () => openSiblingSheet('handoff', '', id, 'additional'),
         },
+        configureBot: configureBot(session),
         addChildAction: {
           id: 'add-child-session',
           title: 'New Child Session',
@@ -1413,7 +1416,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
         },
       })
     },
-    [commands, effectiveTargetIdRef, mainSurface, onAddSession, openCloseReason, openSiblingSheet, readBoardRows, startReparentSession, toggleMainSurfaceFromMenu]
+    [commands, configureBot, effectiveTargetIdRef, mainSurface, onAddSession, openCloseReason, openSiblingSheet, readBoardRows, startReparentSession, toggleMainSurfaceFromMenu]
   )
   const getSessionMenuActions = useCallback(
     (session: SessionRow, chatTarget: boolean) => buildSessionMenuActions(session, chatTarget, readMenuSessionRows, readMenuMachines),

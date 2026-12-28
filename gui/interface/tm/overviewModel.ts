@@ -1,5 +1,6 @@
 import type { ActivityStatus } from '~/features/tm/types'
 import type { ApiAgent } from '~/features/tm/api'
+import { botSettings, type BotEdits } from '~/features/tm/botSettingsModel'
 import type {
   MachineRow,
   ProjectRow,
@@ -321,16 +322,18 @@ export type OverviewAgentPresentations = ReadonlyMap<string, OverviewAgentPresen
 const NO_AGENT_PRESENTATIONS: OverviewAgentPresentations = new Map()
 
 export function overviewAgentPresentations(
-  catalogs: readonly { agent_catalog: { agents: readonly ApiAgent[] } }[]
+  catalogs: readonly { agent_catalog: { agents: readonly ApiAgent[] } }[],
+  edits: BotEdits = new Map(),
 ): OverviewAgentPresentations {
   const out = new Map<string, OverviewAgentPresentation>()
   for (const row of catalogs) {
     for (const agent of row.agent_catalog.agents) {
       if (out.has(agent.id)) continue
+      const { label, icon, always } = botSettings(agent, edits)
       out.set(agent.id, {
-        label: agent.presentation.label,
-        pinned: agent.lifecycle.activation === 'always' || agent.presentation.pinned,
-        icon: agent.presentation.icon?.trim() || undefined,
+        label,
+        pinned: always || agent.presentation.pinned,
+        icon: icon || undefined,
         parentProfileId: agent.parent_profile_id ?? undefined,
         bot: isBot(agent),
       })
@@ -1151,7 +1154,7 @@ export function overviewParents(cards: readonly OverviewCard[]): Map<string, str
     const leads = !!card.bot && !bots.has(sessionParent ?? '')
     // respect the session's actual parent_id so detaching a profile session moves it to root;
     // only parked sessions and parentless pins force root placement.
-    const keepParent = !leads && !card.isParked && (!card.pinned || !!card.parentProfile?.id)
+    const keepParent = !leads && !card.isParked && (!card.pinned || !!card.bot || !!card.parentProfile?.id)
     parentById.set(card.sessionId, keepParent ? sessionParent : undefined)
   }
   return parentById

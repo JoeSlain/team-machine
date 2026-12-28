@@ -1,5 +1,6 @@
 import { useCallback, useMemo, useState } from 'react'
 import { useMachineConfigCatalogRow } from '~/features/workspace/useWorkspace'
+import type { BotChange } from './botSettingsModel'
 import { effortDisplayLabel } from './effort'
 import type { ModelListing, TreeSetting } from './fleetPolicy'
 import { TeamMachineClient } from './api'
@@ -27,16 +28,16 @@ const sendCloudSetting = (machineID: string, name: string, change: TreeSetting) 
   payload: { name, change },
 })
 
-// queues a bot's icon and reports only a refusal: the publish behind it can take a minute
-export function useSaveBotIcon() {
+// queues a bot's settings and reports only a refusal: the publish behind it can take a minute
+export function useSaveAgentSettings() {
   const fixture = !!useFixtureRows()
-  return useCallback((name: string, icon: string, onRefused: (error: { message: string }) => void) => {
+  return useCallback((name: string, change: BotChange, onRefused: (error: { message: string }) => void) => {
     if (fixture) return
     const machineID = cloudConnectionMode() === 'edge' ? activeCloudBootstrapMachineID() : undefined
     if (machineID) {
-      void sendCloudSetting(machineID, name, { icon }).catch((cause: unknown) => onRefused(cause instanceof Error ? cause : new Error(String(cause))))
+      void sendCloudSetting(machineID, name, change).catch((cause: unknown) => onRefused(cause instanceof Error ? cause : new Error(String(cause))))
     } else {
-      void observeMutation(zero.mutate.machine.setAgentIcon({ name, icon }), onRefused)
+      void observeMutation(zero.mutate.machine.setAgent({ name, change }), onRefused)
     }
   }, [fixture])
 }
