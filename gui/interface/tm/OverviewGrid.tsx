@@ -74,7 +74,7 @@ import {
 } from '~/features/tm/conformanceBoardDriver'
 import { getConformanceScenario } from '~/features/tm/conformanceScenario'
 import { onTabReselect } from './mobile/tabReselect'
-import { useMultipleSessions, usePendingReparent, type PendingReparent } from './mobile/multiSelection'
+import { useChoosingSessions, useMultipleSessions, usePendingReparent, type PendingReparent } from './mobile/multiSelection'
 import { useOverviewRowTitle, type OverviewRowTitle } from './overviewTitlePref'
 import { useShadowScheme, type ShadowScheme } from './style'
 import { clearingTabBar, column, fill, row, singleLine, textSize } from '~/interface/layout'
@@ -661,7 +661,7 @@ export const OverviewGrid = memo(function OverviewGrid({
   const selectSession = useStableCallback((id: string) => onSelectSession?.(id))
   const multiSelecting = useMultipleSessions().length > 0
   const pendingReparent = usePendingReparent()
-  const choosingParent = multiSelecting || pendingReparent !== null
+  const choosingParent = useChoosingSessions()
   const usesNativeTable = oneNative
   // placement taps stay on the list, so only navigation should select a native cell
   const listHandlesSelection = usesNativeTable && !choosingParent

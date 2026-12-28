@@ -11,10 +11,12 @@ import { showToast } from '~/interface/platform/toast'
 import {
   beginReparentSession,
   cancelReparentSession,
+  choiceSettling,
   getMultipleSessions,
   getPendingReparent,
   removeMultipleSession,
   setMultipleSelectionEnabled,
+  showMovedUnder,
   takeMultipleMention,
 } from './multiSelection'
 import { One, Stack, systemColor, useIsFocused, useNavigation, useRouter, useSystemScheme, style, type StackScreenOptions } from 'one'
@@ -113,7 +115,7 @@ import type { SessionRow } from '~/features/tm/zeroSchema'
 import { pullHttpPullTransports, useQuery } from '~/features/tm/zeroClient'
 import { useParkedRows } from '../useParkedRows'
 import { sessionDisplaySlug } from '../workspaceModel'
-import { descendantSessionIds, machineMoveTargets, organizeCandidateTargets } from './sessionPlacementTargets'
+import { descendantSessionIds, invalidParentIds, machineMoveTargets } from './sessionPlacementTargets'
 import { openMobileIssueReporter } from './mobileDiagnostics'
 import { closeSessions, useClosingSessionIds } from '../closeSessions'
 import { sessionMenuActions } from '../sessionMenuActions'
@@ -1357,13 +1359,9 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
   // pressed.
   const effectiveTargetIdRef = useLatestRef(effectiveTargetId)
   const toggleMainSurfaceFromMenu = useStableCallback(() => toggleMainSurface())
-  // dedicated single-session reparenting: tap a parent directly without opening multi-select.
-  const startReparentSession = useStableCallback((id: string) => {
-    const rows = readMenuSessionRows()
-    const source = rows.find((row) => row.id === id)
-    const invalidTargets = new Set<string>([id, ...descendantSessionIds(id, rows)])
-    if (source?.parent_id?.trim()) invalidTargets.add(source.parent_id.trim())
-    const cancel = beginReparentSession(id, invalidTargets)
+  // tap a chat to move these under it
+  const startReparentSession = useStableCallback((ids: readonly string[]) => {
+    const cancel = beginReparentSession(ids, invalidParentIds(ids, readMenuSessionRows()))
     void One.Haptics.impact('soft')
     showMiniToast('Choose a parent chat', {
       durationMs: 86400000,
@@ -1384,7 +1382,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
         getSessions,
         getMachines,
         getProjects: readBoardRows,
-        onOrganize: () => startReparentSession(session.id),
+        onOrganize: () => startReparentSession([session.id]),
         // The selected wide overview chat owns the terminal surface. A shell has
         // no chat to swap to, and regular rows already open on tap.
         topAction:
@@ -1468,29 +1466,33 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
     }
     return true
   })
-  const selectionParentTargets = useStableCallback((ids: readonly string[]) => {
-    const rows = readMenuSessionRows()
-    const chosen = ids.map((id) => rows.find((row) => row.id === id))
-    if (chosen.some((session) => !session)) return []
-    const lists = chosen.map((session) => organizeCandidateTargets(session!, rows))
-    return (lists[0] ?? []).filter((target) => lists.every((list) => list.some((item) => item.id === target.id)))
-  })
   // in select mode a row's tap files every selected chat under it.
   const reparentSelection = useStableCallback((ids: readonly string[], target: string) => {
-    if (!selectionParentTargets(ids).some((item) => item.id === target)) {
+    const rows = readMenuSessionRows()
+    if (invalidParentIds(ids, rows).has(target)) {
       void One.Haptics.notification('error')
       showMiniToast("Can't move under this chat")
       return
     }
+    const previous = ids.map((id) => ({ id, parent: rows.find((row) => row.id === id)?.parent_id?.trim() }))
     void One.Haptics.impact('soft')
+    showMovedUnder(target)
     void organizeSelectedSessions(ids, target).then((done) => {
-      if (done) showMiniToast(ids.length === 1 ? 'Chat moved' : 'Chats moved')
+      if (!done) return
+      showMiniToast(ids.length === 1 ? 'Chat moved' : `${ids.length} chats moved`, {
+        durationMs: 5000,
+        action: {
+          label: 'Undo',
+          onPress: () => void Promise.all(previous.map(({ id, parent }) => parent ? commands.organizeSession(id, parent) : commands.detachSession(id)))
+            .catch((error: unknown) => Alert.alert('Could not undo the move', error instanceof Error ? error.message : String(error))),
+        },
+      })
     })
   })
   const onSelectSession = useCallback((id: string) => {
     const reparent = getPendingReparent()
     if (reparent) {
-      if (id === reparent.sourceId) {
+      if (reparent.sourceIds.includes(id)) {
         cancelReparentSession()
         hideMiniToast()
         return
@@ -1501,7 +1503,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
       }
       cancelReparentSession()
       hideMiniToast()
-      reparentSelection([reparent.sourceId], id)
+      reparentSelection(reparent.sourceIds, id)
       return
     }
     const mention = takeMultipleMention()
@@ -1518,11 +1520,11 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
       else reparentSelection(selected, id)
       return
     }
-    if (handleMobileVoiceAgentTap(id)) return
+    if (choiceSettling() || handleMobileVoiceAgentTap(id)) return
     openSelectedChat(id)
   }, [reparentSelection, openSelectedChat])
   const onDoubleTapSession = useCallback((id: string) => {
-    if (getPendingReparent() || getMultipleSessions().length) {
+    if (getPendingReparent() || getMultipleSessions().length || choiceSettling()) {
       onSelectSession(id)
       return
     }
@@ -1589,13 +1591,12 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
   useEffect(() => {
     onSelectionActions({
       close: closeSelectedSessions,
-      organize: organizeSelectedSessions,
+      reparent: startReparentSession,
       moveToMachine: moveSelectedSessionsToMachine,
       voice: voiceSelectedSessions,
-      parentTargets: selectionParentTargets,
       machineTargets: selectionMachineTargets,
     })
-  }, [closeSelectedSessions, moveSelectedSessionsToMachine, onSelectionActions, organizeSelectedSessions, selectionMachineTargets, selectionParentTargets, voiceSelectedSessions])
+  }, [closeSelectedSessions, moveSelectedSessionsToMachine, onSelectionActions, selectionMachineTargets, startReparentSession, voiceSelectedSessions])
 
   // the board is inset by whatever sits over its edges:
   // the split's header and composer, or the shell's translucent bars.

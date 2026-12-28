@@ -863,7 +863,7 @@ impl EmbeddedTerminal {
         self: &Arc<Self>,
         stream: std::os::unix::net::UnixStream,
         history: bool,
-        live: control::TermLiveMode,
+        live: Option<control::TermLiveMode>,
     ) {
         pty::WrapperTerminal::start_attach(&self.lens, stream, history, live);
     }
@@ -3656,7 +3656,7 @@ mod tests {
             terminal.resize(80, 24);
             terminal.resize(0, 0);
             let (mut client, server) = std::os::unix::net::UnixStream::pair().expect("attach pair");
-            terminal.start_attach(server, false, control::TermLiveMode::Screen);
+            terminal.start_attach(server, false, Some(control::TermLiveMode::Screen));
             let mut prelude = vec![0; control::TERM_ATTACH_MAGIC.len()];
             client.read_exact(&mut prelude).expect("attach prelude");
             assert_eq!(prelude, control::TERM_ATTACH_MAGIC);

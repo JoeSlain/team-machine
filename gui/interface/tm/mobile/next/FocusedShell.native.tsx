@@ -53,7 +53,7 @@ import {
   useTeamMachineSessions,
   useTeamMachineSessionsSelector,
 } from '~/features/tm/store'
-import { machineMoveTargets, organizeCandidateTargets } from '../sessionPlacementTargets'
+import { machineMoveTargets } from '../sessionPlacementTargets'
 import { useMachineConfigCatalogGlobals } from '~/features/workspace/useWorkspace'
 import { SESSION_STOPPING } from '~/features/tm/sessionView'
 import { SubscriptionGate } from '~/features/tm/liveSubscriptionGate'
@@ -252,7 +252,10 @@ const FocusedShellChrome = memo(function FocusedShellChrome({
   const avoidBottomBar = shellVisible && !wide && (!coverDisplay || (chatsSelected && hasBottomAccessory))
   // uikit shows the next tab before react receives its selection.
   usePipBottomAvoidance(bottomOffset, avoidBottomBar)
-  useMiniToastBottomOffset(chatsSelected && !hideTabBar ? bottomOffset : BOTTOM_CONTROL_ROW_HEIGHT, avoidBottomBar)
+  useMiniToastBottomOffset(
+    chatsSelected && !hideTabBar ? bottomOffset : BOTTOM_CONTROL_ROW_HEIGHT,
+    avoidBottomBar || (sheetDock && shellVisible && !wide),
+  )
   useLayoutEffect(() => setFocusedShellWide(detailShown), [detailShown])
   useLayoutEffect(() => setSidePane({ room: wide && detailShown }), [detailShown, wide])
   useLayoutEffect(() => setCardsBeside(feedInPanel && detailShown), [detailShown, feedInPanel])
@@ -725,7 +728,7 @@ function ShellPageInsets({ children }: { children: ReactNode }) {
 const EMPTY_SHELL_MENU_ITEMS: readonly never[] = []
 const EMPTY_SELECTION_ITEMS = [
   { type: 'action' as const, id: 'mention', title: 'Mention', systemImage: 'at' as const },
-  { type: 'submenu' as const, id: 'reparent', title: 'Reparent', systemImage: 'folder' as const, disabled: true, children: [] },
+  { type: 'action' as const, id: 'reparent', title: 'Reparent', systemImage: 'folder' as const },
   { type: 'submenu' as const, id: 'move-to-machine', title: 'Move to Machine', systemImage: 'desktopcomputer' as const, disabled: true, children: [] },
   { type: 'action' as const, id: 'close', title: 'Close', systemImage: 'xmark.circle' as const, role: 'destructive' as const },
 ]
@@ -798,18 +801,11 @@ const ActiveSelectionMenu = memo(function ActiveSelectionMenu({
       byId.set(row.id, row)
     }
     const chosen = selected.map((id) => byId.get(id))
-    let parentTargets: { id: string; title: string }[] = []
-    if (!chosen.some((session) => !session)) {
-      const lists = chosen.map((session) => organizeCandidateTargets(session!, sessionRows))
-      parentTargets = (lists[0] ?? []).filter((target) =>
-        lists.every((list) => list.some((item) => item.id === target.id)),
-      )
-    }
     const chosenExisting = chosen.filter((session): session is NonNullable<typeof session> => !!session)
     const machineTargets = machineMoveTargets(machineRows, chosenExisting)
     return [
       { type: 'action' as const, id: 'mention', title: 'Mention', systemImage: 'at' as const },
-      { type: 'submenu' as const, id: 'reparent', title: 'Reparent', systemImage: 'folder' as const, disabled: parentTargets.length === 0, children: parentTargets.map((target) => ({ type: 'action' as const, id: `reparent:${target.id}`, title: target.title })) },
+      { type: 'action' as const, id: 'reparent', title: 'Reparent', systemImage: 'folder' as const },
       { type: 'submenu' as const, id: 'move-to-machine', title: 'Move to Machine', systemImage: 'desktopcomputer' as const, disabled: machineTargets.length === 0, children: machineTargets.map((target) => ({ type: 'action' as const, id: `move-to-machine:${target.id}`, title: target.title })) },
       { type: 'action' as const, id: 'close', title: 'Close', systemImage: 'xmark.circle' as const, role: 'destructive' as const },
     ]
@@ -847,8 +843,8 @@ const ShellAccessoryBody = memo(function ShellAccessoryBody({
       showMiniToast('Select a session to mention to', { durationMs: 86400000, action: { label: '×', onPress: cancelMention }, onDismiss: cancelMention })
     } else if (id === 'close') {
       void selectionActions.close(selected).then((done) => { if (done) clearMultipleSessions() })
-    } else if (id.startsWith('reparent:')) {
-      void selectionActions.organize(selected, id.slice('reparent:'.length))
+    } else if (id === 'reparent') {
+      selectionActions.reparent(selected)
     } else if (id.startsWith('move-to-machine:')) {
       void selectionActions.moveToMachine(selected, id.slice('move-to-machine:'.length))
     }

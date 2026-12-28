@@ -4358,14 +4358,14 @@ impl WrapperTerminal {
         });
     }
 
-    /// hands one client the O(screen) baseline and then the live PTY tee.
+    /// hands one client the current screen and, for a live attachment, the PTY tee.
     /// `history` is the client's statement of whether it renders retained scrollback: a client that does not (the daemon's REST snapshot) gets no backfill, since formatting the retention costs a pass per 64-row chunk under the lock `feed` takes and stalled the live tee at the 8 MiB cap.
     /// `live` is how everything after the baseline reaches the client; see [`control::TermLiveMode`] for why `tm attach` cannot take raw bytes.
     pub(crate) fn start_attach(
         terminal: &Arc<Self>,
         stream: std::os::unix::net::UnixStream,
         history: bool,
-        live: control::TermLiveMode,
+        live: Option<control::TermLiveMode>,
     ) {
         let (sender, receiver) = sync_channel(TERMINAL_ATTACH_QUEUE_FRAMES);
         let dirty = Arc::new(AtomicBool::new(false));
@@ -4416,14 +4416,19 @@ impl WrapperTerminal {
             sender
                 .send(control::TermAttachFrame::Ready)
                 .expect("new terminal attach receiver is connected");
-            state.clients.insert(
-                client_id,
-                AttachClient {
-                    frames: sender,
-                    live,
-                    dirty: Arc::clone(&dirty),
-                },
-            );
+            if let Some(live) = live {
+                state.clients.insert(
+                    client_id,
+                    AttachClient {
+                        frames: sender,
+                        live,
+                        dirty: Arc::clone(&dirty),
+                    },
+                );
+            } else {
+                // close the snapshot queue after State and Ready, before starting its writer.
+                drop(sender);
+            }
             let layout_epoch = state.layout_epoch;
             (
                 client_id,
@@ -4458,7 +4463,7 @@ impl WrapperTerminal {
         mut stream: std::os::unix::net::UnixStream,
         receiver: Receiver<control::TermAttachFrame>,
         mut backfill: Option<ScrollbackBackfill>,
-        live: control::TermLiveMode,
+        live: Option<control::TermLiveMode>,
         dirty: &AtomicBool,
     ) -> io::Result<()> {
         stream.set_write_timeout(Some(TERMINAL_ATTACH_WRITE_TIMEOUT))?;
@@ -4580,7 +4585,7 @@ impl WrapperTerminal {
                 continue;
             }
 
-            if live == control::TermLiveMode::Screen {
+            if live == Some(control::TermLiveMode::Screen) {
                 // wake on a control frame or the frame interval, then render at most one screen per interval; rendering here rather than in `feed` keeps the PTY reader off the render path and coalesces a burst of repaints into one render.
                 match receiver.recv_timeout(TERMINAL_SCREEN_FRAME_INTERVAL) {
                     Ok(frame) => control::write_term_attach_frame(&mut stream, &frame)?,
@@ -6780,11 +6785,24 @@ mod tests {
             );
         }
 
+        let (mut reader, socket) = UnixStream::pair().unwrap();
+        reader
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        WrapperTerminal::start_attach(&terminal, socket, false, None);
+        assert_eq!(terminal.attached_client_count(), 0);
+        let mut header = [0u8; control::TERM_ATTACH_MAGIC.len()];
+        reader.read_exact(&mut header).unwrap();
+        let snapshot = control::read_terminal_snapshot(&mut reader).unwrap();
+        assert_eq!((snapshot.rows, snapshot.cols), (4, 20));
+        assert_eq!(control::read_term_attach_frame(&mut reader).unwrap(), None);
+
         let (mut client, server) = UnixStream::pair().expect("terminal attach socket pair");
         client
             .set_read_timeout(Some(Duration::from_secs(2)))
             .expect("set terminal attach read timeout");
-        WrapperTerminal::start_attach(&terminal, server, true, control::TermLiveMode::Raw);
+        WrapperTerminal::start_attach(&terminal, server, true, Some(control::TermLiveMode::Raw));
+        assert!(terminal.has_raw_client());
         terminal.feed(b"live-tail", Some(4096));
 
         let mut prelude = vec![0u8; control::TERM_ATTACH_MAGIC.len()];

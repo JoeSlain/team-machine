@@ -227,12 +227,6 @@ fn snapshot_term_engine(
         .map(|snapshot| (snapshot.cols, snapshot.rows, snapshot.ansi))
 }
 
-struct WrapperTerminalStateFrame {
-    cols: u16,
-    rows: u16,
-    ansi: Vec<u8>,
-}
-
 pub(super) fn slice_history_page(
     mut buf: Vec<u8>,
     raw_start: u64,
@@ -585,38 +579,14 @@ impl TermState {
             .store(self.head_offset(), std::sync::atomic::Ordering::SeqCst);
     }
 
-    fn wrapper_state(&self) -> Result<WrapperTerminalStateFrame, anyhow::Error> {
+    pub(super) fn live_rest_snapshot(&self) -> Result<TerminalSnapshotResponse, anyhow::Error> {
         let socket = self
             .wrapper_socket_path
             .lock()
             .expect("wrapper_socket_path lock poisoned")
             .clone()
             .context("terminal wrapper socket is unavailable")?;
-        // a REST snapshot is exactly the current screen: it never asks for retained scrollback it would drop, reads one state frame and hangs up.
-        let mut stream =
-            crate::control::open_term_attach(&socket, false, crate::control::TermLiveMode::Raw)?;
-        let state = match crate::control::read_term_attach_frame(&mut stream)? {
-            Some(crate::control::TermAttachFrame::State {
-                cols,
-                rows,
-                scrollback_rows: _,
-                pty_offset: _,
-                ansi,
-            }) => WrapperTerminalStateFrame { cols, rows, ansi },
-            Some(frame) => bail!("terminal attach began with unexpected frame: {frame:?}"),
-            None => bail!("terminal attach ended before state"),
-        };
-        match crate::control::read_term_attach_frame(&mut stream)? {
-            Some(crate::control::TermAttachFrame::Ready) => {}
-            Some(frame) => bail!("terminal attach state followed by unexpected frame: {frame:?}"),
-            None => bail!("terminal attach ended before ready"),
-        }
-
-        Ok(state)
-    }
-
-    pub(super) fn live_rest_snapshot(&self) -> Result<TerminalSnapshotResponse, anyhow::Error> {
-        let state = self.wrapper_state()?;
+        let state = crate::control::terminal_snapshot(&socket)?;
         let mut engine = crate::terminal_engine::TerminalEngine::new(state.rows, state.cols, 0)
             .map_err(anyhow::Error::msg)?;
         engine.feed(&state.ansi);

@@ -9528,22 +9528,8 @@ fn prepare_startup_composer(
     }
     // use the wrapper's current screen, never the append-only PTY tail: erased notices remain in that tail
     // and would intercept every ready check.
-    let mut stream = crate::control::open_term_attach(
-        &record.socket_path,
-        false,
-        crate::control::TermLiveMode::Raw,
-    )?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    let Some(crate::control::TermAttachFrame::State { ansi, .. }) =
-        crate::control::read_term_attach_frame(&mut stream)?
-    else {
-        bail!(
-            "startup terminal attachment for {} has no screen baseline",
-            record.id
-        );
-    };
-    drop(stream);
-    let screen = crate::ansi::strip(&String::from_utf8_lossy(&ansi));
+    let snapshot = crate::control::terminal_snapshot(&record.socket_path)?;
+    let screen = crate::ansi::strip(&String::from_utf8_lossy(&snapshot.ansi));
     if let Some(modal) = StartupModal::on_screen(record.harness, &screen) {
         // send, then require the screen to show the composer. a key again within a lagging repaint could cancel
         // or submit a turn, so Escape repeats only once the modal has outlasted STARTUP_MODAL_REDISMISS, and Enter

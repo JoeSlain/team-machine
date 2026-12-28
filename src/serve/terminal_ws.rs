@@ -1666,7 +1666,7 @@ mod terminal_lane_mux_tests {
                 &terminal,
                 server,
                 true,
-                crate::control::TermLiveMode::Raw,
+                Some(crate::control::TermLiveMode::Raw),
             );
             let mut prelude = vec![0u8; crate::control::TERM_ATTACH_MAGIC.len()];
             client.read_exact(&mut prelude).expect("read prelude");

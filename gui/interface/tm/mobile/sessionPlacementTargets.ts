@@ -2,7 +2,7 @@ import type { TeamMachineBoardRows } from '~/features/tm/store'
 import type { MachineRow, SessionRow } from '~/features/tm/zeroSchema'
 import { isLive } from '~/features/tm/sessionView'
 import { machineCpuIdle } from '../overviewModel'
-import { sessionDisplaySlug, treeIsPrimary } from '../workspaceModel'
+import { treeIsPrimary } from '../workspaceModel'
 import { isInternalConversationScopeName } from './workspacePickerModel'
 
 export type SessionPlacementTarget = {
@@ -49,26 +49,17 @@ export function closeSessionChildren(rootId: string, sessions: readonly SessionR
   }
 }
 
-// parent candidates for a session: every live non-summarizer row except itself
-// and its own subtree, most recently active first.
-export function organizeCandidateTargets(
-  session: SessionRow,
-  sessions: readonly SessionRow[]
-): SessionPlacementTarget[] {
-  const descendants = descendantSessionIds(session.id, sessions)
-  return sessions
-    .filter(
-      (candidate) =>
-        candidate.id !== session.id &&
-        !descendants.has(candidate.id) &&
-        candidate.kind !== 'summarizer' &&
-        candidate.exited_at_ms == null &&
-        candidate.state !== 'exited'
-    )
-    .sort((a, b) => (b.last_state_change_ms ?? 0) - (a.last_state_change_ms ?? 0))
-    .map((candidate) => ({ id: candidate.id, title: sessionDisplaySlug(candidate) }))
+// chats that can't take these under them: themselves and their own subtrees (the daemon
+// would reject the cycle), closed chats, and a parent they are already all under.
+export function invalidParentIds(ids: readonly string[], sessions: readonly SessionRow[]): Set<string> {
+  const invalid = new Set(ids.flatMap((id) => [id, ...descendantSessionIds(id, sessions)]))
+  for (const row of sessions) {
+    if (row.kind === 'summarizer' || row.exited_at_ms != null || row.state === 'exited') invalid.add(row.id)
+  }
+  const parents = new Set(ids.map((id) => sessions.find((row) => row.id === id)?.parent_id?.trim() ?? ''))
+  if (parents.size === 1) for (const parent of parents) invalid.add(parent)
+  return invalid
 }
-
 
 function roundedCpuPercent(machine: MachineRow): number | null {
   const idle = machineCpuIdle(machine)

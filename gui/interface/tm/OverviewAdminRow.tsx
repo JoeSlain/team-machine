@@ -128,7 +128,7 @@ export const OverviewAdminRow = memo(function OverviewAdminRow({
   const sidebar = useContext(OverviewSidebarRowsContext)
   const reparentState = !pendingReparent
     ? 'none'
-    : pendingReparent.sourceId === card.sessionId
+    : pendingReparent.sourceIds.includes(card.sessionId)
       ? 'source'
       : pendingReparent.invalidTargetIds.has(card.sessionId)
         ? 'invalid'
@@ -453,7 +453,7 @@ export const OverviewChildRow = memo(function OverviewChildRow({
   const sidebar = useContext(OverviewSidebarRowsContext)
   const reparentState = !pendingReparent
     ? 'none'
-    : pendingReparent.sourceId === card.sessionId
+    : pendingReparent.sourceIds.includes(card.sessionId)
       ? 'source'
       : pendingReparent.invalidTargetIds.has(card.sessionId)
         ? 'invalid'

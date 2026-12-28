@@ -944,7 +944,7 @@ export function useTeamMachineActions({
     discardMessage(sessionId, messageId);
   }, [discardMessage, resumeSession, sendMessageToSession, sendToSession, sessionByIdRef]);
 
-  const detachSession = useCallback(async (sessionId: string) => {
+  const detachSession = useCallback((sessionId: string) => changeSession(sessionId, { parent_id: null }, async () => {
     if (activeConnectionMode() === "edge") {
       const result = await sendActiveCloudSessionCommandWithResult({
         sessionID: sessionId,
@@ -955,10 +955,10 @@ export function useTeamMachineActions({
       assertCloudPlacementResult(result);
       return;
     }
-    return client.detachSession(sessionId);
-  }, [client]);
+    await client.detachSession(sessionId);
+  }), [client]);
 
-  const organizeSession = useCallback(async (sessionId: string, parentId: string) => {
+  const organizeSession = useCallback((sessionId: string, parentId: string) => changeSession(sessionId, { parent_id: parentId }, async () => {
     if (activeConnectionMode() === "edge") {
       const result = await sendActiveCloudSessionCommandWithResult({
         sessionID: sessionId,
@@ -970,7 +970,7 @@ export function useTeamMachineActions({
       return;
     }
     await client.organizeSession(sessionId, parentId);
-  }, [client]);
+  }), [client]);
 
   const moveSessionToMachine = useCallback(async (sessionId: string, machineId: string) => {
     if (activeConnectionMode() === "edge") {

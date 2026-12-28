@@ -154,7 +154,7 @@ pub enum ControlMessage {
     /// Start a wrapper-authoritative terminal handshake. The control stream
     /// switches from line-delimited JSON to `TERM_ATTACH_MAGIC` followed by
     /// length-prefixed [`TermAttachFrame`] values, and remains open for live
-    /// updates in whichever [`TermLiveMode`] the client requested.
+    /// updates in the requested mode unless this is a one-shot snapshot.
     TermAttach {
         /// whether this client wants the wrapper's retained scrollback paged in after the O(screen) baseline. only a client that renders history (`tm attach`, the GUI/mobile lens) should ask: the wrapper otherwise formats its entire retention (8 MiB for a long session) under the lock the live PTY tee needs.
         /// defaults to true so a client that predates this field keeps the backfill it was written against.
@@ -163,6 +163,9 @@ pub enum ControlMessage {
         /// How live updates reach this client.
         #[serde(default)]
         live: TermLiveMode,
+        /// read only the baseline without becoming a terminal that answers PTY queries.
+        #[serde(default)]
+        snapshot: bool,
     },
     /// Query whether a human/terminal client is attached or unsubmitted input is pending.
     PresenceProbe,
@@ -192,7 +195,7 @@ pub enum TermLiveMode {
 pub type TermResizeHook = Arc<dyn Fn(u16, u16) + Send + Sync>;
 /// `stream` is the control connection promoted to a terminal stream; the flag
 /// and mode carry the client's intent from [`ControlMessage::TermAttach`].
-pub type TermAttachHook = Arc<dyn Fn(UnixStream, bool, TermLiveMode) + Send + Sync>;
+pub type TermAttachHook = Arc<dyn Fn(UnixStream, bool, Option<TermLiveMode>) + Send + Sync>;
 pub type TermAttachedClientsHook = Arc<dyn Fn() -> usize + Send + Sync>;
 
 /// optional terminal-lens wiring threaded into the control listener so it
@@ -399,6 +402,37 @@ pub fn open_term_attach(
     history: bool,
     live: TermLiveMode,
 ) -> Result<UnixStream> {
+    open_term_stream(socket_path, history, Some(live))
+}
+
+pub(crate) struct TerminalSnapshot {
+    pub cols: u16,
+    pub rows: u16,
+    pub ansi: Vec<u8>,
+}
+
+pub(crate) fn terminal_snapshot(socket_path: &Path) -> Result<TerminalSnapshot> {
+    read_terminal_snapshot(&mut open_term_stream(socket_path, false, None)?)
+}
+
+pub(crate) fn read_terminal_snapshot(stream: &mut UnixStream) -> Result<TerminalSnapshot> {
+    let Some(TermAttachFrame::State {
+        cols, rows, ansi, ..
+    }) = read_term_attach_frame(stream)?
+    else {
+        bail!("terminal attach has no screen baseline");
+    };
+    if read_term_attach_frame(stream)? != Some(TermAttachFrame::Ready) {
+        bail!("terminal attach has no ready marker");
+    }
+    Ok(TerminalSnapshot { cols, rows, ansi })
+}
+
+fn open_term_stream(
+    socket_path: &Path,
+    history: bool,
+    live: Option<TermLiveMode>,
+) -> Result<UnixStream> {
     let mut stream = UnixStream::connect(socket_path)
         .with_context(|| format!("failed to connect to {}", socket_path.display()))?;
     stream
@@ -407,7 +441,12 @@ pub fn open_term_attach(
     stream
         .set_write_timeout(Some(CONTROL_REQUEST_TIMEOUT))
         .context("failed to set terminal attach write timeout")?;
-    let mut line = serde_json::to_vec(&ControlMessage::TermAttach { history, live })?;
+    let mut line = serde_json::to_vec(&ControlMessage::TermAttach {
+        history,
+        // older wrappers ignore snapshot, so request a passive screen from them.
+        live: live.unwrap_or(TermLiveMode::Screen),
+        snapshot: live.is_none(),
+    })?;
     line.push(b'\n');
     stream
         .write_all(&line)
@@ -422,9 +461,11 @@ pub fn open_term_attach(
     if prelude != TERM_ATTACH_MAGIC {
         bail!("wrapper returned an invalid terminal attach prelude");
     }
-    stream
-        .set_read_timeout(None)
-        .context("failed to clear terminal attach response timeout")?;
+    if live.is_some() {
+        stream
+            .set_read_timeout(None)
+            .context("failed to clear terminal attach response timeout")?;
+    }
     Ok(stream)
 }
 
@@ -2689,12 +2730,16 @@ fn handle_control_line(mut stream: UnixStream, line: &str, ctx: StreamCtx<'_>) -
             write_control_response(&mut stream, b"ok\n")?;
             return Ok(());
         }
-        ControlMessage::TermAttach { history, live } => {
+        ControlMessage::TermAttach {
+            history,
+            live,
+            snapshot,
+        } => {
             let Some(term) = ctx.term else {
                 write_control_response(&mut stream, b"unsupported\n")?;
                 return Ok(());
             };
-            (term.attach)(stream, *history, *live);
+            (term.attach)(stream, *history && !snapshot, (!snapshot).then_some(*live));
             return Ok(());
         }
         ControlMessage::PresenceProbe => {

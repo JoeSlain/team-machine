@@ -1,4 +1,6 @@
-import { useCallback, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useStableCallback } from './useStableCallback'
+import { useMovedUnder } from './mobile/multiSelection'
 import { overviewParents, type OverviewCard } from './overviewModel'
 import {
   DEFAULT_COLLAPSED_GROUP_IDS,
@@ -207,6 +209,17 @@ export function useOverviewGridData({
     () => (foldedBots ? new Set([...collapsedGroupIds, ...foldedBots.split('\n')]) : collapsedGroupIds),
     [collapsedGroupIds, foldedBots],
   )
+
+  const movedUnder = useMovedUnder()
+  const openMovedParent = useStableCallback((parentId: string) => {
+    if (foldedIds.has(sessionChildrenCollapseId(parentId))) toggleSessionChildren(parentId)
+  })
+  const shownMove = useRef(movedUnder)
+  useEffect(() => {
+    if (!movedUnder || shownMove.current === movedUnder) return
+    shownMove.current = movedUnder
+    openMovedParent(movedUnder.parentId)
+  }, [movedUnder, openMovedParent])
 
   const isFiltered = !!hasChatFilters(filters)
   const readFacet = useMemo(() => readChatFacets(heldCards, attention), [attention, heldCards])
