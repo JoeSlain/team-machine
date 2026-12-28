@@ -304,20 +304,6 @@ fn hold_agent_without_usable_account(key: &str, agent: &str, runners_fingerprint
     }
 }
 
-/// `None` defers every network launch: with the cloud writer on, an unreadable projection
-/// cannot prove a partitioned owner ended; with it off the mirrors are the whole proof.
-fn network_owner_proof<E>(
-    snapshot: Result<std::collections::HashSet<String>, E>,
-    cloud_configured: bool,
-    mirrors: std::collections::HashSet<String>,
-) -> Option<std::collections::HashSet<String>> {
-    match snapshot {
-        Ok(owners) => Some(owners.into_iter().chain(mirrors).collect()),
-        Err(_) if cloud_configured => None,
-        Err(_) => Some(mirrors),
-    }
-}
-
 pub(super) async fn reconcile_agent_activation(state: &AppState, live: &[SessionRecord]) {
     const RECONCILE_INTERVAL: Duration = Duration::from_secs(10);
     {
@@ -644,37 +630,22 @@ pub(super) async fn reconcile_agent_activation(state: &AppState, live: &[Session
                 }
             }
         }
-        let snapshot = crate::fleet::Client::new(state.fleet_registry.clone())
-            .snapshot(&crate::fleet::SnapshotRequest {
-                version: crate::fleet::VERSION,
-                deadline_ms: session::now_ms().saturating_add(4_000),
-                machines: None,
-                sessions: crate::fleet::SessionBounds {
-                    limit_per_machine: crate::fleet::MAX_SESSIONS_PER_MACHINE,
-                    cursor: None,
-                    session_id: None,
-                },
-                include_self: false,
-                allow_truncated: false,
-                metadata: crate::fleet::MetadataBounds {
-                    accounts: false,
-                    messages_per_session: 0,
-                },
-            })
-            .await
-            .map_err(fleet_error_to_api)
-            .and_then(|snapshot| {
-                agent_owners_in_snapshot(&snapshot).map(|live| {
-                    live.into_iter()
-                        .map(|entry| entry.agent.to_owned())
-                        .collect::<std::collections::HashSet<_>>()
-                })
-            });
-        let proof = network_owner_proof(snapshot, crate::cloud_outbox::is_configured(), mirrors);
-        if proof.is_none() {
-            tracing::warn!("network agent activation deferred: fleet projection unreadable");
+        match network_owner_snapshot(state, false).await {
+            Ok(snapshot) => {
+                if let Some(snapshot) = snapshot {
+                    mirrors.extend(
+                        projected_agent_sessions(&snapshot)
+                            .into_iter()
+                            .map(|entry| entry.agent.to_owned()),
+                    );
+                }
+                Some(mirrors)
+            }
+            Err(_) => {
+                tracing::warn!("network agent activation deferred: fleet projection unreadable");
+                None
+            }
         }
-        proof
     } else {
         Some(Default::default())
     };

@@ -225,6 +225,9 @@ const qualify = (id: string) => (id.includes(':') ? id : `global:${id}`)
 
 function hookOptions(spec: Obj) {
   const out: Obj = {}
+  if (spec.title) out.title = spec.title
+  if (spec.description) out.description = spec.description
+  if (spec.modelRuns) out.model_runs = spec.modelRuns
   if (spec.machines) out.machines = spec.machines
   if (spec.env) out.env = spec.env
   if (spec.cwd) out.cwd = spec.cwd

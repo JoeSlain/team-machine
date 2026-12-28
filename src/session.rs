@@ -405,6 +405,8 @@ pub const STARTUP_ABORTED_PREFIX: &str = "startup aborted:";
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct ChatControls {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub named: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub throttle_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1414,18 +1416,23 @@ pub(crate) fn exec_reply_target(record: &SessionRecord) -> Option<&str> {
 }
 
 pub fn rename_slug(session_id: &str, raw_name: &str) -> Result<SessionRecord> {
-    let normalized = crate::title::slugify_explicit(raw_name).with_context(|| {
-        format!("`{raw_name}` has no usable slug characters (need letters or digits)")
-    })?;
-    crate::names::validate_explicit_slug(&normalized)?;
-    let id = load_record(session_id)?.id;
-    let canonical = crate::names::register_explicit_slug(&normalized, &id)?;
-    mutate_record(&id, |record| {
-        record.slug = Some(canonical.clone());
-        record.title = Some(canonical);
+    let name = raw_name.trim();
+    if name.is_empty() || name.contains('\0') {
+        bail!("expected a chat name");
+    }
+    mutate_record(session_id, |record| {
+        let slug = crate::names::register_chat_name(name, &record.id)?;
+        if !record.chat_controls.named {
+            record.set_chat_controls(ChatControls {
+                named: true,
+                ..record.chat_controls
+            })?;
+        }
+        record.slug = Some(slug);
+        record.title = Some(name.to_owned());
         record.slug_pinned = true;
-        record.clone()
-    })
+        Ok(record.clone())
+    })?
 }
 
 struct RecordFileLock {
@@ -1763,11 +1770,13 @@ fn memoized_enrichment(
 }
 
 fn derive_exited_list(record: &mut SessionRecord) {
-    if !has_real_text(record.title.as_deref()) {
-        record.title = None;
-    }
-    if !has_real_text(record.slug.as_deref()) {
-        record.slug = None;
+    if !record.chat_controls.named {
+        if !has_real_text(record.title.as_deref()) {
+            record.title = None;
+        }
+        if !has_real_text(record.slug.as_deref()) {
+            record.slug = None;
+        }
     }
     if record.title.is_none()
         && let Ok(head) = read_head_events(&record.events_path, false)
@@ -2923,10 +2932,11 @@ pub(crate) fn replace_prompt_title(
         .ok()
         .and_then(|head| crate::title::session_title_from_events(&head));
     mutate_record(&record.id, |record| {
-        (record.title.is_none() || record.title == placeholder).then(|| {
-            record.title = Some(title.clone());
-            title
-        })
+        (!record.chat_controls.named && (record.title.is_none() || record.title == placeholder))
+            .then(|| {
+                record.title = Some(title.clone());
+                title
+            })
     })
 }
 

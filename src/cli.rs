@@ -61,6 +61,7 @@ pub struct RunRequest {
     /// it (`crate::title::slugify_explicit`, plumbed to `record.slug` in
     /// `pty::run`). Resolves anywhere a session id is accepted.
     pub slug: Option<String>,
+    pub chat_name: Option<String>,
     /// internal spawn contract: hold external delivery until the spawning
     /// process confirms its exact first prompt started a harness turn.
     pub startup_prompt_pending: bool,
@@ -4146,6 +4147,9 @@ struct SessionArgs {
     )]
     slug: Option<String>,
 
+    #[arg(long, hide = true, conflicts_with = "slug")]
+    chat_name: Option<String>,
+
     #[arg(long, value_name = "TOKEN", hide = true)]
     launch_token: Option<String>,
 
@@ -7643,6 +7647,7 @@ fn command_invocation(command: Command) -> Result<Invocation> {
                 parent_id: run.parent_id,
                 spawner_id: run.spawner_id,
                 slug: run.slug,
+                chat_name: run.chat_name,
                 startup_prompt_pending: run.startup_prompt_pending,
                 finish_notice_muted: run.no_finish_notice,
                 launch_token: run.launch_token,
@@ -8686,6 +8691,7 @@ fn command_invocation(command: Command) -> Result<Invocation> {
                         prompt_override: prompt,
                         tier_authority: args.tier_authority,
                         slug,
+                        chat_name: None,
                         task: args.task,
                         worktree: args.worktree,
                         execution_target: args.execution_target,

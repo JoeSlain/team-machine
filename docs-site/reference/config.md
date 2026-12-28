@@ -98,7 +98,6 @@ Idle reaping, nudges, priority and close grace for sessions.
 | `agent_nice` | integer | Nice value every session on this machine starts at (0 leaves it alone). Set on a hub whose daemon serves the phone and the fleet links, so agent builds there lose the CPU to the daemon instead of stalling it. Unprivileged, so it can only lower priority. (default: `0`) |
 | `finish_refused_idle_ms` | integer | Idle time before telling a session that its finish was refused. Omit to skip the reminder. |
 | `idle_compact_minutes` | integer | Default: `0` |
-| `idle_nudge_minutes` | integer | Default: `0` |
 | `idle_reap_minutes` | integer | All three idle knobs default to `0` (disabled): a fresh machine never reaps, compacts, or nudges idle sessions unless its operator opts in explicitly (a fleet sets them in `~/.team-machine/config/defaults.yaml`). Every consumer treats `0` as off. (default: `0`) |
 | `idle_refusal_limit` | integer | Refused attempts allowed per idle action and activity epoch. Omit for a single attempt. |
 | `terminal_close_grace` | string | Default: `indefinite` |

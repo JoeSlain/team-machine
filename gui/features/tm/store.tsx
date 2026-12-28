@@ -51,6 +51,7 @@ import {
   fixtureModelForScenario,
 } from './storeModel'
 import { applyFrames } from './wsModel'
+import { reportRefusal } from './refusedMutations'
 import { useFixtureLiveFeed } from './fixtureLive'
 import { DEMO_ACTIVITY_LIMIT } from './demoFixture'
 import { conversationSubscriptionSinceSeq } from './streamingSubscriptionModel'
@@ -553,6 +554,7 @@ function useTeamMachineStoreRuntime({
   })
 
   function applyWsFrame(frame: ApiWsEvent, batchStreaming = false) {
+    reportRefusal(frame)
     // apply a replay batch in one update. frames targeting the selected session
     // flush promptly; background-only fleet frames coalesce at a calmer cadence
     // so live activity stays current without driving a 31 Hz root commit storm.

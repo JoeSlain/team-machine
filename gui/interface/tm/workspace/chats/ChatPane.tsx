@@ -341,18 +341,16 @@ function ChatHeader({ session, subtitle, branch, onBack, starting = false, route
   const isChrome = skinId === 'chrome'
   const retro = skinId === 'retro'
   const skinned = skinId !== 'system'
-  const title = starting ? session.title || 'New chat' : session.slug || session.id
-  // the phone capsule names the chat as the iPhone header does
   const agents = useOverviewAgentPresentations(useMachineConfigCatalogGlobals().rows)
-  const phoneTitle = starting ? title : profileSessionTitle(session, agents)
+  const title = starting ? session.title || 'New chat' : profileSessionTitle(session, agents)
   const glide = useSidebarGlide()
   const sessionActions = useSessionMenuActions(session)
   const phoneTitleMenu = (
     <SessionTitleMenu
-      menu={{ title: phoneTitle, sessionActions: starting ? [] : sessionActions }}
+      menu={{ title, sessionActions: starting ? [] : sessionActions }}
       branchLabel={branch ? shortWorktreeBranch(branch) : ''}
       launchId={session.id}
-      chip={<ChatHeaderMetaChip session={session} title={phoneTitle} />}
+      chip={<ChatHeaderMetaChip session={session} title={title} />}
     />
   )
   return (

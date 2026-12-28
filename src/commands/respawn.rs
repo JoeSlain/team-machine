@@ -1805,7 +1805,11 @@ fn finish_succession(
         && let Some(exact) =
             crate::names::transfer_slug_to_successor(slug, &record.id, &result.new_id)?
     {
-        crate::session::rename_slug(&result.new_id, &exact)?;
+        crate::session::mutate_record(&result.new_id, |successor| {
+            successor.title = record.title.clone().or_else(|| Some(exact.clone()));
+            successor.slug = Some(exact);
+            successor.slug_pinned = true;
+        })?;
     }
     // queued mail belongs to the same agent; the successor is the only run
     // that can still act on it. moves before the predecessor retires, so its

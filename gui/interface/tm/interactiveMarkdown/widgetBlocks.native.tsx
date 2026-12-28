@@ -1,3 +1,4 @@
+import { sessionDisplaySlug } from '~/interface/tm/workspaceModel'
 import { style, systemColor, type SFSymbolName } from 'one'
 import { iOS } from 'one/ios'
 import { Children, Fragment, useState, type ReactNode } from 'react'
@@ -285,7 +286,7 @@ function NativeRow({ entry, active }: { entry: WidgetRowData; active: boolean })
   const session = useSession(active && entry.session ? entry.session : undefined).session
   const open = useWidgetOpen()
   const action = useWidgetAction()
-  const title = rowTitleText(entry, session?.slug)
+  const title = rowTitleText(entry, session && sessionDisplaySlug(session))
   const target = entry.open
   // a status row carries its age on the second line, leaving the width to its title and actions
   const status = entry.tone !== undefined

@@ -1,3 +1,4 @@
+import { sessionDisplaySlug } from '~/interface/tm/workspaceModel'
 import { style, useCommand, useIsFocused } from 'one'
 import * as UI from 'one/ui'
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
@@ -370,8 +371,8 @@ function SecondaryPaneHeader({
   let identity: ReactNode = null
   if (pane.kind === 'chat' && pickerCards.length > 0) {
     const activeCard = pickerCards.find((card) => card.sessionId === pane.sessionId)
-    const activeLabel =
-      activeCard?.session.slug || activeCard?.session.title || secondarySession?.slug || pane.sessionId
+    const selectedSession = activeCard?.session ?? secondarySession
+    const activeLabel = selectedSession ? sessionDisplaySlug(selectedSession) : pane.sessionId
     identity = IS_MACOS ? <span {...sessionMenuLabel}>{activeLabel}</span> : (
       <UI.Menu.Root>
         <UI.Menu.Trigger
@@ -394,7 +395,7 @@ function SecondaryPaneHeader({
               >
                 {pickerCards.map((card) => (
                   <UI.Menu.RadioItem key={card.sessionId} value={card.sessionId} className="tm-menu-item" closeOnClick>
-                    {card.session.slug || card.session.title || card.sessionId}
+                    {sessionDisplaySlug(card.session)}
                   </UI.Menu.RadioItem>
                 ))}
               </UI.Menu.RadioGroup>
@@ -520,7 +521,7 @@ function WorkspaceSecondaryPane({
 
   usePublishSidePaneMenu(
     activeSecondary,
-    pickerCards.filter((card) => card.sessionId !== primarySessionId).map((card) => ({ id: card.sessionId, title: card.session.slug || card.session.title || card.sessionId })),
+    pickerCards.filter((card) => card.sessionId !== primarySessionId).map((card) => ({ id: card.sessionId, title: sessionDisplaySlug(card.session) })),
     customPanes,
     IS_MACOS,
   )

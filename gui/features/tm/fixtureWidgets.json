@@ -132,5 +132,345 @@
       ]
     },
     "scope": "global"
+  },
+  {
+    "id": "automations",
+    "title": "Automations",
+    "symbol": "clock.arrow.2.circlepath",
+    "place": {
+      "dashboard": "medium"
+    },
+    "actions": {
+      "run": {
+        "title": "Run Now",
+        "script": "run-schedule"
+      }
+    },
+    "sources": {
+      "small": "<Widget size=\"small\" title=\"Automations\" symbol=\"clock.arrow.2.circlepath\">\n  <MetricGrid data=\"automations.counts\" />\n</Widget>",
+      "medium": "<Widget size=\"medium\" title=\"Automations\" symbol=\"clock.arrow.2.circlepath\">\n  <MetricGrid data=\"automations.counts\" />\n  <List data=\"automations.attention\" title=\"Needs Attention\" />\n</Widget>"
+    },
+    "pages": {
+      "item": "<Widget title=\"Automation\">\n  <List data=\"automations.about-{item}\" />\n  <List data=\"automations.on-{item}\" title=\"Machines\" />\n  <List data=\"automations.runs-{item}\" title=\"Recent Runs\" empty=\"No runs recorded yet\" />\n</Widget>",
+      "page": "<Widget title=\"Automations\">\n  <List data=\"automations.attention\" title=\"Needs Attention\" />\n  <List data=\"automations.agents\" title=\"Agents\" />\n  <List data=\"automations.maintenance\" title=\"Maintenance\" />\n</Widget>"
+    },
+    "data": [
+      "automations"
+    ],
+    "preview": {
+      "automations.about-release-notes": [
+        {
+          "id": "when",
+          "title": "Every day at 7:00 AM, on studio",
+          "subtitle": "One model run per day"
+        },
+        {
+          "id": "about",
+          "title": "Opens a chat that drafts what changed since the last release"
+        }
+      ],
+      "automations.on-release-notes": [
+        {
+          "id": "studio/release-notes",
+          "title": "studio",
+          "trailing": "1h",
+          "actions": [
+            "run"
+          ]
+        }
+      ],
+      "automations.runs-release-notes": [
+        {
+          "id": "r0",
+          "title": "Finished",
+          "subtitle": "Took 4s",
+          "tone": "positive",
+          "trailing": "2m ago"
+        },
+        {
+          "id": "r1",
+          "title": "Finished",
+          "subtitle": "Took 3s",
+          "tone": "positive",
+          "trailing": "7m ago"
+        },
+        {
+          "id": "r2",
+          "title": "Finished",
+          "subtitle": "Took 4s",
+          "tone": "positive",
+          "trailing": "12m ago"
+        }
+      ],
+      "automations.about-issue-triage": [
+        {
+          "id": "when",
+          "title": "Every 2 hours, on studio",
+          "subtitle": "One model run per batch"
+        },
+        {
+          "id": "about",
+          "title": "Sorts new issues and links duplicates"
+        }
+      ],
+      "automations.on-issue-triage": [
+        {
+          "id": "studio/issue-triage",
+          "title": "studio",
+          "trailing": "1h",
+          "actions": [
+            "run"
+          ]
+        }
+      ],
+      "automations.runs-issue-triage": [
+        {
+          "id": "r0",
+          "title": "Finished",
+          "subtitle": "Took 4s",
+          "tone": "positive",
+          "trailing": "2m ago"
+        },
+        {
+          "id": "r1",
+          "title": "Finished",
+          "subtitle": "Took 3s",
+          "tone": "positive",
+          "trailing": "7m ago"
+        },
+        {
+          "id": "r2",
+          "title": "Finished",
+          "subtitle": "Took 4s",
+          "tone": "positive",
+          "trailing": "12m ago"
+        }
+      ],
+      "automations.about-disk-cleanup": [
+        {
+          "id": "when",
+          "title": "Every 5 minutes, on 2 machines"
+        },
+        {
+          "id": "about",
+          "title": "Reclaims old builds when space runs low"
+        }
+      ],
+      "automations.on-disk-cleanup": [
+        {
+          "id": "laptop/disk-cleanup",
+          "title": "laptop",
+          "trailing": "2m",
+          "actions": [
+            "run"
+          ]
+        },
+        {
+          "id": "studio/disk-cleanup",
+          "title": "studio",
+          "trailing": "2m",
+          "actions": [
+            "run"
+          ]
+        }
+      ],
+      "automations.runs-disk-cleanup": [
+        {
+          "id": "r0",
+          "title": "Finished",
+          "subtitle": "Took 4s",
+          "tone": "positive",
+          "trailing": "2m ago"
+        },
+        {
+          "id": "r1",
+          "title": "Finished",
+          "subtitle": "Took 3s",
+          "tone": "positive",
+          "trailing": "7m ago"
+        },
+        {
+          "id": "r2",
+          "title": "Finished",
+          "subtitle": "Took 4s",
+          "tone": "positive",
+          "trailing": "12m ago"
+        }
+      ],
+      "automations.about-refresh-accounts": [
+        {
+          "id": "when",
+          "title": "Every 3 minutes, on 2 machines"
+        },
+        {
+          "id": "about",
+          "title": "Updates how much of each plan is left"
+        }
+      ],
+      "automations.on-refresh-accounts": [
+        {
+          "id": "laptop/refresh-accounts",
+          "title": "laptop",
+          "trailing": "2m",
+          "actions": [
+            "run"
+          ]
+        },
+        {
+          "id": "studio/refresh-accounts",
+          "title": "studio",
+          "trailing": "2m",
+          "actions": [
+            "run"
+          ]
+        }
+      ],
+      "automations.runs-refresh-accounts": [
+        {
+          "id": "r0",
+          "title": "Finished",
+          "subtitle": "Took 4s",
+          "tone": "positive",
+          "trailing": "2m ago"
+        },
+        {
+          "id": "r1",
+          "title": "Finished",
+          "subtitle": "Took 3s",
+          "tone": "positive",
+          "trailing": "7m ago"
+        },
+        {
+          "id": "r2",
+          "title": "Finished",
+          "subtitle": "Took 4s",
+          "tone": "positive",
+          "trailing": "12m ago"
+        }
+      ],
+      "automations.about-weekly-backup": [
+        {
+          "id": "when",
+          "title": "Sundays at 3:00 AM, on studio"
+        },
+        {
+          "id": "about",
+          "title": "Copies tasks to the backup drive"
+        }
+      ],
+      "automations.on-weekly-backup": [
+        {
+          "id": "studio/weekly-backup",
+          "title": "studio",
+          "trailing": "1d",
+          "actions": [
+            "run"
+          ]
+        }
+      ],
+      "automations.runs-weekly-backup": [
+        {
+          "id": "r0",
+          "title": "Failed",
+          "subtitle": "Took 4s, the backup drive is full",
+          "tone": "danger",
+          "trailing": "1d ago"
+        },
+        {
+          "id": "r1",
+          "title": "Finished",
+          "subtitle": "Took 3s",
+          "tone": "positive",
+          "trailing": "1w ago"
+        },
+        {
+          "id": "r2",
+          "title": "Finished",
+          "subtitle": "Took 4s",
+          "tone": "positive",
+          "trailing": "2w ago"
+        }
+      ],
+      "automations.counts": [
+        {
+          "label": "Failing",
+          "value": 1,
+          "unit": "count",
+          "danger": 1
+        },
+        {
+          "label": "Agents",
+          "value": 2,
+          "unit": "count"
+        },
+        {
+          "label": "Maintenance",
+          "value": 3,
+          "unit": "count"
+        }
+      ],
+      "automations.attention": [
+        {
+          "id": "studio/weekly-backup",
+          "title": "Weekly backup",
+          "subtitle": "studio, the backup drive is full",
+          "tone": "danger",
+          "trailing": "1d ago",
+          "open": {
+            "item": "weekly-backup"
+          }
+        }
+      ],
+      "automations.agents": [
+        {
+          "id": "release-notes",
+          "title": "Release notes",
+          "subtitle": "Every day at 7:00 AM, on studio",
+          "trailing": "1h",
+          "open": {
+            "item": "release-notes"
+          }
+        },
+        {
+          "id": "issue-triage",
+          "title": "Issue triage",
+          "subtitle": "Every 2 hours, on studio",
+          "trailing": "1h",
+          "open": {
+            "item": "issue-triage"
+          }
+        }
+      ],
+      "automations.maintenance": [
+        {
+          "id": "disk-cleanup",
+          "title": "Disk cleanup",
+          "subtitle": "Every 5 minutes, on 2 machines",
+          "trailing": "2m",
+          "open": {
+            "item": "disk-cleanup"
+          }
+        },
+        {
+          "id": "refresh-accounts",
+          "title": "Refresh accounts",
+          "subtitle": "Every 3 minutes, on 2 machines",
+          "trailing": "2m",
+          "open": {
+            "item": "refresh-accounts"
+          }
+        },
+        {
+          "id": "weekly-backup",
+          "title": "Weekly backup",
+          "subtitle": "Sundays at 3:00 AM, on studio",
+          "trailing": "1d",
+          "open": {
+            "item": "weekly-backup"
+          }
+        }
+      ]
+    },
+    "scope": "global"
   }
 ]

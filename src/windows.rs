@@ -395,8 +395,17 @@ impl WindowState {
         self.capacity_queue().filter(|entry| entry.heavy_barrier())
     }
 
+    // a recording in debounce or cooldown has not stopped ordinary work yet,
+    // but the queue is no longer idle enough to lend the host.
+    pub(crate) fn quiet_requested(&self) -> bool {
+        self.grants
+            .iter()
+            .chain(&self.pending)
+            .any(|entry| entry.kind == WindowKind::Quiet && !entry.unavailable)
+    }
+
     fn track_quiet_idle(&mut self, now_ms: u64) {
-        if self.has_quiet() {
+        if self.quiet_requested() {
             self.quiet_idle_since_ms = None;
         } else {
             self.quiet_idle_since_ms.get_or_insert(now_ms);
@@ -417,7 +426,7 @@ impl WindowState {
 
     pub(crate) fn quiet_lend_max_ms(&self, policy: &MachinePolicy, now_ms: u64) -> Option<u64> {
         let lending = policy.quiet_lending?;
-        (!self.has_quiet()
+        (!self.quiet_requested()
             && now_ms.saturating_sub(self.quiet_idle_since_ms?) >= lending.idle_ms.get())
         .then_some(lending.max_ms.get())
     }
@@ -2264,7 +2273,7 @@ pub(crate) fn load_snapshot(
     let totals = sample_heavy_jobs(&state, now_ms, settings.idle_heavy_sample_ms);
     if !totals.is_empty()
         || (policy.quiet_lending.is_some()
-            && !state.has_quiet()
+            && !state.quiet_requested()
             && state.quiet_idle_since_ms.is_none())
     {
         return Ok(try_gate(Duration::ZERO, |state| {

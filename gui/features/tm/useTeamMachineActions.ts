@@ -1,6 +1,7 @@
 import { useCallback, type Dispatch, type RefObject, type SetStateAction } from "react";
 import { confirmMessageDelivery, MessageRejectedError } from './confirmMessageDelivery'
 import { IS_MOBILE } from './platform'
+import { chatName } from './sessionTitle'
 import { showBackgroundSendFailure } from '~/interface/tm/mobile/sendFailureToast'
 
 const sessionSendListeners = new Set<(sessionId: string) => void>()
@@ -860,11 +861,12 @@ export function useTeamMachineActions({
       const result = await respawnSession(session, { resume: true, resumeMode: 'check' });
       const check = result.resume_check;
       if (!check) throw new Error('The owning machine needs an update before this session can resume.');
+      const label = chatName(session) || session.slug || session.id;
       let resumed: ApiRespawnSessionResponse | undefined;
       if (!check.reason) {
         resumed = await respawnSession(session, { resume: true });
       } else {
-        const choice = await confirmResume(session.slug || session.id, check);
+        const choice = await confirmResume(label, check);
         if (!choice) return;
         resumed = await respawnSession(session, { resume: true, confirmResume: true, account: choice.account });
       }
@@ -872,7 +874,7 @@ export function useTeamMachineActions({
       const closedChildren = (await client.sessions().catch((): ApiSessionView[] => [])).filter(
         (row) => row.parent_id === session.id && row.state === 'exited',
       );
-      if (closedChildren.length && (await confirmResumeChildren(session.slug || session.id, closedChildren.length))) {
+      if (closedChildren.length && (await confirmResumeChildren(label, closedChildren.length))) {
         await Promise.allSettled(
           closedChildren.map((child) => respawnSession(child as unknown as SessionRow, { resume: true })),
         );
@@ -995,8 +997,13 @@ export function useTeamMachineActions({
   }, [client]);
 
   const renameSession = useCallback(async (sessionId: string, name: string) => {
-    throwIfCloudOnly("Rename");
-    return client.renameSession(sessionId, name);
+    if (activeConnectionMode() !== "edge") return client.renameSession(sessionId, name);
+    return sendActiveCloudSessionCommandWithResult({
+      sessionID: sessionId,
+      kind: "session-settings",
+      payload: { name },
+      commandID: nextCloudCommandID(sessionId, "rename"),
+    });
   }, [client]);
 
   const updateSessionSettings = useCallback(async (

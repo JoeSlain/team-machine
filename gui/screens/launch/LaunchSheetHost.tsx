@@ -20,7 +20,7 @@ import type { WorkspaceMenuItem } from '~/interface/tm/WorkspaceMenu'
 import type { LaunchCheckout } from '~/features/launch/launchCheckout'
 import { defaultLaunchMachineId, machineLaunchNotice, machinePickerOptions } from '~/features/launch/machinePicker'
 import { showFeedback } from '~/interface/platform/toastFeedback'
-import { suggestedBranchName, taskSlug, type HandoffMode, type SiblingSheetMode, type SpawnTarget } from '~/interface/tm/mobile/overview/constants'
+import { suggestedBranchName, type HandoffMode, type SiblingSheetMode, type SpawnTarget } from '~/interface/tm/mobile/overview/constants'
 import { getLaunchRecipesPref, writeLaunchRecipePref, writeNewChatProjectPref } from '~/interface/tm/mobile/launchRecipePref'
 import { useLatestRef, useStableCallback } from '~/interface/tm/useStableCallback'
 import { useStableValue } from '~/interface/tm/mobile/useStableMenuActions'
@@ -38,6 +38,7 @@ export type LaunchFormSnapshot = {
   machineId?: string
   context: 'fresh' | ApiHandoffFidelity
   mode: HandoffMode
+  name: string
   task?: string
   effortLevel?: string
   fallbacks: WhoFallbackEntry[]
@@ -177,6 +178,7 @@ export function useLaunchForm({
   const [machineId, setMachineId] = useState(restore?.machineId)
   const [context, setContext] = useState(restore?.context ?? defaultContext)
   const [mode, setMode] = useState(restore?.mode ?? defaultMode)
+  const [name, setName] = useState(restore?.name ?? '')
   const [task, setTask] = useState(restore?.task)
   const [effortLevel, setEffortLevel] = useState(restore?.effortLevel)
   const [fallbacks, setFallbacks] = useState(restore?.fallbacks ?? [])
@@ -193,6 +195,7 @@ export function useLaunchForm({
     setMachineId(restore?.machineId)
     setContext(restore?.context ?? defaultContext)
     setMode(restore?.mode ?? defaultMode)
+    setName(restore?.name ?? '')
     setTask(restore?.task)
     setEffortLevel(restore?.effortLevel)
     setFallbacks(restore?.fallbacks ?? [])
@@ -309,11 +312,12 @@ export function useLaunchForm({
     const parentId = request.mode === 'child' ? source?.id
       : request.mode === 'new' ? undefined : source?.parent_id ?? undefined
     const sourceSlug = source?.slug || source?.id
-    const slug = request.mode === 'child' && sourceSlug && !replacing
+    const typedName = replacing ? '' : name.trim()
+    const slug = !typedName && request.mode === 'child' && sourceSlug && !replacing
       ? nextChildSlug(sourceSlug, sessionRowsRef.current.flatMap((row) => row.slug ? [row.slug] : []))
-      : context !== 'fresh' && sourceSlug && !replacing
+      : !typedName && context !== 'fresh' && sourceSlug && !replacing
         ? sourceSlug.endsWith('-handoff') ? `${sourceSlug}-2` : `${sourceSlug}-handoff`
-        : request.title ? taskSlug(request.title) : undefined
+        : undefined
     const baseIntent: ApiLaunchSpec | undefined = who.length ? {
       who,
       accountStrategy: 'round_robin',
@@ -343,6 +347,7 @@ export function useLaunchForm({
       who: chosen,
       options: runnerOptions,
       slug,
+      chatName: !slug && !replacing ? typedName || request.title?.trim() : undefined,
       task,
       effortLevel: effectiveEffortLevel,
       executionTarget: replacing && !spawn.executionTarget && sourceShell ? undefined : executionTarget ?? 'local',
@@ -353,7 +358,7 @@ export function useLaunchForm({
       ? { projectId, branch, path: spawn.path, base: checkoutBase }
       : undefined
     const moved = replacing && selectedMachineId && selectedMachineId !== source.machine_id ? selectedMachineId : undefined
-    const title = request.title ?? (context !== 'fresh' && source ? `Handoff from ${source.slug || source.id}` : 'New chat')
+    const title = typedName || request.title || (context !== 'fresh' && source ? `Handoff from ${source.slug || source.id}` : 'New chat')
     const promptOverride = context === 'fresh' ? prompt || undefined : undefined
     const placeholder = pendingLaunchSessionRow(spawn, {
       title, machineId: selectedMachineId, projectId, treeId: createTree ? undefined : treeId,
@@ -443,7 +448,7 @@ export function useLaunchForm({
       onOpenLaunched(placeholder, launch, {
         ...request,
         prompt,
-        restore: { workspaceId, machineId, context, mode, task, effortLevel, fallbacks, useSourceShell, draft: spawn.draft, checkoutTreeId, checkoutBase, folder },
+        restore: { workspaceId, machineId, context, mode, name, task, effortLevel, fallbacks, useSourceShell, draft: spawn.draft, checkoutTreeId, checkoutBase, folder },
       }, request.checkout ? {
         machine: selectedMachine?.label,
         branch: createTree ? branch : tree?.branch ?? undefined,
@@ -551,6 +556,8 @@ export function useLaunchForm({
     presetProvider: !!request.agent,
     sourceSlug: !isNewChat ? (source?.slug || source?.id) : undefined,
     child: request.mode === 'child',
+    name,
+    onNameChange: mode === 'replace' && !!source ? undefined : setName,
     task,
     taskOptions,
     onTaskChange: setTask,

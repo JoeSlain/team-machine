@@ -1173,6 +1173,7 @@ impl SyncWriter {
                         })
                         .unwrap_or(0),
                     "next_wake": next_wake,
+                    "named": session.chat_controls.named,
                     "restart_policy": session.chat_controls.restart_policy,
                     "final_updates": session.sends_final_messages().unwrap_or(false),
                     "attention_settled_ms": session.chat_controls.attention_settled_ms,

@@ -179,6 +179,8 @@ const NewSessionDialogView = memo(function NewSessionDialog({
   sourceSlug,
   child = false,
   onLaunchContextChange,
+  name,
+  onNameChange,
   task,
   taskOptions = [],
   onTaskChange,
@@ -257,6 +259,8 @@ const NewSessionDialogView = memo(function NewSessionDialog({
   task?: string;
   taskOptions?: { id: string; label: string }[];
   onTaskChange?: (id: string | undefined) => void;
+  name?: string;
+  onNameChange?: (name: string) => void;
   effortLevel?: string;
   onEffortLevelChange?: (effort: string | undefined) => void;
   fallbacks?: readonly WhoFallbackEntry[];
@@ -911,6 +915,7 @@ const NewSessionDialogView = memo(function NewSessionDialog({
         </NativeSection>
       ) : null}
       <NativeSection hideRowSeparators>
+        {onNameChange ? <NativeTextField prompt="Name (optional)" text={name ?? ""} onChange={onNameChange} /> : null}
         <NativeChoice
           label="Task"
           options={taskChoices}

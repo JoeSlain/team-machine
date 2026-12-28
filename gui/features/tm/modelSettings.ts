@@ -7,6 +7,7 @@ import { TeamMachineClient } from './api'
 import { activeCloudBootstrapMachineID, cloudConnectionMode, sendActiveCloudMachineCommand } from './cloud/cloudConnectionRuntime'
 import { nextCloudCommandID } from './cloud/commandID'
 import { useFixtureRows } from './conformanceScenarioContext'
+import { awaitRefusal } from './refusedMutations'
 import { useTeamMachineConnectionValue, useTeamMachineMachineRowsSelector } from './store'
 import { observeMutation, zero } from './zeroClient'
 import type { MachineRow } from './zeroSchema'
@@ -37,6 +38,7 @@ export function useSaveAgentSettings() {
     if (machineID) {
       void sendCloudSetting(machineID, name, change).catch((cause: unknown) => onRefused(cause instanceof Error ? cause : new Error(String(cause))))
     } else {
+      awaitRefusal('machine|setAgent', name, onRefused)
       void observeMutation(zero.mutate.machine.setAgent({ name, change }), onRefused)
     }
   }, [fixture])

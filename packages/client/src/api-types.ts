@@ -1980,6 +1980,9 @@ export interface components {
             option_defaults: {
                 [key: string]: components["schemas"]["OptionValue"];
             };
+            /** @description what the definition itself names to run on, in order */
+            who?: string[];
+            effort_level?: string | null;
             lifecycle: components["schemas"]["AgentLifecycleCatalog"];
             presentation: components["schemas"]["AgentPresentationCatalog"];
             runtime: components["schemas"]["AgentRuntimeStatus"];
@@ -2272,6 +2275,7 @@ export interface components {
         /** @enum {string} */
         ChangeStatus: "modified" | "added" | "deleted" | "renamed" | "untracked" | "binary";
         ChatControls: {
+            named?: boolean;
             /** Format: int64 */
             throttle_ms?: number | null;
             next_wake?: boolean;
@@ -2718,6 +2722,11 @@ export interface components {
             /** Format: int32 */
             pass_cores?: number | null;
         };
+        /**
+         * @description what a held replacement hands over, or `cancel` for the one already held.
+         * @enum {string}
+         */
+        HeldRespawn: "summary" | "full" | "cancel";
         InboundDeliveryResponse: components["schemas"]["SendDelivery"] & {
             sessionId?: string | null;
             starting?: boolean;
@@ -2947,6 +2956,8 @@ export interface components {
             tier_authority: string | null;
             /** @default null */
             slug: string | null;
+            /** @default null */
+            chat_name: string | null;
             /** @default null */
             task: string | null;
             /** @default null */
@@ -3718,6 +3729,7 @@ export interface components {
              *     new one takes over its name, tasks, mail and children.
              */
             fork_before?: number | null;
+            at_turn_end?: null | components["schemas"]["HeldRespawn"];
         };
         RespawnResult: {
             resume_check?: null | components["schemas"]["ResumeCheck"];

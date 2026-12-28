@@ -165,34 +165,34 @@ export function sessionMenuActions({
         },
       },
       { id: 'reparent-session', title: 'Reparent', onSelect: onOrganize },
-      {
-        id: 'rename-session',
-        title: 'Rename',
-        onSelect: () => {
-          Alert.prompt(
-            'Rename session',
-            undefined,
-            [
-              { text: 'Cancel', style: 'cancel' },
-              {
-                text: 'Rename',
-                onPress: (name?: string) => {
-                  const trimmed = (name ?? '').trim()
-                  if (!trimmed) return
-                  runSessionActionWithFeedback(
-                    () => commands.renameSession(sessionId, trimmed),
-                    'Could not rename session'
-                  )
-                },
-              },
-            ],
-            'plain-text',
-            sessionDisplaySlug(session)
-          )
-        },
-      },
     )
   }
+  organize.push({
+    id: 'rename-session',
+    title: 'Rename',
+    onSelect: () => {
+      Alert.prompt(
+        'Rename Chat',
+        undefined,
+        [
+          { text: 'Cancel', style: 'cancel' },
+          {
+            text: 'Rename',
+            onPress: (name?: string) => {
+              const trimmed = (name ?? '').trim()
+              if (!trimmed) return
+              runSessionActionWithFeedback(
+                () => commands.renameSession(sessionId, trimmed),
+                'Could not rename session'
+              )
+            },
+          },
+        ],
+        'plain-text',
+        sessionDisplaySlug(session)
+      )
+    },
+  })
   if (isLive(session)) {
     organize.push({
       kind: 'submenu',

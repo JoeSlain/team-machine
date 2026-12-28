@@ -3757,6 +3757,27 @@
                 "type": "string"
               }
             },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "model_runs": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
             "machines": {
               "type": "array",
               "items": {
@@ -3845,6 +3866,27 @@
             "module": {
               "type": "string"
             },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "model_runs": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
             "machines": {
               "type": "array",
               "items": {
@@ -3931,6 +3973,27 @@
           "properties": {
             "workflow": {
               "type": "string"
+            },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "model_runs": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
             },
             "machines": {
               "type": "array",

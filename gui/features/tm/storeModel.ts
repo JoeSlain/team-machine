@@ -1,8 +1,6 @@
 import type { ApiSessionView } from './api'
 import * as FIXTURE_MOCK from './mock'
-import { providerLabel } from './providerLabel'
 import { sessionParticipant } from './sessionView'
-import { isMeaningfulSessionTitle } from './sessionTitle'
 import type { ActivityItem, TeamMachineViewModel, ChangedFile, Msg, Participant } from './types'
 import type { SessionRow, ShareItemRow } from './zeroSchema'
 import { getConformanceScenario, type ConformanceScenario } from './conformanceScenario'
@@ -278,62 +276,4 @@ export function flatSession(apiSession: ApiSessionView): ApiSessionView {
   return isWrappedSession(apiSession) ? apiSession.record : apiSession
 }
 
-export function titleForSession(record: ApiSessionView) {
-  const command = record.command?.[0] || record.harness || 'agent'
-  const base = sessionBaseTitle(record.harness || basename(command))
-  // The slug IS the session's title — an explicit `--slug` (pinned) or the
-  // first-prompt-derived slug (engine `title.rs` / `commands/list.rs`
-  // display_title). Prefer it, then the daemon's prompt-derived title. Both are
-  // stable identity that answers "what is this session about" and stays put
-  // while the agent grinds.
-  //
-  // Do NOT fall through to record.latest_summary.headline: the rolling summary
-  // is LIVE STATUS, not a stable identity, so two distinct sessions whose
-  // current status happens to match (e.g. both hit the same usage limit, or
-  // both have an empty headline) would collapse to identical chrome titles
-  // and become indistinguishable in the sidebar. Conformance gate:
-  // check-data-model-conformance.ts.
-  const derived = isMeaningfulSessionTitle(record.slug)
-    ? record.slug.trim()
-    : isMeaningfulSessionTitle(record.title)
-      ? record.title.trim()
-      : undefined
-  if (derived) {
-    const label = truncateLabel(derived, 42)
-    if (record.awaiting_answer) return `${label} — needs answer`
-    return label
-  }
-  // No derived title yet (no substantive prompt captured, or the daemon emitted
-  // a placeholder like "…"). Fall back to the harness name plus a short
-  // session-id suffix — without the suffix every untitled session of the same
-  // harness collapses to an identical row ("Claude", "Claude", …) and reads as
-  // a duplicate. The suffix keeps distinct sessions visually distinct.
-  const label = `${base} ${shortSessionId(record.id)}`
-  if (record.awaiting_answer) return `${label} — needs answer`
-  if (record.state === 'exited') return `${label} — exited`
-  return label
-}
-
-// short, stable tail of a session id for disambiguating untitled rows. ids look
-// like `ab-mq27t9ku-21445`; the trailing pid segment is the most distinctive
-// per-session token, so surface that (sliced to its last few chars when long).
-function shortSessionId(id: string): string {
-  const tail = id.split('-').filter(Boolean).pop() || id
-  return tail.length > 6 ? tail.slice(-5) : tail
-}
-
-// an untitled session reads as its harness. every configured provider gets a
-// correctly-cased name from providerLabel, so a new runner needs no case here.
-function sessionBaseTitle(value: string) {
-  return providerLabel(basename(value)) || 'Agent'
-}
-
-function truncateLabel(text: string, max: number) {
-  if (text.length <= max) return text
-  return `${text.slice(0, Math.max(0, max - 3)).trimEnd()}...`
-}
-
-function basename(path: string) {
-  const clean = path.replace(/\/+$/, '')
-  return clean.split('/').pop() || path
-}
+export { sessionTitle as titleForSession } from './sessionView'

@@ -1,3 +1,4 @@
+import { sessionDisplaySlug } from '~/interface/tm/workspaceModel'
 import { style, systemColor } from 'one'
 import * as UI from 'one/ui'
 import { Children, useState, type ReactNode } from 'react'
@@ -208,7 +209,7 @@ function WidgetRow({ entry, compact }: { entry: WidgetRowData; compact: boolean 
   const open = useWidgetOpen()
   const action = useWidgetAction()
   const session = useSession(entry.session).session
-  const title = rowTitleText(entry, session?.slug)
+  const title = rowTitleText(entry, session && sessionDisplaySlug(session))
   const target = entry.open ?? (entry.session && instance?.openSession ? { session: entry.session } : undefined)
   const leading = entry.color !== undefined
     ? <div {...rowDot} style={{ backgroundColor: stackTint(entry.color) }} />

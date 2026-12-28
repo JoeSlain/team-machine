@@ -685,6 +685,7 @@ export type ApiLaunchSpec = {
   executionTarget?: string
   promptOverride?: string | null
   slug?: string | null
+  chatName?: string
   compactAt?: number
   effortLevel?: string
   worktree?: string
@@ -791,6 +792,7 @@ function apiLaunchSpecBody(options: ApiLaunchSpec): Partial<components['schemas'
     executionTarget,
     promptOverride,
     slug,
+    chatName,
     requestId,
     compactAt,
   } = options
@@ -817,6 +819,7 @@ function apiLaunchSpecBody(options: ApiLaunchSpec): Partial<components['schemas'
     ...(executionTarget ? { execution_target: executionTarget } : null),
     ...(promptOverride ? { prompt_override: promptOverride } : null),
     ...(slug ? { slug } : null),
+    ...(chatName ? { chat_name: chatName } : null),
     ...(compactAt ? { compact_at: compactAt } : null),
   }
 }

@@ -1534,7 +1534,7 @@ fn run_in_window_terms(
             } else if borrowing && lend_max.is_none() {
                 if let Some(reason) = windows::heavy_quiet_wait(state, measured.now_ms) {
                     Decision::Wait(reason)
-                } else if state.has_quiet() {
+                } else if state.quiet_requested() {
                     Decision::Wait("a quiet request is waiting on this host".into())
                 } else {
                     Decision::Wait(

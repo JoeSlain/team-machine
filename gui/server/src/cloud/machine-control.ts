@@ -618,7 +618,7 @@ export function createDaemonMachineClient(options: {
           return call({ path: `/api/sessions/${session}/pause`, requestingDeviceID, payload, result: true })
         case 'session-settings':
           return call({
-            path: `/api/sessions/${session}/settings`,
+            path: `/api/sessions/${session}/${'name' in payload ? 'slug' : 'settings'}`,
             requestingDeviceID,
             payload,
             result: true,
@@ -1000,6 +1000,11 @@ function parseLocalCommandPayload(kind: CloudCommandKind, value: CloudCommandJSO
       ) throw new Error('invalid throttle payload')
       return body
     case 'session-settings':
+      if ('name' in body) {
+        exactKeys(body, ['name'])
+        if (typeof body.name !== 'string' || !body.name.trim()) throw new Error('invalid chat name')
+        return body
+      }
       if ('restart_policy' in body) {
         exactKeys(body, ['restart_policy'])
         if (body.restart_policy !== 'off' && body.restart_policy !== 'same_group' && body.restart_policy !== 'same_model') {
@@ -1270,6 +1275,7 @@ const launchSpecKeys = [
   'execution_target',
   'prompt_override',
   'slug',
+  'chat_name',
   'task',
   'worktree',
   'no_hydrate',
@@ -1305,6 +1311,7 @@ function validLaunchSpec(body: Record<string, unknown>) {
         body.account_pool.some((account) => typeof account !== 'string'))) ||
     (body.prompt_override != null && typeof body.prompt_override !== 'string') ||
     (body.slug != null && typeof body.slug !== 'string') ||
+    (body.chat_name != null && (body.slug != null || typeof body.chat_name !== 'string' || !body.chat_name.trim())) ||
     (body.task != null && typeof body.task !== 'string') ||
     (body.worktree != null && typeof body.worktree !== 'string') ||
     (body.execution_target != null && typeof body.execution_target !== 'string') ||

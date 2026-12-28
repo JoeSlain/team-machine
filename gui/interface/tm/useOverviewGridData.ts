@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef } from 'react'
 import { useStableCallback } from './useStableCallback'
 import { useMovedUnder } from './mobile/multiSelection'
 import { overviewParents, type OverviewCard } from './overviewModel'
@@ -25,9 +25,14 @@ import { useSharedLinks } from '~/features/tm/access/links'
 import { sharedOverviewItems } from './sharedOverviewItems'
 import { uiState } from './uiState'
 
+const isIds = (stored: unknown): stored is string[] => Array.isArray(stored) && stored.every((id) => typeof id === 'string')
 // a bot starts folded and stays as the person leaves it, across restarts of the app and the bot
-const openBots = uiState<string[]>('openBots', [], (stored): stored is string[] => Array.isArray(stored) && stored.every((id) => typeof id === 'string'))
+const openBots = uiState<string[]>('openBots', [], isIds)
 const useOpenBots = openBots.use
+// so do groups and the chats under a chat
+const collapsedGroups = uiState<string[]>('collapsedGroups', [...DEFAULT_COLLAPSED_GROUP_IDS], isIds)
+const useCollapsedGroups = collapsedGroups.use
+const toggled = (ids: string[], id: string) => (ids.includes(id) ? ids.filter((other) => other !== id) : [...ids, id])
 
 function sameOverviewListItem(a: OverviewListItem, b: OverviewListItem): boolean {
   if (a === b) return true
@@ -184,15 +189,9 @@ export function useOverviewGridData({
   // re-sort costs one commit instead of a second pass to store the new order.
   const heldCards = useHeldOverviewCards(cards, orderResetKey)
 
-  const [collapsedGroupIds, setCollapsedGroupIds] = useState(DEFAULT_COLLAPSED_GROUP_IDS)
-  const toggleGroupCollapsed = useCallback((id: string) => {
-    setCollapsedGroupIds((previous) => {
-      const next = new Set(previous)
-      if (next.has(id)) next.delete(id)
-      else next.add(id)
-      return next
-    })
-  }, [])
+  const collapsedIds = useCollapsedGroups()
+  const collapsedGroupIds = useMemo<ReadonlySet<string>>(() => new Set(collapsedIds), [collapsedIds])
+  const toggleGroupCollapsed = useCallback((id: string) => collapsedGroups.set(toggled(collapsedGroups.get(), id)), [])
   const opened = useOpenBots()
   const botBySession = useMemo(() => {
     const parents = overviewParents(heldCards)
@@ -201,8 +200,7 @@ export function useOverviewGridData({
   const toggleSessionChildren = useCallback((id: string) => {
     const bot = botBySession.get(id)
     if (!bot) return toggleGroupCollapsed(sessionChildrenCollapseId(id))
-    const now = openBots.get()
-    openBots.set(now.includes(bot) ? now.filter((other) => other !== bot) : [...now, bot])
+    openBots.set(toggled(openBots.get(), bot))
   }, [botBySession, toggleGroupCollapsed])
   const foldedBots = [...botBySession].filter(([, bot]) => !opened.includes(bot)).map(([id]) => sessionChildrenCollapseId(id)).join('\n')
   const foldedIds = useMemo<ReadonlySet<string>>(

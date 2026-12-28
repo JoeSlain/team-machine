@@ -1563,6 +1563,7 @@ async fn session_dismiss_removes_local_and_emits_cloud_deletion() {
         let logs = TempDir::new().unwrap();
         let mut record = roster_record("s-roster-1", logs.path().join("unused.jsonl"));
         record.chat_controls = crate::session::ChatControls {
+            named: true,
             throttle_ms: Some(1_200_000),
             restart_policy: Some(crate::session::RestartPolicy::SameModel),
             final_updates: Some(true),
@@ -1620,14 +1621,12 @@ async fn session_dismiss_removes_local_and_emits_cloud_deletion() {
         assert_eq!(metadata["parent_id"], json!("parent-1"));
         assert_eq!(metadata["workflow"], Value::Null);
         assert_eq!(metadata["state"], json!("running"));
-        // the fixture's socket path is absent, so the liveness probe reads false —
-        // whatever it reads, the roster mirrors the session row exactly.
-        assert_eq!(metadata["live"], json!(false));
-        assert_eq!(metadata["awaiting_answer"], json!(false));
-        assert_eq!(metadata["awaiting_answer_has_options"], json!(false));
+        assert_eq!(metadata["live"], false);
+        assert_eq!(metadata["awaiting_answer"], false);
+        assert_eq!(metadata["awaiting_answer_has_options"], false);
         assert_eq!(
             metadata["chat_controls"],
-            json!({"throttle_ms": 1_200_000, "next_wake": false, "restart_policy": "same_model", "final_updates": true, "attention_settled_ms": null, "attention_snooze_until_ms": null})
+            json!({"named": true, "throttle_ms": 1_200_000, "next_wake": false, "restart_policy": "same_model", "final_updates": true, "attention_settled_ms": null, "attention_snooze_until_ms": null})
         );
         assert_eq!(metadata["summarize_available"], json!(false));
         assert_eq!(metadata["summarizer_status"], Value::Null);

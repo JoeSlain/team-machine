@@ -437,7 +437,7 @@ export const Session = memo(function Session({
   )
 
   const itemValue = valueProp ?? id
-  const title = session?.slug || session?.title || card?.title || id
+  const title = card?.title || session?.slug || session?.title || id
   const { inPicker, inGrid, isSingle, selected, size, readOnly, toggle } = useItemSelection({
     value: itemValue,
     label: title,

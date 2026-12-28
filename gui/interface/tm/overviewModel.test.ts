@@ -392,8 +392,8 @@ const blindCards = buildOverview(coordSessions, projects, worktrees, machines)
 const blindCommitted = blindCards.map((c) => c.sessionId)
 assert(blindCommitted[0] !== 'coord', 'precondition: without an id the coordinator is NOT naturally first')
 assert(
-  blindCards.find((c) => c.sessionId === 'coord')!.title === 'fix-composer-bugs',
-  'precondition: without an id the coordinator keeps its summary-derived slug',
+  blindCards.find((c) => c.sessionId === 'coord')!.title === 'Fix composer bugs',
+  'precondition: without an id the coordinator keeps its summary title',
 )
 
 const coordCards = buildOverview(coordSessions, projects, worktrees, machines, 'created', [], {}, 'live', pinnedProfiles)

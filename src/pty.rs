@@ -531,7 +531,11 @@ pub fn run(
         })
         .with_context(|| format!("persist pty attempt start offset for `{}`", record.id))?;
     }
-    crate::names::pin_launch_slug(&mut record, request.slug.as_deref())?;
+    if let Some(name) = request.chat_name.as_deref() {
+        record = crate::session::rename_slug(&record.id, name)?;
+    } else {
+        crate::names::pin_launch_slug(&mut record, request.slug.as_deref())?;
+    }
     if request.finish_notice_muted {
         record.finish_notice_muted = true;
         session::mutate_record(&record.id, |durable| {

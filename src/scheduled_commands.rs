@@ -150,8 +150,80 @@ pub struct ScheduleDefinition {
 pub(crate) struct ScheduleStatus {
     #[serde(flatten)]
     definition: ScheduleDefinition,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_runs: Option<String>,
     last_run_ms: Option<u64>,
     next_fire_ms: Option<u64>,
+    /// this machine's latest runs, newest first
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    runs: Vec<ScheduleRun>,
+}
+
+const KEPT_RUNS: usize = 10;
+const RUN_LINE_CHARS: usize = 200;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ScheduleRun {
+    started_ms: u64,
+    took_ms: u64,
+    ok: bool,
+    /// the last line it printed
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    line: Option<String>,
+}
+
+fn runs_path(last_run: &Path, key: &str) -> PathBuf {
+    last_run
+        .with_file_name("runs")
+        .join(crate::federation::sha256_hex(key.as_bytes()))
+        .with_extension("json")
+}
+
+/// history only informs, so a file that cannot be read is an empty one.
+fn read_runs(path: &Path) -> Vec<ScheduleRun> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// the caller holds the schedule's fire lock, so one run writes at a time.
+fn record_run(path: &Path, started_ms: u64, result: &runner::Run) -> Result<()> {
+    let ok = result.receipt.error.is_none();
+    let last_line = |text: &str| {
+        text.lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(|line| {
+                crate::mailbox::strip_terminal_controls(line)
+                    .chars()
+                    .take(RUN_LINE_CHARS)
+                    .collect::<String>()
+            })
+    };
+    let line = if ok {
+        last_line(&result.stdout)
+    } else {
+        last_line(&result.stderr).or_else(|| last_line(&result.stdout))
+    };
+    let mut runs = read_runs(path);
+    runs.insert(
+        0,
+        ScheduleRun {
+            started_ms,
+            took_ms: crate::events::now_ms().saturating_sub(started_ms),
+            ok,
+            line,
+        },
+    );
+    runs.truncate(KEPT_RUNS);
+    crate::paths::atomic_write_private(path, &serde_json::to_vec(&runs)?)
+        .context("write schedule runs")
 }
 
 fn schedule_definition(entry: &ScheduleEntry, label: &str, machine_id: &str) -> ScheduleDefinition {
@@ -187,7 +259,8 @@ pub(crate) fn schedule_status_for_entries(
     label: &str,
     machine_id: &str,
 ) -> Result<Vec<ScheduleStatus>> {
-    let store = LastRunStore::open(&last_run_path()?);
+    let last_run = last_run_path()?;
+    let store = LastRunStore::open(&last_run);
     let now = crate::events::now_ms();
     Ok(schedule
         .into_iter()
@@ -195,6 +268,10 @@ pub(crate) fn schedule_status_for_entries(
             let last = store.last(&entry.key);
             ScheduleStatus {
                 definition: schedule_definition(&entry, label, machine_id),
+                title: entry.options().title.clone(),
+                description: entry.options().description.clone(),
+                model_runs: entry.options().model_runs.clone(),
+                runs: read_runs(&runs_path(&last_run, &entry.key)),
                 last_run_ms: last,
                 next_fire_ms: next_fire_ms(&entry, last, now),
             }
@@ -445,6 +522,12 @@ pub(crate) fn fire_entry(
     store.record(&entry.key, stamp)?;
     let result = runner::execute(&hook, event, &entry.base, Some(window), false);
     drop(grant);
+    // exit 75 yielded to other work, so it is not a run anyone would look for
+    if result.receipt.exit != Some(75)
+        && let Err(error) = record_run(&runs_path(&store.path, &entry.key), started_ms, &result)
+    {
+        eprintln!("`{id}`: {error:#}");
+    }
     let observed_path = failure_path.with_extension("observed");
     let mailed_path = failure_path.with_extension("mailed");
     let reason = if result.receipt.exit == Some(75) {

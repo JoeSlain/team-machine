@@ -27,6 +27,8 @@ function pageTitle(definition: WidgetDefinition, item?: string) {
     if (!Array.isArray(value)) continue
     const metric = value.find((entry) => 'unit' in entry && metricSlug(entry.label) === item)
     if (metric && 'label' in metric) return metric.label
+    const row = value.find((entry) => 'open' in entry && entry.open && 'item' in entry.open && entry.open.item === item)
+    if (row && 'title' in row) return row.title
   }
   return definition.title
 }

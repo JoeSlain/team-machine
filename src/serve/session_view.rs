@@ -1554,25 +1554,7 @@ pub(super) async fn resolve_live_agent_via_fleet(
     if crate::session_id::is_canonical(raw) || !state.reads_fleet_from_cloud() {
         return Ok(None);
     }
-    let snapshot = crate::fleet::Client::new(state.fleet_registry.clone())
-        .snapshot(&crate::fleet::SnapshotRequest {
-            version: crate::fleet::VERSION,
-            deadline_ms: session::now_ms().saturating_add(4_000),
-            machines: None,
-            sessions: crate::fleet::SessionBounds {
-                limit_per_machine: crate::fleet::MAX_SESSIONS_PER_MACHINE,
-                cursor: None,
-                session_id: None,
-            },
-            include_self: false,
-            allow_truncated: false,
-            metadata: crate::fleet::MetadataBounds {
-                accounts: false,
-                messages_per_session: 0,
-            },
-        })
-        .await
-        .map_err(fleet_error_to_api)?;
+    let snapshot = agent_snapshot(state, false).await?;
     let missing_peer = snapshot
         .machines
         .iter()
@@ -1686,22 +1668,52 @@ fn agent_owner_projection_error(snapshot: &crate::fleet::SnapshotResponse) -> Ap
     ))
 }
 
-/// a stale peer's last projected rows count as live, so they still name every instance it held; only a machine with no rows, or a truncated window, leaves an owner unknown. exact for network agents (launch only on the network host); requiring every peer fresh failed every agent-name lookup and network-agent restart while any writer lagged.
-pub(super) fn agent_owners_in_snapshot(
-    snapshot: &crate::fleet::SnapshotResponse,
-) -> Result<Vec<ProjectedAgentSession<'_>>, ApiError> {
+async fn agent_snapshot(
+    state: &AppState,
+    include_self: bool,
+) -> Result<crate::fleet::SnapshotResponse, ApiError> {
+    crate::fleet::Client::new(state.fleet_registry.clone())
+        .snapshot(&crate::fleet::SnapshotRequest {
+            version: crate::fleet::VERSION,
+            deadline_ms: session::now_ms().saturating_add(4_000),
+            machines: None,
+            sessions: crate::fleet::SessionBounds {
+                limit_per_machine: crate::fleet::MAX_SESSIONS_PER_MACHINE,
+                cursor: None,
+                session_id: None,
+            },
+            include_self,
+            allow_truncated: false,
+            metadata: crate::fleet::MetadataBounds {
+                accounts: false,
+                messages_per_session: 0,
+            },
+        })
+        .await
+        .map_err(fleet_error_to_api)
+}
+
+// when publishing is off, even a reachable cloud can only return old owners.
+pub(super) async fn network_owner_snapshot(
+    state: &AppState,
+    include_self: bool,
+) -> Result<Option<crate::fleet::SnapshotResponse>, ApiError> {
+    if !crate::cloud_outbox::reads_fleet_projection() {
+        return Ok(None);
+    }
+    let snapshot = agent_snapshot(state, include_self).await?;
     if snapshot.truncated
         || snapshot
             .machines
             .iter()
             .any(|machine| machine.completeness.state == crate::fleet::ProjectionState::Missing)
     {
-        return Err(agent_owner_projection_error(snapshot));
+        return Err(agent_owner_projection_error(&snapshot));
     }
-    Ok(projected_agent_sessions(snapshot))
+    Ok(Some(snapshot))
 }
 
-fn projected_agent_sessions(
+pub(super) fn projected_agent_sessions(
     snapshot: &crate::fleet::SnapshotResponse,
 ) -> Vec<ProjectedAgentSession<'_>> {
     let mut live = Vec::new();

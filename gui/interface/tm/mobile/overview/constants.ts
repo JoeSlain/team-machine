@@ -39,13 +39,3 @@ export function suggestedBranchName(label: string) {
   return `agent/${slug}-${Date.now().toString(36)}`
 }
 
-// the daemon suffixes a slug another agent already holds, so a task title can name every launch.
-export function taskSlug(title: string) {
-  return title
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+/, '')
-    .slice(0, 40)
-    .replace(/-+$/, '')
-}
-

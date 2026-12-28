@@ -15,7 +15,14 @@ use crate::paths;
 /// generated slugs are durable: they keep exited sessions addressable.
 pub fn register_slug(base_slug: &str, session_id: &str) -> Result<String> {
     paths::validate_session_id(session_id)?;
-    let base = safe_generated_slug(base_slug)?;
+    let base = safe_generated_slug(base_slug, 2)?;
+    register_canonical_slug(&base, session_id, false, false, None)
+}
+
+pub(crate) fn register_chat_name(name: &str, session_id: &str) -> Result<String> {
+    paths::validate_session_id(session_id)?;
+    let slug = crate::title::slugify_explicit(name);
+    let base = safe_generated_slug(slug.as_deref().unwrap_or("chat"), 1)?;
     register_canonical_slug(&base, session_id, false, false, None)
 }
 
@@ -25,7 +32,13 @@ pub fn register_explicit_slug(slug: &str, session_id: &str) -> Result<String> {
     paths::validate_session_id(session_id)?;
     validate_explicit_slug(slug)?;
     let ended_elsewhere = fleet_ended_holder(slug, &[session_id], fleet_reports_ended)?;
-    register_canonical_slug(slug, session_id, true, false, ended_elsewhere.as_deref())
+    register_canonical_slug(
+        slug,
+        session_id,
+        true,
+        std::env::var_os(EXACT_LAUNCH_SLUG_ENV).is_some(),
+        ended_elsewhere.as_deref(),
+    )
 }
 
 pub(crate) const EXACT_LAUNCH_SLUG_ENV: &str = "TM_EXACT_LAUNCH_SLUG";
@@ -37,16 +50,8 @@ pub(crate) fn pin_launch_slug(
     let canonical = if let Some(raw) = explicit {
         let slug = crate::title::slugify_explicit(raw)
             .with_context(|| format!("`--slug {raw}` has no usable slug characters"))?;
-        validate_explicit_slug(&slug)?;
         crate::note!("phase record_slug_claim");
-        let ended_elsewhere = fleet_ended_holder(&slug, &[&record.id], fleet_reports_ended)?;
-        register_canonical_slug(
-            &slug,
-            &record.id,
-            true,
-            std::env::var_os(EXACT_LAUNCH_SLUG_ENV).is_some(),
-            ended_elsewhere.as_deref(),
-        )?
+        register_explicit_slug(&slug, &record.id)?
     } else if record.slug.is_none()
         && let Some(agent) = record.agent.as_deref()
     {
@@ -306,7 +311,7 @@ pub fn unregister_session_slugs(session_id: &str) -> Result<()> {
 /// model leaves the registry byte-identical; a missing registry file resolves to `None`
 /// without creating it, because taking the lock would write.
 pub fn claimed_alias_for(session_id: &str, base_slug: &str) -> Option<String> {
-    let base = safe_generated_slug(base_slug).ok()?;
+    let base = safe_generated_slug(base_slug, 2).ok()?;
     let path = paths::state_dir().ok()?.join("slugs.json");
     if !path.exists() {
         return None;
@@ -343,7 +348,7 @@ pub fn resolve_slug_prefix(prefix: &str) -> Result<Vec<(String, String)>> {
 /// resolve with current-handle precedence; a historical collision with no current owner is
 /// ambiguous and names the suffixed aliases.
 pub fn resolve_slug(slug: &str) -> Result<Option<SlugResolution>> {
-    if validate_generated_slug(slug).is_err() {
+    if validate_explicit_slug(slug).is_err() {
         return Ok(None);
     }
     let path = slugs_path()?;
@@ -409,7 +414,7 @@ fn is_reserved_slug(slug: &str) -> bool {
     matches!(slug, "latest" | "all")
 }
 
-fn safe_generated_slug(base_slug: &str) -> Result<String> {
+fn safe_generated_slug(base_slug: &str, min: usize) -> Result<String> {
     let mut slug = base_slug.trim().to_ascii_lowercase();
     if is_reserved_slug(&slug) {
         slug.push_str("-session");
@@ -417,12 +422,8 @@ fn safe_generated_slug(base_slug: &str) -> Result<String> {
     if slug.starts_with("ab-") || crate::session_id::parse(&slug).is_some() {
         slug = format!("s-{slug}");
     }
-    validate_generated_slug(&slug)?;
+    validate_slug_with_min(&slug, min)?;
     Ok(slug)
-}
-
-fn validate_generated_slug(slug: &str) -> Result<()> {
-    validate_slug_with_min(slug, 2)
 }
 
 fn validate_slug_with_min(slug: &str, min: usize) -> Result<()> {

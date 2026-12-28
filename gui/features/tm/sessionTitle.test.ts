@@ -5,7 +5,7 @@
 // the sidebar as a real-looking row.
 // Run: bun features/tm/sessionTitle.test.ts
 
-import { cleanSessionLabel, isMeaningfulSessionTitle, sessionSlugFromTitle } from './sessionTitle'
+import { cleanSessionLabel, isMeaningfulSessionTitle } from './sessionTitle'
 
 let failures = 0
 function check(name: string, pass: boolean, detail?: unknown) {
@@ -62,19 +62,6 @@ check('accepts harness name', isMeaningfulSessionTitle('Claude 10050'))
 // the chrome-title path strips invisible chars before checking — a title that's
 // invisible-only must read as a placeholder, not as real prose.
 check('invisible-only rejected after cleaning', !isMeaningfulSessionTitle('​​'))
-
-check(
-  'slug normalizes CI RCA title',
-  sessionSlugFromTitle('CI RCA + sootsim report-issue parser') === 'ci-rca-sootsim-report-issue',
-  sessionSlugFromTitle('CI RCA + sootsim report-issue parser')
-)
-check('slug rejects one word', sessionSlugFromTitle('single') === undefined)
-check(
-  'slug caps to 34 chars',
-  sessionSlugFromTitle('Investigating extremely verbose summarizer generated title labels') ===
-    'investigating-extremely-verbose',
-  sessionSlugFromTitle('Investigating extremely verbose summarizer generated title labels')
-)
 
 if (failures) {
   console.error(`${failures} failure(s)`)

@@ -314,8 +314,15 @@ fn set_agent(name: &str, change: AgentChange) -> Result<bool> {
     let Value::Object(change) = serde_json::to_value(change)? else {
         unreachable!("a struct serializes to an object")
     };
+    // a bot can be defined on one machine only, so the machine that keeps the settings may not have it
+    anyhow::ensure!(
+        name.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+            && name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c)),
+        "Unknown agent."
+    );
     edit_registry(|registry| {
-        anyhow::ensure!(global()?.agents.contains_key(name), "Unknown agent.");
         let settings = &mut registry["agent_settings"][name];
         // an effort belongs to the models it was chosen with
         if change.contains_key("who") {

@@ -1,3 +1,4 @@
+import { sessionDisplaySlug } from '~/interface/tm/workspaceModel'
 import { style } from 'one'
 import { lazy, Suspense, useCallback, useMemo } from 'react'
 import { useSessionActivity, useTeamMachineRosterSession, useTeamMachineSessionsSelector } from '~/features/tm/store'
@@ -36,7 +37,7 @@ function AgentRow({ id, label }: { id: string; label: string }) {
   const session = useTeamMachineRosterSession(id)
   return (
     <SidebarRow
-      label={session?.slug || label}
+      label={session ? sessionDisplaySlug(session) : label}
       subtitle={session?.latest_summary_headline ?? undefined}
       trailing={session ? <SessionMarks session={session} logoOnly /> : null}
       onPress={() => openInSideSplit({ kind: 'chat', sessionId: id })}

@@ -2783,7 +2783,7 @@ const AgentSenderLink = memo(function AgentSenderLink({
     return undefined
   }, [sessionId, mentionRows])
   const { session } = useSession(desktop && !slug && !knownLabel ? sessionId : undefined)
-  const resolvedLabel = session ? sessionDisplaySlug(session) : undefined
+  const resolvedLabel = session?.slug
   const name = (slug || knownLabel || resolvedLabel)?.replace(/^@/, '')
   const label = desktop ? name ? `@${name}` : 'Agent' : `@${(slug || fallback).replace(/^@/, '')}`
   return (

@@ -271,7 +271,7 @@ export function SessionLayout({ sharedDetail = false }: { sharedDetail?: boolean
   const machineLabel = useTeamMachineMachineLabel(IS_MACOS ? (session?.machine_id ?? undefined) : undefined)
   const branch = useTeamMachineWorktreeBranch(IS_MACOS ? (session?.worktree_id ?? undefined) : undefined)
   const agents = useOverviewAgentPresentations(useMachineConfigCatalogGlobals(IS_MACOS).rows)
-  const title = (IS_MACOS && session ? profileSessionTitle(session, agents) : session?.slug || session?.id) || 'Chats'
+  const title = session ? profileSessionTitle(session, agents) : 'Chats'
   const subtitle = IS_MACOS && session ? [
     machineLabel || session.machine_id,
     branch && shortWorktreeBranch(branch),

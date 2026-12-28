@@ -828,12 +828,71 @@ pub(super) fn read_lane_index_stamp(connection: &rusqlite::Connection) -> rusqli
     })
 }
 
+/// what one listing takes from the index.
+#[derive(Default)]
+pub(super) struct LaneReadIndex {
+    entries: BTreeMap<String, IndexEntry>,
+    /// the inputs are the ones the index was last completed for, so `entries` holds only the filter's rows.
+    current: bool,
+    /// saves the index had seen, none before it exists.
+    saves: i64,
+}
+
+/// one name for every input a lane has, so an unchanged lane is recognised without comparing each task.
+fn inputs_digest(inputs: &BTreeMap<String, u64>) -> String {
+    let mut bytes = Vec::with_capacity(inputs.len() * 32);
+    for (id, hash) in inputs {
+        bytes.extend_from_slice(id.as_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(&hash.to_le_bytes());
+    }
+    crate::crypto::sha256_hex(&bytes)
+}
+
+fn read_lane_index_meta(
+    connection: &rusqlite::Connection,
+    key: &str,
+) -> rusqlite::Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    connection
+        .query_row("SELECT value FROM meta WHERE key = ?1", [key], |row| {
+            row.get(0)
+        })
+        .optional()
+}
+
+fn lane_index_saves(connection: &rusqlite::Connection) -> rusqlite::Result<i64> {
+    Ok(read_lane_index_meta(connection, "saves")?
+        .and_then(|saves| saves.parse().ok())
+        .unwrap_or(0))
+}
+
+/// records that the index holds exactly these inputs, unless another reader saved to it meanwhile.
+fn mark_lane_index_current(
+    connection: &mut rusqlite::Connection,
+    stamp: &str,
+    saves: i64,
+    digest: &str,
+) -> rusqlite::Result<()> {
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if read_lane_index_stamp(&transaction)? == stamp && lane_index_saves(&transaction)? == saves {
+        transaction.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('inputs', ?1)",
+            [digest],
+        )?;
+    }
+    transaction.commit()
+}
+
+/// `known` is the live inputs with their digest; without it every entry is read.
 pub(super) fn load_lane_read_index(
     path: &Path,
     stamp: &str,
     reader: &str,
     filter: &TaskFilter,
-) -> rusqlite::Result<BTreeMap<String, IndexEntry>> {
+    known: Option<(&BTreeMap<String, u64>, &str)>,
+) -> rusqlite::Result<LaneReadIndex> {
     lane_read_phase(LaneReadPhase::OpeningIndex);
     let mut connection =
         rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -842,18 +901,23 @@ pub(super) fn load_lane_read_index(
     let stored = read_lane_index_stamp(&transaction)?;
     if stored != stamp {
         if stored.strip_prefix("5 ") != Some(reader) {
-            return Ok(BTreeMap::new());
+            return Ok(LaneReadIndex::default());
         }
         drop(transaction);
         upgrade_lane_read_index(path, &stored, stamp)?;
         transaction = connection.transaction()?;
         if read_lane_index_stamp(&transaction)? != stamp {
-            return Ok(BTreeMap::new());
+            return Ok(LaneReadIndex::default());
         }
     }
     lane_read_phase(LaneReadPhase::ScanningIndexMetadata);
+    let saves = lane_index_saves(&transaction)?;
+    let stored_inputs = read_lane_index_meta(&transaction, "inputs")?;
+    let current = known
+        .filter(|(_, digest)| stored_inputs.as_deref() == Some(*digest))
+        .map(|(inputs, _)| inputs);
     let mut entries = BTreeMap::new();
-    {
+    if current.is_none() {
         let mut statement = transaction.prepare("SELECT id, inputs FROM entry")?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
@@ -931,10 +995,22 @@ pub(super) fn load_lane_read_index(
             let id: String = row.get(0)?;
             let bytes: Vec<u8> = row.get(1)?;
             match serde_json::from_slice::<TaskRecord>(&bytes) {
-                Ok(record) => {
-                    if let Some(entry) = entries.get_mut(&id) {
-                        entry.record = Some(record);
+                Ok(record) => match current {
+                    Some(inputs) => {
+                        if let Some(&inputs) = inputs.get(&id) {
+                            let record = Some(record);
+                            entries.insert(id, IndexEntry { inputs, record });
+                        }
                     }
+                    None => {
+                        if let Some(entry) = entries.get_mut(&id) {
+                            entry.record = Some(record);
+                        }
+                    }
+                },
+                // a row that no longer parses has to be found as stale, which needs every entry
+                Err(_) if current.is_some() => {
+                    return load_lane_read_index(path, stamp, reader, filter, None);
                 }
                 Err(_) => {
                     entries.remove(&id);
@@ -943,7 +1019,11 @@ pub(super) fn load_lane_read_index(
         }
     }
     transaction.commit()?;
-    Ok(entries)
+    Ok(LaneReadIndex {
+        entries,
+        current: current.is_some(),
+        saves,
+    })
 }
 
 fn is_corrupt_sqlite(error: &rusqlite::Error) -> bool {
@@ -1028,9 +1108,9 @@ pub(super) fn save_lane_read_index<'a>(
     entries: &BTreeMap<String, IndexEntry>,
     changed: impl IntoIterator<Item = &'a String>,
     removed: &[String],
-) {
+) -> bool {
     let Some(connection) = connection else {
-        return;
+        return false;
     };
     let write = |connection: &mut rusqlite::Connection| -> rusqlite::Result<()> {
         let transaction =
@@ -1050,6 +1130,11 @@ pub(super) fn save_lane_read_index<'a>(
                 [stamp],
             )?;
         }
+        transaction.execute_batch(
+            "DELETE FROM meta WHERE key = 'inputs';
+             INSERT INTO meta (key, value) VALUES ('saves', '1')
+             ON CONFLICT (key) DO UPDATE SET value = CAST(value AS INTEGER) + 1;",
+        )?;
         {
             let mut upsert_entry = transaction.prepare_cached(
                 "INSERT OR REPLACE INTO entry (id, inputs, status, parent_id) VALUES (?1, ?2, ?3, ?4)",
@@ -1117,10 +1202,14 @@ pub(super) fn save_lane_read_index<'a>(
         }
         transaction.commit()
     };
-    if let Err(error) = write(connection)
-        && let Some(path) = connection.path().filter(|path| !path.is_empty())
-    {
-        remove_corrupt_lane_index(Path::new(path), &error);
+    match write(connection) {
+        Ok(()) => true,
+        Err(error) => {
+            if let Some(path) = connection.path().filter(|path| !path.is_empty()) {
+                remove_corrupt_lane_index(Path::new(path), &error);
+            }
+            false
+        }
     }
 }
 
@@ -1480,24 +1569,36 @@ pub(super) fn indexed_read(
         .git_dir
         .join(format!("team-machine/task-read-index-{kind}.sqlite"));
     let stamp = format!("{LANE_READ_INDEX_VERSION} {reader}");
-    let mut entries = match load_lane_read_index(&path, &stamp, reader, filter) {
-        Ok(entries) => entries,
+    let digest = inputs_digest(&now);
+    let LaneReadIndex {
+        mut entries,
+        current,
+        saves,
+    } = match load_lane_read_index(&path, &stamp, reader, filter, Some((&now, &digest))) {
+        Ok(index) => index,
         Err(error) => {
             remove_corrupt_lane_index(&path, &error);
-            BTreeMap::new()
+            LaneReadIndex::default()
         }
     };
-    let stale: BTreeSet<String> = now
-        .iter()
-        .filter(|(id, hash)| entries.get(*id).map(|entry| entry.inputs) != Some(**hash))
-        .map(|(id, _)| id.clone())
-        .collect();
-    let removed: Vec<String> = entries
-        .keys()
-        .filter(|id| !now.contains_key(*id))
-        .cloned()
-        .collect();
-    let mut writer = if stale.is_empty() && removed.is_empty() {
+    // `None` once a save of ours failed
+    let mut saves = Some(saves);
+    let (stale, removed) = if current {
+        (BTreeSet::new(), Vec::new())
+    } else {
+        let stale: BTreeSet<String> = now
+            .iter()
+            .filter(|(id, hash)| entries.get(*id).map(|entry| entry.inputs) != Some(**hash))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let removed: Vec<String> = entries
+            .keys()
+            .filter(|id| !now.contains_key(*id))
+            .cloned()
+            .collect();
+        (stale, removed)
+    };
+    let mut writer = if current {
         None
     } else {
         open_lane_index_writer(&path).ok()
@@ -1526,7 +1627,8 @@ pub(super) fn indexed_read(
             );
         }
         lane_read_phase(LaneReadPhase::SavingIndex);
-        save_lane_read_index(writer.as_mut(), &stamp, &entries, &ids, &[]);
+        let saved = save_lane_read_index(writer.as_mut(), &stamp, &entries, &ids, &[]);
+        saves = saves.filter(|_| saved).map(|saves| saves + 1);
         out.extend(
             ids.into_iter()
                 .filter_map(|id| entries.remove(&id)?.record)
@@ -1540,8 +1642,13 @@ pub(super) fn indexed_read(
     }
     if !removed.is_empty() {
         lane_read_phase(LaneReadPhase::SavingIndex);
-        save_lane_read_index(writer.as_mut(), &stamp, &entries, [], &removed);
+        let saved = save_lane_read_index(writer.as_mut(), &stamp, &entries, [], &removed);
+        saves = saves.filter(|_| saved).map(|saves| saves + 1);
         entries.retain(|id, _| now.contains_key(id));
+    }
+    if let (Some(writer), Some(saves)) = (writer.as_mut(), saves) {
+        // the mark only saves the next reader work
+        let _ = mark_lane_index_current(writer, &stamp, saves, &digest);
     }
     lane_read_phase(LaneReadPhase::ReadingMatchingTasks);
     let unchanged = entries
@@ -1659,11 +1766,36 @@ mod read_index_tests {
             &format!("{LANE_READ_INDEX_VERSION} cloud"),
             "cloud",
             &filter,
+            None,
         )
-        .unwrap();
+        .unwrap()
+        .entries;
         assert_eq!(reloaded.len(), 2);
         assert!(reloaded["t-open"].record.is_some());
         assert_eq!(count_matching(&tasks_dir, &filter), 1);
         assert_eq!(count_matching(&tasks_dir, &TaskFilter::everything()), 2);
+
+        // an unchanged lane reads only the filter's rows, and any save ends that
+        let stamp = format!("{LANE_READ_INDEX_VERSION} cloud");
+        let now = cache_file_hashes(&tasks_dir).unwrap();
+        let digest = inputs_digest(&now);
+        let load = || {
+            load_lane_read_index(&index_path, &stamp, "cloud", &filter, Some((&now, &digest)))
+                .unwrap()
+        };
+        let unchanged = load();
+        assert!(unchanged.current);
+        assert_eq!(unchanged.entries.keys().collect::<Vec<_>>(), ["t-open"]);
+        let mut writer = open_lane_index_writer(&index_path).ok();
+        assert!(save_lane_read_index(
+            writer.as_mut(),
+            &stamp,
+            &BTreeMap::new(),
+            [],
+            &["t-done".to_owned()],
+        ));
+        let changed = load();
+        assert!(!changed.current);
+        assert_eq!(changed.entries.len(), 1);
     }
 }

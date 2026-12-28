@@ -187,6 +187,9 @@ pub enum HookOperation {
 #[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct HookOptions {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub model_runs: Option<String>,
     pub machines: Vec<String>,
     pub env: std::collections::BTreeMap<String, String>,
     pub cwd: Option<String>,

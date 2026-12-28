@@ -102,6 +102,8 @@ import type { SessionMenuContent } from '../SessionTitleMenu'
 import { ChatIdentityCapsule, chatIdentityHeight, useChatIdentity } from './ChatIdentity.native'
 import { SiblingSheetHost, type SiblingSheetHandle, openLaunchedChat, useSpawnMenuItems } from '../SiblingSheetHost.native'
 import { BoardTasks } from './BoardTasks.native'
+import { SheetStack } from './SheetStack.native'
+import { WidgetPageList } from './widgets/WidgetPageScreen.native'
 import { WidgetDashboard } from './widgets/WidgetDashboard.native'
 import { BoardActivity, BoardAttachments, BoardSettings } from './BoardChatPanes.native'
 import type { ChatBoardTarget } from '../RecentSharesRow'
@@ -157,8 +159,9 @@ const DOCK_VIEWS: Record<string, { label: string; symbol: string; selectedSymbol
   activity: { label: 'Activity', symbol: 'bolt.horizontal', selectedSymbol: 'bolt.horizontal.fill', group: 1 },
   attachments: { label: 'Attachments', symbol: 'paperclip', group: 1 },
   settings: { label: 'Settings', symbol: 'slider.horizontal.3', group: 1 },
+  automations: { label: 'Automations', symbol: 'clock.arrow.2.circlepath', group: 1 },
 }
-type BoardView = 'sessions' | 'dashboard' | 'feed' | 'machines' | 'tasks' | 'code' | 'activity' | 'attachments' | 'settings'
+type BoardView = 'sessions' | 'dashboard' | 'feed' | 'machines' | 'tasks' | 'code' | 'activity' | 'attachments' | 'settings' | 'automations'
 // each entry's dock page: a group starts a page, and a full page starts another
 function dockPages(dock: readonly DockEntry[]): number[] {
   let page = -1
@@ -176,7 +179,7 @@ function dockPages(dock: readonly DockEntry[]): number[] {
   })
 }
 // the feed is Home's card row, so the built-in dock leaves its view to configs that name it
-const BUILT_IN_DOCK: ApiDockItem[] = (['sessions', 'dashboard', 'tasks', 'code', 'machines', 'activity', 'attachments', 'settings'] as const).map((view) => ({ view }))
+const BUILT_IN_DOCK: ApiDockItem[] = (['sessions', 'dashboard', 'tasks', 'code', 'machines', 'activity', 'attachments', 'settings', 'automations'] as const).map((view) => ({ view }))
 // at rest a touch-down on a dock icon picks the view a drag up raises
 const DockPressStart = createContext<((view: BoardView) => void) | undefined>(undefined)
 const AGENT_SYMBOL = 'person.crop.circle'
@@ -207,6 +210,7 @@ type SavedBoard = { detent: 'min' | 'medium' | 'large'; view: BoardView; feedFil
 type StoredBoard = Omit<SavedBoard, 'feedFilter'> & { feedFilter: FeedFilter | 'shares' | 'agents' }
 const BOARD_ROUTES: Record<string, BoardView> = {
   '/dashboard': 'dashboard', '/tasks': 'tasks', '/code': 'code', '/fleet': 'machines', '/feed': 'feed',
+  '/widget/automations': 'automations',
 }
 const DEFAULT_BOARD: SavedBoard = { detent: 'min', view: 'sessions', feedFilter: 'chat' }
 const FEED_FILTER_IDS = ['all', 'chat', 'needs-you', 'shares', 'agents', 'saved'] as const
@@ -1860,6 +1864,7 @@ const NextBoard = memo(function NextBoard({
     activity: <BoardActivity active={boardVisible && view === 'activity'} sessionId={paneId} />,
     attachments: <BoardAttachments sessionId={paneId} />,
     settings: <BoardSettings sessionId={paneId} />,
+    automations: <SheetStack><WidgetPageList id="automations" active={boardVisible && view === 'automations'} inSheet top={8} /></SheetStack>,
   }
   const dockBar = (
     <NextBoardDockBar

@@ -984,27 +984,46 @@ pub(super) async fn slug_handler(
         crate::authorization::Action::SessionControl,
         &session_authorization_resource(&state, &id).await,
     )?;
-    let remote = is_remote_session(&state, &id).await;
-    if !remote && !local_session_exists(&id).await {
-        return Err(ApiError::not_found(format!("session `{id}` was not found")));
-    }
-    let mut record = if remote {
-        let payload =
-            route_remote_command(&state, &id, &actor, FedCommand::Slug { name: body.name })
-                .await
-                .map_err(|message| ApiError {
-                    status: StatusCode::SERVICE_UNAVAILABLE,
-                    message: format!("remote slug rename failed: {message}"),
-                })?
-                .ok_or_else(|| {
-                    ApiError::internal("remote slug rename returned no session record")
-                })?;
+    let transport = remote_session_transport(&state, &id).await;
+    let mut record = if let Some(transport) = transport {
+        let payload = match transport {
+            RemoteTransport::Cloud => cloud_session_command(
+                &state,
+                &id,
+                crate::fleet::CommandKind::SessionSettings,
+                serde_json::json!({ "name": body.name }),
+                None,
+            )
+            .await
+            .map_err(fleet_error_to_api)?,
+            RemoteTransport::Federation => {
+                route_remote_command(&state, &id, &actor, FedCommand::Slug { name: body.name })
+                    .await
+                    .map_err(|message| ApiError {
+                        status: StatusCode::SERVICE_UNAVAILABLE,
+                        message: format!("remote slug rename failed: {message}"),
+                    })?
+                    .ok_or_else(|| {
+                        ApiError::internal("remote slug rename returned no session record")
+                    })?
+            }
+        };
         let record: SessionRecord = serde_json::from_value(payload).map_err(|error| {
             ApiError::internal(format!("invalid remote slug response: {error}"))
         })?;
-        let (record, origin_machine_id) = update_remote_session_identity(&state, record).await?;
-        publish_session_identity(&state, &record, origin_machine_id).await;
-        record
+        if record.id != id {
+            return Err(ApiError::internal("rename returned a different session"));
+        }
+        if transport == RemoteTransport::Federation {
+            let (record, origin_machine_id) =
+                update_remote_session_identity(&state, record).await?;
+            publish_session_identity(&state, &record, origin_machine_id).await;
+            record
+        } else {
+            record
+        }
+    } else if !local_session_exists(&id).await {
+        return Err(ApiError::not_found(format!("session `{id}` was not found")));
     } else {
         rename_local_session(&state, &id, &body.name).await?
     };
@@ -1065,6 +1084,7 @@ async fn update_remote_session_identity(
         mirrored.slug.clone_from(&renamed.slug);
         mirrored.title.clone_from(&renamed.title);
         mirrored.slug_pinned = renamed.slug_pinned;
+        mirrored.chat_controls.named = renamed.chat_controls.named;
     }
     let record = renamed;
     let origin_machine_id = Some(

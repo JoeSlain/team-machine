@@ -195,6 +195,8 @@ pub struct LaunchSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slug: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree: Option<String>,
@@ -6998,8 +7000,10 @@ fn resolve_spawn_candidate(
             artifact_overrides: request.artifact_overrides.clone(),
             prompt_override,
             tier_authority: request.tier_authority.clone(),
+            chat_name: request.chat_name.clone(),
             slug: request.slug.clone().or_else(|| {
                 agent
+                    .filter(|_| request.chat_name.is_none())
                     .filter(|agent| {
                         request.lifecycle_managed
                             || (!person
@@ -8994,6 +8998,9 @@ fn session_wrapper_args(
     if let Some(slug) = request.slug.as_deref().filter(|n| !n.is_empty()) {
         args.push("--slug".to_string());
         args.push(slug.to_string());
+    }
+    if let Some(name) = request.chat_name.as_deref() {
+        args.push(format!("--chat-name={name}"));
     }
     if request.sidecars_off {
         args.push("--no-sidecars".to_string());

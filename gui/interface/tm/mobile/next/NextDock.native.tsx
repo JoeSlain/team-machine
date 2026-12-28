@@ -1,5 +1,6 @@
-import { One, style, systemColor, useIsFocused, useRouter, type Href, type SFSymbolName } from 'one'
+import { One, style, systemColor, useIsFocused, useRouter, useWindowSize, type Href, type SFSymbolName } from 'one'
 import { iOS } from 'one/ios'
+import * as UI from 'one/ui'
 import { Activity, useCallback, useLayoutEffect, useRef, useState } from 'react'
 import { DOCK_SHEET_MIN, DOCK_SHEET_MIN_HEIGHT, DockSheetContent, setDockSheetDetent, useDockSheetDetent } from './DockSheet.native'
 import { column, fill, row } from '~/interface/layout'
@@ -8,12 +9,15 @@ import { BoardTasks } from './BoardTasks.native'
 import { CodeView } from './CodeView.native'
 import { Fleet } from './Fleet.native'
 import { FeedList } from './FeedList.native'
+import { SheetStack } from './SheetStack.native'
 import { WidgetDashboard } from './widgets/WidgetDashboard.native'
+import { WidgetPageList } from './widgets/WidgetPageScreen.native'
+import { useSize } from '~/interface/useSize'
 import { reselectTab } from '../tabReselect'
 
-// the phone's dock: its five places. a chat's dock (FocusedChat) adds that
-// chat's own views as a last page.
-export type DockId = 'home' | 'dashboard' | 'tasks' | 'code' | 'fleet'
+// the phone's dock: its places, a page of icons per swipe. a chat's dock
+// (FocusedChat) adds that chat's own views as a last page.
+export type DockId = 'home' | 'dashboard' | 'tasks' | 'code' | 'fleet' | 'automations'
 type DockItem = { id: DockId; label: string; symbol: string; selectedSymbol?: string; href: Href }
 
 const DOCK_ITEMS: readonly DockItem[] = [
@@ -22,8 +26,11 @@ const DOCK_ITEMS: readonly DockItem[] = [
   { id: 'tasks', label: 'Tasks', symbol: 'checklist', href: '/tasks' },
   { id: 'code', label: 'Code', symbol: 'chevron.left.forwardslash.chevron.right', href: '/code' },
   { id: 'fleet', label: 'Fleet', symbol: 'server.rack', href: '/fleet' },
+  { id: 'automations', label: 'Automations', symbol: 'clock.arrow.2.circlepath', href: '/widget/automations' },
 ]
-const RESELECT_TAB = { home: 'chats', dashboard: 'dashboard', tasks: 'tasks', code: 'code', fleet: 'fleet' } as const
+const PAGE = 5
+const DOCK_PAGES = [DOCK_ITEMS.slice(0, PAGE), DOCK_ITEMS.slice(PAGE)]
+const RESELECT_TAB = { home: 'chats', dashboard: 'dashboard', tasks: 'tasks', code: 'code', fleet: 'fleet', automations: 'dashboard' } as const
 
 const Swift = iOS
 const VIEW_BAR_HEIGHT = 44
@@ -43,11 +50,19 @@ function DockRow({ selected, onPressStart, onPress }: {
   onPressStart: (item: DockItem) => void
   onPress: (item: DockItem) => void
 }) {
+  const [width, setWidth] = useState(useWindowSize().width)
+  const measure = useSize((next) => { if (next) setWidth(Math.floor(next)) })
   return (
-    <div {...viewBar} role="tablist">
-      {DOCK_ITEMS.map((item) => (
-        <DockButton key={item.id} item={item} selected={item.id === selected} onPressStart={onPressStart} onPress={onPress} />
-      ))}
+    <div ref={measure} {...pager}>
+      <UI.Scroll axis="x" paging showsHorizontalScrollIndicator={false} style={PAGER}>
+        {DOCK_PAGES.map((page, index) => (
+          <div key={index} {...viewBar} role="tablist" style={{ width }}>
+            {page.map((item) => (
+              <DockButton key={item.id} item={item} selected={item.id === selected} onPressStart={onPressStart} onPress={onPress} />
+            ))}
+          </div>
+        ))}
+      </UI.Scroll>
     </div>
   )
 }
@@ -164,6 +179,8 @@ function DockPane({ id, active }: { id: DockId; active: boolean }) {
       return <CodeView active={active} warm />
     case 'fleet':
       return <Fleet active={active} />
+    case 'automations':
+      return <SheetStack><WidgetPageList id="automations" active={active} inSheet top={8} /></SheetStack>
     case 'home':
       return <FeedList active={active} warm filter="all" />
   }
@@ -171,6 +188,8 @@ function DockPane({ id, active }: { id: DockId; active: boolean }) {
 
 const sheetPage = style(column, fill)
 const paneArea = style(column, fill)
+const PAGER = { height: VIEW_BAR_HEIGHT }
+const pager = style({ height: VIEW_BAR_HEIGHT, alignSelf: 'stretch' })
 const viewBar = style(row, {
   flexShrink: 0,
   height: VIEW_BAR_HEIGHT,

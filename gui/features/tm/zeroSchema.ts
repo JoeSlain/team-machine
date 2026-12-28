@@ -41,6 +41,7 @@ export type SessionWorkflow = {
 export type RestartPolicy = 'off' | 'same_group' | 'same_model'
 
 export type ChatControls = {
+  named?: boolean
   throttle_ms: number
   next_wake: boolean
   restart_policy: RestartPolicy | null
