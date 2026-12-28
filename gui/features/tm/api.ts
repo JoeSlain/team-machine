@@ -957,6 +957,8 @@ export type ApiSessionGitActivity = {
 export type ApiCommitDiff = {
   sha: string
   subject: string
+  // Team Machine sessions its trailers name.
+  sessions?: string[]
   repo_root: string
   files: ApiChangeSet['files']
 }

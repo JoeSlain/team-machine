@@ -448,6 +448,9 @@ pub struct ChangeSetFile {
 pub struct CommitDiffResponse {
     pub sha: String,
     pub subject: String,
+    // Team Machine sessions its trailers name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<String>,
     pub repo_root: String,
     pub files: Vec<ChangeSetFile>,
 }
@@ -1662,7 +1665,7 @@ pub(crate) fn build_commit_diff_from(
 ) -> Result<CommitDiffResponse> {
     let output = git(&[
         "show",
-        "--format=tformat:%H%x00%s",
+        "--format=tformat:%H%x00%(trailers:key=Team-Machine-Session,valueonly,separator=%x2C)%x00%s",
         "--diff-merges=first-parent",
         "--root",
         "--raw",
@@ -1681,6 +1684,7 @@ pub(crate) fn build_commit_diff_from(
         "--",
     ])?;
     let (sha, rest) = output.split_once('\0').context("missing commit SHA")?;
+    let (sessions, rest) = rest.split_once('\0').context("missing commit trailers")?;
     let (subject, diff) = rest.split_once('\0').context("missing commit subject")?;
     let files = if diff.is_empty() {
         Vec::new()
@@ -1691,6 +1695,12 @@ pub(crate) fn build_commit_diff_from(
     Ok(CommitDiffResponse {
         sha: sha.into(),
         subject: subject.into(),
+        sessions: sessions
+            .split(',')
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(Into::into)
+            .collect(),
         repo_root: repo_root.to_string_lossy().into_owned(),
         files,
     })
@@ -2597,10 +2607,15 @@ mod tests {
         .unwrap();
         std::fs::write(repo.join("binary"), b"\0\x01\x02").unwrap();
         run(&["add", "-A"]);
-        run(&["commit", "-qm", "mixed changes"]);
+        run(&[
+            "commit",
+            "-qm",
+            "mixed changes\n\nTeam-Machine-Session: m1\nTeam-Machine-Session: m2",
+        ]);
 
         let diff = build_commit_diff(repo, "HEAD").unwrap();
         assert_eq!(diff.subject, "mixed changes");
+        assert_eq!(diff.sessions, ["m1", "m2"]);
         assert_eq!(diff.files.len(), 3);
         for (file, path, status, pathspecs) in [
             (

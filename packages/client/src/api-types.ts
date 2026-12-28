@@ -2433,6 +2433,7 @@ export interface components {
         CommitDiffResponse: {
             sha: string;
             subject: string;
+            sessions?: string[];
             repo_root: string;
             files: components["schemas"]["ChangeSetFile"][];
         };
