@@ -326,10 +326,11 @@ pub fn is_hard_provider_limit(s: &str) -> bool {
         || lower.contains("individual quota reached")
 }
 
-/// a provider refusal meaning the login's plan cannot run the requested model, as codex says "The 'x' model is not supported when using Codex with a ChatGPT account."; the login still serves its other models.
+/// a provider refusal meaning the login's plan cannot run the requested model, as codex says "The 'x' model is not supported when using Codex with a ChatGPT account." and muse says "model `x` does not exist or you lack access"; the login still serves its other models.
 pub fn is_account_model_refusal(s: &str) -> bool {
-    s.to_ascii_lowercase()
-        .contains("model is not supported when using")
+    let lower = s.to_ascii_lowercase();
+    lower.contains("model is not supported when using")
+        || lower.contains("does not exist or you lack access")
 }
 
 fn is_tui_request_size_overlay(s: &str) -> bool {

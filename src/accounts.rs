@@ -4575,7 +4575,10 @@ fn record_account_quota_refusal(
     let message = message.trim();
     // the plan refused one named model: the login keeps serving the others.
     if crate::harness_filter::is_account_model_refusal(message) {
-        let Some(model) = model else {
+        // a refusal of a model picked inside the session says nothing about the launched one.
+        let Some(model) =
+            model.filter(|model| message.split(['`', '\'']).any(|name| name == *model))
+        else {
             return Ok(());
         };
         let refusal = QuotaRefusal {
