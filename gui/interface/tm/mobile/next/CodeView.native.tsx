@@ -3,7 +3,7 @@ import { PageGround, usePageBarInset } from '~/interface/platform/pageBar'
 import { type Href, One, type SFSymbolName, Stack, style, systemColor, useRouter, useSystemScheme, type VirtualListHandle } from 'one'
 import { onTabReselect } from '../tabReselect'
 import { inferLanguageFromPath } from 'one/code'
-import { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from 'react'
+import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { HostedSymbol } from '../../HostedSymbol.native'
 import { useSafeAreaInsets } from 'one'
 import * as UI from 'one/ui'
@@ -31,7 +31,7 @@ import {
 } from '~/features/tm/store'
 import type { ChangedFile, FileStatus, TeamMachineConnection } from '~/features/tm/types'
 import type { WorktreeRow } from '~/features/tm/zeroSchema'
-import { patchHasHunks, splitPatchForNativeDiff } from '../../diffPatch'
+import { patchHasHunks, splitPatchIntoPieces, type PatchPiece } from '../../diffPatch'
 import { clockTime, dayHeading, relativeTime } from '../../textUtils'
 import { useNowTick } from '../../useNowTick'
 import {
@@ -871,10 +871,6 @@ function BranchDiffList({
   )
 }
 
-type DiffVirtualListHandle = {
-  scrollToIndex(options: { index: number; animated?: boolean; viewPosition?: number; viewOffset?: number }): void
-}
-
 export function WorktreeDiffList({
   files,
   scope,
@@ -900,7 +896,14 @@ export function WorktreeDiffList({
   return <DiffList files={files} initialIndex={initialIndex} loader={loader} reads={`${worktreeId}:${scope}:${refreshKey}`} />
 }
 
+// one list row: a file's heading, one piece of its patch, or the button for the rest of it.
+type DiffListRow =
+  | { kind: 'file'; key: string; file: ChangedFile; listed: ChangedFile; body: 'pieces' | 'loading' | 'none' | 'binary'; first: boolean }
+  | { kind: 'piece'; key: string; path: string; piece: PatchPiece; last: boolean }
+  | { kind: 'more'; key: string; path: string; lines: number }
+
 // changed files one under another. files that already carry their patch need no loader.
+// each piece of a patch is its own row, so the list measures and mounts code as it nears the screen.
 function DiffList({ files, initialIndex = 0, loader, reads = '', top: headerHeight, header }: {
   files: ChangedFile[]
   initialIndex?: number
@@ -912,196 +915,193 @@ function DiffList({ files, initialIndex = 0, loader, reads = '', top: headerHeig
   const insets = useSafeAreaInsets()
   const sheetTop = useSheetPageTop()
   const top = headerHeight ?? sheetTop
-  const listRef = useRef<DiffVirtualListHandle | null>(null)
-  const layoutReady = useRef({ viewport: false, content: false, jumped: initialIndex === 0 })
-  const tryJump = useCallback(() => {
-    if (layoutReady.current.jumped || !layoutReady.current.viewport || !layoutReady.current.content) return
-    if (initialIndex <= 0 || initialIndex >= files.length) {
-      layoutReady.current.jumped = true
-      return
-    }
-    layoutReady.current.jumped = true
-    requestAnimationFrame(() => {
-      try {
-        listRef.current?.scrollToIndex({ index: initialIndex, animated: false, viewPosition: 0 })
-      } catch {}
-    })
-  }, [files.length, initialIndex])
+  const listRef = useRef<VirtualListHandle>(null)
+  const [loaded, setLoaded] = useState<ReadonlyMap<string, ChangedFile>>(() => new Map())
+  const [shownPieces, setShownPieces] = useState<ReadonlyMap<string, number>>(() => new Map())
+  const onLoaded = useCallback((file: ChangedFile) => setLoaded((current) => new Map(current).set(file.path, file)), [])
+  const showMore = useCallback((path: string) => {
+    void One.Haptics.selection()
+    setShownPieces((current) => new Map(current).set(path, (current.get(path) ?? DIFF_PIECE_STEP) + DIFF_PIECE_STEP))
+  }, [])
+  const rows = useMemo(
+    () => files.flatMap((file, index) => diffListRows(
+      file,
+      file.patch !== undefined || !loader ? file : loaded.get(file.path) ?? loader.cached(file),
+      index === 0,
+      shownPieces.get(file.path) ?? DIFF_PIECE_STEP,
+    )),
+    [files, loaded, loader, shownPieces],
+  )
+  const renderRow = useCallback((entry: DiffListRow) => (
+    entry.kind === 'file' ? <DiffFileHeading key={`${reads}:${entry.key}`} row={entry} loader={loader} onLoaded={onLoaded} />
+    : entry.kind === 'piece' ? <DiffPiece path={entry.path} piece={entry.piece} last={entry.last} />
+    : <DiffMore path={entry.path} lines={entry.lines} onPress={showMore} />
+  ), [loader, onLoaded, reads, showMore])
+  const [startRow] = useState(() => {
+    const path = files[initialIndex]?.path
+    return Math.max(0, rows.findIndex((entry) => entry.kind === 'file' && entry.key === path))
+  })
+  useLayoutEffect(() => {
+    if (startRow > 0) listRef.current?.scrollToIndex({ index: startRow, animated: false })
+  }, [startRow])
 
   return (
     <UI.VirtualList
-      ref={listRef as ComponentProps<typeof UI.VirtualList<ChangedFile>>['ref']}
+      ref={listRef}
       data-testid="diff-list"
       header={header}
-      items={files}
-      itemKey={(file) => file.path}
-      initialIndex={initialIndex}
-      estimatedRowHeight={180}
+      items={rows}
+      itemKey={(entry) => entry.key}
+      initialIndex={startRow}
+      measurement="exact"
       contentInset={{ top, bottom: 24 + insets.bottom }}
-      onViewportLayout={(size) => {
-        if (size.height > 0) {
-          layoutReady.current.viewport = true
-          tryJump()
-        }
-      }}
-      onContentLayout={(size) => {
-        if (size.height > 0) {
-          layoutReady.current.content = true
-          tryJump()
-        }
-      }}
-      renderItem={(file, index) => (
-        <WorktreeFileDiff
-          key={`${reads}:${file.path}`}
-          file={file}
-          first={index === 0}
-          loader={loader}
-        />
-      )}
+      renderItem={renderRow}
     />
   )
 }
 
-const DIFF_CHUNK_STEP = 3
+// One draws a diff of up to 40 lines whole. past that it fills a window a few lines
+// a frame, which a fling outruns, and wrapped lines change its height as they appear.
+const DIFF_PIECE_ROWS = 40
+const DIFF_PIECE_STEP = 12
 
-function countChunkDiffLines(chunks: readonly string[]): number {
+const filePieces = new WeakMap<ChangedFile, PatchPiece[] | 'none' | 'binary'>()
+
+function piecesOf(file: ChangedFile) {
+  const known = filePieces.get(file)
+  if (known) return known
+  const { patch, status } = file
+  // only real unified hunks reach the text diff, so a binary patch never turns into context rows.
+  const hunks = patch ? patchHasHunks(patch) : false
+  const pieces = status === 'binary' || (patch && !hunks && /^(?:GIT binary patch|Binary files .*\bdiffer)$/m.test(patch)) ? 'binary'
+    : patch && hunks ? splitPatchIntoPieces(patch, DIFF_PIECE_ROWS)
+    : 'none'
+  filePieces.set(file, pieces)
+  return pieces
+}
+
+function diffListRows(listed: ChangedFile, loaded: ChangedFile | undefined, first: boolean, shown: number): DiffListRow[] {
+  const { path } = listed
+  const pieces = loaded ? piecesOf(loaded) : 'loading'
+  const heading = { kind: 'file', key: path, file: loaded ?? listed, listed, first } as const
+  if (typeof pieces === 'string') return [{ ...heading, body: pieces }]
+  const rows: DiffListRow[] = [{ ...heading, body: 'pieces' }]
+  pieces.slice(0, shown).forEach((piece, index) => {
+    rows.push({ kind: 'piece', key: `${path}:${index}`, path, piece, last: index === pieces.length - 1 })
+  })
+  if (shown < pieces.length) rows.push({ kind: 'more', key: `${path}:more`, path, lines: countDiffLines(pieces.slice(shown)) })
+  return rows
+}
+
+function countDiffLines(pieces: readonly PatchPiece[]): number {
   let total = 0
-  for (const chunk of chunks) {
-    for (const line of chunk.split('\n')) {
+  for (const { patch } of pieces) {
+    for (const line of patch.split('\n')) {
       if (line.startsWith('+') || line.startsWith('-') || line.startsWith(' ')) total++
     }
   }
   return total
 }
 
-function WorktreeFileDiff({ file, first, loader }: {
-  file: ChangedFile
-  first: boolean
+function DiffFileHeading({ row: { file, listed, body, first }, loader, onLoaded }: {
+  row: Extract<DiffListRow, { kind: 'file' }>
   loader: WorktreeDiffLoader | undefined
+  onLoaded: (file: ChangedFile) => void
 }) {
   const edges = useSheetEdges()
-  const scheme = useSystemScheme()
-  const [loaded, setLoaded] = useState<ChangedFile | null>(() => (file.patch !== undefined ? file : loader?.cached(file) ?? (loader ? null : file)))
   const [error, setError] = useState(false)
-  const [visibleChunks, setVisibleChunks] = useState(DIFF_CHUNK_STEP)
-  // the change list is rebuilt on every sync, so reload only when this file's own counts move.
-  const [target, setTarget] = useState(file)
-  if (fileSignature(target) !== fileSignature(file)) setTarget(file)
+  // the change list is rebuilt on every sync, so ask again only when this file's own counts move.
+  const [target, setTarget] = useState(listed)
+  if (fileSignature(target) !== fileSignature(listed)) setTarget(listed)
   useEffect(() => {
-    setVisibleChunks(DIFF_CHUNK_STEP)
     setError(false)
     // an older daemon that ignores patches=false already included this file's patch on the list response.
-    if (!loader || target.patch !== undefined) {
-      setLoaded(target)
-      return
-    }
-    // paint the last patch at once, then replace it with this visit's answer.
-    const cached = loader.cached(target)
-    setLoaded(cached ?? null)
+    if (!loader || target.patch !== undefined) return
     const controller = new AbortController()
     loader.load(target, controller.signal).then((next) => {
       if (controller.signal.aborted) return
-      if (next) setLoaded(next)
+      if (next) onLoaded(next)
       else setError(true)
     }, () => {
-      if (!controller.signal.aborted && !cached) setError(true)
+      if (!controller.signal.aborted) setError(true)
     })
     return () => controller.abort()
-  }, [loader, target])
+  }, [loader, onLoaded, target])
 
-  const current = loaded ?? file
-  const { name, dir } = splitFilePath(current.path)
-  const status = fileStatusLabel(current.status)
+  const { name, dir } = splitFilePath(file.path)
+  const status = fileStatusLabel(file.status)
   const subtitle = [dir, status].filter(Boolean).join(', ')
-  const isBinary = useMemo(
-    () =>
-      Boolean(
-        loaded &&
-          (loaded.status === 'binary' ||
-            (loaded.patch &&
-              !patchHasHunks(loaded.patch) &&
-              /^(?:GIT binary patch|Binary files .*\bdiffer)$/m.test(loaded.patch))),
-      ),
-    [loaded],
-  )
-  // require real unified hunks before passing to the text diff renderer so binary
-  // patches never turn into synthetic context rows, and split large patches into
-  // <=160-row chunks so UI.Diff never mounts a nested 520pt VirtualList.
-  const diffChunks = useMemo(() => {
-    if (!loaded || isBinary || !loaded.patch || !patchHasHunks(loaded.patch)) return null
-    return splitPatchForNativeDiff(loaded.patch)
-  }, [isBinary, loaded])
-  const renderedChunks = useMemo(
-    () => (diffChunks ? diffChunks.slice(0, visibleChunks) : null),
-    [diffChunks, visibleChunks],
-  )
-  const hiddenLineCount = useMemo(
-    () => (diffChunks && diffChunks.length > visibleChunks ? countChunkDiffLines(diffChunks.slice(visibleChunks)) : 0),
-    [diffChunks, visibleChunks],
-  )
-  const language = useMemo(() => inferLanguageFromPath(current.path), [current.path])
-
   return (
     <div
       {...(first ? worktreeFileFirst : worktreeFile)}
-      style={edges}
+      style={body === 'pieces' ? { ...edges, paddingBottom: 8 } : edges}
     >
       <div {...worktreeFileHeader}>
         <div {...worktreeFileIdentity}>
           <span {...worktreeFileName}>{name}</span>
           {subtitle ? <span {...worktreeFileSubtitle}>{subtitle}</span> : null}
         </div>
-        {current.additions > 0 || current.deletions > 0 ? (
+        {file.additions > 0 || file.deletions > 0 ? (
           <div {...worktreeFileStats}>
-            {current.additions > 0 ? <span {...worktreeAddCount}>+{current.additions}</span> : null}
-            {current.deletions > 0 ? <span {...worktreeDelCount}>−{current.deletions}</span> : null}
+            {file.additions > 0 ? <span {...worktreeAddCount}>+{file.additions}</span> : null}
+            {file.deletions > 0 ? <span {...worktreeDelCount}>−{file.deletions}</span> : null}
           </div>
         ) : null}
       </div>
-      {error ? (
+      {body === 'pieces' ? null : (
         <div {...worktreeDiffPlaceholder}>
-          <span {...worktreeDiffNotice}>Could not load diff</span>
-        </div>
-      ) : loaded ? (
-        renderedChunks ? (
-          <div {...worktreeDiffLines}>
-            {renderedChunks.map((chunk, index) => (
-              <UI.Diff
-                key={`${current.path}:chunk:${index}`}
-                patch={chunk}
-                language={language}
-                layout="stacked"
-                theme={scheme}
-                showLineNumbers={false}
-                style={WORKTREE_DIFF_CHUNK}
-              />
-            ))}
-            {hiddenLineCount > 0 ? (
-              <div {...worktreeDiffMore}>
-                <CodeRow
-                  chevron="chevron.down"
-                  onPress={() => {
-                    void One.Haptics.selection()
-                    setVisibleChunks((count) => count + DIFF_CHUNK_STEP)
-                  }}
-                >
-                  <div {...viewAllLabel}>
-                    {`Show more (${hiddenLineCount.toLocaleString()} more ${hiddenLineCount === 1 ? 'line' : 'lines'})`}
-                  </div>
-                </CodeRow>
-              </div>
-            ) : null}
-          </div>
-        ) : (
-          <div {...worktreeDiffPlaceholder}>
-            <span {...worktreeDiffNotice}>{isBinary ? 'Binary file' : 'No text changes'}</span>
-          </div>
-        )
-      ) : (
-        <div {...worktreeDiffPlaceholder}>
-          <PlaceholderLines widths={WORKTREE_CARD_PLACEHOLDER_LINES} height={8} gap={7} radius={4} />
+          {body === 'loading' && !error ? (
+            <PlaceholderLines widths={WORKTREE_CARD_PLACEHOLDER_LINES} height={8} gap={7} radius={4} />
+          ) : (
+            <span {...worktreeDiffNotice}>
+              {body === 'loading' ? 'Could not load diff' : body === 'binary' ? 'Binary file' : 'No text changes'}
+            </span>
+          )}
         </div>
       )}
+    </div>
+  )
+}
+
+const DiffPiece = memo(function DiffPiece({ path, piece, last }: { path: string; piece: PatchPiece; last: boolean }) {
+  const edges = useSheetEdges()
+  const scheme = useSystemScheme()
+  const language = useMemo(() => inferLanguageFromPath(path), [path])
+  // the height before any line wraps, held while the lines are prepared off the main thread
+  const minHeight = useMemo(
+    () => piece.patch.split('\n').reduce(
+      (sum, line) => sum + (line.startsWith('@@') ? DIFF_HUNK_BAR : /^[-+ ]/.test(line) ? DIFF_LINE : 0),
+      0,
+    ),
+    [piece],
+  )
+  return (
+    <div style={last ? { ...edges, paddingBottom: 4 } : edges}>
+      <div {...worktreeDiffLines}>
+        {/* a piece continuing the hunk above hides the bar that would announce it again */}
+        <div style={{ minHeight, marginTop: piece.continued ? -DIFF_HUNK_BAR : 0 }}>
+          <UI.Diff
+            patch={piece.patch}
+            language={language}
+            layout="stacked"
+            theme={scheme}
+            showLineNumbers={false}
+            style={WORKTREE_DIFF_CHUNK}
+          />
+        </div>
+      </div>
+    </div>
+  )
+})
+
+function DiffMore({ path, lines, onPress }: { path: string; lines: number; onPress: (path: string) => void }) {
+  return (
+    <div style={useSheetEdges()}>
+      <div {...worktreeDiffMore}>
+        <CodeRow chevron="chevron.down" onPress={() => onPress(path)}>
+          <div {...viewAllLabel}>{`Show more (${lines.toLocaleString()} more ${lines === 1 ? 'line' : 'lines'})`}</div>
+        </CodeRow>
+      </div>
     </div>
   )
 }
@@ -1194,7 +1194,10 @@ const diffStatusStat = style(figure, { color: systemColor.secondaryLabel })
 const WORKTREE_DIFF_CHUNK = { borderWidth: 0, borderRadius: 0, backgroundColor: 'transparent' } as const
 // the diff's sign column hangs in the margin, so its code starts under the file's name
 const DIFF_SIGN = 14
-const worktreeDiffLines = style(column, { marginInline: -DIFF_SIGN })
+// One's height for a hunk's bar and for one line of code
+const DIFF_HUNK_BAR = 26
+const DIFF_LINE = 19
+const worktreeDiffLines = style(column, { marginInline: -DIFF_SIGN, overflow: 'hidden' })
 const worktreeDiffMore = style(column, {
   paddingTop: 10,
   paddingBottom: 10,
