@@ -959,7 +959,13 @@ pub(crate) fn step(input: &Path, output: &Path, raw: bool) -> Result<()> {
                 trash_expire_ms,
                 &pins,
                 &mut |command, lock| {
-                    run_retirement_command(command, lock, delete_deadline_secs, request.parallel)
+                    run_retirement_command(
+                        &entry,
+                        command,
+                        lock,
+                        delete_deadline_secs,
+                        request.parallel,
+                    )
                 },
             )?;
             response.rows = report.rows;
@@ -1072,6 +1078,7 @@ fn maintenance_entry(
         && retirement_capacity(crate::disk_cache::sampled_idle)(entry)
     {
         let output = run_retirement_command(
+            entry,
             archive_strip_command(entry, &[RETIRED_OUTPUT_DIR.to_string()]),
             &lock,
             delete_deadline_secs,

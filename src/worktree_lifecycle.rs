@@ -1936,7 +1936,7 @@ fn empty_trash_at_worktree_roots_with_output(
                 ));
             }
             remaining -= 1;
-            let window = retirement_window(false)?;
+            let window = retirement_window(false, None, None)?;
             phase("deleting retired files at background priority");
             let fence = try_entry_fence(entry)
                 .map_err(std::io::Error::other)?
@@ -2051,16 +2051,14 @@ fn deletion_output(output: std::process::Output) -> std::io::Result<std::process
 const RETIREMENT_WINDOW_WAIT_SECS: u64 = 60;
 const RETIREMENT_WINDOW_POLL_MS: u64 = 250;
 
-fn retirement_window(parallel: bool) -> std::io::Result<crate::windows::BackgroundWindow> {
-    retirement_window_until(parallel, None)
-}
-
-fn retirement_window_until(
+fn retirement_window(
     parallel: bool,
     deadline_secs: Option<u64>,
+    drain_entry: Option<&Path>,
 ) -> std::io::Result<crate::windows::BackgroundWindow> {
     use crate::windows::BackgroundWindow;
 
+    let disk_pressure = drain_entry.is_some_and(below_maintenance_floor);
     let wait_budget = match deadline_secs {
         Some(epoch_secs) => {
             Duration::from_secs(epoch_secs.saturating_sub(now_ms() / 1000).saturating_sub(5))
@@ -2068,8 +2066,12 @@ fn retirement_window_until(
         None => Duration::from_secs(RETIREMENT_WINDOW_WAIT_SECS),
     };
     retirement_window_with(
-        || match BackgroundWindow::try_acquire_child("worktree archive cleanup", parallel)
-            .map_err(std::io::Error::other)?
+        || match BackgroundWindow::try_acquire_child(
+            "worktree archive cleanup",
+            parallel,
+            disk_pressure,
+        )
+        .map_err(std::io::Error::other)?
         {
             crate::windows::BackgroundAcquire::Granted(window) => Ok(Ok(*window)),
             crate::windows::BackgroundAcquire::Denied(reason) => Ok(Err(reason)),
@@ -2123,12 +2125,13 @@ fn retirement_window_with<T>(
 }
 
 fn run_retirement_command(
+    entry: &Path,
     mut command: Command,
     lock: &crate::disk_cache::MaintenanceLock,
     deadline_secs: Option<u64>,
     parallel: bool,
 ) -> std::io::Result<std::process::Output> {
-    let window = retirement_window_until(parallel, deadline_secs)?;
+    let window = retirement_window(parallel, deadline_secs, Some(entry))?;
     if let Some(deadline) = deadline_secs {
         command.env("TM_TRASH_STEP_DEADLINE", deadline.to_string());
         // wait within this step's deadline instead of failing immediately when another drain holds the lock.
@@ -6362,7 +6365,7 @@ fn prune_retired_entry_with_deadline(
                 &pins,
                 &mut capacity,
                 &mut |command| {
-                    run_retirement_command(command, &lock, delete_deadline_secs, parallel)
+                    run_retirement_command(entry, command, &lock, delete_deadline_secs, parallel)
                 },
                 !archive,
             );
@@ -6401,7 +6404,7 @@ fn prune_retired_entry_with_deadline(
                     "maintenance batch complete; entry preserved",
                 ));
             }
-            run_retirement_command(command, &lock, delete_deadline_secs, parallel)
+            run_retirement_command(entry, command, &lock, delete_deadline_secs, parallel)
         },
         &pins,
         bin,
@@ -9863,7 +9866,7 @@ fn salvage_retired_source(
     if !plain_directory(&tree) {
         return Ok(());
     }
-    let window = retirement_window(true)?;
+    let window = retirement_window(true, None, None)?;
     let repository = service.repo_root();
     let base = crate::recovery::git_checked(
         repository,

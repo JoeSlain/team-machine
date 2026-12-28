@@ -905,7 +905,7 @@ enum BackgroundMode {
     Scheduled,
     Light,
     InProcess,
-    Child { parallel: bool },
+    Child { parallel: bool, disk_pressure: bool },
 }
 
 pub(crate) const BACKGROUND_CHILD_CORES: usize = 2;
@@ -965,10 +965,20 @@ fn background_denial(
             .iter()
             .any(|entry| entry.queued_quiet(policy, now))
     };
+    // interruptible drains can use a batch break even when queued recordings preclude loans.
+    let drain_gap = matches!(
+        mode,
+        BackgroundMode::Child {
+            disk_pressure: true,
+            ..
+        }
+    ) && state.quiet_requested()
+        && !state.has_quiet();
     if heavy_quiet_wait(state, now).is_some()
         || blocked_by_pending_quiet
         || (capped
             && policy.quiet_lending.is_some()
+            && !drain_gap
             && state.quiet_lend_max_ms(policy, now).is_none())
     {
         return Some(BackgroundDenial::Quiet);
@@ -977,7 +987,7 @@ fn background_denial(
         return Some(BackgroundDenial::Busy);
     }
     if capped {
-        let same_command_limit = if matches!(mode, BackgroundMode::Child { parallel: true }) {
+        let same_command_limit = if matches!(mode, BackgroundMode::Child { parallel: true, .. }) {
             BACKGROUND_CHILD_CORES
         } else {
             1
@@ -1015,8 +1025,18 @@ impl BackgroundWindow {
         )
     }
 
-    pub(crate) fn try_acquire_child(command: &str, parallel: bool) -> Result<BackgroundAcquire> {
-        Self::acquire_outcome(command, BackgroundMode::Child { parallel })
+    pub(crate) fn try_acquire_child(
+        command: &str,
+        parallel: bool,
+        disk_pressure: bool,
+    ) -> Result<BackgroundAcquire> {
+        Self::acquire_outcome(
+            command,
+            BackgroundMode::Child {
+                parallel,
+                disk_pressure,
+            },
+        )
     }
 
     pub(crate) fn try_acquire_scheduled(command: &str) -> Result<Option<Self>> {
