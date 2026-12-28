@@ -103,9 +103,7 @@ fn configured_refresh_rest() -> Duration {
     // linux reads io pressure. macos has none, so idle there means no heavy grant and no transfer turn.
     let idle = quiet.is_some()
         && if cfg!(target_os = "linux") {
-            fs::read_to_string("/proc/pressure/io")
-                .ok()
-                .and_then(|psi| io_full_avg60(&psi))
+            tm_machine::machine::current_io_full_avg60()
                 .is_some_and(|full| full < QUIET_IO_FULL_AVG60)
         } else {
             !heavy_work_held() && !transfer_active()
@@ -118,16 +116,6 @@ const QUIET_IO_FULL_AVG60: f64 = 5.0;
 
 fn inventory_rest_secs(fleet: u64, quiet: Option<u64>, idle: bool) -> u64 {
     quiet.filter(|_| idle).unwrap_or(fleet)
-}
-
-fn io_full_avg60(psi: &str) -> Option<f64> {
-    psi.lines()
-        .find_map(|line| line.strip_prefix("full "))?
-        .split_whitespace()
-        .find_map(|field| field.strip_prefix("avg60="))?
-        .parse::<f64>()
-        .ok()
-        .filter(|value| value.is_finite())
 }
 
 #[derive(Debug, Clone, clap::Subcommand)]
@@ -3271,13 +3259,6 @@ mod tests {
 
     #[test]
     fn the_quiet_inventory_rest_needs_an_opted_in_host_with_quiet_io() {
-        let psi = |full: &str| {
-            format!(
-                "some avg10=1.00 avg60=2.00 avg300=1.00 total=1\nfull avg10=0.50 avg60={full} avg300=0.20 total=1\n"
-            )
-        };
-        assert_eq!(io_full_avg60(&psi("2.95")), Some(2.95));
-        assert_eq!(io_full_avg60("garbage"), None);
         assert_eq!(inventory_rest_secs(120, Some(30), true), 30);
         assert_eq!(inventory_rest_secs(120, Some(30), false), 120);
         assert_eq!(

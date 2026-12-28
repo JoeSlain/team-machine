@@ -122,7 +122,7 @@ fn bounded_output(command: &mut Command, what: &str) -> Result<std::process::Out
 /// failure, leave the answer unknown and are errors.
 fn lsof(args: impl FnOnce(&mut Command) -> &mut Command) -> Result<String, String> {
     // -w drops lsof's advisory warnings (an unstattable mount, a process that vanished mid-scan): they land on stderr with the same exit 1 as a clean no-match, so a loaded host would read them as failure.
-    let mut command = Command::new("lsof");
+    let mut command = tm_machine::program::command("lsof");
     command.arg("-w");
     let out = bounded_output(args(&mut command), "lsof")?;
     let no_match = out.status.code() == Some(1) && out.stdout.is_empty() && out.stderr.is_empty();
@@ -146,7 +146,7 @@ fn repo_process_older_than(git_dir: &Path, lock_age: Duration) -> Option<String>
         return scan_processes(table.as_bytes(), git_dir, lock_age, &me);
     }
     let ps = bounded_output(
-        Command::new("ps").args(["-axo", "pid=,etime=,comm=,args="]),
+        tm_machine::program::command("ps").args(["-axo", "pid=,etime=,comm=,args="]),
         "ps",
     );
     let ps = match ps {

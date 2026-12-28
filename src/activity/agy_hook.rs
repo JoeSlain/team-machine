@@ -101,42 +101,12 @@ fn route_shell_command(
         "tool_input": tool_input,
         "cwd": cwd,
     });
-    let mut child = std::process::Command::new(hook);
-    child
-        .arg("hook")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::inherit());
-    if let Some(cwd) = cwd {
-        child.current_dir(cwd);
-    }
-    let output = child.spawn().and_then(|mut child| {
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(input.to_string().as_bytes())?;
-        }
-        child.wait_with_output()
-    });
-    let reply = match output {
-        Ok(output) if output.status.success() => output.stdout,
-        Ok(output) if bound => {
-            return deny(format!(
-                "shell hook {} exited {}",
-                hook.display(),
-                output.status
-            ));
-        }
-        Err(error) if bound => {
-            return deny(format!(
-                "shell hook {} did not run: {error}",
-                hook.display()
-            ));
-        }
-        _ => return pass(),
+    let reply = match crate::execution_target::run_shell_hook_if_needed(hook, &input, bound) {
+        Ok(Some(output)) => output,
+        Ok(None) => return pass(),
+        Err(reason) => return deny(reason),
     };
-    if reply.iter().all(u8::is_ascii_whitespace) {
-        return pass();
-    }
-    let answer: serde_json::Value = match serde_json::from_slice(&reply) {
+    let answer: serde_json::Value = match serde_json::from_str(&reply) {
         Ok(answer) => answer,
         Err(error) if bound => {
             return deny(format!("shell hook answered unreadable JSON: {error}"));

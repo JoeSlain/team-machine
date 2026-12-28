@@ -338,7 +338,7 @@ fn evict_carrier_predecessor(port: u16, expected: Option<&DirectCarrierInfo>) ->
 }
 
 fn is_carrier_process(pid: u32, min_age: Duration) -> bool {
-    let Ok(output) = Command::new("ps")
+    let Ok(output) = tm_machine::program::command("ps")
         .args(["-o", "uid=,etime=,args=", "-p", &pid.to_string()])
         .output()
     else {
@@ -373,7 +373,7 @@ fn listening_pids(port: u16) -> Vec<u32> {
             .args(["-H", "-ltnp", &format!("sport = :{port}")])
             .output()
     } else {
-        Command::new("lsof")
+        tm_machine::program::command("lsof")
             .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fp"])
             .output()
     };

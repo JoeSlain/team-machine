@@ -197,7 +197,7 @@ pub fn list_booted_sims(timeout: Duration) -> anyhow::Result<Vec<SimView>> {
     {
         return Ok(Vec::new());
     }
-    let mut command = Command::new("xcrun");
+    let mut command = tm_machine::program::command("xcrun");
     command
         .args(["simctl", "list", "devices", "--json"])
         .stdin(std::process::Stdio::null())
@@ -1314,7 +1314,7 @@ pub(crate) fn stop_observed_resource(resource: ResourceStop) -> anyhow::Result<i
 }
 
 fn shutdown_sim_device(udid: &str, timeout: Duration) -> anyhow::Result<()> {
-    let mut command = Command::new("xcrun");
+    let mut command = tm_machine::program::command("xcrun");
     command
         .args(["simctl", "shutdown", udid])
         .stdin(std::process::Stdio::null())
@@ -2408,7 +2408,7 @@ impl OpenFilesSnapshot {
     }
 
     pub fn capture_for_uid_with_timeout(uid: u32, timeout: Duration) -> anyhow::Result<Self> {
-        let mut cmd = Command::new("lsof");
+        let mut cmd = tm_machine::program::command("lsof");
         cmd.args(["-nP", "-w", "-u", &uid.to_string(), "+c0", "-F", "n"]);
         cmd.current_dir("/");
         cmd.stdout(std::process::Stdio::piped());
@@ -2812,7 +2812,7 @@ fn linked_worktree_under(dir: &Path) -> Option<PathBuf> {
 
 /// a dev server, tunnel or preview that keeps its session alive; pids in `exclude` never count. unreadable counts as yes: the backstop fires only on proven-idle.
 pub fn session_owns_listening_service(session_id: &str, exclude: &[u32]) -> bool {
-    let mut cmd = Command::new("lsof");
+    let mut cmd = tm_machine::program::command("lsof");
     cmd.args(["-nP", "-iTCP", "-sTCP:LISTEN", "-t"]);
     cmd.current_dir("/");
     cmd.stdout(std::process::Stdio::piped());

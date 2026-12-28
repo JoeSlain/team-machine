@@ -774,9 +774,13 @@ fn run() -> Result<i32> {
         cli::Invocation::FinishNotice(request) => commands::finish_notice::run(request),
         cli::Invocation::Throttle(request) => commands::throttle::run(request),
         cli::Invocation::Pause(request) => commands::pause::run(request),
-        cli::Invocation::HarnessHook { session_id } => {
-            Ok(activity::forward_hook_payload(&session_id))
-        }
+        cli::Invocation::HarnessHook {
+            session_id,
+            shell_hook,
+        } => Ok(activity::forward_hook_payload(
+            &session_id,
+            shell_hook.as_deref(),
+        )),
         cli::Invocation::MuseMailHook { session_id } => {
             Ok(activity::forward_muse_mail_payload(&session_id))
         }
@@ -826,6 +830,7 @@ fn run() -> Result<i32> {
             codex_hook,
             grok_hook,
             env_read,
+            shell_hook,
             event,
             tool,
             cwd,
@@ -834,7 +839,7 @@ fn run() -> Result<i32> {
                 .or_else(|| measurement_guard::shim_check(&args))
                 .unwrap_or_else(|| policy::run_privilege_shim_check(&args))
         } else if codex_hook {
-            policy::run_codex_hook_check()
+            run_codex_hook_with_shell(shell_hook.as_deref())
         } else if grok_hook {
             policy::run_grok_hook_check()
         } else if env_read {
@@ -883,6 +888,25 @@ fn run() -> Result<i32> {
         cli::Invocation::RunLocal(request) => run_local_command(request),
         cli::Invocation::Exit(code) => Ok(code),
     }
+}
+
+fn run_codex_hook_with_shell(shell_hook: Option<&std::path::Path>) -> i32 {
+    use std::io::Read;
+    let mut raw = Vec::new();
+    if std::io::stdin().read_to_end(&mut raw).is_err() {
+        return 0;
+    }
+    let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        return 0;
+    };
+    if let Some(denial) = policy::check_codex_hook_payload(&payload) {
+        println!("{denial}");
+        return 0;
+    }
+    if let Some(hook) = shell_hook {
+        execution_target::print_shell_hook_response(hook, &payload);
+    }
+    0
 }
 
 fn run_local_command(request: cli::RunLocalRequest) -> Result<i32> {

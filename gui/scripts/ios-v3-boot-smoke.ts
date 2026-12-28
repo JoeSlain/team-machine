@@ -64,7 +64,8 @@ export async function bootPhoneSimulator(candidate?: Candidate, simulatorOut?: s
       run('codesign', ['-f', '-s', '-', '--deep', app])
     }
     bundle = run('plutil', ['-extract', 'CFBundleIdentifier', 'raw', '-o', '-', plist])
-    const claimEnvironment = { ...process.env, SIM_CLAIM_RESULT_ONLY: '1', SIM_CLAIM_NO_ROUTE: '1' }
+    // about two minutes on one simulator over the cap, so long test runs never discard a finished build.
+    const claimEnvironment = { ...process.env, SIM_CLAIM_RESULT_ONLY: '1', SIM_CLAIM_NO_ROUTE: '1', SIM_CLAIM_EXTRA: '1' }
     const waited = spawnSync(claim, ['wait-claim', '--type', 'iPhone 17 Pro', '--every', '5', ...owner], {
       cwd: gui, encoding: 'utf8', timeout: 900_000, env: claimEnvironment, stdio: ['ignore', 'pipe', 'inherit'],
     })

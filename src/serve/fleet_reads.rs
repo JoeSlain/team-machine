@@ -252,6 +252,7 @@ fn projected_machine_load(row: Option<&Json>) -> Option<crate::machine::MachineL
             .and_then(|value| serde_json::from_value(value.clone()).ok()),
         stalled_volumes: Vec::new(),
         io_stalled_processes: None,
+        io_full_avg60: None,
         live_sessions,
         live_remote_sessions: None,
         simulator_claims: None,

@@ -22,6 +22,7 @@ export type WindowObservation = {
     cores: number
     cpu_idle_percent?: number
     io_stalled_processes?: number
+    io_full_avg60?: number
     quiet_queue?: QuietQueueFacts
   }
 }
@@ -159,6 +160,10 @@ export function heavyCores(cores: number): number {
   return Math.min(16, Math.max(1, Math.floor(cores / 2)))
 }
 
+// movable heavy work goes to any other machine that can start it first while this one's storage stalls.
+const STALLED_PERCENT = 10
+const STALLED_TIER = 10
+
 export function decideWindow(state: WindowState, request: WindowRequest) {
   const machines: Record<string, Record<string, unknown>> = {}
   for (const machine of state.machines) {
@@ -168,6 +173,8 @@ export function decideWindow(state: WindowState, request: WindowRequest) {
       reason: reason ?? 'Disk wait is within heavy-work limits',
       heavy_idle_percent: 0,
       ...(machine.load.cores ? { heavy_cores: heavyCores(machine.load.cores) } : {}),
+      // a daemon that does not report the reading does not know this field either.
+      ...((machine.load.io_full_avg60 ?? 0) > STALLED_PERCENT ? { heavy_tier: STALLED_TIER } : {}),
     }
     if (request.include_quiet) {
       entry.quiet = decideQuietSchedule(state.observed_at_ms, machine.load.quiet_queue)
@@ -661,11 +668,15 @@ function gibPair(sample: number, floor: number): [string, string] {
   return [String(sample), String(floor)]
 }
 
+// a build checks the floor again once its files are copied in, so it is let in only with room for them
+const START_GIB = 5
+
 function diskBlocker(measured: AdmitHeavyMeasured, policy: AdmitHeavyPolicy): string | undefined {
-  if (measured.free_disk_gib != null && measured.free_disk_gib < policy.minimum_free_disk_gib) {
+  const needed = policy.minimum_free_disk_gib > 0 ? policy.minimum_free_disk_gib + START_GIB : 0
+  if (measured.free_disk_gib != null && measured.free_disk_gib < needed) {
     const on = measured.free_disk_volume ? ` on ${measured.free_disk_volume}` : ''
-    const [shown, floor] = gibPair(measured.free_disk_gib, policy.minimum_free_disk_gib)
-    return `free disk ${shown} GiB${on} is under the ${floor} GiB floor`
+    const [shown, floor] = gibPair(measured.free_disk_gib, needed)
+    return `free disk ${shown} GiB${on} is under the ${floor} GiB a new job needs`
   }
   if (
     policy.maximum_external_disk_used_percent > 0

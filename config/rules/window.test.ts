@@ -2,6 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import {
   chargedHeavyCores,
   decideAdmitHeavy,
+  decideWindow,
   effectivePriority,
   type AdmitHeavyEntry,
   type AdmitHeavyMeasured,
@@ -215,4 +216,15 @@ describe('decideAdmitHeavy', () => {
     expect(headDrain.decision).toBe('wait')
     expect(headDrain.draining_whole_host_head).toBe('whole')
   })
+})
+
+test('a stalled machine ranks later, and a daemon without the reading gets no new field', () => {
+  const state = [32.96, 2.7, undefined].map((io_full_avg60, at) => ({
+    machine_id: `mc-${at}`,
+    load: { cores: 128, ...(io_full_avg60 !== undefined && { io_full_avg60 }) },
+  }))
+  const { machines } = decideWindow({ observed_at_ms: 0, machines: state } as Parameters<typeof decideWindow>[0], {} as Parameters<typeof decideWindow>[1])
+  expect(Object.values(machines).map((entry) => [entry.decision, 'heavy_tier' in entry && entry.heavy_tier])).toEqual([
+    ['allow', 10], ['allow', false], ['allow', false],
+  ])
 })

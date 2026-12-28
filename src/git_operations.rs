@@ -3314,7 +3314,7 @@ fn hydrate_ignored(
 
 /// who has the lock file open: flock on macOS reports no holder pid, so the openers are the evidence.
 fn describe_lock_holders(path: &Path) -> String {
-    let mut command = Command::new("lsof");
+    let mut command = tm_machine::program::command("lsof");
     command
         .args(["-nP", "-F", "p", "--"])
         .arg(path)
@@ -3397,7 +3397,7 @@ fn process_command_lines(pids: &[u32]) -> Vec<(u32, String)> {
         .map(|pid| pid.to_string())
         .collect::<Vec<_>>()
         .join(",");
-    let mut command = Command::new("ps");
+    let mut command = tm_machine::program::command("ps");
     command
         .args(["-p", &listed, "-o", "pid=,args="])
         .current_dir("/")
@@ -3922,10 +3922,10 @@ pub(crate) fn run_git_with_stdin(
 ) -> Result<Output> {
     // every call here names its target with -C: strip the invoker's repo routing (GIT_DIR/GIT_WORK_TREE/...)
     // so a stale export cannot move the read onto another repo or fail it as bare.
-    let mut child = tm_machine::git::command("git");
-    if let Some(tools) = crate::headless_cli::path_with_login_tools() {
-        child.env("PATH", tools);
-    }
+    let mut child = tm_machine::git::command_with_path(
+        "git".as_ref(),
+        crate::headless_cli::path_with_login_tools(),
+    );
     // reads through here (the release sweep's `status` in every tree included) must never take index.lock:
     // a plain status rewrites the index and fails a concurrent rebase's picks. the flag precedes the
     // subcommand; the env covers git children. required locks (commit, add, merge) are unaffected.
@@ -4755,10 +4755,10 @@ fn git_success(path: &Path, args: &[&str]) -> Result<bool> {
 }
 
 fn git_output(path: &Path, args: &[&str], index: Option<&Path>) -> Result<Output> {
-    let mut command = tm_machine::git::command("git");
-    if let Some(tools) = crate::headless_cli::path_with_login_tools() {
-        command.env("PATH", tools);
-    }
+    let mut command = tm_machine::git::command_with_path(
+        "git".as_ref(),
+        crate::headless_cli::path_with_login_tools(),
+    );
     command.arg("-C").arg(path).args(args);
     if let Some(index) = index {
         command.env("GIT_INDEX_FILE", index);

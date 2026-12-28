@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const ENV: &str = "TM_EXECUTION_TARGET";
+pub(crate) const ENV_READ_CHECKED_ENV: &str = "TM_ENV_READ_CHECKED";
 pub(crate) fn is_explicit(request: &crate::commands::spawn::SpawnRequest) -> bool {
     request
         .execution_target
@@ -669,6 +670,236 @@ pub(crate) fn route_shell_command(
         .updated_input
         .and_then(|input| input.command)
         .filter(|rewritten| rewritten != command))
+}
+
+pub(crate) fn print_shell_hook_response(hook: &Path, payload: &serde_json::Value) {
+    let bound = std::env::var_os(ENV).is_some_and(|v| !v.is_empty());
+    match run_shell_hook_if_needed(hook, payload, bound) {
+        Ok(Some(out)) => println!("{}", out.trim_end()),
+        Ok(None) => {}
+        Err(reason) => println!("{}", tm_policy::pre_tool_use_deny_output(&reason)),
+    }
+}
+
+/// run `shell_hook` for a `PreToolUse` payload only when it can actually act.
+/// for `remote-shell.ts`, fast-exits in Rust without spawning `bun` on non-shell tools,
+/// non-routed local commands, low-load Macs, or local-mode workspaces. passes
+/// `TM_ENV_READ_CHECKED=1` because the caller's policy check already enforced env-read.
+pub(crate) fn run_shell_hook_if_needed(
+    hook: &Path,
+    payload: &serde_json::Value,
+    bound: bool,
+) -> std::result::Result<Option<String>, String> {
+    if hook.file_name().and_then(|name| name.to_str()) == Some("remote-shell.ts")
+        && !remote_shell_hook_needed(payload)
+    {
+        return Ok(None);
+    }
+    let cwd = payload
+        .get("cwd")
+        .and_then(|v| v.as_str())
+        .filter(|dir| Path::new(dir).is_dir());
+    let mut child = Command::new(hook);
+    child
+        .arg("hook")
+        .env(ENV_READ_CHECKED_ENV, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    if let Some(cwd) = cwd {
+        child.current_dir(cwd);
+    }
+    let encoded = serde_json::to_vec(payload).map_err(|error| error.to_string())?;
+    let output = child.spawn().and_then(|mut proc| {
+        use std::io::Write;
+        let sent = proc.stdin.take().map(|mut stdin| stdin.write_all(&encoded));
+        let output = proc.wait_with_output()?;
+        sent.transpose()?;
+        Ok(output)
+    });
+    let stdout = match output {
+        Ok(output) if output.status.success() => output.stdout,
+        Ok(output) if bound => {
+            return Err(format!(
+                "shell hook {} exited {}",
+                hook.display(),
+                output.status
+            ));
+        }
+        Err(error) if bound => {
+            return Err(format!(
+                "shell hook {} did not run: {error}",
+                hook.display()
+            ));
+        }
+        _ => return Ok(None),
+    };
+    if stdout.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
+    Ok(Some(String::from_utf8_lossy(&stdout).into_owned()))
+}
+
+fn remote_shell_hook_needed(payload: &serde_json::Value) -> bool {
+    if std::env::var_os("TM_REMOTE_SHELL").is_some_and(|v| v == "off") {
+        return false;
+    }
+    let tool_name = payload.get("tool_name").and_then(|v| v.as_str());
+    if !matches!(tool_name, Some("Bash" | "Monitor")) {
+        return false;
+    }
+    let Some(tool_input) = payload.get("tool_input") else {
+        return false;
+    };
+    let Some(command) = tool_input.get("command").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    let base = payload
+        .get("cwd")
+        .and_then(|v| v.as_str())
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let cwd = match tool_input.get("workdir").and_then(|v| v.as_str()) {
+        Some(workdir) if Path::new(workdir).is_absolute() => PathBuf::from(workdir),
+        Some(workdir) => base.join(workdir),
+        None => base,
+    };
+    if !cwd.is_absolute()
+        || cwd
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return true;
+    }
+    let env_bound = std::env::var_os(ENV).is_some_and(|v| !v.is_empty());
+    if let Some(marker_dir) = cwd
+        .ancestors()
+        .find(|dir| std::fs::symlink_metadata(dir.join(TREE_RECORD)).is_ok())
+    {
+        if !env_bound && is_local_mode_tree_marker(marker_dir) {
+            return false;
+        }
+        return true;
+    }
+    if env_bound {
+        return true;
+    }
+    cwd.ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .is_some_and(|root| remote_shell_route_may_match(root, command))
+}
+
+fn is_local_mode_tree_marker(dir: &Path) -> bool {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct LocalMarker {
+        #[serde(default)]
+        state: Option<String>,
+        #[serde(default)]
+        local_shell: bool,
+        #[serde(default)]
+        mac: Option<PathBuf>,
+    }
+    let marker = dir.join(TREE_RECORD);
+    let Ok(meta) = std::fs::symlink_metadata(&marker) else {
+        return false;
+    };
+    let Ok(bytes) = std::fs::read(&marker) else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_slice::<LocalMarker>(&bytes) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() && parsed.mac.as_deref() != Some(dir) {
+        return false;
+    }
+    parsed.state.as_deref() == Some("local") || parsed.local_shell
+}
+
+fn resolve_remote_shell_config_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("TM_REMOTE_SHELL_CONFIG").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(path));
+    }
+    if let Some(dir) = std::env::var_os("TM_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir).join("defaults.yaml"));
+    }
+    let tm_home = std::env::var_os("TM_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| crate::paths::home_dir().ok())?;
+    Some(tm_home.join("config").join("fleet").join("defaults.yaml"))
+}
+
+fn five_min_load_per_core() -> Option<f64> {
+    #[cfg(unix)]
+    {
+        let mut avg = [0.0_f64; 3];
+        // SAFETY: `getloadavg` writes up to `nelem` doubles into `avg`.
+        let count = unsafe { libc::getloadavg(avg.as_mut_ptr(), 3) };
+        if count < 2 {
+            return None;
+        }
+        let cores = std::thread::available_parallelism().ok()?.get() as f64;
+        Some(avg[1] / cores)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// conservative prefilter matching `remote-shell.ts` `hook()` + `rewrite()`.
+/// returns `false` only when `remote-shell.ts hook` is guaranteed to return empty stdout.
+fn remote_shell_route_may_match(root: &Path, command: &str) -> bool {
+    #[derive(Deserialize)]
+    struct DefaultsFile {
+        remote_shell: Option<crate::config::RemoteShellConfig>,
+    }
+    let Some(path) = resolve_remote_shell_config_path() else {
+        return true;
+    };
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return true;
+    };
+    let Ok(parsed) = serde_yaml::from_str::<DefaultsFile>(&raw) else {
+        return true;
+    };
+    let Some(config) = parsed.remote_shell else {
+        return true;
+    };
+    if let Some(limit) = config.local_load_per_core
+        && let Some(per_core) = five_min_load_per_core()
+        && per_core < limit
+    {
+        return false;
+    }
+    // the adapter splits and trims each shell command, so end anchors, redirects
+    // and absolute worktree paths can never rule out a route here.
+    if command.contains("<<") {
+        return false;
+    }
+    if command.contains(root.to_string_lossy().as_ref()) {
+        return true;
+    }
+    config
+        .repos
+        .values()
+        .flat_map(|cfg| &cfg.route)
+        .any(|pattern| {
+            let Ok(hir) = regex_syntax::parse(pattern) else {
+                return true;
+            };
+            let prefixes = regex_syntax::hir::literal::Extractor::new()
+                .limit_class(0)
+                .limit_literal_len(12)
+                .extract(&hir);
+            prefixes.literals().is_none_or(|parts| {
+                parts.iter().any(|part| {
+                    command.contains(std::str::from_utf8(part.as_bytes()).unwrap_or_default())
+                })
+            })
+        })
 }
 
 fn invoke(binding: &Binding, cwd: &Path, phase: &str) -> Result<()> {
@@ -1463,6 +1694,67 @@ esac
                 missing.to_string().contains("missing-target"),
                 "{missing:#}"
             );
+        }
+
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let (_env, dir) = crate::test_env::EnvGuard::isolated_home();
+            let repo = dir.path().join("contrast");
+            std::fs::create_dir_all(repo.join(".git")).expect("git dir");
+            let calls = dir.path().join("hook-calls.log");
+            let hook = dir.path().join("remote-shell.ts");
+            std::fs::write(
+                &hook,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$TM_ENV_READ_CHECKED\" >> '{}'\nprintf '{{\"hookSpecificOutput\":{{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"updatedInput\":{{\"command\":\"routed\"}}}}}}\\n'\n",
+                    calls.display()
+                ),
+            )
+            .expect("write hook");
+            let mut perms = std::fs::metadata(&hook).expect("meta").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&hook, perms).expect("chmod");
+
+            let config = dir.path().join("defaults.yaml");
+            std::fs::write(
+                &config,
+                "remote_shell:\n  hosts: [beast]\n  local_load_per_core: 0\n  repos:\n    contrast:\n      route:\n        - '^cargo check(?: |$)'\n",
+            )
+            .expect("write defaults");
+            let mut _cfg = crate::test_env::EnvGuard::set("TM_REMOTE_SHELL_CONFIG", &config);
+            _cfg.remove_var(ENV).remove_var("TM_REMOTE_SHELL");
+
+            let invoke = |tool: &str, input: serde_json::Value| {
+                let payload = serde_json::json!({
+                    "hook_event_name": "PreToolUse", "tool_name": tool,
+                    "cwd": repo, "tool_input": input,
+                });
+                run_shell_hook_if_needed(&hook, &payload, false).expect("hook")
+            };
+            let bash = |cmd: &str| invoke("Bash", serde_json::json!({"command":cmd}));
+            let local = "git status --short";
+            assert!(invoke("Read", serde_json::json!({"path":"README.md"})).is_none());
+            assert!(bash(local).is_none());
+            assert!(!calls.exists());
+
+            let routed = |cmd: &str| {
+                let out = bash(cmd).expect("routed");
+                assert!(out.contains(r#""command":"routed""#), "out: {out}");
+            };
+            routed("cd sub && cargo check>log; echo done");
+            assert_eq!(std::fs::read_to_string(&calls).unwrap(), "1\n");
+
+            let mark = |state: &str| {
+                let marker = serde_json::json!({"target":"linux","state":state});
+                std::fs::write(repo.join(TREE_RECORD), marker.to_string()).unwrap();
+            };
+            mark("live");
+            routed(local);
+            assert_eq!(std::fs::read_to_string(&calls).unwrap(), "1\n1\n");
+            mark("local");
+            assert!(bash(local).is_none());
+            assert_eq!(std::fs::read_to_string(&calls).unwrap(), "1\n1\n");
         }
     }
 }

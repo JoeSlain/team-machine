@@ -1367,6 +1367,7 @@ pub enum Invocation {
     /// exits 0 — fail-open, never blocks a tool call.
     HarnessHook {
         session_id: String,
+        shell_hook: Option<PathBuf>,
     },
     /// Internal: the muse mail-bridge shim. Reads a hook payload on
     /// stdin and forwards it to the named session's mail socket. Always
@@ -1419,6 +1420,7 @@ pub enum Invocation {
         /// stdin and answer in its top-level `decision` shape.
         grok_hook: bool,
         env_read: bool,
+        shell_hook: Option<PathBuf>,
         event: String,
         tool: Option<String>,
         cwd: Option<String>,
@@ -6738,7 +6740,19 @@ where
     // internal claude hook-bridge shim, registered as a claude hook command: forwards the stdin hook payload to the session's hook socket. detected before clap so the leading underscore can't collide with a user subcommand.
     if args.len() >= 3 && args[1].to_string_lossy() == "_harness-hook" {
         let session_id = args[2].to_string_lossy().to_string();
-        return Ok(Invocation::HarnessHook { session_id });
+        let mut shell_hook = None;
+        let mut i = 3;
+        while i < args.len() {
+            if args[i].to_string_lossy() == "--shell-hook" {
+                i += 1;
+                shell_hook = args.get(i).map(PathBuf::from);
+            }
+            i += 1;
+        }
+        return Ok(Invocation::HarnessHook {
+            session_id,
+            shell_hook,
+        });
     }
 
     // internal muse mail-bridge shim, registered as a muse UserPromptSubmit hook command: forwards the stdin hook payload to the session's mail socket. detected before clap, as above.
@@ -6833,6 +6847,7 @@ where
         let mut codex_hook = false;
         let mut grok_hook = false;
         let mut env_read = false;
+        let mut shell_hook = None;
         let mut event = String::new();
         let mut tool = None;
         let mut cwd = None;
@@ -6851,6 +6866,10 @@ where
                 "--codex-hook" | "--muse-hook" => codex_hook = true,
                 "--grok-hook" => grok_hook = true,
                 "--env-read" => env_read = true,
+                "--shell-hook" => {
+                    i += 1;
+                    shell_hook = args.get(i).map(PathBuf::from);
+                }
                 "--event" => {
                     i += 1;
                     event = args
@@ -6875,6 +6894,7 @@ where
             codex_hook,
             grok_hook,
             env_read,
+            shell_hook,
             event,
             tool,
             cwd,

@@ -54,6 +54,7 @@ rand = "0.9"
 regex = "1"
 html-escape = "0.2"
 regex-automata = "0.4"
+regex-syntax = "0.8.10"
 rpassword = "7.4.0"
 # keep the search index on the exact bundled SQLite already selected by
 # sync-native, so the daemon carries one SQLite implementation.

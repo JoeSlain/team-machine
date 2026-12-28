@@ -53,24 +53,22 @@ pub fn build_hook_settings(exe: &Path, id: &str, shell_hook: Option<&Path>) -> s
     );
     let mut hooks = serde_json::Map::new();
     for event in HOOK_EVENTS {
-        let mut groups = vec![serde_json::json!({
-            "hooks": [ { "type": "command", "command": command, "timeout": tm_policy::hooks::PROVIDER_WATCHDOG_SECS } ]
-        })];
-        if *event == "PreToolUse"
+        let event_command = if *event == "PreToolUse"
             && let Some(path) = shell_hook
         {
-            groups.push(serde_json::json!({
-                "matcher": "Bash|Monitor",
-                "hooks": [ { "type": "command", "command": shell_hook_command(path) } ]
-            }));
-        }
+            format!(
+                "{command} --shell-hook {}",
+                shell_quote(path.to_string_lossy().as_ref())
+            )
+        } else {
+            command.clone()
+        };
+        let groups = vec![serde_json::json!({
+            "hooks": [ { "type": "command", "command": event_command, "timeout": tm_policy::hooks::PROVIDER_WATCHDOG_SECS } ]
+        })];
         hooks.insert((*event).to_string(), serde_json::Value::Array(groups));
     }
     serde_json::json!({ "hooks": hooks })
-}
-
-pub fn shell_hook_command(path: &Path) -> String {
-    format!("{} hook", shell_quote(path.to_string_lossy().as_ref()))
 }
 
 /// a hook `command` runs through a shell in claude (`--settings`) and codex (`$SHELL -lc`), and the path can contain spaces.
@@ -103,9 +101,24 @@ pub fn cleanup_hook_settings(id: &str) {
     }
 }
 
-/// `tm _harness-hook <id>`: forwards the hook payload to the session's bridge socket and reads back the policy verdict (roles.md §4). a `PreToolUse` block emits claude's `permissionDecision: "deny"`; everything else is observe-only.
-/// fail-open by contract: any error (no bridge, timeout, parse failure) allows the tool and exits 0, bounded by short timeouts.
-pub fn forward_hook_payload(session_id: &str) -> i32 {
+fn bridge_reply(session_id: &str, payload: &[u8]) -> Option<serde_json::Value> {
+    let mut stream = UnixStream::connect(crate::paths::hook_socket_path(session_id).ok()?).ok()?;
+    stream
+        .set_write_timeout(Some(Duration::from_millis(500)))
+        .ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(
+            tm_policy::hooks::PROVIDER_WATCHDOG_SECS,
+        )))
+        .ok()?;
+    stream.write_all(payload).ok()?;
+    stream.shutdown(Shutdown::Write).ok()?;
+    let mut line = String::new();
+    BufReader::new(&stream).read_line(&mut line).ok()?;
+    serde_json::from_str(&line).ok()
+}
+
+pub fn forward_hook_payload(session_id: &str, shell_hook: Option<&Path>) -> i32 {
     let mut payload = Vec::new();
     if std::io::stdin().read_to_end(&mut payload).is_err() {
         return 0;
@@ -113,50 +126,28 @@ pub fn forward_hook_payload(session_id: &str) -> i32 {
     if payload.is_empty() {
         return 0;
     }
-    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&payload)
+    let parsed_payload = serde_json::from_slice::<serde_json::Value>(&payload).ok();
+    if let Some(value) = parsed_payload.as_ref()
         && value
             .get("hook_event_name")
             .and_then(serde_json::Value::as_str)
             == Some("PiUsage")
     {
-        if let Err(error) = super::pi_transport::record_usage(session_id, &value) {
+        if let Err(error) = super::pi_transport::record_usage(session_id, value) {
             tracing::warn!("record pi usage: {error:#}");
         }
         return 0;
     }
-    let Ok(socket_path) = crate::paths::hook_socket_path(session_id) else {
-        return 0;
-    };
-    let Ok(mut stream) = UnixStream::connect(&socket_path) else {
-        return 0;
-    };
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(
-        tm_policy::hooks::PROVIDER_WATCHDOG_SECS,
-    )));
     payload.push(b'\n');
-    if stream.write_all(&payload).is_err() {
-        return 0;
-    }
-    let _ = stream.flush();
-    // half-close the write side so the bridge's read-to-end returns and it can send the verdict back.
-    let _ = stream.shutdown(Shutdown::Write);
-
-    let mut line = String::new();
-    if BufReader::new(&stream).read_line(&mut line).is_err() {
-        return 0;
-    }
-    let mut verdict: serde_json::Value = match serde_json::from_str(line.trim()) {
-        Ok(v) => v,
-        Err(_) => return 0,
+    let mut verdict = match bridge_reply(session_id, &payload) {
+        Some(value) => value,
+        // a missing bridge must not change where a shell command runs.
+        None if shell_hook.is_some() => serde_json::Value::Null,
+        None => return 0,
     };
-    let event = serde_json::from_slice::<serde_json::Value>(&payload)
-        .ok()
-        .and_then(|p| {
-            p.get("hook_event_name")
-                .and_then(|e| e.as_str())
-                .map(String::from)
-        })
+    let event = parsed_payload
+        .as_ref()
+        .and_then(|p| p.get("hook_event_name").and_then(|e| e.as_str()))
         .unwrap_or_default();
     // a deploy replaces this shim while the session process keeps the build it started with, so the installed build judges the tool call.
     if event == "PreToolUse"
@@ -182,6 +173,13 @@ pub fn forward_hook_payload(session_id: &str) -> i32 {
         let _ = stdout.flush();
     }
     if verdict.get("decision").and_then(|d| d.as_str()) != Some("block") {
+        if event == "PreToolUse"
+            && let Some(hook) = shell_hook
+            && let Some(payload_json) = parsed_payload.as_ref()
+            && matches!(payload_json["tool_name"].as_str(), Some("Bash" | "Monitor"))
+        {
+            crate::execution_target::print_shell_hook_response(hook, payload_json);
+        }
         return 0;
     }
 
@@ -1588,12 +1586,11 @@ mod tests {
             let cmd = hooks["PreToolUse"][0]["hooks"][0]["command"]
                 .as_str()
                 .unwrap();
-            assert!(cmd.contains("_harness-hook ab-test-1"), "cmd: {cmd}");
-            assert_eq!(hooks["PreToolUse"][1]["matcher"], "Bash|Monitor");
             assert_eq!(
-                hooks["PreToolUse"][1]["hooks"][0]["command"],
-                "'/h/remote shell.ts' hook"
+                cmd,
+                "/usr/local/bin/tm _harness-hook ab-test-1 --shell-hook '/h/remote shell.ts'"
             );
+            assert_eq!(hooks["PreToolUse"].as_array().unwrap().len(), 1);
             assert_eq!(hooks["PostToolUse"].as_array().unwrap().len(), 1);
         }
     }

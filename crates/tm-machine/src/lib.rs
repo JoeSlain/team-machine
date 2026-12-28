@@ -6,6 +6,7 @@ pub mod git;
 pub mod log_rotation;
 pub mod machine;
 pub mod paths;
+pub mod program;
 pub mod session_id;
 pub mod storage;
 pub mod time;

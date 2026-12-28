@@ -54,7 +54,7 @@ pub fn run(req: ConnectRequest) -> Result<i32> {
         let dev_link = link.replacen("team-machine://", "team-machine-dev://", 1);
         let mut status = None;
         for (candidate, app) in [(&dev_link, "Dev"), (&link, "Release")] {
-            let output = std::process::Command::new("xcrun")
+            let output = tm_machine::program::command("xcrun")
                 .args(["simctl", "openurl", simulator, candidate])
                 .output()
                 .context("could not launch simulator pairing")?;

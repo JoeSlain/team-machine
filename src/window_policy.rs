@@ -55,6 +55,8 @@ pub(crate) struct Load {
     pub cpu_idle_percent: Option<f64>,
     pub io_stalled_processes: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub io_full_avg60: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub quiet_loan_until_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quiet_queue: Option<QuietQueueFacts>,
@@ -67,6 +69,7 @@ impl From<&MachineLoad> for Load {
             load_1m: Some(load.load_1m),
             cpu_idle_percent: load.cpu_idle_percent,
             io_stalled_processes: load.io_stalled_processes,
+            io_full_avg60: load.io_full_avg60,
             quiet_loan_until_ms: load
                 .windows
                 .as_ref()
@@ -122,6 +125,9 @@ pub(crate) struct Decision {
     pub maximum_load_per_core: Option<f64>,
     /// cores a heavy window reserves when neither `--cores` nor its profile names them.
     heavy_cores: Option<std::num::NonZeroU32>,
+    /// added to the machine's configured `heavy_tier` when movable heavy work is ranked.
+    #[serde(default)]
+    pub heavy_tier: u32,
     /// a request given at least this priority starts through `decision: wait`; every other limit still holds it.
     pass_priority: Option<i32>,
     /// so does a request for at most this many cores.
@@ -142,6 +148,7 @@ impl Default for Decision {
             maximum_io_stalled_processes: None,
             maximum_load_per_core: None,
             heavy_cores: None,
+            heavy_tier: 0,
             pass_priority: None,
             pass_cores: None,
         }

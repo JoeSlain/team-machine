@@ -1660,7 +1660,7 @@ struct ProcessRawEntry {
 fn snapshot_system_processes(
     claims: &[crate::session_resources::SimClaim],
 ) -> Vec<ProcessRawEntry> {
-    let output = match std::process::Command::new("ps")
+    let output = match tm_machine::program::command("ps")
         .args(["-eo", "pid=,ppid=,uid=,etime=,%cpu=,args="])
         .output()
     {
@@ -2923,7 +2923,7 @@ mod tests {
             ["hash-object".to_string(), "--stdin".to_string()],
             "the subcommand follows the spaced value"
         );
-        let ps = std::process::Command::new("ps")
+        let ps = tm_machine::program::command("ps")
             .args(["-p", &pid.to_string(), "-o", "args="])
             .output()
             .expect("ps argv fixture");

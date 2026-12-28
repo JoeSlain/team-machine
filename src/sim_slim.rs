@@ -430,7 +430,7 @@ fn apply_live_slim(set: &Path, udid: &str, only_media: bool) -> Option<usize> {
         "launchctl".as_ref(),
     ];
     let read = |args: &[&str]| {
-        let out = Command::new("xcrun")
+        let out = tm_machine::program::command("xcrun")
             .args(launchctl)
             .args(args)
             .output()

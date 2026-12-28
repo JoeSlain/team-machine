@@ -12,7 +12,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -694,7 +694,7 @@ fn pull_chunk_wire(
 
 /// `lsof` can hang on a stuck mount or zombie pid and `Command::output()` has no timeout, so it runs on a throwaway thread abandoned on overrun; the orphan exits on its own.
 fn lsof_capture(args: Vec<String>, timeout: Duration) -> Option<Output> {
-    let mut cmd = Command::new("lsof");
+    let mut cmd = tm_machine::program::command("lsof");
     cmd.args(&args);
     cmd.current_dir("/");
     cmd.stdout(std::process::Stdio::piped());
@@ -757,6 +757,7 @@ pub(crate) fn cwd_for_pids(pids: &[u32]) -> std::collections::HashMap<u32, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
     fn listener_inventory_uses_the_live_process_and_parses_spaced_paths() {

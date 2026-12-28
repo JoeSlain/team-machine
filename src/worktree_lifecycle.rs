@@ -5747,7 +5747,7 @@ fn release_hold_with_idle(
 /// End the process shapes a tree's own lifecycle leaves behind, so an orphan of its own making never blocks its removal: an ssh control master (`ssh: <path> [mux]`) a fetch or push left behind once its parent exited (ppid 1), matched by shape since git-lfs's socket and git's default `ControlPath` both end in `[mux]`; and an xcodebuildmcp daemon (`.../xcodebuildmcp/.../build/daemon.js`, always ppid 1), which idles ten minutes after its last call and counts when its cwd is the tree or inside it. A process of a finished session that outlived it (ppid 1, `TM_SESSION` proving that session owns it, its record no longer live) and holds the tree is that session's leftover too; a live session's processes are never touched. Attribution is `ps -eo pid,ppid,args` first, matching cwd second, as any other reap on this machine. Returns whether it attempted to end anything, so the caller re-checks the hold.
 fn reap_safe_holders(path: &Path, pins: &ProcessPins) -> bool {
     let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut ps_cmd = Command::new("ps");
+    let mut ps_cmd = tm_machine::program::command("ps");
     ps_cmd.args(["-eo", "pid=,ppid=,args="]).current_dir("/");
     let Ok(ps) = ps_cmd.output() else {
         return false;
@@ -5864,7 +5864,7 @@ fn stop_own_setup(managed: &ManagedWorktree) -> bool {
     if managed.pending_setup.is_none() {
         return false;
     }
-    let mut ps_cmd = Command::new("ps");
+    let mut ps_cmd = tm_machine::program::command("ps");
     ps_cmd
         .args(["-eo", "pid=,args="])
         .current_dir("/")
@@ -8208,7 +8208,7 @@ fn scan_proc_pins(deadline: Instant) -> std::result::Result<ProcessSnapshot, Str
 }
 
 fn process_parents() -> std::result::Result<std::collections::HashMap<u32, u32>, String> {
-    let mut cmd = Command::new("ps");
+    let mut cmd = tm_machine::program::command("ps");
     cmd.args(["-eo", "pid=,ppid="])
         .current_dir("/")
         .stdout(Stdio::piped())

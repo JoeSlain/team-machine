@@ -249,6 +249,9 @@ pub struct MachineLoad {
     /// Processes in uninterruptible wait (`U` on macOS, `D` on Linux) indicating stalled storage I/O.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub io_stalled_processes: Option<u32>,
+    /// percent of the last minute in which every task waited on storage. linux only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_full_avg60: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_sessions: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -549,7 +552,22 @@ pub fn current_load() -> Option<MachineLoad> {
     load.battery_percent = current_battery_percent();
     load.storage_volumes = crate::storage::current_storage_volumes();
     load.io_stalled_processes = current_io_stalled_processes();
+    load.io_full_avg60 = current_io_full_avg60();
     Some(load)
+}
+
+pub fn current_io_full_avg60() -> Option<f64> {
+    io_full_avg60(&std::fs::read_to_string("/proc/pressure/io").ok()?)
+}
+
+fn io_full_avg60(psi: &str) -> Option<f64> {
+    psi.lines()
+        .find_map(|line| line.strip_prefix("full "))?
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("avg60="))?
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
 }
 
 /// uses `sysconf` instead of `available_parallelism` so cgroup scopes do not mask host cores
@@ -640,6 +658,7 @@ pub fn current_admission_load(confirmation: Option<&mut CpuIdleWindow>) -> Optio
         storage_volumes: None,
         stalled_volumes: Vec::new(),
         io_stalled_processes: None,
+        io_full_avg60: None,
         live_sessions: None,
         live_remote_sessions: None,
         simulator_claims: None,
@@ -694,7 +713,7 @@ const IO_STALL_REUSE: Duration = Duration::from_secs(10);
 const IO_STALL_PAIR_MAX_AGE: Duration = Duration::from_secs(30);
 
 fn read_io_stalled_pids() -> Option<Vec<u32>> {
-    let output = std::process::Command::new("ps")
+    let output = crate::program::command("ps")
         .args(["-Ao", "pid=,stat="])
         .output()
         .ok()

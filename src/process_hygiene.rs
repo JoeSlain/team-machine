@@ -2061,7 +2061,7 @@ fn session_services_quiet(record: &SessionRecord) -> anyhow::Result<bool> {
     if pids.is_empty() {
         return Ok(true);
     }
-    let mut command = std::process::Command::new("lsof");
+    let mut command = tm_machine::program::command("lsof");
     // -a intersects the pid and socket selections; otherwise unrelated servers count.
     command
         .args(["-nP", "-a", "-iTCP", "-sTCP:LISTEN", "-t", "-p"])

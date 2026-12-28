@@ -1838,14 +1838,18 @@ fn codex_policy_hook_index(command: &[std::ffi::OsString]) -> Option<usize> {
 
 /// the `-c` value registering the policy hook; carries no `matcher`, so every tool codex routes through the hook path reaches the policy, as in the claude settings shim.
 fn codex_policy_hook_config(exe: &std::path::Path, shell_hook: Option<&std::path::Path>) -> String {
-    let policy = format!(
+    let mut policy = format!(
         "{} _policy-check --codex-hook",
         crate::activity::shell_quote(exe.to_string_lossy().as_ref())
     );
-    // the configured shell hook gets its own group after the policy group;
-    // codex lets a deny from any group win over its rewrite.
-    let commands =
-        std::iter::once(policy).chain(shell_hook.map(crate::activity::shell_hook_command));
+    if let Some(path) = shell_hook {
+        policy.push_str(" --shell-hook ");
+        policy.push_str(&crate::activity::shell_quote(
+            path.to_string_lossy().as_ref(),
+        ));
+    }
+    // one hook runs policy first and delegates to the shell hook only when routing applies.
+    let commands = std::iter::once(policy);
     let mut groups = Vec::new();
     let mut state = toml::Table::new();
     for (index, command) in commands.enumerate() {

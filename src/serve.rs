@@ -2344,7 +2344,7 @@ async fn bind_listener(addr: SocketAddr) -> Result<TcpListener> {
 }
 
 fn describe_port_holder(port: u16) -> Option<String> {
-    let mut cmd = std::process::Command::new("lsof");
+    let mut cmd = tm_machine::program::command("lsof");
     cmd.args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fpcn"]);
     cmd.current_dir("/");
     cmd.stdout(std::process::Stdio::piped());

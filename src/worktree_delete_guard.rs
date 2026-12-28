@@ -131,7 +131,7 @@ fn canonicalize_missing(path: &Path) -> Result<PathBuf> {
 }
 
 fn git_active(path: &Path) -> Result<bool> {
-    let mut ps = Command::new("ps");
+    let mut ps = tm_machine::program::command("ps");
     ps.args(["-axo", "pid=,comm="]);
     let result = command_output(ps)?;
     if !result.status.success() {
@@ -149,7 +149,7 @@ fn git_active(path: &Path) -> Result<bool> {
     if pids.is_empty() {
         return Ok(false);
     }
-    let mut lsof = Command::new("lsof");
+    let mut lsof = tm_machine::program::command("lsof");
     let env_path = std::env::var_os("PATH").unwrap_or_default();
     let search =
         std::env::join_paths(std::env::split_paths(&env_path).chain([PathBuf::from("/usr/sbin")]))?;

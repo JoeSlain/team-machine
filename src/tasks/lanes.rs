@@ -742,22 +742,51 @@ pub(super) fn git_common_dir_complete(repo: &Path) -> Result<PathBuf> {
 }
 
 pub(super) fn task_remote(repo: &Path) -> Option<String> {
-    let configured = git_stdout_worktree(repo, &["config", "--get", "team-machine.tasksRemote"]);
-    let remote = configured.clone().or_else(|| {
-        git_stdout_worktree(repo, &["remote", "get-url", "origin"]).map(|_| "origin".to_string())
-    })?;
+    // every task command resolves this for every project, so one git process reads all the settings.
+    let settings = git_stdout_worktree(
+        repo,
+        &[
+            "config",
+            "-z",
+            "--get-regexp",
+            r"^(team-machine\.tasksremote|notes\.rewriteref|remote\..*\.(url|fetch|push))$",
+        ],
+    )
+    .unwrap_or_default();
+    let values = |key: &str| {
+        settings
+            .split('\0')
+            .filter_map(|entry| entry.split_once('\n'))
+            .filter(|(name, _)| *name == key)
+            .map(|(_, value)| value)
+            .collect::<Vec<_>>()
+    };
+    let configured = values("team-machine.tasksremote").pop();
+    let remote = match configured {
+        Some(remote) => remote.to_string(),
+        None if values("remote.origin.url").is_empty() => return None,
+        None => "origin".to_string(),
+    };
     // the lane fetches and pushes its own refs with explicit refspecs. a task mapping in `remote.<name>.fetch` made every ordinary `git fetch` rewrite thousands of task refs and collide on ref locks, so a repository configured by an older `setup-git` drops it here.
-    let setup_installed = git_stdout_worktree(repo, &["config", "--get-all", "notes.rewriteRef"])
-        .is_some_and(|refs| {
-            refs.lines()
-                .any(|value| value.contains("refs/notes/team-machine"))
-        });
-    if setup_installed {
-        remove_task_fetch_refspecs(repo, &remote);
+    if values("notes.rewriteref")
+        .iter()
+        .any(|value| value.contains("refs/notes/team-machine"))
+    {
+        let fetches = values(&format!("remote.{remote}.fetch"));
+        if fetches.iter().any(|value| is_task_fetch_refspec(value)) {
+            remove_task_fetch_refspecs(repo, &remote);
+        }
         // an older setup force-fetched notes into the writable ref, so an ordinary fetch could drop an unpushed local note; the lane owns notes now, so repos that never re-run setup migrate here.
-        remove_notes_fetch_refspecs(repo, &remote);
-        remove_managed_notes_push(repo, &remote);
-        if configured.as_deref() != Some(remote.as_str()) {
+        if fetches.iter().any(|value| is_notes_fetch_refspec(value)) {
+            remove_notes_fetch_refspecs(repo, &remote);
+        }
+        if values(&format!("remote.{remote}.push"))
+            .iter()
+            .any(|value| is_notes_push_refspec(value))
+        {
+            remove_managed_notes_push(repo, &remote);
+        }
+        if configured != Some(remote.as_str()) {
             let _ = git_worktree_output(repo, &["config", "team-machine.tasksRemote", &remote]);
         }
     }

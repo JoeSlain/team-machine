@@ -948,7 +948,7 @@ pub(crate) use agy_transport::helper_reports as agy_helper_reports;
 pub use claude_native::ClaudeNativeAdapter;
 pub use claude_transport::{
     ClaudeTranscriptTransport, HookBridge, cleanup_hook_settings, forward_hook_payload,
-    shell_hook_command, shell_quote, write_hook_settings_file,
+    shell_quote, write_hook_settings_file,
 };
 #[cfg(test)]
 pub use codex_native::CodexNativeAdapter;

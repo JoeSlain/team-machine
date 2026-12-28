@@ -4203,7 +4203,18 @@ fn is_primary_checkout(command: &str, cwd: Option<&str>) -> bool {
         }
     }
 
-    let mut git_cmd = std::process::Command::new("git");
+    let inherited = ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some());
+    if !inherited
+        && git_dir_override.is_none()
+        && work_tree_override.is_none()
+        && let Some(checkout) = tm_machine::git::Checkout::find(&effective_cwd)
+    {
+        return checkout.git_dir == checkout.common_dir;
+    }
+
+    let mut git_cmd = tm_machine::program::command("git");
     git_cmd.args([
         "rev-parse",
         "--path-format=absolute",
@@ -6539,7 +6550,7 @@ fn holds_tracked_files_in_a_primary_checkout(target: &Path) -> bool {
             continue;
         }
         let rel = real.strip_prefix(top).expect("top is an ancestor");
-        match std::process::Command::new("git")
+        match tm_machine::git::command("git")
             .arg("-C")
             .arg(top)
             .args(["ls-files", "-z", "--"])
@@ -6942,26 +6953,10 @@ pub fn run_policy_check(event: &str, tool: Option<&str>, cwd: Option<&str>) -> i
     0
 }
 
-/// codex native `PreToolUse` hook; exits 0 fail-open on unrecognized input.
-pub fn run_codex_hook_check() -> i32 {
-    use std::io::Read;
-    let mut payload = Vec::new();
-    if std::io::stdin().read_to_end(&mut payload).is_err() {
-        return 0;
-    }
-    let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&payload) else {
-        return 0;
-    };
+pub fn check_codex_hook_payload(payload: &serde_json::Value) -> Option<serde_json::Value> {
     let session_dir = resolve_hook_cwd(payload.get("cwd").and_then(|c| c.as_str()));
-    let dir = tool_workdir(&payload, &session_dir, "tool_name", "tool_input");
-    if let Some(out) = codex_hook_denial(&payload, &Policy::load_for(&dir), &dir) {
-        println!("{out}");
-    }
-    0
-}
-
-pub fn run_muse_hook_check() -> i32 {
-    run_codex_hook_check()
+    let dir = tool_workdir(payload, &session_dir, "tool_name", "tool_input");
+    codex_hook_denial(payload, &Policy::load_for(&dir), &dir)
 }
 
 fn codex_hook_denial(
@@ -6976,11 +6971,6 @@ fn codex_hook_denial(
     }
     let tool = payload.get("tool_name").and_then(|t| t.as_str());
     let command = command_haystack(payload.get("tool_input"));
-    if tool.is_some_and(|tool| is_shell_tool(tool) || tool == "Monitor")
-        && shell_reads_env(&command, 0)
-    {
-        return Some(pre_tool_use_deny_output(ENV_READ_REASON));
-    }
     let caller = PrivilegeCaller::from_env().or_else(|| {
         payload
             .get("sessionId")
@@ -7164,6 +7154,16 @@ pub fn evaluate_hook_with_caller(
     let Some(event) = CanonicalEvent::parse(event) else {
         return Verdict::allow();
     };
+    if event == CanonicalEvent::PreToolUse
+        && tool.is_some_and(|tool| is_shell_tool(tool) || tool == "Monitor")
+        && shell_reads_env(command, 0)
+    {
+        return Verdict {
+            action: Action::Block,
+            reason: Some(ENV_READ_REASON.to_string()),
+            message_to: None,
+        };
+    }
     let input = PolicyInput {
         event,
         tool,
@@ -7554,6 +7554,9 @@ fn foreign_restore_block(
 ) -> Option<Verdict> {
     let repo_root = find_primary_repo_root(effective_cwd)?;
     let dirty_owners = load_dirty_owners(&repo_root);
+    if dirty_owners.is_empty() {
+        return None;
+    }
 
     for path_str in paths {
         let raw_abs = effective_cwd.join(path_str);
@@ -7563,21 +7566,21 @@ fn foreign_restore_block(
         };
         let rel_norm = rel_path.to_string_lossy().into_owned();
 
+        let Some(authors) = dirty_owners.get(&rel_norm) else {
+            // unobserved dirt has no author receipt; allow without spawning git.
+            continue;
+        };
+
+        if authors.is_empty() {
+            continue;
+        }
+
         if !is_git_tracked_path(&repo_root, &rel_norm) {
             continue;
         }
 
         if !is_git_dirty_path(&repo_root, &rel_norm) {
             let _ = clear_dirty_owner(&repo_root, &rel_norm, None);
-            continue;
-        }
-
-        let Some(authors) = dirty_owners.get(&rel_norm) else {
-            // unobserved dirt has no author receipt; allow rather than guess.
-            continue;
-        };
-
-        if authors.is_empty() {
             continue;
         }
 
@@ -10741,9 +10744,9 @@ say = "recursive deletion is guarded"
             assert_eq!(eval(tmp_cwd, "rm -rf './sub'").action, Action::Allow);
 
             let home = tm_machine::paths::login_home_dir().unwrap();
-            let home = home.to_string_lossy().to_string();
-            let session = format!("{home}/team-machine");
-            let parent = format!("{home}/.cache/one/sdk-bindings");
+            let home = home.display().to_string();
+            let session = format!("{home}/tm-policy-fixture/checkout");
+            let parent = format!("{home}/tm-policy-fixture/sdk-bindings");
             assert_eq!(
                 eval(&session, &format!("cd {parent} && rm -rf 27.1-example")).action,
                 Action::Allow

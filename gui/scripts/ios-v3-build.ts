@@ -195,8 +195,6 @@ async function runJob(job: Job) {
         ...process.env,
         ...environment,
         TM_BOOT_SMOKE_NO_WINDOW: '1',
-        // let the ~2m phone-build boot smoke go one over the simulator cap so two active test runs never discard a finished build.
-        ...(Number.isInteger(policy.simulators) && policy.simulators > 0 && { SIM_CLAIM_MAX: String(policy.simulators + 1) }),
         PATH: `/opt/homebrew/bin:${process.env.PATH ?? ''}`,
       },
     }).exited

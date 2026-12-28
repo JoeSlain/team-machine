@@ -1542,7 +1542,7 @@ fn process_has_children(pid: u32) -> bool {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn process_has_children(pid: u32) -> bool {
-    let Ok(out) = std::process::Command::new("ps")
+    let Ok(out) = tm_machine::program::command("ps")
         .args(["-axo", "ppid="])
         .output()
     else {
