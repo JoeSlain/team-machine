@@ -1,9 +1,8 @@
 import { memo, useCallback, useEffect, useRef, useState } from 'react'
-import { style, useRouter } from 'one'
-import { useMacStartupSettled } from '~/features/tm/macLaunchState'
+import { style } from 'one'
 import { IS_MACOS } from '~/features/tm/platform'
 import { isLive } from '~/features/tm/sessionView'
-import { useTeamMachineConnection, useTeamMachineSessions } from '~/features/tm/store'
+import { useTeamMachineConnection } from '~/features/tm/store'
 import { useAppSkinId } from '~/interface/skins/skinPref'
 import { Search } from '~/interface/icons/lucide'
 import { column, fill, row } from '~/interface/layout'
@@ -13,9 +12,7 @@ import { sidebarChatView, useChatFilters, useChatView } from '../../chatView'
 import { Glass } from '~/ui/Glass'
 import { OverviewGrid } from '../../OverviewGrid'
 import { ChatNoticeCard, ConnectionNoticeRow, useConnectionNotice } from '../../ConnectionNotice'
-import { TaskSlotsSheet } from '../../TaskSlotsSheet'
 import { useShellOverviewCards } from '../../useShellOverviewCards'
-import { useStaffedLanes } from '../../useStaffedLanes'
 import { SnoozeSheet } from '~/interface/tm/SnoozeSheet'
 import { useNeedsAttention } from '../../useNeedsAttention'
 import { MessageSearchResults } from '../../MessageSearchResults'
@@ -76,16 +73,7 @@ export const ChatsSidebar = memo(function ChatsSidebar({ onOpenSession: onSelect
   const showHeader = !wide
   const inlineSearch = !wide
   const [searchQuery, setSearchQuery] = useState('')
-  const router = useRouter()
   const openWindow = useWorkspaceWindow()
-  const startupSettled = useMacStartupSettled()
-  const { rows } = useTeamMachineSessions(focused)
-  const { tasks, lanes: slotLanes } = useStaffedLanes(rows, focused && startupSettled)
-  const [slotsEditor, setSlotsEditor] = useState<{ laneId: string; seatNumber?: number }>()
-  const slotLane = slotsEditor && tasks.find((task) => task.id === slotsEditor.laneId)
-  const openSlotsEditor = useCallback((laneId: string, seatNumber?: number) => {
-    setSlotsEditor({ laneId, seatNumber })
-  }, [])
   const openDetachedChat = useCallback((id: string) => openWindow({ kind: 'chat', id }), [openWindow])
   const live = cards.filter((card) => isLive(card.session)).length
   const pointerInListRef = useRef(false)
@@ -158,8 +146,6 @@ export const ChatsSidebar = memo(function ChatsSidebar({ onOpenSession: onSelect
           onOpenSession={onSelect}
           onDoubleTapSession={IS_MACOS ? openDetachedChat : undefined}
           searchQuery={searchQuery}
-          slotLanes={slotLanes}
-          onConfigureSlots={openSlotsEditor}
           topInset={listTopInset}
           bottomInset={IS_MACOS ? 52 : 0}
           onRefresh={retro ? reconnect : undefined}
@@ -173,24 +159,6 @@ export const ChatsSidebar = memo(function ChatsSidebar({ onOpenSession: onSelect
         ) : null}
       </div>
       <SnoozeSheet {...attention.snoozeSheet} />
-      {slotLane && slotsEditor ? (
-        <TaskSlotsSheet
-          lane={slotLane}
-          tasks={tasks}
-          sessions={rows}
-          seatNumber={slotsEditor.seatNumber}
-          open
-          onClose={() => setSlotsEditor(undefined)}
-          onOpenTask={(id) => {
-            setSlotsEditor(undefined)
-            router.push({ pathname: '/task/[id]', params: { id } })
-          }}
-          onOpenSession={(id) => {
-            setSlotsEditor(undefined)
-            onSelect(id)
-          }}
-        />
-      ) : null}
     </div>
   )
 })

@@ -52,7 +52,6 @@ export const OVERVIEW_GROUP_SEPARATOR_HEIGHT = 32
 export const OVERVIEW_GROUP_GAP = IS_MOBILE ? 15 : 0
 // the folder name sits low in its row, with this much more air above it
 // a lane's next open seat: one quiet 30pt line under its lead
-export const OVERVIEW_SLOT_ROW_HEIGHT = 30
 
 // a source list row is inset 10pt to match macOS NSTableView's rounded selection pill,
 // the sidebar tab strip, and the search bar, and pads its text evenly on both sides;

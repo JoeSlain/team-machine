@@ -7,7 +7,6 @@ import {
   groupMembersPreview,
   moveFallback,
   orderedEffortLevels,
-  slotEffortTag,
   suggestedNextFallback,
   type WhoFallbackEntry,
 } from './launchWho'
@@ -149,6 +148,5 @@ describe('launchWho', () => {
       'Hard',
       'Max',
     ])
-    expect(slotEffortTag('standard')).toBe('Std')
   })
 })

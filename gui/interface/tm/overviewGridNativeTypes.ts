@@ -5,7 +5,6 @@ import type { SessionRow } from '~/features/tm/zeroSchema'
 import type { ReactNode, RefObject } from 'react'
 import type { VirtualListProps } from 'one'
 import type { Value } from 'one/values'
-import type { LaneSlots } from '~/features/tasks/taskSlots'
 import type { PendingReparent } from './mobile/multiSelection'
 import type { ShadowScheme } from './style'
 import type { AttentionEntry, AttentionKind } from './needsAttention'
@@ -80,8 +79,6 @@ export type OverviewGridProps = {
   // publish visible session order so a pushed chat's right-edge swipe walks
   // the exact main list the user came from.
   publishMainOrder?: boolean
-  slotLanes?: readonly LaneSlots[]
-  onConfigureSlots?: (laneId: string, seatNumber?: number) => void
   // sessions that need the person, drawn as a section above the groups
   attention?: readonly AttentionEntry[]
 }
@@ -149,23 +146,6 @@ export type OverviewListSharedItem = {
   detail?: string
   target?: string
   retry?: boolean
-}
-
-export type OverviewListSlotItem = {
-  type: 'slot'
-  id: string
-  laneId: string
-  number: number
-  // its lead's depth plus one, so it sits on the lead's child column
-  depth: number
-  title?: string
-  detail?: string
-  paused?: boolean
-  pausedCount?: number
-  group?: string
-  effort?: string
-  // open seats after this one
-  more: number
 }
 
 export type OverviewListCardItem = {
@@ -237,5 +217,4 @@ export type OverviewListItem =
   | OverviewListCardItem
   | OverviewListChildItem
   | OverviewListWorkflowItem
-  | OverviewListSlotItem
   | OverviewListSharedItem

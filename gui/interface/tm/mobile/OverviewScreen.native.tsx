@@ -96,7 +96,6 @@ import { ClockScope, useClockScope, useNowTick } from '../useNowTick'
 import { OverviewGrid } from '../OverviewGrid'
 import { usePipOverlayModal } from '../SharedMobileComposer'
 import { useStaffedLanes } from '../useStaffedLanes'
-import { SlotsSheet } from './next/SlotsSheet.native'
 import { FEED_CARD_ROW_HEIGHT, FeedCardRow } from './next/FeedList.native'
 import { FleetSheet } from './overview/FleetSheet.native'
 import { FLEET_PANELS, type FleetPanel } from './overview/fleetMenu'
@@ -505,7 +504,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
   const connected = useTeamMachineConnected()
   const onboardingSyncLoaded = useTeamMachineOnboardingSyncLoaded()
   const readBoardRows = useTeamMachineBoardRowReader()
-  const { openCloseReason, openTask } = useFloatingPip()
+  const { openCloseReason } = useFloatingPip()
   const connectionState = useTeamMachineConnection()
   const cloudTransport = useCloudTransportStatus()
   const connection = connectionState.connection
@@ -1315,17 +1314,9 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
     openSiblingSheet('child', '', id)
   })
 
-  const { tasks: slotTasks, lanes: slotLanes } = useStaffedLanes(sessionRows, boardActive)
   const [fleetPanel, setFleetPanel] = useState<FleetPanel>()
   const closeFleetPanel = useCallback(() => setFleetPanel(undefined), [])
-  const [slotsEditor, setSlotsEditor] = useState<{ laneId: string; seatNumber?: number; open: boolean; visit: number }>()
-  const slotLane = slotsEditor && slotTasks.find((task) => task.id === slotsEditor.laneId)
-  const openSlotsEditor = useCallback((laneId: string, seatNumber?: number) => {
-    setSlotsEditor((previous) => ({ laneId, seatNumber, open: true, visit: (previous?.visit ?? 0) + 1 }))
-  }, [])
-  const closeSlotsEditor = useCallback(() => {
-    setSlotsEditor((current) => current && { ...current, open: false })
-  }, [])
+  const staffedLanes = useStaffedLanes(sessionRows, boardActive && fleetPanel === 'fleet-slots')
 
   // The one boundary that reveals a chat from the overview. Every caller routes
   // through the consumed root intent, so opening a chat never adds a stack card
@@ -1773,12 +1764,10 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
         onRefresh={handleRefresh}
         refreshing={refreshing}
         emptyProjects={emptyProjects}
-        slotLanes={slotLanes}
-        onConfigureSlots={openSlotsEditor}
         publishMainOrder
       />
     ),
-    [attention.entries, boardActive, displayCards, boardSelectedId, centerSessionRequest, clearFilters, detailShown, effectiveTargetId, emptyProjects, filters, getBoardMenuActions, handleNewChatInWorkspace, handleRefresh, launchableWorkspaceKeys, onAddSession, onBoardContentLayout, onCloseSession, onDoubleTapSession, onOpenSession, onSelectSession, onStartVoice, openSlotsEditor, paneBg, recentlyClosedCards, deferredSearchText, refreshing, selectedId, slotLanes, sortMode, stuckCards, wideChatSessionId]
+    [attention.entries, boardActive, displayCards, boardSelectedId, centerSessionRequest, clearFilters, detailShown, effectiveTargetId, emptyProjects, filters, getBoardMenuActions, handleNewChatInWorkspace, handleRefresh, launchableWorkspaceKeys, onAddSession, onBoardContentLayout, onCloseSession, onDoubleTapSession, onOpenSession, onSelectSession, onStartVoice, paneBg, recentlyClosedCards, deferredSearchText, refreshing, selectedId, sortMode, stuckCards, wideChatSessionId]
   )
 
   // the non-daemon transport's status, over the board's top trailing corner.
@@ -2357,7 +2346,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
           <FleetSheet
             key={fleetPanel}
             panel={fleetPanel}
-            lanes={slotLanes}
+            lanes={staffedLanes}
             sessions={sessionRows}
             preferredSessionId={effectiveTargetId ?? defaultChat.sessionId}
             preferredMachineId={effectiveSession?.machine_id ?? undefined}
@@ -2366,25 +2355,6 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
           />
         ) : null}
         <SnoozeSheet {...attention.snoozeSheet} />
-        {slotLane && slotsEditor ? (
-          <SlotsSheet
-            key={slotsEditor.visit}
-            lane={slotLane}
-            tasks={slotTasks}
-            sessions={sessionRows}
-            seatNumber={slotsEditor.seatNumber}
-            open={slotsEditor.open}
-            onClose={closeSlotsEditor}
-            onOpenTask={(id) => {
-              closeSlotsEditor()
-              openTask(id)
-            }}
-            onOpenSession={(id) => {
-              closeSlotsEditor()
-              onOpenSession(id)
-            }}
-          />
-        ) : null}
       </div>
     </AgentPauseProvider>
   )

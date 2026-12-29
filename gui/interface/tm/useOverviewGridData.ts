@@ -11,7 +11,7 @@ import {
   withAttentionSection,
   withFoldedNeeds,
 } from './overviewGridNativeModel'
-import type { OverviewGridProps, OverviewListItem, OverviewListSlotItem } from './overviewGridNativeTypes'
+import type { OverviewGridProps, OverviewListItem } from './overviewGridNativeTypes'
 import { useHeldOverviewCards } from './useHeldOverviewCards'
 import { searchOverview } from './overviewSearchModel'
 import { useHeldValue } from './mobile/useStableMenuActions'
@@ -79,22 +79,6 @@ function sameOverviewListItem(a: OverviewListItem, b: OverviewListItem): boolean
         a.workspaceGroupKey === o.workspaceGroupKey &&
         a.collapsed === o.collapsed &&
         a.count === o.count
-      )
-    }
-    case 'slot': {
-      const o = b as typeof a
-      return (
-        a.id === o.id &&
-        a.laneId === o.laneId &&
-        a.number === o.number &&
-        a.depth === o.depth &&
-        a.title === o.title &&
-        a.detail === o.detail &&
-        a.paused === o.paused &&
-        a.pausedCount === o.pausedCount &&
-        a.group === o.group &&
-        a.effort === o.effort &&
-        a.more === o.more
       )
     }
     case 'shared': {
@@ -170,7 +154,6 @@ type UseOverviewGridDataParams = Pick<
   | 'searchQuery'
   | 'orderResetKey'
   | 'emptyProjects'
-  | 'slotLanes'
   | 'attention'
 >
 
@@ -182,7 +165,6 @@ export function useOverviewGridData({
   searchQuery = '',
   orderResetKey,
   emptyProjects = [],
-  slotLanes,
   attention,
 }: UseOverviewGridDataParams) {
   // one held order shared with the web grid: it holds slots in a ref, so a
@@ -259,46 +241,8 @@ export function useOverviewGridData({
       grouping === 'project' ? visibleEmptyProjects : [],
       putAwayBefore(putAwayDays, nowMs()),
     )
-    let nextItems = items = withFoldedNeeds(items, attention ?? [])
-    if (!isFiltered && !searchQuery.trim()) {
-      // a lane's next open seat sits under its lead's chat; running workers
-      // already show as chats, and configuring the seat reveals the one after.
-      const slotsByLead = new Map<string, Omit<OverviewListSlotItem, 'depth'>>()
-      for (const { lane, rule, series, allSeats, occupied, paused, leadSession } of slotLanes ?? []) {
-        if (!leadSession) continue
-        const firstOpen = Math.trunc(occupied)
-        const next = allSeats[firstOpen]
-        if (!next && !paused) continue
-        const holdDetail = next && (next.state === 'blocked' || next.state === 'waiting') ? next.detail : undefined
-        slotsByLead.set(leadSession.id, {
-          type: 'slot',
-          id: lane.id,
-          laneId: lane.id,
-          number: next?.number ?? 1,
-          title: paused ? undefined : next?.series?.task.title,
-          detail: paused ? undefined : holdDetail,
-          paused,
-          pausedCount: paused ? Math.max(rule.max ?? 0, series.length) || undefined : undefined,
-          group: rule.group || undefined,
-          effort: next?.series?.effort || rule.effort || undefined,
-          more: Math.max(0, allSeats.length - firstOpen - 1),
-        })
-      }
-      if (slotsByLead.size) {
-        const depth = (item: OverviewListItem) => (item.type === 'child' ? item.depth : item.type === 'card' ? 0 : -1)
-        const placed: OverviewListItem[] = []
-        for (let index = 0; index < items.length; index++) {
-          const item = items[index]
-          placed.push(item)
-          const slot = (item.type === 'card' || item.type === 'child') && slotsByLead.get(item.card.sessionId)
-          if (!slot) continue
-          const leadDepth = depth(item)
-          while (index + 1 < items.length && depth(items[index + 1]) > leadDepth) placed.push(items[++index])
-          placed.push({ ...slot, depth: leadDepth + 1 })
-        }
-        nextItems = placed
-      }
-    }
+    items = withFoldedNeeds(items, attention ?? [])
+    let nextItems = items
     if (grouping !== 'project') {
       nextItems = groupItemsByFacet(withAttentionMarks(nextItems, visibleAttention ?? []), grouping, heldCards, readFacet, effectiveCollapsed)
     } else if (visibleAttention) {
@@ -315,7 +259,7 @@ export function useOverviewGridData({
       // this change opened or closed a group, so the list animates it
       toggled: !!previous && previous.collapsed !== effectiveCollapsed,
     }
-  }, [attention, attentionPlacement, effectiveCollapsed, grouping, heldCards, isFiltered, readFacet, putAwayDays, sharedLinks, visibleAttention, visibleRecentlyClosed, visible, visibleStuckCards, searchQuery, slotLanes, visibleEmptyProjects])
+  }, [attention, attentionPlacement, effectiveCollapsed, grouping, heldCards, isFiltered, readFacet, putAwayDays, sharedLinks, visibleAttention, visibleRecentlyClosed, visible, visibleStuckCards, searchQuery, visibleEmptyProjects])
   const listItems = held.items
 
   return {

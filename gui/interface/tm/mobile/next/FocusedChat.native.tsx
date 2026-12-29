@@ -107,9 +107,7 @@ import { WidgetPageList } from './widgets/WidgetPageScreen.native'
 import { WidgetDashboard } from './widgets/WidgetDashboard.native'
 import { BoardActivity, BoardAttachments, BoardSettings } from './BoardChatPanes.native'
 import type { ChatBoardTarget } from '../RecentSharesRow'
-import { SlotsSheet } from './SlotsSheet.native'
 import { SnoozeSheet } from '../../SnoozeSheet'
-import { useStaffedLanes } from '../../useStaffedLanes'
 import { CodeView } from './CodeView.native'
 import { FeedList, type FeedFilter } from './FeedList.native'
 import { Fleet } from './Fleet.native'
@@ -2088,16 +2086,10 @@ function DockButton({
 type BoardSessionsSnapshot = {
   cards: OverviewCard[]
   spawnTargets: ReturnType<typeof useSpawnMenuItems>['spawnTargets']
-  rows: readonly SessionRow[]
-  tasks: ReturnType<typeof useStaffedLanes>['tasks']
-  lanes: ReturnType<typeof useStaffedLanes>['lanes']
 }
 const EMPTY_BOARD_SESSIONS: BoardSessionsSnapshot = {
   cards: NO_CARDS,
   spawnTargets: [],
-  rows: [],
-  tasks: [],
-  lanes: [],
 }
 
 // keep the grid mounted while hidden, but subscribe to live board data only while in use.
@@ -2142,12 +2134,10 @@ const BoardSessionsBridge = memo(function BoardSessionsBridge({
       viewedAtBySession,
     ],
   )
-  const { rows } = sessions
-  const { tasks, lanes } = useStaffedLanes(rows)
   const { spawnTargets } = useSpawnMenuItemsForRows(overviewRows)
   useLayoutEffect(() => {
-    onSnapshot({ cards, spawnTargets, rows, tasks, lanes })
-  }, [cards, lanes, onSnapshot, rows, spawnTargets, tasks])
+    onSnapshot({ cards, spawnTargets })
+  }, [cards, onSnapshot, spawnTargets])
   return null
 })
 
@@ -2180,7 +2170,7 @@ const BoardSessions = memo(function BoardSessions({
   siblingSheetRef,
 }: Pick<NextBoardHostProps, 'openId' | 'onOpen' | 'familyVisit' | 'siblingSheetRef'> & { active: boolean }) {
   const [snapshot, setSnapshot] = useState(EMPTY_BOARD_SESSIONS)
-  const { cards, spawnTargets, rows: sessionRows, tasks: slotTasks, lanes: slotLanes } = snapshot
+  const { cards, spawnTargets } = snapshot
   const sessionCards = useMemo(() => (familyVisit ? familyCards(cards, openId) : cards), [cards, familyVisit, openId])
   const centerRequest = useMemo(() => (familyVisit ? { sessionId: openId, token: familyVisit } : undefined), [familyVisit, openId])
   const emptyProjects = useMemo(() => emptyBoardProjects(spawnTargets), [spawnTargets])
@@ -2193,17 +2183,9 @@ const BoardSessions = memo(function BoardSessions({
     if (target?.treeId) siblingSheetRef.current?.open('new-chat', '', undefined, 'replace', target)
   }, [siblingSheetRef, spawnTargets])
   const attention = useNeedsAttention(sessionCards, openId, false)
-  const [slotsEditor, setSlotsEditor] = useState<{ laneId: string; seatNumber?: number; open: boolean; visit: number }>()
-  const slotLane = slotsEditor && slotTasks.find((task) => task.id === slotsEditor.laneId)
-  const openSlotsEditor = useCallback((laneId: string, seatNumber?: number) => {
-    setSlotsEditor((previous) => ({ laneId, seatNumber, open: true, visit: (previous?.visit ?? 0) + 1 }))
-  }, [])
-  const closeSlotsEditor = useCallback(() => {
-    setSlotsEditor((current) => current && { ...current, open: false })
-  }, [])
   return (
     <AgentPauseProvider cards={active ? cards : NO_CARDS}>
-      {active || slotsEditor?.open ? <BoardSessionsBridge onSnapshot={setSnapshot} /> : null}
+      {active ? <BoardSessionsBridge onSnapshot={setSnapshot} /> : null}
       <OverviewGrid
         groundColor="transparent"
         cards={sessionCards}
@@ -2217,28 +2199,10 @@ const BoardSessions = memo(function BoardSessions({
         emptyProjects={familyVisit ? undefined : emptyProjects}
         launchableWorkspaceKeys={launchableWorkspaceKeys}
         onNewChatInWorkspace={openNewChatInWorkspace}
-        slotLanes={slotLanes}
-        onConfigureSlots={openSlotsEditor}
         attention={attention.entries}
         getSessionMenuActions={attention.getMenuActions}
       />
       <SnoozeSheet {...attention.snoozeSheet} />
-      {slotLane && slotsEditor ? (
-        <SlotsSheet
-          key={slotsEditor.visit}
-          lane={slotLane}
-          tasks={slotTasks}
-          sessions={sessionRows}
-          seatNumber={slotsEditor.seatNumber}
-          open={slotsEditor.open}
-          onClose={closeSlotsEditor}
-          onOpenTask={() => closeSlotsEditor()}
-          onOpenSession={(id) => {
-            closeSlotsEditor()
-            onOpen(id)
-          }}
-        />
-      ) : null}
     </AgentPauseProvider>
   )
 })

@@ -58,18 +58,6 @@ export function orderedEffortLevels(levels: readonly string[] | undefined): { va
     .map((level) => ({ value: level, label: compactEffortLabel(level) }))
 }
 
-// ultra-short effort suffix for the quiet 34pt slot row in Chats ("md, Std").
-export function slotEffortTag(effort: string | undefined): string | undefined {
-  const normalized = effort?.trim().toLowerCase()
-  if (!normalized) return undefined
-  if (normalized === 'standard' || normalized === 'medium') return 'Std'
-  if (normalized === 'light' || normalized === 'low') return 'Light'
-  if (normalized === 'hard' || normalized === 'high') return 'Hard'
-  if (normalized === 'xhigh') return 'XHigh'
-  if (normalized === 'max') return 'Max'
-  return effortDisplayLabel(normalized)
-}
-
 export type ProviderDotTone = 'primary' | 'orange' | 'blue' | 'secondary' | 'purple' | 'green'
 
 export function providerDotTone(providerId: string): ProviderDotTone {

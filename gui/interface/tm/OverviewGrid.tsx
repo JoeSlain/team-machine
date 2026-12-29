@@ -3,7 +3,6 @@ import {
   startTransition,
   use,
   useCallback,
-  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -21,8 +20,6 @@ import { messageWindowQueryLimit } from '~/features/session/selectedMessageWindo
 import { IS_MACOS, IS_MOBILE, IS_WEB } from '~/features/tm/platform'
 import { MESSAGE_PAGE } from '~/features/tm/storeConfig'
 import { messagesBySession } from '~/features/tm/data/message/queries'
-import { Pause } from '~/interface/icons/lucide'
-import { slotEffortTag } from '~/features/tm/launchWho'
 import { cancelScrollUpdate, deferWhileScrolling, useZeroScrollActivity } from '~/features/tm/zero/scrollUpdates'
 import { preloadLiveQueryView, useZeroLiveRuntime } from '~/features/tm/zeroClient'
 import { subscribeForegroundRemint } from '~/features/tm/zeroForegroundRemint'
@@ -36,13 +33,11 @@ import { useAppSkinId } from '~/interface/skins/skinPref'
 import { RETRO_GROUND } from '~/interface/skins/skinTokens'
 
 import {
-  OutlineIndent,
   OverviewAdminRow,
   OverviewChildRow,
-  OverviewSidebarRowsContext,
   OverviewWorkflowRow,
 } from './OverviewAdminRow'
-import { CHILD_TITLE_GAP, OVERVIEW_TOUCH_ROWS, overviewRowSizes, type OverviewRowSizes } from './overviewRowMetrics'
+import { OVERVIEW_TOUCH_ROWS, overviewRowSizes, type OverviewRowSizes } from './overviewRowMetrics'
 import { useDensity } from '~/interface/platform/densityPref'
 import { OverviewGroupSeparator } from './OverviewGroupSeparator'
 import { EmptyState } from './EmptyState'
@@ -51,7 +46,7 @@ import { SubscriptionGate, type LiveSubscriptionGate } from '~/features/tm/liveS
 import { useTeamMachineConnected, useTeamMachineRosterSession, useTeamMachineSessionsRead } from '~/features/tm/store'
 import { preparePhoneChatRead, releasePhoneChatPress } from './mobile/mobileChatOpenIntent'
 import { useFeedHistoryConfig } from './mobile/feedHistoryPref'
-import { GROUP_GAP, LIST_X, LIST_Y, SLOT_ROW_HEIGHT } from './overviewGridNativeConstants'
+import { GROUP_GAP, LIST_X, LIST_Y } from './overviewGridNativeConstants'
 import {
   overviewListItemKey,
   overviewListItemSize,
@@ -76,7 +71,7 @@ import { getConformanceScenario } from '~/features/tm/conformanceScenario'
 import { onTabReselect } from './mobile/tabReselect'
 import { useChoosingSessions, useMultipleSessions, usePendingReparent, type PendingReparent } from './mobile/multiSelection'
 import { useShadowScheme, type ShadowScheme } from './style'
-import { clearingTabBar, column, fill, row, singleLine, textSize } from '~/interface/layout'
+import { clearingTabBar, column, fill, row, textSize } from '~/interface/layout'
 import { RetroTimelinePullSurface, RetroTimelineRefresh, type RetroRefreshHandle } from './RetroTimelineRefresh'
 import { useRetroRefreshTint } from './useRetroUIKit'
 
@@ -117,60 +112,6 @@ const emptyState = style(column, fill, {
   gap: 'var(--c-space-2)',
 })
 const boardGround = style(column, fill)
-// a lane's next seat is one quiet 30pt line on its lead's child column, below
-// session titles in size and ink (dashed square, muted label, subtle trailing +N).
-const slotRow = style(row, fill, {
-  height: SLOT_ROW_HEIGHT,
-  minHeight: SLOT_ROW_HEIGHT,
-  alignItems: 'center',
-  // the outline indent leaves the child title gap, so the slot's square lands on the child title column
-  gap: { default: CHILD_TITLE_GAP, touch: 7 },
-  minWidth: 0,
-  overflow: 'hidden',
-  userSelect: 'none',
-  paddingRight: { default: 16, touch: 13 },
-})
-const slotIconBox = style(row, {
-  width: 12,
-  height: 12,
-  marginRight: { default: 3, touch: 0 },
-  alignItems: 'center',
-  justifyContent: 'center',
-  flexShrink: 0,
-})
-const slotDashedBox = style({
-  width: 12,
-  height: 12,
-  marginRight: { default: 3, touch: 0 },
-  borderRadius: 3,
-  borderWidth: 1.25,
-  borderStyle: 'dashed',
-  borderColor: 'var(--color7)',
-  flexShrink: 0,
-})
-const slotText = style(textSize[1], singleLine, {
-  flex: 1,
-  minWidth: 0,
-  fontFamily: 'system-ui',
-  fontSize: 13,
-  lineHeight: '16px',
-  fontWeight: '400',
-  color: 'var(--color9)',
-})
-const slotLabel = style(slotText, { color: 'var(--color10)' })
-const slotPlaceholder = style(slotText, { color: 'var(--color9)' })
-const slotMorePill = style(textSize[1], singleLine, {
-  flexShrink: 0,
-  fontFamily: 'system-ui',
-  fontSize: 11,
-  lineHeight: '15px',
-  fontWeight: '400',
-  color: 'var(--color8)',
-  backgroundColor: 'var(--color3)',
-  borderRadius: 6,
-  padding: '1px 6px',
-  fontVariantNumeric: 'tabular-nums',
-})
 
 const WINDOW_ROWS_BEYOND_VIEWPORT = 4
 const INITIAL_WINDOW_ROWS = 24
@@ -190,7 +131,6 @@ type BoardRowProps = {
   onLongPressSession?: OverviewGridProps['onLongPressSession']
   getSessionMenuActions?: OverviewGridProps['getSessionMenuActions']
   onOpenSession?: OverviewGridProps['onOpenSession']
-  onConfigureSlots?: OverviewGridProps['onConfigureSlots']
   onCloseSession?: OverviewGridProps['onCloseSession']
   onStartVoice?: OverviewGridProps['onStartVoice']
   onAddSession?: OverviewGridProps['onAddSession']
@@ -219,7 +159,6 @@ const BoardRow = memo(
     onLongPressSession,
     getSessionMenuActions,
     onOpenSession,
-    onConfigureSlots,
     onCloseSession,
     onStartVoice,
     onAddSession,
@@ -234,7 +173,6 @@ const BoardRow = memo(
     retro,
     sizes,
   }: BoardRowProps) {
-    const sidebar = useContext(OverviewSidebarRowsContext)
     const baseCard = 'card' in item ? item.card : undefined
     const selected = useIsValueSelected(selection, baseCard?.sessionId)
     const liveId = liveGate && baseCard && !baseCard.isParked ? baseCard.sessionId : undefined
@@ -280,55 +218,6 @@ const BoardRow = memo(
       content = <OverviewWorkflowRow item={item} />
     } else if (item.type === 'shared') {
       content = <SharedChatRow item={item} testID={rowKey} />
-    } else if (item.type === 'slot') {
-      const open = onConfigureSlots && (() => onConfigureSlots(item.laneId, item.number))
-      const edge = sidebar ? { paddingRight: sidebar.inset + 8 } : undefined
-      const effortTag = slotEffortTag(item.effort)
-      const emptyMeta = [item.group, effortTag].filter(Boolean).join(', ')
-      const trailing = item.paused
-        ? item.pausedCount ? String(item.pausedCount) : undefined
-        : item.more > 0 ? `+${item.more}` : undefined
-      const aria = item.paused
-        ? ['Slots paused', item.pausedCount ? `${item.pausedCount} series` : undefined].filter(Boolean).join(', ')
-        : [
-            item.title ? `Next: ${item.title}` : 'Empty slot',
-            item.detail,
-            emptyMeta || undefined,
-            item.more ? `${item.more} more open` : undefined,
-          ].filter(Boolean).join(', ')
-      const slotMetaText = item.detail || item.group || undefined
-      // one flat text node avoids native flex layout crushing a nested span's sibling to one letter
-      const slotLineText = item.title
-        ? `Next: ${item.title}${slotMetaText ? `, ${slotMetaText}` : ''}`
-        : `Empty slot${emptyMeta ? `, ${emptyMeta}` : ''}`
-      const lines = item.paused ? (
-        <>
-          <OutlineIndent depth={item.depth} />
-          <div {...slotIconBox}>
-            <Pause size={11} color="color7" strokeWidth={2} />
-          </div>
-          <span {...slotPlaceholder}>Slots paused</span>
-          {trailing ? <span {...slotMorePill} aria-hidden>{trailing}</span> : null}
-        </>
-      ) : (
-        <>
-          <OutlineIndent depth={item.depth} />
-          <div {...slotDashedBox} />
-          <span {...(item.title ? slotLabel : slotPlaceholder)}>{slotLineText}</span>
-          {trailing ? <span {...slotMorePill} aria-hidden>{trailing}</span> : null}
-        </>
-      )
-      content = open ? (
-        <UI.Button
-          {...slotRow}
-          style={edge}
-          data-testid={rowKey}
-          aria-label={aria}
-          onClick={open}
-        >
-          {lines}
-        </UI.Button>
-      ) : <div {...slotRow} style={edge} data-testid={rowKey} aria-label={aria}>{lines}</div>
     } else {
       const card = liveCard ?? item.card
       const live = isLive(card.session)
@@ -414,7 +303,6 @@ function boardRowPropsEqual(a: BoardRowProps, b: BoardRowProps): boolean {
     a.onLongPressSession === b.onLongPressSession &&
     a.getSessionMenuActions === b.getSessionMenuActions &&
     a.onOpenSession === b.onOpenSession &&
-    a.onConfigureSlots === b.onConfigureSlots &&
     a.onCloseSession === b.onCloseSession &&
     a.onStartVoice === b.onStartVoice &&
     a.onAddSession === b.onAddSession &&
@@ -483,8 +371,6 @@ export const OverviewGrid = memo(function OverviewGrid({
   active = true,
   emptyProjects,
   publishMainOrder,
-  slotLanes,
-  onConfigureSlots,
   attention,
 }: OverviewGridProps) {
   const listRef = useRef<VirtualListHandle | null>(null)
@@ -530,7 +416,6 @@ export const OverviewGrid = memo(function OverviewGrid({
     searchQuery,
     orderResetKey,
     emptyProjects,
-    slotLanes,
     attention,
   })
   // a retro timeline is one plain table: its section bars sit flush on the rows above
@@ -1003,7 +888,6 @@ export const OverviewGrid = memo(function OverviewGrid({
         onLongPressSession={onLongPressSession}
         getSessionMenuActions={getSessionMenuActions}
         onOpenSession={onOpenSession}
-        onConfigureSlots={onConfigureSlots}
         onCloseSession={onCloseSession}
         onStartVoice={onStartVoice}
         onAddSession={onAddSession}
@@ -1029,7 +913,6 @@ export const OverviewGrid = memo(function OverviewGrid({
     listHandlesSelection,
     onAddSession,
     onCloseSession,
-    onConfigureSlots,
     measureContentRow,
     onDoubleTapSession,
     onLongPressSession,
