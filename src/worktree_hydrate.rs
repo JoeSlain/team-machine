@@ -2482,6 +2482,119 @@ fn should_skip_node_modules_lockfile(relative: &str, donor: &Path, target: &Path
     Ok(lockfile_digest(donor, parent)? != lockfile_digest(target, parent)?)
 }
 
+fn is_bun_workspace_version_line(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix("\"version\"") else {
+        return false;
+    };
+    let Some(rest) = rest.trim_start().strip_prefix(':') else {
+        return false;
+    };
+    let value = rest.trim();
+    let value = value.strip_suffix(',').unwrap_or(value).trim_end();
+    let Some(inner) = value.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return false;
+    };
+    // single-line JSON string literal only; any unescaped quote means multiple tokens on this line.
+    let mut escaped = false;
+    for byte in inner.bytes() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if byte == b'\\' {
+            escaped = true;
+        } else if byte == b'"' {
+            return false;
+        }
+    }
+    !escaped
+}
+
+// workspace release commits rewrite only `"version"` lines under `"workspaces"` in bun.lock,
+// leaving node_modules identical (workspaces are symlinked). Strip those depth-3 lines while
+// preserving `"packages"`, `"catalog"`, `"overrides"`, and depth-4 dependency entries.
+fn hash_bun_lockfile(hasher: &mut aws_lc_rs::digest::Context, buf: &[u8]) {
+    let Ok(text) = std::str::from_utf8(buf) else {
+        hasher.update(buf);
+        return;
+    };
+    let mut depth: usize = 0;
+    let mut in_workspaces = false;
+    let mut in_block_comment = false;
+    for line in text.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if in_workspaces
+            && depth == 3
+            && !in_block_comment
+            && is_bun_workspace_version_line(trimmed)
+        {
+            continue;
+        }
+        hasher.update(line.as_bytes());
+        let entered_workspaces = !in_workspaces
+            && depth == 1
+            && !in_block_comment
+            && trimmed
+                .strip_prefix("\"workspaces\"")
+                .and_then(|rest| rest.trim_start().strip_prefix(':'))
+                .is_some();
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        let mut in_string = false;
+        let mut escaped = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_block_comment {
+                if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    in_block_comment = false;
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'/' && i + 1 < bytes.len() {
+                if bytes[i + 1] == b'/' {
+                    break;
+                }
+                if bytes[i + 1] == b'*' {
+                    in_block_comment = true;
+                    i += 2;
+                    continue;
+                }
+            }
+            match b {
+                b'"' => in_string = true,
+                b'{' => {
+                    depth += 1;
+                    if entered_workspaces && depth == 2 {
+                        in_workspaces = true;
+                    }
+                }
+                b'}' => {
+                    depth = depth.saturating_sub(1);
+                    if in_workspaces && depth <= 1 {
+                        in_workspaces = false;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+}
+
 fn lockfile_digest(root: &Path, parent: &Path) -> Result<String> {
     let mut hasher = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
     // workspace installs inherit the nearest lockfile; an independent install with its own lockfile keeps that scope.
@@ -2501,7 +2614,11 @@ fn lockfile_digest(root: &Path, parent: &Path) -> Result<String> {
             let mut buf = Vec::new();
             file.read_to_end(&mut buf)
                 .with_context(|| format!("read lockfile {}", path.display()))?;
-            hasher.update(&buf);
+            if *name == "bun.lock" {
+                hash_bun_lockfile(&mut hasher, &buf);
+            } else {
+                hasher.update(&buf);
+            }
         }
         if found {
             break;
@@ -5049,5 +5166,62 @@ mod tests {
                 "incremental delta {v2_delta} differed from cold {v2_cold} by more than 1 block ({block})"
             );
         });
+    }
+
+    #[test]
+    fn bun_lock_digest_ignores_workspace_version_bumps_only() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let make = |ws_ver: &str, dep_ver: &str, pkg_ver: &str| {
+            format!(
+                r#"{{
+  "lockfileVersion": 1,
+  "workspaces": {{
+    "": {{
+      "name": "root",
+      "dependencies": {{
+        "version": "{dep_ver}",
+      }},
+    }},
+    "packages/cli": {{
+      "name": "cli",
+      "version": "{ws_ver}",
+      "bin": {{ "cli": "./bin.js" }},
+    }},
+  }},
+  "packages": {{
+    "version": ["version@{pkg_ver}", "", {{}}, "sha512-abc"],
+  }},
+}}
+"#
+            )
+        };
+        fs::write(
+            a.path().join("bun.lock"),
+            make("0.1.4308", "^1.0.0", "1.0.0"),
+        )
+        .unwrap();
+        fs::write(
+            b.path().join("bun.lock"),
+            make("0.1.4312", "^1.0.0", "1.0.0"),
+        )
+        .unwrap();
+        assert!(!should_skip_node_modules_lockfile("node_modules", a.path(), b.path()).unwrap());
+
+        // a dependency literally named "version" at depth 3 must invalidate.
+        fs::write(
+            b.path().join("bun.lock"),
+            make("0.1.4312", "^2.0.0", "1.0.0"),
+        )
+        .unwrap();
+        assert!(should_skip_node_modules_lockfile("node_modules", a.path(), b.path()).unwrap());
+
+        // a package entry change outside workspaces must invalidate.
+        fs::write(
+            b.path().join("bun.lock"),
+            make("0.1.4312", "^1.0.0", "1.0.1"),
+        )
+        .unwrap();
+        assert!(should_skip_node_modules_lockfile("node_modules", a.path(), b.path()).unwrap());
     }
 }
