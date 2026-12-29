@@ -75,6 +75,13 @@ pub(crate) fn prepare(harness: Harness, cwd: &Path, headless: bool) -> Result<Pr
     for &(key, value) in harness.autoupdate_opt_out() {
         defaults.push((key.to_string(), value.into()));
     }
+    if harness == Harness::Muse {
+        // muse 1.5.4 and 1.5.5 never draw a contributor model whose session runs in a separate process.
+        defaults.push((
+            "MUSE_EXPERIMENTAL_TUI_SESSION_PROCESS".to_string(),
+            "off".into(),
+        ));
+    }
     let mut default = |key: &str, value: &str, inherited: bool| {
         if !account_env.contains_key(key) && !(inherited && std::env::var_os(key).is_some()) {
             defaults.push((key.to_string(), value.into()));

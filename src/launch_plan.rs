@@ -2384,7 +2384,7 @@ pub(crate) fn apply_runner_options(
         "muse" => apply_muse_runner_options(
             command,
             options,
-            selected_model_choice(schemas, options).is_some_and(|choice| choice.contributor),
+            selected_model_choice(schemas, options).map(|choice| choice.contributor),
         ),
         "fx" => apply_fx_runner_options(options),
         "opencode" => apply_opencode_runner_options(command, env, options),
@@ -2428,7 +2428,7 @@ fn apply_agy_runner_options(
 fn apply_muse_runner_options(
     command: &mut Vec<String>,
     options: &BTreeMap<String, OptionValue>,
-    contributor_model: bool,
+    contributor_model: Option<bool>,
 ) -> Result<()> {
     reject_unknown_options("muse", options, &["model", "effort", "approval"])?;
     if let Some(model) = option_string(options, "model")?
@@ -2438,12 +2438,13 @@ fn apply_muse_runner_options(
         command.push("--model".to_string());
         command.push(model.to_string());
     }
-    if contributor_model
+    // without the flag muse 1.5.5 runs the standard model as its contributor one, which meta may train on.
+    if let Some(contributor) = contributor_model
         && !has_any_arg(command, &["--contributor-mode"])
         && !has_prefixed_arg(command, "--contributor-mode=")
     {
         command.push("--contributor-mode".to_string());
-        command.push("on".to_string());
+        command.push(if contributor { "on" } else { "off" }.to_string());
     }
     if let Some(effort) = option_string(options, "effort")?
         && !has_any_arg(command, &["--reasoning-effort"])
@@ -4076,6 +4077,14 @@ mod tests {
                 command,
                 vec!["muse".to_string(), "--trust-workspace".to_string()]
             );
+
+            // a standard model passes the private-repo check, so it must never run as a contributor one.
+            for (contributor, mode) in [(false, "off"), (true, "on")] {
+                let mut command = vec!["muse".to_string()];
+                apply_muse_runner_options(&mut command, &BTreeMap::new(), Some(contributor))
+                    .expect("a catalog model is a valid muse launch");
+                assert_eq!(command[1..3], ["--contributor-mode", mode]);
+            }
         }
 
         // builds a snapshot rooted at a temp TM_HOME holding one claude account and a `fable-low` runner naming

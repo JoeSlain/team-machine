@@ -398,7 +398,7 @@ fn with_publication(
                 Some(count) => {
                     // a positive count answered fully means every tip is present, so the proof root lists exactly what the
                     // tip list would for one lookup instead of thousands. without a root the tip list answers the slower way.
-                    let (exclusions, alternate) = match publication.proof.as_ref() {
+                    let (exclusions, alternate) = match publication.proof(path, remotes) {
                         Some(proof) => (
                             std::slice::from_ref(&proof.sha),
                             Some(Path::new(&proof.store)),
@@ -1080,15 +1080,27 @@ struct RemotePublication {
     /// `(remote, url, default_head_sha)` for lazy default-branch fetching when local objects cannot prove publication.
     default_fetch_targets: Vec<(String, String, String)>,
     tag_sources: Vec<Arc<RemoteAdvertisement>>,
-    /// the exclusion root for the full walk, if the scan could write one. a missing root leaves publication
-    /// unknown, never published.
-    proof: Option<ProofRoot>,
+    /// the exclusion root for the full walk, if the scan could write one. lazily computed so clean checkouts
+    /// answered by tip or default-branch fast paths avoid creating a temp store and running `git hash-object`.
+    proof: OnceLock<Option<ProofRoot>>,
     has_remotes: bool,
     complete: bool,
 }
 
 impl RemotePublication {
-    fn load_tags(&mut self, path: &Path, remotes: &RemoteRefs) -> bool {
+    fn proof(&self, path: &Path, remotes: &RemoteRefs) -> Option<&ProofRoot> {
+        self.proof
+            .get_or_init(|| match remotes.proof_root(&self.tips) {
+                Ok(proof) => Some(proof),
+                Err(error) => {
+                    tracing::warn!(path = %path.display(), %error, "scan proof root unwritable");
+                    None
+                }
+            })
+            .as_ref()
+    }
+
+    fn load_tags(&mut self) -> bool {
         if self.tag_sources.is_empty() {
             return false;
         }
@@ -1101,38 +1113,41 @@ impl RemotePublication {
         self.shas.dedup();
         self.tips.sort();
         self.tips.dedup();
-        self.proof = match remotes.proof_root(&self.tips) {
-            Ok(proof) => Some(proof),
-            Err(error) => {
-                tracing::warn!(path = %path.display(), %error, "scan tag proof root unwritable");
-                None
-            }
-        };
+        self.proof.take();
         true
     }
 }
 
-/// every SHA the configured remotes currently advertise, plus whether every remote answered. a positive
-/// unpublished count is exact only when the answer is complete and every advertised SHA exists locally.
-fn remote_publication(path: &Path, remotes: &RemoteRefs) -> Option<RemotePublication> {
+fn configured_remotes(path: &Path) -> Option<Vec<String>> {
     let configured = git_checked(path, &["remote"]).ok()?;
-    let configured = configured
-        .lines()
-        .map(str::trim)
-        .filter(|remote| !remote.is_empty())
-        .collect::<Vec<_>>();
+    Some(
+        configured
+            .lines()
+            .map(str::trim)
+            .filter(|remote| !remote.is_empty())
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
+/// every SHA the selected remotes currently advertise, plus whether all of them answered.
+fn remote_publication_for(
+    path: &Path,
+    remotes: &RemoteRefs,
+    selected: &[String],
+) -> RemotePublication {
     let mut shas = Vec::new();
     let mut queue = Vec::new();
     let mut default_heads = Vec::new();
     let mut default_fetch_targets = Vec::new();
     let mut tag_sources = HashMap::new();
     let mut complete = true;
-    let replies = remotes.query(&configured, |remote| {
-        let url = git_checked(path, &["remote", "get-url", remote]).ok()?;
+    let replies = remotes.query(selected, |remote| {
+        let url = git_checked(path, &["remote", "get-url", remote.as_str()]).ok()?;
         let advertisement = remotes.shas(path, url.trim());
         Some((url, advertisement))
     });
-    for (remote, reply) in configured.iter().zip(replies) {
+    for (remote, reply) in selected.iter().zip(replies) {
         let Some((url, advertisement)) = reply else {
             complete = false;
             continue;
@@ -1140,17 +1155,14 @@ fn remote_publication(path: &Path, remotes: &RemoteRefs) -> Option<RemotePublica
         let url = url.trim();
         if let Some(advertisement) = advertisement {
             shas.extend(advertisement.heads.iter().cloned());
-            queue.extend(advertisement.queue.iter().map(|(sha, name)| {
-                (
-                    remote.to_string(),
-                    url.to_string(),
-                    sha.clone(),
-                    name.clone(),
-                )
-            }));
+            queue.extend(
+                advertisement.queue.iter().map(|(sha, name)| {
+                    (remote.clone(), url.to_string(), sha.clone(), name.clone())
+                }),
+            );
             if let Some(head_sha) = advertisement.head.as_ref() {
                 default_heads.push(head_sha.clone());
-                default_fetch_targets.push((remote.to_string(), url.to_string(), head_sha.clone()));
+                default_fetch_targets.push((remote.clone(), url.to_string(), head_sha.clone()));
             }
             if !advertisement.tag_lines.is_empty() {
                 tag_sources.insert(url.to_owned(), advertisement);
@@ -1164,27 +1176,24 @@ fn remote_publication(path: &Path, remotes: &RemoteRefs) -> Option<RemotePublica
     let tips = shas.clone();
     default_heads.sort();
     default_heads.dedup();
-    // a remote advertising no refs yields a parentless root, so the walks count the whole history against
-    // it, as with an empty exclusion list. only a store failure leaves no proof, and that tree reads
-    // unknown, never published.
-    let proof = match remotes.proof_root(&tips) {
-        Ok(proof) => Some(proof),
-        Err(error) => {
-            tracing::warn!(path = %path.display(), %error, "scan proof root unwritable");
-            None
-        }
-    };
-    Some(RemotePublication {
+    RemotePublication {
         shas,
         tips,
         queue,
         default_heads,
         default_fetch_targets,
         tag_sources: tag_sources.into_values().collect(),
-        proof,
-        has_remotes: !configured.is_empty(),
+        proof: OnceLock::new(),
+        has_remotes: !selected.is_empty(),
         complete,
-    })
+    }
+}
+
+/// every SHA the configured remotes currently advertise, plus whether every remote answered. a positive
+/// unpublished count is exact only when the answer is complete and every advertised SHA exists locally.
+fn remote_publication(path: &Path, remotes: &RemoteRefs) -> Option<RemotePublication> {
+    let configured = configured_remotes(path)?;
+    Some(remote_publication_for(path, remotes, &configured))
 }
 
 fn unpublished_count(
@@ -1193,12 +1202,12 @@ fn unpublished_count(
     publication: &mut RemotePublication,
     head: &str,
 ) -> Result<Option<u32>> {
-    let mut by_sha = unpublished_by_sha(path, publication, head)?;
+    let mut by_sha = unpublished_by_sha(path, remotes, publication, head)?;
     if by_sha == Some(0) {
         return Ok(by_sha);
     }
     if remotes.ensure_default_branches_fetched(path, &publication.default_fetch_targets) {
-        by_sha = unpublished_by_sha(path, publication, head)?;
+        by_sha = unpublished_by_sha(path, remotes, publication, head)?;
         if by_sha == Some(0) {
             return Ok(by_sha);
         }
@@ -1264,12 +1273,12 @@ fn unpublished_count(
         }
         patch_tips.extend(queued_carrier_tips(path, publication, &fetched, &decided));
     }
-    let landed = patches_published(path, &patch_tips, &source, publication.proof.as_ref());
+    let landed = patches_published(path, &patch_tips, &source, publication.proof(path, remotes));
     if landed {
         return Ok(Some(0));
     }
-    if publication.load_tags(path, remotes) {
-        return unpublished_by_sha(path, publication, head);
+    if publication.load_tags() {
+        return unpublished_by_sha(path, remotes, publication, head);
     }
     Ok(by_sha)
 }
@@ -1593,6 +1602,7 @@ fn retaining_tickets(path: &Path, tips: &[&str]) -> Result<Vec<String>> {
 
 fn unpublished_by_sha(
     path: &Path,
+    remotes: &RemoteRefs,
     publication: &RemotePublication,
     head: &str,
 ) -> Result<Option<u32>> {
@@ -1621,7 +1631,7 @@ fn unpublished_by_sha(
     // the full walk starts from one proof root instead of every advertised tip: the same zero for one
     // lookup instead of thousands. a zero is exact (pruning skips only missing tips); a nonzero count is an
     // upper bound, so the legacy walk below decides it.
-    if let Some(proof) = publication.proof.as_ref() {
+    if let Some(proof) = publication.proof(path, remotes) {
         let root = std::slice::from_ref(&proof.sha);
         if git_excluding(
             path,
@@ -1666,13 +1676,24 @@ pub fn unpublished_local_commits(path: &Path) -> Option<u32> {
 
 impl RemoteRefs {
     pub(crate) fn unpublished_ref_commits(&self, path: &Path, head: &str) -> Option<u32> {
-        let mut publication = remote_publication(path, self)?;
-        if !publication.has_remotes {
+        let configured = configured_remotes(path)?;
+        if configured.is_empty() {
             return git_checked(path, &["rev-list", "--count", head])
                 .ok()?
                 .parse::<u32>()
                 .ok();
         }
+        // ancestry on origin suffices. a queue ticket does not: a result on another remote can
+        // consume it, so evaluate queue records only once with all advertisements in hand.
+        if configured.len() > 1
+            && let Some(origin) = configured.iter().find(|name| *name == "origin")
+        {
+            let refs = remote_publication_for(path, self, std::slice::from_ref(origin));
+            if refs.complete && matches!(unpublished_by_sha(path, self, &refs, head), Ok(Some(0))) {
+                return Some(0);
+            }
+        }
+        let mut publication = remote_publication_for(path, self, &configured);
         unpublished_count(path, self, &mut publication, head).ok()?
     }
 }
@@ -1964,14 +1985,14 @@ mod tests {
         .unwrap();
         git(&work, &["add", "land-ticket.json"]);
         git(&work, &["commit", "-qm", "ticket"]);
-        let ticket_tip = git_checked(&work, &["rev-parse", "HEAD"]).unwrap();
         git(
             &work,
             &["push", "-q", "origin", &format!("HEAD:{reference}")],
         );
-        git(&work, &["reset", "-q", "--hard", &source]);
-        assert_eq!(unpublished_local_commits(&work), Some(0));
+        let unpublished = || RemoteRefs::default().unpublished_ref_commits(&work, &source);
+        assert_eq!(unpublished(), Some(0));
 
+        git(&work, &["checkout", "-q", "--detach", &source]);
         let result_ref = reference.replace("/tickets/", "/results/");
         std::fs::write(
             work.join("land-result.json"),
@@ -1980,24 +2001,19 @@ mod tests {
         .unwrap();
         git(&work, &["add", "land-result.json"]);
         git(&work, &["commit", "-qm", "receipt"]);
+        // a verdict on one remote consumes a ticket still advertised on another.
+        let backup = root.path().join("backup.git");
+        git(root.path(), &["init", "-q", "--bare", "backup.git"]);
         git(
             &work,
-            &[
-                "push",
-                "-q",
-                "origin",
-                &format!("HEAD:{result_ref}"),
-                &format!(":{reference}"),
-            ],
+            &["remote", "add", "backup", backup.to_str().unwrap()],
         );
-        git(&work, &["reset", "-q", "--hard", &source]);
-        assert_ne!(unpublished_local_commits(&work), Some(0));
-
         git(
             &work,
-            &["push", "-q", "origin", &format!("{ticket_tip}:{reference}")],
+            &["push", "-q", "backup", &format!("HEAD:{result_ref}")],
         );
-        assert_ne!(unpublished_local_commits(&work), Some(0));
+        assert_eq!(unpublished(), Some(1));
+        git(&work, &["checkout", "-q", "--detach", &source]);
         std::fs::write(
             work.join("land-result.json"),
             format!("{{\"source\":\"{source}\",\"status\":\"landed\"}}\n"),
@@ -2007,16 +2023,9 @@ mod tests {
         git(&work, &["commit", "-qm", "landed receipt"]);
         git(
             &work,
-            &[
-                "push",
-                "-q",
-                "--force",
-                "origin",
-                &format!("HEAD:{result_ref}"),
-            ],
+            &["push", "-q", "origin", &format!("HEAD:{result_ref}")],
         );
-        git(&work, &["reset", "-q", "--hard", &source]);
-        assert_eq!(unpublished_local_commits(&work), Some(0));
+        assert_eq!(unpublished(), Some(0));
     }
 
     #[test]
@@ -2652,6 +2661,131 @@ mod tests {
             )
             .is_ok(),
             "lazy default-branch fetch must bring remote HEAD when local tips cannot prove publication"
+        );
+    }
+
+    #[test]
+    fn unpublished_ref_commits_short_circuits_on_origin_and_defers_proof_root() {
+        let root = tempfile::tempdir().expect("root");
+        let origin = root.path().join("origin.git");
+        let backup = root.path().join("backup.git");
+        let repo = root.path().join("repo");
+
+        git(
+            root.path(),
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "--initial-branch=main",
+                "origin.git",
+            ],
+        );
+        git(
+            root.path(),
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "--initial-branch=main",
+                "backup.git",
+            ],
+        );
+        init_repo(&repo);
+        git(
+            &repo,
+            &["remote", "add", "origin", origin.to_str().unwrap()],
+        );
+        git(
+            &repo,
+            &["remote", "add", "backup", backup.to_str().unwrap()],
+        );
+        git(&repo, &["push", "-q", "-u", "origin", "main"]);
+
+        // when origin proves zero unpublished commits, secondary remotes are never queried and no proof store is created.
+        let refs = RemoteRefs::default();
+        assert_eq!(refs.unpublished_ref_commits(&repo, "HEAD"), Some(0));
+        assert!(
+            refs.proof_store.get().is_none(),
+            "tip fast path must not allocate a proof store"
+        );
+        {
+            let queried = refs.by_url.lock().unwrap();
+            assert!(queried.contains_key(origin.to_str().unwrap()));
+            assert!(
+                !queried.contains_key(backup.to_str().unwrap()),
+                "origin short-circuit must skip secondary remotes when origin proves publication"
+            );
+        }
+
+        // a commit pushed only to backup (not origin) must still fall through and prove published.
+        std::fs::write(repo.join("backup-only.txt"), "backup\n").unwrap();
+        git(&repo, &["add", "backup-only.txt"]);
+        git(&repo, &["commit", "-qm", "backup only"]);
+        git(
+            &repo,
+            &["push", "-q", "backup", "HEAD:refs/heads/backup-work"],
+        );
+        let refs_backup = RemoteRefs::default();
+        assert_eq!(refs_backup.unpublished_ref_commits(&repo, "HEAD"), Some(0));
+        {
+            let queried = refs_backup.by_url.lock().unwrap();
+            assert!(queried.contains_key(origin.to_str().unwrap()));
+            assert!(queried.contains_key(backup.to_str().unwrap()));
+        }
+
+        // a local commit on neither remote must report the exact positive count across both remotes.
+        std::fs::write(repo.join("unpushed.txt"), "local\n").unwrap();
+        git(&repo, &["add", "unpushed.txt"]);
+        git(&repo, &["commit", "-qm", "local only"]);
+        assert_eq!(
+            RemoteRefs::default().unpublished_ref_commits(&repo, "HEAD"),
+            Some(1)
+        );
+
+        // when origin proves publication, an unreachable secondary remote must not block the zero verdict.
+        let missing = root.path().join("missing.git");
+        git(&repo, &["push", "-q", "origin", "main"]);
+        git(
+            &repo,
+            &["remote", "set-url", "backup", missing.to_str().unwrap()],
+        );
+        let refs_missing_backup = RemoteRefs::default();
+        assert_eq!(
+            refs_missing_backup.unpublished_ref_commits(&repo, "HEAD"),
+            Some(0)
+        );
+        assert!(
+            !refs_missing_backup
+                .by_url
+                .lock()
+                .unwrap()
+                .contains_key(missing.to_str().unwrap())
+        );
+
+        // when origin is unreachable, unpublished work must still fail closed (None), while work on backup proves published.
+        git(
+            &repo,
+            &["remote", "set-url", "backup", backup.to_str().unwrap()],
+        );
+        git(
+            &repo,
+            &["remote", "set-url", "origin", missing.to_str().unwrap()],
+        );
+        std::fs::write(repo.join("unreachable.txt"), "u\n").unwrap();
+        git(&repo, &["add", "unreachable.txt"]);
+        git(&repo, &["commit", "-qm", "unreachable origin"]);
+        assert_eq!(
+            RemoteRefs::default().unpublished_ref_commits(&repo, "HEAD"),
+            None
+        );
+        git(
+            &repo,
+            &["push", "-q", "backup", "HEAD:refs/heads/only-backup"],
+        );
+        assert_eq!(
+            RemoteRefs::default().unpublished_ref_commits(&repo, "HEAD"),
+            Some(0)
         );
     }
 }
