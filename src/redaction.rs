@@ -1049,6 +1049,26 @@ fn credential_field(key: &str) -> bool {
         }
     };
     let key = key.as_bytes();
+    // `cache_key` and the like are ordinary fields; `FAL_KEY` is an environment variable.
+    let environment = key
+        .iter()
+        .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || *byte == b'_');
+    if environment
+        && [
+            "_KEY",
+            "_PAT",
+            "_DSN",
+            "_PASS",
+            "_P8",
+            "_P12",
+            "_CREDENTIALS",
+            "_COOKIES",
+        ]
+        .iter()
+        .any(|suffix| key.ends_with(suffix.as_bytes()))
+    {
+        return true;
+    }
     [
         "api_key",
         "apikey",
@@ -1258,6 +1278,18 @@ mod tests {
                     "[REDACTED:generic-secret-assignment]",
                 ),
                 (
+                    "  EXAMPLE_KEY: 'zq7mk2vx9tlw4rbn8sy',",
+                    "[REDACTED:generic-secret-assignment]",
+                ),
+                (
+                    r#"{"EXAMPLE_KEY_P8":"zq7mk2vx9tlw4rbn8sy"}"#,
+                    "[REDACTED:generic-secret-assignment]",
+                ),
+                (
+                    "EXAMPLE_PASS=zq7mk2vx9tlw4rbn8sy",
+                    "[REDACTED:generic-secret-assignment]",
+                ),
+                (
                     "pem -----BEGIN OPENSSH PRIVATE KEY-----",
                     "[REDACTED:private-key]",
                 ),
@@ -1271,6 +1303,12 @@ mod tests {
                 );
                 assert!(count > 0, "{input:?} did not report a redaction");
             }
+            let env = redact_env_map(&std::collections::BTreeMap::from([
+                ("EXAMPLE_KEY".into(), "zq7mk2vx9tlw4rbn8sy".into()),
+                ("cache_key".into(), "main".into()),
+            ]));
+            assert_eq!(env["EXAMPLE_KEY"], "[REDACTED:credential-field]");
+            assert_eq!(env["cache_key"], "main");
         }
 
         {
