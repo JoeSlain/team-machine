@@ -436,7 +436,8 @@ export function useLaunchForm({
           atTurnEnd: context,
         }),
         flags: [
-          chosen?.length && `--who ${chosen.join(',')}`,
+          // a runner alone starts its default model, so name the one that was picked
+          chosen?.length && `--who ${(runner && !group && !launchChoices.who ? [`model:${runnerOptions.model ?? spawn.profile.model ?? runner}`] : chosen).join(',')}`,
           effort && `${effectiveEffortLevel ? '--effort-level' : '--effort'} ${effort}`,
           intent.account && `--account ${intent.account}`,
           moved && `--machine ${moved}`,

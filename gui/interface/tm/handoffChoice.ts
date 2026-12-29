@@ -26,7 +26,7 @@ const reason = (error: unknown) => error instanceof Error ? error.message : Stri
 
 function askToHandOff({ flags, note }: HandoffPlan) {
   return [
-    `Please hand off when you reach a good stopping point. Write a short handoff file (goal, state, files and branch, exact next step), then run \`tm session respawn "$TM_SESSION"${flags ? ` ${flags}` : ''} --handoff <file>\`. The replacement keeps your name, tasks and children.`,
+    `Please hand off when you reach a good stopping point. Write a handoff file under 4 KB (goal, state, files and branch, exact next step), then run \`tm session respawn "$TM_SESSION"${flags ? ` ${flags}` : ''} --handoff <file>\`. The replacement keeps your name, tasks and children.`,
     note?.trim() ? `Put this in the handoff: ${note.trim()}` : '',
   ].filter(Boolean).join('\n\n')
 }

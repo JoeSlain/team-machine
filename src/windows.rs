@@ -755,21 +755,27 @@ fn reserved_heavy_cores(
         settings.idle_heavy_sample_ms.saturating_mul(2),
     );
     let counted = || counted_heavy(&state.grants).filter(|grant| !lent.contains(&grant.id));
-    // mirror chargedHeavyCores in rules/window.ts for placement, including the saturated-host floor.
-    let max_fraction = if cpu_idle_percent.is_some_and(|idle| idle >= 20.0) {
-        0.5
-    } else {
-        0.25
-    };
+    // mirror chargedHeavyCores in rules/window.ts for placement.
+    let idle = cpu_idle_percent.unwrap_or_default();
     counted()
         // in-process maintenance joins the gate for quiet ordering; its cpu is the daemon's, which measured idle still gates, so counting it would refuse the promotion that replaces it.
         .filter(|grant| !(grant.id.starts_with("maintenance-") && grant.pgid.is_none()))
         .map(|grant| {
-            measured_heavy_cores(state, grant, now_ms)
-                .filter(|&cores| cores <= f64::from(grant.cores) * max_fraction)
-                .map_or(grant.cores, |cores| {
-                    grant.cores.div_ceil(4).max(cores.ceil() as u32)
-                })
+            let Some(avg) = measured_heavy_cores(state, grant, now_ms) else {
+                return grant.cores;
+            };
+            let booked = f64::from(grant.cores);
+            if avg <= booked / 4.0 {
+                grant.cores.div_ceil(4)
+            } else if idle >= 20.0 && avg <= booked / 2.0 {
+                avg.ceil() as u32
+            } else if idle > 30.0 {
+                grant
+                    .cores
+                    .min(avg.ceil().max((2.0 * avg - booked / 2.0).floor()) as u32)
+            } else {
+                grant.cores
+            }
         })
         .chain(
             state

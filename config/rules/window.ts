@@ -460,13 +460,12 @@ export function chargedHeavyCores(
   const avg = measuredHeavyCores(idleSamples, grant, nowMs)
   if (avg === undefined) return reserved
   const floor = Math.ceil(reserved / 4)
-  // when the host has >=20% real CPU idle, grants averaging <=50% of reserved reflect actual demand
-  // (e.g. JOBS=8 in a 24c grant) without discounting hot jobs that dipped briefly (>50%);
-  // under saturation (<20% idle), only discount grants that stayed genuinely quiet (<=25% of reserved).
-  if (cpuIdlePercent != null && cpuIdlePercent >= 20) {
-    return avg <= reserved / 2 ? Math.min(reserved, Math.max(floor, Math.ceil(avg))) : reserved
-  }
-  return avg <= reserved / 4 ? floor : reserved
+  if (avg <= reserved / 4) return floor
+  if (cpuIdlePercent == null || cpuIdlePercent < 20) return reserved
+  if (avg <= reserved / 2) return Math.ceil(avg)
+  if (cpuIdlePercent <= 30) return reserved
+  // with room to spare, ramp back to the full charge between half and three quarters of the booking.
+  return Math.min(reserved, Math.max(Math.ceil(avg), Math.floor(2 * avg - reserved / 2)))
 }
 
 function reservedHeavyCoresMode(
