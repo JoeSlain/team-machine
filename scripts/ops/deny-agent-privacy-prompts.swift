@@ -16,6 +16,7 @@ import CoreML
 import Darwin
 import Foundation
 import ImageIO
+import Security
 import Vision
 
 let dry = CommandLine.arguments.contains("--dry")
@@ -479,6 +480,95 @@ func endDialogHelper(_ windows: [[String: Any]], executable: String, label: Stri
   }
 }
 try endDialogHelper(accessibilityPrompts, executable: "/System/Library/PrivateFrameworks/UniversalAccess.framework/Versions/A/Resources/universalAccessAuthWarn.app/Contents/MacOS/universalAccessAuthWarn", label: "accessibility")
+
+func processStart(_ pid: pid_t) -> Date? {
+  var info = kinfo_proc()
+  var size = MemoryLayout<kinfo_proc>.stride
+  var mib = [CTL_KERN, KERN_PROC, KERN_PROC_PID, pid]
+  guard sysctl(&mib, 4, &info, &size, nil, 0) == 0, size > 0 else { return nil }
+  let start = info.kp_proc.p_starttime
+  return Date(timeIntervalSince1970: Double(start.tv_sec) + Double(start.tv_usec) / 1e6)
+}
+
+// the signature macOS verifies on the running process, never its path or a name it chose for itself.
+func signedBuild(_ pid: pid_t) -> String? {
+  var code: SecCode?
+  var file: SecStaticCode?
+  var signing: CFDictionary?
+  guard SecCodeCopyGuestWithAttributes(nil, [kSecGuestAttributePid: pid] as CFDictionary, [], &code) == errSecSuccess,
+        let code, SecCodeCheckValidity(code, [], nil) == errSecSuccess,
+        SecCodeCopyStaticCode(code, [], &file) == errSecSuccess, let file,
+        SecCodeCopySigningInformation(file, SecCSFlags(rawValue: kSecCSSigningInformation), &signing) == errSecSuccess,
+        let info = signing as? [String: Any],
+        let identifier = info[kSecCodeInfoIdentifier as String] as? String,
+        identifier.range(of: #"^[\w.-]{1,80}\z"#, options: .regularExpression) != nil,
+        let hash = info[kSecCodeInfoUnique as String] as? Data else { return nil }
+  let version = (info[kSecCodeInfoPList as String] as? [String: Any])?["CFBundleVersion"] as? String ?? ""
+  let build = version.range(of: #"^[\w.-]{1,40}\z"#, options: .regularExpression) == nil ? "" : " build \(version)"
+  return "\(identifier)\(build) cdhash \(hash.map { String(format: "%02x", $0) }.joined())"
+}
+
+// the helper's log hides what a dialog is about but names each client that connects to it. syspolicyd connects as
+// the helper starts and shows gatekeeper's checks; any other client connects as it asks.
+func launchServicesRequester(_ helper: pid_t) -> String {
+  guard let started = processStart(helper) else { return "requester not found" }
+  let now = Date()
+  let clock = DateFormatter()
+  clock.locale = Locale(identifier: "en_US_POSIX")
+  clock.dateFormat = "yyyy-MM-dd HH:mm:ssZ"
+  let predicate = "processIdentifier == \(helper) AND ((category == \"connection\" AND eventMessage CONTAINS \".peer[\") OR (category == \"code-evaluation\" AND eventMessage CONTAINS \"startProgressForInfo\") OR (category == \"uiagent\" AND eventMessage BEGINSWITH \"displaying \"))"
+  let spans = [(started.addingTimeInterval(-1), started.addingTimeInterval(10)), (max(started, now.addingTimeInterval(-120)), now.addingTimeInterval(1))]
+  // the scan has 50 seconds in all, so a slow log store costs the attribution and never the answer.
+  let searches = spans.compactMap { from, to -> (Process, Pipe)? in
+    let search = Process()
+    search.executableURL = URL(fileURLWithPath: "/usr/bin/log")
+    search.arguments = ["show", "--style", "ndjson", "--info", "--debug", "--start", clock.string(from: from), "--end", clock.string(from: to), "--predicate", predicate]
+    let output = Pipe()
+    search.standardOutput = output
+    search.standardError = FileHandle.nullDevice
+    guard (try? search.run()) != nil else { return nil }
+    DispatchQueue.global().asyncAfter(deadline: .now() + 15) { if search.isRunning { search.terminate() } }
+    return (search, output)
+  }
+  clock.dateFormat = "yyyy-MM-dd HH:mm:ss.SSSSSSZ"
+  var clients: [(service: String, pid: pid_t, at: Date)] = []
+  var check: Date?
+  var dialogs: [Date: Bool] = [:]
+  for (search, output) in searches {
+    let data = output.fileHandleForReading.readDataToEndOfFile()
+    search.waitUntilExit()
+    for line in data.split(separator: UInt8(ascii: "\n")) {
+      guard let event = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
+            let message = event["eventMessage"] as? String,
+            let at = (event["timestamp"] as? String).flatMap(clock.date) else { continue }
+      switch event["category"] as? String {
+      case "code-evaluation": check = at
+      case "uiagent": dialogs[at] = check.map { at.timeIntervalSince($0) < 1 } ?? false
+      default:
+        guard let match = message.firstMatch(of: #/name=com\.apple\.coreservices\.(code-evaluation|quarantine-resolver)\.peer\[(\d+)\]/#),
+              let pid = pid_t(match.2) else { continue }
+        clients.append((String(match.1), pid, at))
+      }
+    }
+  }
+  // several dialogs may have come and gone, so only a cause they all share belongs to the one still open.
+  guard let shown = dialogs.keys.max(), let isCheck = dialogs[shown],
+        isCheck ? dialogs.values.allSatisfy({ $0 }) : dialogs.count == 1 else { return "requester not found" }
+  let kind = isCheck ? "Gatekeeper check" : "open request"
+  let client = clients.last {
+    $0.at <= shown && (isCheck ? $0.service == "code-evaluation"
+      : $0.service == "quarantine-resolver" && shown.timeIntervalSince($0.at) < 2)
+  }
+  // a pid that started after it connected belongs to another process now.
+  guard let client, let start = processStart(client.pid), start <= client.at else { return "\(kind), requester not found" }
+  return "\(kind) from PID \(client.pid) \(signedBuild(client.pid) ?? "with no valid signature")"
+}
+let launchServicesHelpers = Dictionary(grouping: launchServicesPrompts) { $0[kCGWindowOwnerPID as String] as? Int ?? 0 }
+for (pid, windows) in launchServicesHelpers {
+  // the log never says which window a dialog is, so a stack of them stays unattributed.
+  let requester = windows.count == 1 ? launchServicesRequester(pid_t(pid)) : "requester not found, \(windows.count) dialogs open"
+  for window in windows { print("launch-services window \(window[kCGWindowNumber as String] as? Int ?? 0): \(requester)") }
+}
 try endDialogHelper(launchServicesPrompts, executable: "/System/Library/CoreServices/CoreServicesUIAgent.app/Contents/MacOS/CoreServicesUIAgent", label: "launch-services")
 
 func securityAgentSummary(_ tree: String) -> String {

@@ -682,7 +682,6 @@ pub fn without_lent(state: &WindowState, lent: &std::collections::HashSet<String
 #[derive(Debug, Clone, PartialEq)]
 pub enum Decision {
     Grant,
-    Drain(String),
     Wait(String),
     Refuse(String),
     Unavailable(String),
@@ -1644,7 +1643,7 @@ pub(crate) fn quiet_queue_wait(
     if quiet_is_draining(state, me, policy) {
         let draining = counted_heavy(&state.grants)
             .filter(|grant| me.successor_of.as_deref() != Some(&grant.id));
-        return Some(Decision::Drain(format!(
+        return Some(Decision::Wait(format!(
             "draining {}",
             held_heavy_summary(draining, measured.now_ms)
         )));

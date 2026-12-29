@@ -1613,10 +1613,10 @@ fn run_in_window_terms(
             };
             let decision = if kind == WindowKind::Quiet
                 && !quiet_deferred
-                && let Decision::Wait(current) | Decision::Drain(current) = &decision
+                && let Decision::Wait(current) = &decision
                 && !timed_out()
-                // a loan protects quiet sampling, but an existing heavy job can outlast the loan.
-                && (matches!(queued_decision, Decision::Drain(_))
+                // an earlier queued request can mask a running build in the wait reason.
+                && (windows::quiet_is_draining(&view, me, &policy)
                     || windows::quiet_loan_until_ms(&machine.id, measured.now_ms).is_none())
                 && let Some(reason) =
                     windows::watchdog::contended_wait(state, me, &policy, measured.now_ms, current)
@@ -1698,7 +1698,7 @@ fn run_in_window_terms(
                 Decision::Wait(_) if one_shot => {
                     state.pending.retain(|entry| entry.id != me.id);
                 }
-                Decision::Wait(reason) | Decision::Drain(reason) => {
+                Decision::Wait(reason) => {
                     if let Some(entry) = state.pending.iter_mut().find(|entry| entry.id == me.id) {
                         entry.waiting_for = Some(reason.clone());
                         entry.record_quiet_blocker(
@@ -1842,7 +1842,7 @@ fn run_in_window_terms(
                 not_admitted();
                 return Ok(EXIT_TIMED_OUT);
             }
-            Decision::Wait(reason) | Decision::Drain(reason) => {
+            Decision::Wait(reason) => {
                 // held and waiting ages tick every poll; only a new blocker
                 // is news to the log.
                 let blocker: String = reason.chars().filter(|c| !c.is_ascii_digit()).collect();
