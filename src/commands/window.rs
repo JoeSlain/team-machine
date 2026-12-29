@@ -1235,10 +1235,9 @@ fn run_in_window_terms(
                 load_1m: measured.load_1m,
                 cpu_idle_percent: measured.cpu_idle_percent,
                 io_stalled_processes: measured.io_stalled_processes,
-                // only ranks one machine against others, and this decides for one.
-                io_full_avg60: None,
-                quiet_loan_until_ms: None,
                 quiet_queue,
+                // fleet ranking fields are unused for a local grant.
+                ..Default::default()
             },
             crate::window_policy::Terms {
                 profile: terms.profile.as_deref(),
