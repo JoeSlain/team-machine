@@ -947,6 +947,15 @@ pub struct MachinePolicy {
 }
 
 impl MachinePolicy {
+    /// A heavy job stages files before the worktree guard checks the base floor again.
+    pub(crate) fn heavy_start_free_disk_gib(&self) -> f64 {
+        if self.minimum_free_disk_gib > 0.0 {
+            self.minimum_free_disk_gib + 5.0
+        } else {
+            0.0
+        }
+    }
+
     /// a host that takes no builds and measures beside background work.
     pub(crate) fn measures_only(&self) -> bool {
         self.heavy_windows == 0 && self.quiet_background_jobs

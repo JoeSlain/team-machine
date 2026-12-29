@@ -667,11 +667,8 @@ function gibPair(sample: number, floor: number): [string, string] {
   return [String(sample), String(floor)]
 }
 
-// a build checks the floor again once its files are copied in, so it is let in only with room for them
-const START_GIB = 5
-
 function diskBlocker(measured: AdmitHeavyMeasured, policy: AdmitHeavyPolicy): string | undefined {
-  const needed = policy.minimum_free_disk_gib > 0 ? policy.minimum_free_disk_gib + START_GIB : 0
+  const needed = policy.minimum_free_disk_gib
   if (measured.free_disk_gib != null && measured.free_disk_gib < needed) {
     const on = measured.free_disk_volume ? ` on ${measured.free_disk_volume}` : ''
     const [shown, floor] = gibPair(measured.free_disk_gib, needed)

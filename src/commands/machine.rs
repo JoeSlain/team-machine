@@ -225,6 +225,10 @@ fn policy(machine: Option<&str>, all: bool, json: bool) -> Result<i32> {
         .iter()
         .map(|(id, label, policy)| {
             let mut value = serde_json::to_value(policy).expect("policy serializes");
+            let continuing = super::window::profiled_policy(policy.machine.clone(), None, true);
+            value["heavy_start_free_disk_gib"] = policy.machine.heavy_start_free_disk_gib().into();
+            value["continuing_heavy_start_free_disk_gib"] =
+                continuing.heavy_start_free_disk_gib().into();
             value["machine_id"] = id.clone().into();
             value["label"] = label.clone().into();
             value

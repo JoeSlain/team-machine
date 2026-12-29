@@ -1395,7 +1395,7 @@ pub(crate) fn admission_policy(
         heavy_memory_mib: policy.heavy_memory_mib,
         heavy_unsized_memory_mib_per_core: policy.heavy_unsized_memory_mib_per_core,
         minimum_available_memory_mib: policy.minimum_available_memory_mib,
-        minimum_free_disk_gib: policy.minimum_free_disk_gib,
+        minimum_free_disk_gib: policy.heavy_start_free_disk_gib(),
         minimum_home_free_disk_gib: policy.minimum_home_free_disk_gib,
         maximum_external_disk_used_percent: policy.maximum_external_disk_used_percent,
         whole_host_idle_percent: policy.whole_host_idle_percent,

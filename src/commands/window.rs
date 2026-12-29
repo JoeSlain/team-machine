@@ -171,7 +171,7 @@ fn live_local_agent(machine_id: &str) -> bool {
 }
 
 /// a profile's disk floor applies to both the job volume and home.
-fn profiled_policy(
+pub(super) fn profiled_policy(
     mut policy: crate::config_engine::MachinePolicy,
     profile: Option<&crate::config_engine::WindowProfile>,
     continuing: bool,
@@ -3473,7 +3473,12 @@ fn rank_windows<'a>(
             } else {
                 decision.default_cores(need.narrow)
             };
-            let minimum_free_disk_gib = policy.minimum_free_disk_gib.max(need.min_free_disk_gib);
+            let minimum_free_disk_gib = if heavy {
+                policy.heavy_start_free_disk_gib()
+            } else {
+                policy.minimum_free_disk_gib
+            }
+            .max(need.min_free_disk_gib);
             let minimum_home_free_disk_gib = policy
                 .minimum_home_free_disk_gib
                 .max(need.min_home_free_disk_gib);
