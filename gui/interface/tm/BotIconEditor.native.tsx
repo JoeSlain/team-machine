@@ -4,7 +4,7 @@ import * as UI from 'one/ui'
 import { BOT_SYMBOLS } from '~/interface/icons/botSymbols'
 import { column } from '~/interface/layout'
 import { NativeNote, NativeSection, NativeTextField } from '~/ui/NativeChoice.native'
-import { BOT_COLORS, botColor } from './botIcon'
+import { BOT_COLORS, BOT_ICON_COLUMNS, botColor } from './botIcon'
 import { BOT_ICON_PROMPT, useBotIconEditor, type BotIconEditorProps } from './useBotIconEditor'
 
 const Swift = iOS
@@ -14,7 +14,7 @@ const CELL = 40
 const GLYPH = 22
 const ROW = 44
 const grid = style({
-  display: 'grid', gridTemplateColumns: `repeat(${BOT_COLORS.length}, ${CELL}px)`, gridAutoRows: `${ROW}px`,
+  display: 'grid', gridTemplateColumns: `repeat(${BOT_ICON_COLUMNS}, ${CELL}px)`, gridAutoRows: `${ROW}px`,
   justifyContent: 'space-between', marginInline: -(CELL - GLYPH) / 2,
 })
 const cell = style(column, {
@@ -22,7 +22,7 @@ const cell = style(column, {
   backgroundColor: { default: 'transparent', active: systemColor.tertiarySystemFill },
 })
 const chosenCell = style(cell, { backgroundColor: systemColor.tertiarySystemFill })
-// a single row of dots stands as tall as the field above it
+// each row of dots stands as tall as the field above it
 const DOT_ROW = 36
 const dotGrid = style(grid, { gridAutoRows: `${DOT_ROW}px` })
 const dotCell = style(cell, { height: DOT_ROW })
@@ -37,7 +37,7 @@ export function BotIconEditor(props: BotIconEditorProps) {
         <NativeTextField prompt={BOT_ICON_PROMPT} text={query} onChange={search} />
       </NativeSection>
       <NativeSection>
-        <Swift.Slot height={DOT_ROW}>
+        <Swift.Slot height={Math.ceil(BOT_COLORS.length / BOT_ICON_COLUMNS) * DOT_ROW}>
           <div {...dotGrid}>
             {BOT_COLORS.map((name) => {
               const chosen = !!symbol && name === color
@@ -52,7 +52,7 @@ export function BotIconEditor(props: BotIconEditorProps) {
       </NativeSection>
       <NativeSection>
         {matches.length ? (
-          <Swift.Slot height={Math.ceil(matches.length / BOT_COLORS.length) * ROW}>
+          <Swift.Slot height={Math.ceil(matches.length / BOT_ICON_COLUMNS) * ROW}>
             <div {...grid}>
               {matches.map((name) => {
                 const Symbol = BOT_SYMBOLS[name]!

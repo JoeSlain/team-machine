@@ -3501,6 +3501,12 @@ fn rank_windows<'a>(
             }
             let mut lending_ms = None;
             if heavy {
+                // a restarting daemon reports no windows, so its settings answer too
+                if policy.heavy_windows == 0
+                    || windows.is_some_and(|windows| windows.heavy_slots == Some(0))
+                {
+                    return never("this machine takes no heavy windows".into());
+                }
                 if let Some(lending) = policy.quiet_lending {
                     let Some(lease) = need.max_ms else {
                         return never("this timing host lends only to jobs with --max".into());
@@ -3561,9 +3567,6 @@ fn rank_windows<'a>(
                 let limit = crate::admission::max_request_cores(load.cores, idle_floor);
                 if u64::from(requested) > limit {
                     return never(format!("{requested} cores requested, over the {limit} this machine can schedule with its {idle_floor:.0}% idle floor (of {} cores)", load.cores));
-                }
-                if windows.is_some_and(|windows| windows.heavy_slots == Some(0)) {
-                    return never("this machine takes no heavy windows".into());
                 }
             }
             if load
@@ -4662,6 +4665,22 @@ mod tests {
                 "unexpected reason: {}",
                 verdict.reason
             );
+
+            // a restarting daemon has reported nothing yet; its settings still rule it out
+            let mut restarting = machines;
+            restarting[0].load = None;
+            mem_policy.heavy_windows = 0;
+            let verdict = rank_windows(
+                &restarting,
+                WindowKind::Heavy,
+                "mc-other",
+                &PlaceNeed::default(),
+                |machine| (&mem_policy, &decisions[&machine.machine_id]),
+                2_000,
+                &Default::default(),
+            )
+            .remove(0);
+            assert_eq!(verdict.disposition, Disposition::Never);
         }
     }
 

@@ -3,7 +3,7 @@ import * as UI from 'one/ui'
 import { IS_MACOS } from '~/features/tm/platform'
 import { BOT_SYMBOLS } from '~/interface/icons/botSymbols'
 import { ink } from '~/interface/ink'
-import { column, row } from '~/interface/layout'
+import { column } from '~/interface/layout'
 import { BOT_COLORS, botColor } from './botIcon'
 import { BOT_ICON_PROMPT, useBotIconEditor, type BotIconEditorProps } from './useBotIconEditor'
 
@@ -27,7 +27,7 @@ const cell = style(column, {
 const chosenCell = style(cell, { backgroundColor: fill })
 const none = style({ gridColumn: '1 / -1', paddingBlock: 8, fontSize: { default: 13, touch: 15 }, color: ink.secondary })
 // the dots, not their larger targets, meet the edges above
-const colors = style(row, { justifyContent: 'space-between', marginInline: { default: -4, touch: -10 } })
+const colors = style({ display: 'grid', gridTemplateColumns: 'repeat(8, auto)', justifyContent: 'space-between', marginInline: { default: -4, touch: -10 } })
 const colorButton = style(column, { width: { default: 28, touch: 40 }, height: { default: 28, touch: 40 }, alignItems: 'center', justifyContent: 'center', borderRadius: 999 })
 const DOT = { width: 20, height: 20, borderRadius: 999 } as const
 

@@ -262,8 +262,9 @@ struct Shown {
     expires_at_ms: u64,
 }
 
+/// holds cards only; `secrets` beside it keeps permanent files such as the tunnel PIN.
 fn shown_dir() -> Result<PathBuf> {
-    Ok(crate::paths::state_dir()?.join("secrets"))
+    Ok(crate::paths::state_dir()?.join("shown-secrets"))
 }
 
 fn shown_path(dir: &Path, item_id: &str) -> Result<PathBuf> {
@@ -284,10 +285,15 @@ fn prune_expired(dir: &Path, now: u64) {
     };
     for entry in entries.flatten() {
         let path = entry.path();
+        if !entry.file_type().is_ok_and(|kind| kind.is_file())
+            || path.extension().is_none_or(|extension| extension != "json")
+        {
+            continue;
+        }
         let expired = std::fs::read(&path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Shown>(&Zeroizing::new(bytes)).ok())
-            .is_none_or(|shown| shown.expires_at_ms <= now);
+            .is_some_and(|shown| shown.expires_at_ms <= now);
         if expired {
             let _ = std::fs::remove_file(&path);
         }
@@ -296,7 +302,14 @@ fn prune_expired(dir: &Path, now: u64) {
 
 /// a shown secret's value for the owner's app, or `None` once it expired (deleting it) or when it was never shown from `session_id` on this machine.
 pub(crate) fn read_shown(session_id: &str, item_id: &str) -> Result<Option<Zeroizing<String>>> {
-    read_shown_in(&shown_dir()?, session_id, item_id, crate::session::now_ms())
+    let now = crate::session::now_ms();
+    let dir = shown_dir()?;
+    if shown_path(&dir, item_id)?.exists() {
+        return read_shown_in(&dir, session_id, item_id, now);
+    }
+    // cards posted before they had their own folder
+    let earlier = crate::paths::state_dir()?.join("secrets");
+    read_shown_in(&earlier, session_id, item_id, now)
 }
 
 /// the owner-facing answer for a shown secret, identical on this machine and across the peer link: `value` is null once the secret is gone.
@@ -411,6 +424,77 @@ mod tests {
         assert!(read("s-1", "../i-7", 999).is_err());
         assert!(read("s-1", "i-7", 1_000).unwrap().is_none());
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn pruning_deletes_only_expired_cards() {
+        let dir = tempfile::tempdir().unwrap();
+        let card = |id: &str, expires_at_ms| {
+            let shown = Shown {
+                session_id: "s-1".into(),
+                value: "synthetic".into(),
+                expires_at_ms,
+            };
+            let path = shown_path(dir.path(), id).unwrap();
+            std::fs::write(&path, serde_json::to_vec(&shown).unwrap()).unwrap();
+            path
+        };
+        let expired = card("i-1", 1_000);
+        let mut kept = vec![card("i-2", 1_001)];
+        for (name, contents) in [
+            ("tunnel-pin", "000000"),
+            ("api-key", "synthetic"),
+            ("broken.json", "{\"session_id\":"),
+            ("other.json", "{\"expires_at_ms\":1}"),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, contents).unwrap();
+            kept.push(path);
+        }
+        let folder = dir.path().join("mapkit.json");
+        std::fs::create_dir(&folder).unwrap();
+        kept.push(folder);
+
+        prune_expired(dir.path(), 1_000);
+
+        assert!(!expired.exists());
+        for path in kept {
+            assert!(path.exists(), "deleted {}", path.display());
+        }
+    }
+
+    #[test]
+    fn a_missing_pin_file_is_never_replaced_and_earlier_cards_still_open() {
+        let (_env, home) = crate::test_env::EnvGuard::isolated_home();
+        crate::tree::forget();
+        let config = crate::config::Config {
+            tunnel: Some(crate::config::TunnelConfig {
+                pin_file: Some("tunnel-pin".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        config.save_tunnel().unwrap();
+        let loaded = crate::config::Config::load().unwrap();
+        let tunnel = loaded.tunnel.as_ref().unwrap();
+        assert_eq!(tunnel.pin_file.as_deref(), Some("tunnel-pin"));
+        assert!(tunnel.pin.is_empty());
+        loaded.save_tunnel().unwrap();
+        let secrets = home.path().join("secrets");
+        assert!(!secrets.join("tunnel-pin").exists());
+
+        std::fs::create_dir_all(&secrets).unwrap();
+        let shown = Shown {
+            session_id: "s-1".into(),
+            value: "synthetic".into(),
+            expires_at_ms: u64::MAX,
+        };
+        let earlier = serde_json::to_vec(&shown).unwrap();
+        std::fs::write(secrets.join("i-7.json"), earlier).unwrap();
+        let value = read_shown("s-1", "i-7").unwrap().unwrap();
+        assert_eq!(value.as_str(), "synthetic");
+        assert!(read_shown("s-2", "i-7").unwrap().is_none());
+        crate::tree::forget();
     }
 
     #[test]

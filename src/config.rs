@@ -975,10 +975,14 @@ impl Config {
             && let Some(file) = tunnel.pin_file.as_deref()
         {
             let path = tunnel_pin_path(file)?;
-            tunnel.pin = fs::read_to_string(&path)
-                .with_context(|| format!("read {}", path.display()))?
-                .trim()
-                .to_string();
+            // the tunnel refuses every connection without a PIN; nothing else needs one
+            tunnel.pin = match fs::read_to_string(&path) {
+                Ok(pin) => pin.trim().to_string(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(error) => {
+                    return Err(error).with_context(|| format!("read {}", path.display()));
+                }
+            };
         }
         apply_artifact_overrides(&mut config.artifacts, overrides);
         Ok(config)
