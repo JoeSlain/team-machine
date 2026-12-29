@@ -122,7 +122,8 @@ func readPrompt(in capture: [String: Any], within bounds: CGRect? = nil) -> Prom
     block.append(line)
   }
   let question = block.map { $0.text.string }.joined(separator: " ")
-  guard question.contains("would like to"), question.contains("removable volume") else { return nil }
+  // the last word is often misread ("vonumen" on studio-64), and no other prompt asks for files on a removable anything.
+  guard question.contains("would like to"), question.contains("access files on a removable") else { return nil }
   // the window crop identifies the requester. only the matching desktop capture supplies a button.
   if bounds == nil { return .removableVolume(question: question, button: nil) }
   // Vision boxes are normalized with the origin at the bottom left. "Don't Allow" may share a line with "Allow".
@@ -868,7 +869,9 @@ for window in prompts {
         print("window \(id): abandoned ssh request to control an app")
         continue
       }
-      let report = unreadable(unavailable ? "capture unavailable" : "no question on screen")
+      // these often close before anyone looks, so the report carries what the window showed.
+      let seen = captureValid ? textLines(in: image)?.lines.map({ $0.text.string }).joined(separator: " ").prefix(200) : nil
+      let report = unreadable(unavailable ? "capture unavailable" : "no question on screen\(seen.map { ", shows “\($0)”" } ?? "")")
       unansweredPrompts.append(report)
       print(report)
     }
