@@ -2881,7 +2881,8 @@ fn heavy_wait_reason(reason: Option<&str>) -> &'static str {
         }
         r if r.starts_with("free disk ")
             || r.starts_with("HOME free disk ")
-            || r.starts_with("external volume") =>
+            || r.starts_with("external volume")
+            || r.starts_with("beast2 root has ") =>
         {
             "disk_space"
         }
@@ -2893,6 +2894,7 @@ fn heavy_wait_reason(reason: Option<&str>) -> &'static str {
         }
         "publishing holds its share of this builder"
         | "low priority builds hold their share of this builder" => "builder_share",
+        r if r.starts_with("beast3 runs ") && r.contains(" low-priority ") => "builder_share",
         _ => "other",
     }
 }

@@ -3362,6 +3362,9 @@ struct WindowVerdict {
     tier: u32,
     minimum_free_disk_gib: f64,
     minimum_home_free_disk_gib: f64,
+    /// free space on HOME's volume in the load sample admission reads; absent when the host reported none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    home_free_disk_gib: Option<f64>,
     /// cores a heavy window here would grant now; admitted local work ranks first.
     score: Option<f64>,
     reason: String,
@@ -3464,6 +3467,8 @@ fn rank_windows<'a>(
                 .max(need.min_home_free_disk_gib);
             let load = machine.load.as_ref();
             let windows = load.and_then(|load| load.windows.as_ref());
+            let home_free_disk_gib =
+                load.and_then(|load| crate::admission::Reading::of(load).home_free_disk_gib);
             let queued_priority = windows
                 .filter(|windows| heavy && windows.heavy_waiting > 0)
                 .map(|windows| windows.heavy_waiting_priority.unwrap_or(i64::MAX));
@@ -3483,6 +3488,7 @@ fn rank_windows<'a>(
                 },
                 minimum_free_disk_gib,
                 minimum_home_free_disk_gib,
+                home_free_disk_gib,
                 score,
                 reason,
                 queued_priority,
@@ -4665,6 +4671,8 @@ mod tests {
                 "unexpected reason: {}",
                 verdict.reason
             );
+            // a waiting host still says how much disk it has
+            assert_eq!(verdict.home_free_disk_gib, Some(100.0));
 
             // a restarting daemon has reported nothing yet; its settings still rule it out
             let mut restarting = machines;
