@@ -339,6 +339,27 @@ pub(crate) fn apply(
     })?
 }
 
+// some headless workers retain the daemon's launch receipt but lack the actor stamp.
+// use that evidence for temporary priority only, never for session control.
+fn agent_launch_receipt(record: &SessionRecord, machine: Option<&str>) -> bool {
+    let (Some(receipt), Some(spawner), Some(machine)) = (
+        record.launch_receipt.as_ref(),
+        record.spawner_id.as_deref(),
+        machine,
+    ) else {
+        return false;
+    };
+    let parent = record.parent_id.as_deref().unwrap_or(spawner);
+    record.kind == crate::session::SessionKind::Worker
+        && record.harness.has_conversation_turns()
+        && receipt.harness == record.harness.as_str()
+        && receipt.machine_id == machine
+        && record.machine_id.as_deref() == Some(machine)
+        && crate::session_id::is_canonical(spawner)
+        && crate::session_id::is_canonical(parent)
+        && receipt.launch_parent.as_deref() == Some(parent)
+}
+
 fn owned_jobs<'a>(
     processes: &'a [ProcessInfo],
     records: &[SessionRecord],
@@ -351,7 +372,7 @@ fn owned_jobs<'a>(
     let mut wrappers = HashSet::new();
     for record in records.iter().filter(|record| {
         record.headless
-            && record.launch_actor_kind.is_some()
+            && (record.launch_actor_kind.is_some() || agent_launch_receipt(record, machine))
             && !crate::authorization::human_launched(record)
             && !super::user_owned_session_command(record)
             && record

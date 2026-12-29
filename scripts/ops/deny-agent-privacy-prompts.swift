@@ -557,8 +557,8 @@ for pass in 0..<4 {
     let queued = githubRequester != nil || assistant || systemRequest
     if pass > 0 && !queued { continue }
     let isSwiftPackageKeychain = githubRequester != nil
-    // chrome starts without a keychain and asks to create one; cancelling makes it keep its own password store.
-    let isChromeKeychainMissing = ["Chrome", "Chromium"].contains { tree.contains("A keychain cannot be found to store “\($0).”") }
+    // chrome and electron apps ("<app> Key") start without a keychain and ask to create one; cancelling keeps their own store.
+    let isStoreKeychainMissing = tree.range(of: "A keychain cannot be found to store “(Chrome|Chromium|[^”]+ Key)\\.”", options: .regularExpression) != nil
     // a host can carry a numbered copy (tm-signing-2) when the original keychain was recreated.
     let signingRequester = ["codesign", "security"].first {
       tree.range(of: "\($0) wants to use the “tm-signing(-[0-9]+)?” keychain.", options: .regularExpression) != nil
@@ -567,14 +567,14 @@ for pass in 0..<4 {
       tree.contains("Enter your password to continue with “diskutil”.")
     let cancelRequester = disk ? "diskutil" : signingRequester
     let label = disk ? "authorization" : "keychain"
-    guard queued || isChromiumSafeStorage || isSecureStore || isAntigravity || cancelRequester != nil || isChromeKeychainMissing else {
+    guard queued || isChromiumSafeStorage || isSecureStore || isAntigravity || cancelRequester != nil || isStoreKeychainMissing else {
       let summary = securityAgentSummary(tree)
       installPrompts[id] = "Unclassified SecurityAgent request (window \(id)): \(summary)"
       print("authorization window \(id): inspect unclassified SecurityAgent request: \(summary)")
       continue
     }
     let request = isChromiumSafeStorage ? "Chromium Safe Storage" : isSwiftPackageKeychain ? "\(githubRequester!) github.com"
-      : isChromeKeychainMissing ? "Chrome keychain" : isSecureStore ? "One SecureStore"
+      : isStoreKeychainMissing ? "app storage keychain" : isSecureStore ? "One SecureStore"
       : assistant ? "MDM-disabled assistantd" : systemRequest ? "system login keychain" : disk ? "diskutil" : signingRequester != nil ? "tm-signing" : "Antigravity storage"
     let activeMatches: (String) -> Bool = isSecureStore
       ? { line in
@@ -595,7 +595,7 @@ for pass in 0..<4 {
          || (isChromiumSafeStorage && processes.contains(where: chromeForTestingRequester) == false)
          || callers?.managed == true {
       button = "Deny"
-    } else if assistant || systemRequest || isChromeKeychainMissing || ((isAntigravity || cancelRequester != nil) && !processes.contains(where: activeMatches)) {
+    } else if assistant || systemRequest || isStoreKeychainMissing || ((isAntigravity || cancelRequester != nil) && !processes.contains(where: activeMatches)) {
       button = "Cancel"
     } else {
       hold(processes)
