@@ -57,6 +57,8 @@ pub(crate) struct Load {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub io_full_avg60: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub free_disk_gib: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub home_free_disk_gib: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub quiet_loan_until_ms: Option<u64>,
@@ -66,13 +68,15 @@ pub(crate) struct Load {
 
 impl From<&MachineLoad> for Load {
     fn from(load: &MachineLoad) -> Self {
+        let disk = crate::admission::Reading::of(load);
         Self {
             cores: load.cores,
             load_1m: Some(load.load_1m),
             cpu_idle_percent: load.cpu_idle_percent,
             io_stalled_processes: load.io_stalled_processes,
             io_full_avg60: load.io_full_avg60,
-            home_free_disk_gib: crate::admission::Reading::of(load).home_free_disk_gib,
+            free_disk_gib: disk.free_disk_gib,
+            home_free_disk_gib: disk.home_free_disk_gib,
             quiet_loan_until_ms: load
                 .windows
                 .as_ref()

@@ -232,21 +232,8 @@ pub fn run(
     crate::note!("phase config_actor");
     let launch_actor =
         crate::authorization::local_actor_for_cwd(crate::session::now_ms(), config_cwd)?;
-    let caller_kind = crate::authorization::wrapper_launch_actor_kind(
-        &launch_actor,
-        std::env::var(crate::authorization::LAUNCH_ACTOR_KIND_ENV)
-            .ok()
-            .as_deref(),
-    )?;
-    // a non-human resume preserves the last deliberate launch's provenance.
-    let launch_actor_kind = if (!caller_kind.is_human()
-        || std::env::var_os(crate::startup_recovery::RECOVERY_AUTO_RESUME_ENV).is_some())
-        && let Some(id) = adopt_id.as_deref()
-    {
-        session::load_record(id)?.launch_actor_kind
-    } else {
-        Some(caller_kind)
-    };
+    let launch_actor_kind =
+        crate::session_launch::recorded_actor_kind(&launch_actor, adopt_id.as_deref())?;
     crate::note!("phase config_snapshot");
     let snapshot = match request.config_revision.as_deref() {
         Some(revision) => crate::config_engine::runtime_snapshot_at_revision(config_cwd, revision)?,

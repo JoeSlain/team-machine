@@ -7,7 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::process_env::{markers_owner, process_markers, proven_session_wrapper};
+use crate::process_env::{
+    markers_session, process_arguments, process_markers, proven_session_wrapper,
+};
 use crate::process_hygiene::PsRow;
 use crate::session::SessionRecord;
 use crate::windows::{self, WindowKind, WindowState};
@@ -360,6 +362,15 @@ fn agent_launch_receipt(record: &SessionRecord, machine: Option<&str>) -> bool {
         && receipt.launch_parent.as_deref() == Some(parent)
 }
 
+fn wait_supervisor(pid: u32) -> bool {
+    crate::session_resources::process_exe_path(pid)
+        .is_some_and(|exe| is_tm_control_base(&comm_base(&exe)))
+        && process_arguments(pid).is_ok_and(|args| {
+            args.get(1).is_some_and(|arg| arg == b"wait")
+                && args.get(2).is_some_and(|arg| arg == b"--supervise")
+        })
+}
+
 fn owned_jobs<'a>(
     processes: &'a [ProcessInfo],
     records: &[SessionRecord],
@@ -390,18 +401,25 @@ fn owned_jobs<'a>(
         return Vec::new();
     }
     let mut lineage = HashMap::new();
+    let mut waited = HashSet::new();
     processes
         .iter()
         .filter(|info| {
             let pid = info.bsd.pbi_pid;
+            // `tm wait` marks its job independent so it outlives the session. it is
+            // still that session's job. a service detaches from the live tree.
+            let in_wait = waited.contains(&info.bsd.pbi_ppid) || wait_supervisor(pid);
+            if in_wait {
+                waited.insert(pid);
+            }
             if measured.contains(&pid) || wrappers.contains(&pid) {
                 return false;
             }
             let markers = process_markers(pid);
             let record = match markers.as_ref() {
-                Some(markers) if markers.user_owned || markers.independent => None,
+                Some(markers) if markers.user_owned || (markers.independent && !in_wait) => None,
                 Some(markers) if markers.session.is_some() => {
-                    markers_owner(markers, machine).and_then(|id| sessions.get(id).copied())
+                    markers_session(markers, machine).and_then(|id| sessions.get(id).copied())
                 }
                 // platform binaries can hide their environment from sysctl.
                 _ => leaders

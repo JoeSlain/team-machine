@@ -132,6 +132,10 @@ fn run_fx(request: RunRequest, contract: Vec<u8>, handshake: bool) -> Result<i32
         .map_or_else(|| scope::resolve(&cwd), |record| record.scope.clone());
     let events = EventLog::create(paths::events_path(&scope_name, &session_id)?)?;
     let launch_actor = crate::authorization::local_actor_for_cwd(session::now_ms(), config_cwd)?;
+    let launch_actor_kind = crate::session_launch::recorded_actor_kind(
+        &launch_actor,
+        request.adopt_session_id.as_deref(),
+    )?;
     let authorization = crate::authorization::SessionAuthorization::mint_for_spawn_from_snapshot(
         &session_id,
         &snapshot,
@@ -167,7 +171,7 @@ fn run_fx(request: RunRequest, contract: Vec<u8>, handshake: bool) -> Result<i32
             crate::accounts::metadata_from_env(),
             request.sidecars_off,
             request.throttle_interval_ms,
-            None,
+            launch_actor_kind,
         )?;
     crate::names::pin_launch_slug(&mut record, request.slug.as_deref())?;
     apply_launch_token(&mut record, request.launch_token.as_deref())?;
@@ -356,6 +360,10 @@ fn run_stdio_acp(request: RunRequest, harness: Harness, handshake: bool) -> Resu
     let scope_name = scope::resolve(&cwd);
     let events = EventLog::create(paths::events_path(&scope_name, &session_id)?)?;
     let launch_actor = crate::authorization::local_actor_for_cwd(session::now_ms(), config_cwd)?;
+    let launch_actor_kind = crate::session_launch::recorded_actor_kind(
+        &launch_actor,
+        request.adopt_session_id.as_deref(),
+    )?;
     let authorization = crate::authorization::SessionAuthorization::mint_for_spawn_from_snapshot(
         &session_id,
         &snapshot,
@@ -424,7 +432,7 @@ fn run_stdio_acp(request: RunRequest, harness: Harness, handshake: bool) -> Resu
             crate::accounts::metadata_from_env(),
             request.sidecars_off,
             request.throttle_interval_ms,
-            None,
+            launch_actor_kind,
         )?;
     if previous.is_some()
         && let Ok(path) = paths::archived_record_path(&record.scope, &record.id)

@@ -21,6 +21,26 @@ const WRAPPER_ENV: &[&str] = &[
     "TM_EXECUTION_OUTPUT_DIRECTORY",
 ];
 
+/// who a session's record says launched it. a non-human resume preserves the last deliberate launch's provenance.
+pub(crate) fn recorded_actor_kind(
+    launch_actor: &crate::authorization::Actor,
+    adopt_id: Option<&str>,
+) -> Result<Option<crate::authorization::ActorKind>> {
+    let caller_kind = crate::authorization::wrapper_launch_actor_kind(
+        launch_actor,
+        std::env::var(crate::authorization::LAUNCH_ACTOR_KIND_ENV)
+            .ok()
+            .as_deref(),
+    )?;
+    if (!caller_kind.is_human()
+        || std::env::var_os(crate::startup_recovery::RECOVERY_AUTO_RESUME_ENV).is_some())
+        && let Some(id) = adopt_id
+    {
+        return Ok(crate::session::load_record(id)?.launch_actor_kind);
+    }
+    Ok(Some(caller_kind))
+}
+
 pub(crate) struct PreparedLaunch {
     /// the provider account's own variables.
     pub account_env: BTreeMap<String, String>,

@@ -678,7 +678,18 @@ pub(crate) fn markers_owner<'a>(
     markers: &'a ProcessMarkers,
     this_machine: Option<&str>,
 ) -> Option<&'a str> {
-    if markers.independent || markers.user_owned || !markers.same_state_dir {
+    if markers.independent {
+        return None;
+    }
+    markers_session(markers, this_machine)
+}
+
+/// the session that started a process, even when an independent lifetime keeps the process past it.
+pub(crate) fn markers_session<'a>(
+    markers: &'a ProcessMarkers,
+    this_machine: Option<&str>,
+) -> Option<&'a str> {
+    if markers.user_owned || !markers.same_state_dir {
         return None;
     }
     let session = markers.session.as_deref()?;

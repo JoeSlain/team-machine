@@ -220,7 +220,7 @@ class Checkout {
   }
 
   remoteTip(ref: string, required = false) {
-    return this.git(['ls-remote', ...(required ? ['--exit-code'] : []), 'origin', ref])
+    return this.git(['ls-remote', '--heads', ...(required ? ['--exit-code'] : []), 'origin', ref])
   }
 
   async pushSalvage(branch: string, tip: string) {

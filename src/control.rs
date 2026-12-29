@@ -3870,7 +3870,7 @@ const PTY_WRITE_RETRY_DELAY: Duration = Duration::from_millis(5);
 /// boundedly. Retries at the `write` level with the offset carried forward:
 /// `write_all` drops how far a failed call got, so retrying it would paste
 /// the head twice.
-fn write_all_to_pty(writer: &mut (dyn Write + Send), bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_all_to_pty(writer: &mut (dyn Write + Send), bytes: &[u8]) -> Result<()> {
     let mut written = 0;
     let mut attempts = 0;
     while written < bytes.len() {
