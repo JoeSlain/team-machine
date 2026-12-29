@@ -41,15 +41,19 @@ describe('messenger config', () => {
       allowChannelPosts: false, channelAgents: {
         CSUNSAMA: [{ session: 'global:triage-sunsama' }, { session: 'r100', postFrom: 'mc-test', allowChannelPosts: true }],
         COTHER: [{ session: 'r101', postFrom: 'mc-test', allowChannelPosts: true }],
+        CROUTER: [{ session: 'r102', postFrom: 'mc-test', allowChannelPosts: true }],
       },
+      ignoreInboundChannels: ['CROUTER'],
     }
     const [account] = parseMessengerConfig({ version: 1, accounts: [slack] }).accounts as SlackAccountConfig[]
     expect(slackBindings(account!, 'CSUNSAMA').map(b => b.session)).toEqual(['global:triage-sunsama'])
     expect(slackBindings(account!, 'COTHER')[0]?.session).toBe('global:triage')
+    expect(slackBindings(account!, 'CROUTER')).toEqual([])
     expect(slackBindings(account!, undefined)[0]?.session).toBe('global:triage')
     for (const channelAgents of [{ DDIRECT: 'global:triage-sunsama' }, { CSUNSAMA: 'unpinned-slug' }, ['global:x']]) {
       expect(() => parseMessengerConfig({ version: 1, accounts: [{ ...slack, channelAgents }] })).toThrow()
     }
+    expect(() => parseMessengerConfig({ version: 1, accounts: [{ ...slack, ignoreInboundChannels: ['DDIRECT'] }] })).toThrow()
   })
 
   test('normalizes a private Telegram account', () => {

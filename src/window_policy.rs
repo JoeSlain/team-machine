@@ -325,6 +325,8 @@ pub(crate) struct AdmitHeavyEntry<'a> {
     pub successor_of: Option<&'a str>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub hold_cores: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub quiet_yields_heavy: bool,
 }
 
 fn is_zero_i32(value: &i32) -> bool {
@@ -415,6 +417,7 @@ impl AdmitHeavyEntry<'static> {
             scopes: &[],
             successor_of: None,
             hold_cores: false,
+            quiet_yields_heavy: false,
         }
     }
 }

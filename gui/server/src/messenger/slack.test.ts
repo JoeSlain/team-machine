@@ -71,6 +71,15 @@ describe('Slack Connect ingress authority and durability', () => {
     expect(await send('2.1', 'reply to an outbound post', '2.0')).toEqual([inbox.session, lead.session])
     lead.session = 'p456'
     expect(await send('2.2', 'after rebind', '2.0')).toEqual([inbox.session])
+    const ignored = { ...account, ignoreInboundChannels: ['CPARTNER'] }
+    const delivered: string[] = []
+    let acked = false
+    await acceptSlackEnvelope(
+      { type: 'events_api', body: { ...body, event: { type: 'message', ts: '3.1', text: 'routed externally', user: 'UPARTNER', team: 'TPARTNER', channel: 'CPARTNER' } }, ack: async () => { acked = true } },
+      ignored, self, state, async (route) => { delivered.push(route.sessionReference!) },
+    )
+    expect(acked).toBe(true)
+    expect(delivered).toEqual([])
   })
 
   test.each(['bot_message', 'file_share'])('Socket Mode transport persists a %s message before ACK', async (subtype) => {

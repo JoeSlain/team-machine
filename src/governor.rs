@@ -427,13 +427,13 @@ impl ProcessMatcher {
 }
 
 #[derive(Default)]
-struct Protection {
+pub(crate) struct Protection {
     protect: Vec<ProcessMatcher>,
     pass_through: Vec<ProcessMatcher>,
 }
 
 impl Protection {
-    fn from_settings(settings: &LoadGovernorSettings) -> Self {
+    pub(crate) fn from_settings(settings: &LoadGovernorSettings) -> Self {
         let compile = |rules: &[crate::config_engine::ProcessRule]| {
             rules
                 .iter()
@@ -454,17 +454,24 @@ impl Protection {
         self.pass_through.iter().any(|rule| rule.matches(proc))
     }
 
-    /// an executable known only by name that a protect or pass-through rule keeps runnable.
+    /// a protect rule matches this executable and its arguments: keep it and its descendants runnable.
     #[cfg(target_os = "macos")]
-    fn keeps_runnable(&self, base: &str) -> bool {
+    pub(crate) fn protects_command(&self, base: &str, args: &str) -> bool {
         self.protect
             .iter()
-            .chain(&self.pass_through)
-            .any(|rule| rule.matches_parts(base, ""))
+            .any(|rule| rule.matches_parts(base, args))
+    }
+
+    /// a pass-through rule matches this executable and its arguments: keep this process runnable while judging descendants on their own.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn passes_command(&self, base: &str, args: &str) -> bool {
+        self.pass_through
+            .iter()
+            .any(|rule| rule.matches_parts(base, args))
     }
 }
 
-fn comm_base(comm: &str) -> String {
+pub(crate) fn comm_base(comm: &str) -> String {
     let raw = comm.trim();
     raw.rsplit('/').next().unwrap_or(raw).to_lowercase()
 }
@@ -485,7 +492,7 @@ struct HeavyClass {
 struct HeavyClasses(Vec<HeavyClass>);
 
 impl HeavyClasses {
-    fn from_settings(settings: &LoadGovernorSettings) -> Self {
+    pub(crate) fn from_settings(settings: &LoadGovernorSettings) -> Self {
         Self(
             settings
                 .heavy_jobs

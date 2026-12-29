@@ -118,7 +118,7 @@ fn wait_message(
     reason: &str,
 ) -> String {
     let blockers = super::counted_heavy(&state.grants)
-        .filter(|grant| super::drains_before_quiet(grant, policy))
+        .filter(|grant| super::grant_drains_before_quiet(grant, entry, policy))
         .take(3)
         .map(|grant| {
             let held = grant
@@ -183,6 +183,10 @@ pub(crate) fn maintain() -> Result<Vec<(String, Notice)>> {
     if !quiet {
         if crate::quiet_pause::journal_exists(&dir) {
             super::try_gate(Duration::from_millis(200), |_| ())?;
+        }
+        #[cfg(target_os = "macos")]
+        if let Err(error) = crate::governor::quiet_priority::recover() {
+            tracing::warn!(%error, "cannot recover quiet window priorities");
         }
         return Ok(Vec::new());
     }

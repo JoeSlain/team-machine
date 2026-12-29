@@ -224,7 +224,10 @@ fn is_zero_u64(value: &u64) -> bool {
     *value == 0
 }
 
-fn asked_priority(entry: &WindowEntry) -> i32 {
+pub(crate) const UNNICED_PRIORITY: i32 = 95;
+pub(crate) const MAX_QUIET_BACKGROUND_HEAVY_MS: u64 = 120_000;
+
+pub(crate) fn asked_priority(entry: &WindowEntry) -> i32 {
     entry.priority.max(entry.boost.unwrap_or(i32::MIN))
 }
 
@@ -869,14 +872,94 @@ fn quiet_yields_to_heavy(
         })
 }
 
+pub(crate) fn quiet_background_heavy_cap_ms(policy: &MachinePolicy) -> Option<u64> {
+    if !policy.quiet_background_jobs {
+        return None;
+    }
+    let cfg = policy.quiet_background_heavy?;
+    Some(cfg.max_ms.get().min(MAX_QUIET_BACKGROUND_HEAVY_MS))
+}
+
+pub(crate) fn quiet_may_yield_heavy(quiet: &WindowEntry, policy: &MachinePolicy) -> bool {
+    if quiet.kind != WindowKind::Quiet || quiet.unavailable || quiet.quiet_deferred {
+        return false;
+    }
+    let Some(cap_ms) = quiet_background_heavy_cap_ms(policy) else {
+        return false;
+    };
+    let min_priority = policy
+        .quiet_background_heavy
+        .map_or(1, |cfg| cfg.min_priority);
+    quiet
+        .lease_ms
+        .is_some_and(|lease| lease > 0 && lease <= cap_ms)
+        && asked_priority(quiet) >= min_priority
+}
+
+/// structural eligibility for a held heavy grant to yield via efficiency-core
+/// priority during a short bounded quiet walk. preserves release/CI priority,
+/// services, maintenance, lending, independent producers, scoped/console/capture
+/// work, hold-cores grants and unowned (`session: None`) jobs.
+pub(crate) fn grant_eligible_to_yield_structurally(grant: &WindowEntry) -> bool {
+    grant.kind == WindowKind::Heavy
+        && asked_priority(grant) < UNNICED_PRIORITY
+        && !grant.service
+        && !grant.id.starts_with("maintenance-")
+        && !grant.borrowed_quiet
+        && grant.independent.is_none()
+        && grant.scopes.is_empty()
+        && !grant.requires_console
+        && !grant.hold_cores
+        && grant.session.is_some()
+}
+
+pub(crate) fn grant_yields_to_quiet(grant: &WindowEntry) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        crate::governor::quiet_priority::grant_yields_to_quiet(grant)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = grant;
+        false
+    }
+}
+
+pub(crate) fn grant_drains_before_quiet(
+    grant: &WindowEntry,
+    quiet: &WindowEntry,
+    policy: &MachinePolicy,
+) -> bool {
+    grant_drains_before_quiet_with(grant, quiet, policy, grant_yields_to_quiet)
+}
+
+fn grant_drains_before_quiet_with(
+    grant: &WindowEntry,
+    quiet: &WindowEntry,
+    policy: &MachinePolicy,
+    grant_yields: impl Fn(&WindowEntry) -> bool,
+) -> bool {
+    quiet.successor_of.as_deref() != Some(&grant.id)
+        && drains_before_quiet(grant, policy)
+        && !(quiet_may_yield_heavy(quiet, policy) && grant_yields(grant))
+}
+
 pub(crate) fn quiet_is_draining(
     state: &WindowState,
     quiet: &WindowEntry,
     policy: &MachinePolicy,
 ) -> bool {
-    counted_heavy(&state.grants).any(|grant| {
-        quiet.successor_of.as_deref() != Some(&grant.id) && drains_before_quiet(grant, policy)
-    })
+    quiet_is_draining_with(state, quiet, policy, grant_yields_to_quiet)
+}
+
+pub(crate) fn quiet_is_draining_with(
+    state: &WindowState,
+    quiet: &WindowEntry,
+    policy: &MachinePolicy,
+    grant_yields: impl Fn(&WindowEntry) -> bool,
+) -> bool {
+    counted_heavy(&state.grants)
+        .any(|grant| grant_drains_before_quiet_with(grant, quiet, policy, &grant_yields))
 }
 
 fn drains_before_quiet(grant: &WindowEntry, policy: &MachinePolicy) -> bool {
@@ -1322,7 +1405,10 @@ impl HeavyAdmitOutcome {
     }
 }
 
-fn admit_heavy_entry(entry: &WindowEntry) -> crate::window_policy::AdmitHeavyEntry<'_> {
+fn admit_heavy_entry(
+    entry: &WindowEntry,
+    quiet_yields_heavy: bool,
+) -> crate::window_policy::AdmitHeavyEntry<'_> {
     crate::window_policy::AdmitHeavyEntry {
         id: &entry.id,
         kind: entry.kind,
@@ -1352,13 +1438,29 @@ fn admit_heavy_entry(entry: &WindowEntry) -> crate::window_policy::AdmitHeavyEnt
         scopes: &entry.scopes,
         successor_of: entry.successor_of.as_deref(),
         hold_cores: entry.hold_cores,
+        quiet_yields_heavy,
     }
 }
 
-fn admission_queue(state: &WindowState) -> crate::window_policy::AdmitHeavyQueue<'_> {
+fn admission_queue<'a>(
+    state: &'a WindowState,
+    policy: &MachinePolicy,
+) -> crate::window_policy::AdmitHeavyQueue<'a> {
     crate::window_policy::AdmitHeavyQueue {
-        grants: state.grants.iter().map(admit_heavy_entry).collect(),
-        pending: state.pending.iter().map(admit_heavy_entry).collect(),
+        grants: state
+            .grants
+            .iter()
+            .map(|entry| admit_heavy_entry(entry, false))
+            .collect(),
+        pending: state
+            .pending
+            .iter()
+            .map(|entry| {
+                let yields = quiet_may_yield_heavy(entry, policy)
+                    && !quiet_is_draining(state, entry, policy);
+                admit_heavy_entry(entry, yields)
+            })
+            .collect(),
         idle_samples: state
             .idle_samples
             .iter()
@@ -1428,7 +1530,7 @@ pub(crate) fn decide_heavy_full(
         )));
     }
     let rule_state = crate::window_policy::AdmitHeavyState {
-        queue: admission_queue(state),
+        queue: admission_queue(state, policy),
         measured: crate::window_policy::AdmitHeavyMeasured {
             now_ms: measured.now_ms,
             cores: measured.cores,
@@ -1460,7 +1562,7 @@ pub(crate) fn decide_heavy_full(
             live_agents,
         ),
     };
-    let verdict = crate::window_policy::admit_heavy(&rule_state, admit_heavy_entry(me))?;
+    let verdict = crate::window_policy::admit_heavy(&rule_state, admit_heavy_entry(me, false))?;
     let decision = match verdict.decision {
         crate::window_policy::AdmitHeavyVerdict::Allow => Decision::Grant,
         crate::window_policy::AdmitHeavyVerdict::Wait => Decision::Wait(verdict.reason),
@@ -1680,7 +1782,7 @@ pub(crate) fn quiet_queue_wait(
     }
     if quiet_is_draining(state, me, policy) {
         let draining = counted_heavy(&state.grants)
-            .filter(|grant| me.successor_of.as_deref() != Some(&grant.id));
+            .filter(|grant| grant_drains_before_quiet(grant, me, policy));
         return Some(Decision::Wait(format!(
             "draining {}",
             held_heavy_summary(draining, measured.now_ms)
@@ -1695,22 +1797,49 @@ pub(crate) fn quiet_backfill_head<'a>(
     policy: &MachinePolicy,
     measured: &Measured,
 ) -> Option<&'a str> {
+    quiet_backfill_head_with(state, me, policy, measured, grant_yields_to_quiet)
+}
+
+fn quiet_backfill_head_with<'a>(
+    state: &'a WindowState,
+    me: &WindowEntry,
+    policy: &MachinePolicy,
+    measured: &Measured,
+    grant_yields: impl Fn(&WindowEntry) -> bool,
+) -> Option<&'a str> {
     if me.kind != WindowKind::Quiet || me.successor_of.is_some() || me.lease_ms.unwrap_or(0) == 0 {
         return None;
     }
-    let available = measured.memory_available_bytes?;
-    let mut earlier_heavy = state
+    let earlier_heavy: Vec<_> = state
         .pending
         .iter()
         .take_while(|entry| entry.id != me.id)
-        .filter(|entry| entry.heavy_barrier());
-    let head = earlier_heavy.next()?;
-    let lacks_memory =
-        |entry| available < available_memory_floor(entry, policy).saturating_mul(1024 * 1024);
-    (state.quiet_backfilled_head.as_deref() != Some(&head.id)
-        && lacks_memory(head)
-        && earlier_heavy.all(lacks_memory))
-    .then_some(head.id.as_str())
+        .filter(|entry| entry.heavy_barrier())
+        .collect();
+    let head = *earlier_heavy.first()?;
+    if state.quiet_backfilled_head.as_deref() == Some(&head.id) {
+        return None;
+    }
+    if let Some(available) = measured.memory_available_bytes {
+        let lacks_memory = |entry: &&WindowEntry| {
+            available < available_memory_floor(entry, policy).saturating_mul(1024 * 1024)
+        };
+        if earlier_heavy.iter().all(lacks_memory) {
+            return Some(head.id.as_str());
+        }
+    }
+    // allow at most one bounded short quiet walk to pass blocked non-release heavy
+    // waiters when currently held heavy grants can yield to efficiency cores.
+    if quiet_may_yield_heavy(me, policy)
+        && counted_heavy(&state.grants).next().is_some()
+        && !quiet_is_draining_with(state, me, policy, grant_yields)
+        && earlier_heavy
+            .iter()
+            .all(|entry| asked_priority(entry) < UNNICED_PRIORITY && entry.waiting_for.is_some())
+    {
+        return Some(head.id.as_str());
+    }
+    None
 }
 
 pub(crate) fn simulator_heavy_wait(
@@ -2964,11 +3093,11 @@ pub fn summarize(
         heavy_reserved_cores: reserved_heavy_cores(state, now_ms, settings, cpu_idle_percent),
         heavy_waiting: waiting.len() as u32,
         heavy_queue: (!waiting.is_empty()).then(|| {
-            let mut queue = admission_queue(state);
+            let mut queue = admission_queue(state, policy);
             // resolve scope conflicts here so neither commands nor scope names leave the host.
             queue.pending = waiting
                 .iter()
-                .map(|entry| admit_heavy_entry(entry))
+                .map(|entry| admit_heavy_entry(entry, false))
                 .collect();
             for entry in queue.grants.iter_mut().chain(&mut queue.pending) {
                 entry.command = "heavy work";
@@ -4302,6 +4431,162 @@ mod tests {
         assert!(
             recorded.average.expect("cpu average").cores > 8.0,
             "reaped children CPU must keep average cores high"
+        );
+    }
+
+    #[test]
+    fn short_quiet_walk_yields_eligible_heavy_grants_respects_120s_cap_and_preserves_protected() {
+        let mut policy = crate::config_engine::machine_policy(
+            &Default::default(),
+            &Default::default(),
+            "studio-64",
+            "studio-64",
+        );
+        policy.quiet_background_jobs = true;
+
+        let mut walk = entry("q-walk", WindowKind::Quiet);
+        walk.priority = 5;
+        walk.lease_ms = Some(120_000);
+
+        let mut managed = entry("h-managed", WindowKind::Heavy);
+        managed.priority = 6;
+        managed.session = Some("s372803".into());
+        managed.granted_ms = Some(1_000);
+
+        let state_managed = WindowState {
+            grants: vec![managed.clone()],
+            pending: vec![walk.clone()],
+            ..Default::default()
+        };
+
+        // disabled by default until host policy opts in.
+        assert!(!super::quiet_may_yield_heavy(&walk, &policy));
+        assert!(super::quiet_is_draining_with(
+            &state_managed,
+            &walk,
+            &policy,
+            super::grant_eligible_to_yield_structurally
+        ));
+
+        // enabled on wired host, capped at 120s even if config passes more.
+        policy.quiet_background_heavy = Some(crate::config_engine::QuietBackgroundHeavy {
+            max_ms: std::num::NonZeroU64::new(300_000).unwrap(),
+            min_priority: 5,
+        });
+        assert_eq!(super::quiet_background_heavy_cap_ms(&policy), Some(120_000));
+        assert!(super::quiet_may_yield_heavy(&walk, &policy));
+        assert!(!super::quiet_is_draining_with(
+            &state_managed,
+            &walk,
+            &policy,
+            super::grant_eligible_to_yield_structurally
+        ));
+
+        // lease > 120s, unbounded lease, or priority < min_priority still drains.
+        let mut over_cap = walk.clone();
+        over_cap.lease_ms = Some(120_001);
+        assert!(!super::quiet_may_yield_heavy(&over_cap, &policy));
+        let mut unbounded = walk.clone();
+        unbounded.lease_ms = None;
+        assert!(!super::quiet_may_yield_heavy(&unbounded, &policy));
+        let mut low_prio = walk.clone();
+        low_prio.priority = 0;
+        assert!(!super::quiet_may_yield_heavy(&low_prio, &policy));
+
+        // preserved heavy grant classes always drain.
+        let mut release = managed.clone();
+        release.id = "h-release".into();
+        release.priority = 100;
+        let mut clean_room = managed.clone();
+        clean_room.id = "h-clean-room".into();
+        clean_room.session = None;
+        clean_room.scopes = vec!["clean-room-simulator".into()];
+        clean_room.hold_cores = true;
+        let mut scoped = managed.clone();
+        scoped.id = "h-scoped".into();
+        scoped.scopes = vec!["macos-gui".into()];
+        let mut service = managed.clone();
+        service.id = "h-svc".into();
+        service.service = true;
+        let mut borrowed = managed.clone();
+        borrowed.id = "h-lend".into();
+        borrowed.borrowed_quiet = true;
+        let mut held_cores = managed.clone();
+        held_cores.id = "h-hold".into();
+        held_cores.hold_cores = true;
+
+        for preserved in [release, clean_room, scoped, service, borrowed, held_cores] {
+            let s = WindowState {
+                grants: vec![managed.clone(), preserved],
+                pending: vec![walk.clone()],
+                ..Default::default()
+            };
+            assert!(super::quiet_is_draining_with(
+                &s,
+                &walk,
+                &policy,
+                super::grant_eligible_to_yield_structurally
+            ));
+        }
+
+        // one short walk may pass a blocked non-release heavy waiter once, never a release waiter.
+        let measured = Measured {
+            host: Default::default(),
+            cores: 18,
+            governor_paused_jobs: 0,
+            recovery_idle_percent: 20.0,
+            cpu_idle_percent: Some(50.0),
+            gpu_busy_percent: Some(0.0),
+            free_disk_gib: Some(200.0),
+            home_free_disk_gib: Some(200.0),
+            memory_pressure: Some(MemoryPressureLevel::Normal),
+            memory_available_bytes: Some(16 * 1024 * 1024 * 1024),
+            load_1m: Some(1.0),
+            io_stalled_processes: Some(0),
+            now_ms: 2_000,
+        };
+        let mut waiting_managed = entry("p-heavy", WindowKind::Heavy);
+        waiting_managed.priority = 6;
+        waiting_managed.waiting_for = Some("16 cores reserved of 18 cores".into());
+        let mut queue_state = WindowState {
+            grants: vec![managed.clone()],
+            pending: vec![waiting_managed.clone(), walk.clone()],
+            ..Default::default()
+        };
+        assert_eq!(
+            super::quiet_backfill_head_with(
+                &queue_state,
+                &walk,
+                &policy,
+                &measured,
+                super::grant_eligible_to_yield_structurally
+            ),
+            Some("p-heavy")
+        );
+        // once used for that head, a second quiet walk cannot starve it.
+        queue_state.quiet_backfilled_head = Some("p-heavy".into());
+        assert_eq!(
+            super::quiet_backfill_head_with(
+                &queue_state,
+                &walk,
+                &policy,
+                &measured,
+                super::grant_eligible_to_yield_structurally
+            ),
+            None
+        );
+        // a queued release waiter is never bypassed.
+        queue_state.quiet_backfilled_head = None;
+        queue_state.pending[0].priority = 100;
+        assert_eq!(
+            super::quiet_backfill_head_with(
+                &queue_state,
+                &walk,
+                &policy,
+                &measured,
+                super::grant_eligible_to_yield_structurally
+            ),
+            None
         );
     }
 

@@ -26,6 +26,7 @@ export type SlackAccountConfig = {
   owner?: string
   allowChannelPosts: boolean
   channelAgents: Record<string, SlackBinding[]>
+  ignoreInboundChannels?: string[]
 }
 
 export type MessengerAccountConfig = TelegramAccountConfig | SlackAccountConfig
@@ -69,14 +70,15 @@ export function parseMessengerConfig(value: unknown): MessengerConfig {
         teamId: requiredString(raw.teamId, 'Slack installing workspace'),
         allowChannelPosts: raw.allowChannelPosts === true,
         channelAgents: channelAgents(raw.channelAgents),
+        ignoreInboundChannels: ignoreInboundChannels(raw.ignoreInboundChannels),
       }
-      const keys = ['id', 'platform', 'session', 'botToken', 'appToken', 'teamId', 'owner', 'allowChannelPosts', 'channelAgents']
+      const keys = ['id', 'platform', 'session', 'botToken', 'appToken', 'teamId', 'owner', 'allowChannelPosts', 'channelAgents', 'ignoreInboundChannels']
       if (Object.keys(raw).some((key) => !keys.includes(key))) throw new Error('unknown Slack account field')
       if (typeof raw.allowChannelPosts !== 'boolean') throw new Error('Slack allowChannelPosts must be boolean')
       if (!/^[a-z0-9][a-z0-9_-]*$/.test(account.id) || ids.has(account.id)) throw new Error('invalid or duplicate Slack id')
       if (raw.owner !== undefined) {
         if (typeof raw.owner !== 'string' || !/^[UW][A-Z0-9]+$/.test(raw.owner)) throw new Error('invalid Slack owner member ID')
-        if (account.allowChannelPosts || (isRecord(raw.channelAgents) && Object.keys(raw.channelAgents).length)) throw new Error('Slack owner account needs a private DM')
+        if (account.allowChannelPosts || (isRecord(raw.channelAgents) && Object.keys(raw.channelAgents).length) || account.ignoreInboundChannels?.length) throw new Error('Slack owner account needs a private DM')
         account.owner = raw.owner
       }
       if (!account.botToken.startsWith('xoxb-') || !account.appToken.startsWith('xapp-')) throw new Error('invalid Slack token type')
@@ -147,7 +149,21 @@ export function privateOwner(account: MessengerAccountConfig) {
 }
 
 export function slackBindings(account: SlackAccountConfig, channel: string | undefined): SlackBinding[] {
+  if (channel && account.ignoreInboundChannels?.includes(channel)) return []
   return (channel && account.channelAgents[channel]) || [{ session: account.session }]
+}
+
+function ignoreInboundChannels(value: unknown): string[] {
+  if (value === undefined) return []
+  if (!Array.isArray(value)) throw new Error('Slack ignoreInboundChannels must be an array of channel ids')
+  const channels = new Set<string>()
+  for (const item of value) {
+    if (typeof item !== 'string' || !/^[CG][A-Z0-9]+$/.test(item)) {
+      throw new Error('Slack ignoreInboundChannels has an invalid channel id')
+    }
+    channels.add(item)
+  }
+  return [...channels]
 }
 
 function channelAgents(value: unknown): SlackAccountConfig['channelAgents'] {

@@ -1096,6 +1096,7 @@ mod tests {
             owner: None,
             allow_channel_posts: false,
             channel_agents: Default::default(),
+            ignore_inbound_channels: Vec::new(),
         };
         let route = MessengerRoute {
             account_id: "demo-app_partner".into(),

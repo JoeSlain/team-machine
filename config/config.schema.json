@@ -1233,6 +1233,13 @@
           "format": "uint32",
           "minimum": 0
         },
+        "lab_devices": {
+          "description": "real devices attached to this machine, by udid, that `scripts/sim-claim.sh` lends out.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/LabDevice"
+          }
+        },
         "emulator_idle_minutes": {
           "description": "a claimed android emulator whose console and adb ports carried no\ntraffic this long is stopped, even while its owner is live; absent\nnever stops one (`crate::emulators`).",
           "type": [
@@ -1354,6 +1361,17 @@
           "type": [
             "boolean",
             "null"
+          ]
+        },
+        "quiet_background_heavy": {
+          "description": "let one short bounded quiet walk (<= 120s) yield eligible managed heavy\ngrants to efficiency cores when `quiet_background_jobs` is enabled.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QuietBackgroundHeavy"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "quiet_blocks_simulators": {
@@ -1573,6 +1591,70 @@
       "enum": [
         "heavy",
         "quiet"
+      ]
+    },
+    "LabDevice": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "model": {
+          "type": "string"
+        },
+        "can": {
+          "description": "what it is set up for, such as profiling or web inspector.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "note": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "off_limits": {
+          "description": "why no agent may use it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "machine": {
+          "description": "the machine it is attached to, filled in when the policy is resolved.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "name",
+        "model"
+      ]
+    },
+    "QuietBackgroundHeavy": {
+      "type": "object",
+      "properties": {
+        "max_ms": {
+          "description": "maximum quiet lease (ms) allowed to yield eligible managed heavy grants\nto efficiency cores instead of draining them; runtime caps this at 120_000 ms.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 1
+        },
+        "min_priority": {
+          "description": "minimum asked priority on the quiet request; defaults to 1 so routine\npriority-0 quiet probes keep full drain.",
+          "type": "integer",
+          "format": "int32",
+          "default": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "max_ms"
       ]
     },
     "WindowsSettings": {

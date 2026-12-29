@@ -132,7 +132,7 @@ fn launcher_gone(launcher: Option<libc::pid_t>) -> bool {
 const POLL: Duration = Duration::from_secs(1);
 
 #[cfg(target_os = "macos")]
-const UNNICED_PRIORITY: i32 = 95;
+const UNNICED_PRIORITY: i32 = windows::UNNICED_PRIORITY;
 /// what a heavy window asks for when it names no priority: before new bulk publishing, after every CI lane. an agent's build started over ssh carries no session, and publishing always names its own.
 const HEAVY_PRIORITY: i32 = 6;
 
@@ -1439,12 +1439,6 @@ fn run_in_window_terms(
             } else {
                 None
             };
-            // a sample spanning a drain counts the drained heavy's own processes
-            // as outside noise and would open another heavy turn at once; skip it
-            // so the next baseline starts on the drained host.
-            sampling = windows::quiet_needs_sample(state, me, &policy, measured.now_ms)
-                && !(kind == WindowKind::Quiet && windows::quiet_is_draining(state, me, &policy))
-                && simulator_grant.is_none();
             state.record_idle_samples(
                 &job_cpu,
                 measured.now_ms,
@@ -1530,10 +1524,14 @@ fn run_in_window_terms(
                         .flatten()
                 });
             let unavailable = matches!(queued_decision, Decision::Unavailable(_));
-            sampling &= !unavailable;
-            if kind == WindowKind::Quiet && simulator_policy {
-                sampling &= windows::quiet_queue_wait(&view, me, &policy, &measured).is_none();
-            }
+            // a sample spanning a drain counts the drained heavy's own processes
+            // as outside noise and would open another heavy turn at once; skip it
+            // so the next baseline starts on the drained host.
+            sampling = kind == WindowKind::Quiet
+                && windows::quiet_needs_sample(state, me, &policy, measured.now_ms)
+                && simulator_grant.is_none()
+                && !unavailable
+                && windows::quiet_queue_wait(&view, me, &policy, &measured).is_none();
             // a request larger than the host cannot fit as load changes. reject
             // it under the gate so it never persists as a queue blocker.
             let predecessor_grants = if handoff.is_some() {

@@ -659,6 +659,22 @@ pub struct QuietLending {
     pub max_ms: std::num::NonZeroU64,
 }
 
+fn default_quiet_background_heavy_min_priority() -> i32 {
+    1
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QuietBackgroundHeavy {
+    /// maximum quiet lease (ms) allowed to yield eligible managed heavy grants
+    /// to efficiency cores instead of draining them; runtime caps this at 120_000 ms.
+    pub max_ms: std::num::NonZeroU64,
+    /// minimum asked priority on the quiet request; defaults to 1 so routine
+    /// priority-0 quiet probes keep full drain.
+    #[serde(default = "default_quiet_background_heavy_min_priority")]
+    pub min_priority: i32,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct MachinePolicyOverride {
     /// Named machine pool whose policy this machine inherits before its own overrides.
@@ -789,6 +805,10 @@ pub struct MachinePolicyOverride {
     /// use reversible background priority for owned jobs during a quiet grant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quiet_background_jobs: Option<bool>,
+    /// let one short bounded quiet walk (<= 120s) yield eligible managed heavy
+    /// grants to efficiency cores when `quiet_background_jobs` is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet_background_heavy: Option<QuietBackgroundHeavy>,
     /// refuses a new simulator claim while a quiet window is held by another
     /// session, for a measurement host where a booted simulator's load would
     /// distort or starve the window. absent admits claims beside quiet windows.
@@ -934,6 +954,8 @@ pub struct MachinePolicy {
     pub quiet_admits_narrow: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quiet_background_jobs: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet_background_heavy: Option<QuietBackgroundHeavy>,
     pub quiet_blocks_simulators: bool,
     pub heavy_tier: u32,
     pub priority_aging_step: u32,
@@ -1053,6 +1075,7 @@ pub fn machine_policy_with_pools(
         quiet_noise_hold_secs: 0,
         quiet_admits_narrow: false,
         quiet_background_jobs: false,
+        quiet_background_heavy: None,
         quiet_blocks_simulators: false,
         heavy_tier: 0,
         priority_aging_step: 1,
@@ -1184,6 +1207,9 @@ pub fn machine_policy_with_pools(
         }
         if let Some(value) = entry.quiet_background_jobs {
             policy.quiet_background_jobs = value;
+        }
+        if entry.quiet_background_heavy.is_some() {
+            policy.quiet_background_heavy = entry.quiet_background_heavy;
         }
         if let Some(value) = entry.quiet_blocks_simulators {
             policy.quiet_blocks_simulators = value;

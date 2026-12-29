@@ -119,8 +119,8 @@ pub enum MessengerRequest {
     Bind {
         #[arg(value_name = "ID")]
         id: String,
-        #[arg(value_name = "SESSION")]
-        session: String,
+        #[arg(value_name = "SESSION", required_unless_present = "ignore_inbound")]
+        session: Option<String>,
         #[arg(
             long,
             value_name = "CHANNEL",
@@ -142,6 +142,8 @@ pub enum MessengerRequest {
         allow_channel_posts: bool,
         #[arg(long, requires = "channel", conflicts_with_all = ["mention", "allow_channel_posts"], help = "Grant a live fleet session posting only, without routing inbound messages")]
         post_only: bool,
+        #[arg(long, requires = "channel", conflicts_with_all = ["session", "mention", "allow_channel_posts", "post_only"], help = "Skip bridge inbound routing in this Slack channel")]
+        ignore_inbound: bool,
     },
     #[command(about = "List configured messenger identities without secrets")]
     List {
@@ -152,7 +154,10 @@ pub enum MessengerRequest {
     Remove {
         #[arg(value_name = "ID")]
         id: String,
-        #[arg(long, help = "Remove a mention or post-only binding from this channel")]
+        #[arg(
+            long,
+            help = "Remove a mention, post-only, or ignore-inbound setting from this channel"
+        )]
         channel: Option<String>,
         #[arg(long, requires = "channel", value_name = "HANDLE")]
         mention: Option<String>,
@@ -164,6 +169,13 @@ pub enum MessengerRequest {
             help = "Revoke a post-only binding by session ID"
         )]
         poster: Option<String>,
+        #[arg(
+            long,
+            requires = "channel",
+            conflicts_with_all = ["mention", "poster"],
+            help = "Stop skipping bridge inbound routing in this channel"
+        )]
+        ignore_inbound: bool,
     },
     #[command(about = "Show bridge and account connection state")]
     Status {
@@ -207,6 +219,8 @@ pub(crate) enum MessengerAccount {
             skip_serializing_if = "BTreeMap::is_empty"
         )]
         channel_agents: BTreeMap<String, Vec<SlackBinding>>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        ignore_inbound_channels: Vec<String>,
     },
 }
 
@@ -582,6 +596,7 @@ pub fn run_setup(request: MessengerSetupRequest) -> Result<i32> {
                 owner,
                 allow_channel_posts,
                 channel_agents: Default::default(),
+                ignore_inbound_channels: Vec::new(),
             };
             let id = account.id().to_string();
             let session = account.session().to_string();
@@ -639,7 +654,33 @@ pub fn run(request: MessengerRequest) -> Result<i32> {
             mention,
             allow_channel_posts,
             post_only,
+            ignore_inbound,
         } => {
+            if ignore_inbound {
+                let channel = channel.context("--ignore-inbound requires --channel")?;
+                validate_slack_channel(&channel, "channel")?;
+                let _guard = messenger_state_lock()?;
+                let mut config = require_config()?;
+                let account = config
+                    .accounts
+                    .iter_mut()
+                    .find(|account| account.id() == id)
+                    .with_context(|| format!("no messenger account `{id}`"))?;
+                let MessengerAccount::Slack {
+                    ignore_inbound_channels,
+                    ..
+                } = account
+                else {
+                    bail!("only a Slack account ignores inbound routing for a channel");
+                };
+                if !ignore_inbound_channels.contains(&channel) {
+                    ignore_inbound_channels.push(channel.clone());
+                }
+                save_config(&config)?;
+                crate::tm_println!("ignoring inbound messages for {id} channel {channel}");
+                return Ok(0);
+            }
+            let session = session.context("choose a session or pass --ignore-inbound")?;
             let (binding, post_from) = if post_only {
                 #[derive(Deserialize)]
                 struct Target {
@@ -733,6 +774,7 @@ pub fn run(request: MessengerRequest) -> Result<i32> {
                             id,
                             session,
                             channel_agents,
+                            ignore_inbound_channels,
                             ..
                         } => {
                             crate::tm_println!(
@@ -740,6 +782,9 @@ pub fn run(request: MessengerRequest) -> Result<i32> {
                                 id,
                                 session
                             );
+                            for channel in ignore_inbound_channels {
+                                crate::tm_println!("{id} channel {channel} ignore inbound");
+                            }
                             for (channel, bindings) in channel_agents {
                                 for binding in bindings {
                                     if let Some(machine) = &binding.post_from {
@@ -777,21 +822,36 @@ pub fn run(request: MessengerRequest) -> Result<i32> {
             channel,
             mention,
             poster,
+            ignore_inbound,
         } => {
             if let Some(channel) = channel {
-                let target = poster
-                    .as_ref()
-                    .or(mention.as_ref())
-                    .context("choose --mention or --poster")?;
                 let _guard = messenger_state_lock()?;
                 let mut config = require_config()?;
-                let Some(MessengerAccount::Slack { channel_agents, .. }) = config
+                let Some(MessengerAccount::Slack {
+                    channel_agents,
+                    ignore_inbound_channels,
+                    ..
+                }) = config
                     .accounts
                     .iter_mut()
                     .find(|account| account.id() == id)
                 else {
                     bail!("no Slack account `{id}`");
                 };
+                if ignore_inbound {
+                    let index = ignore_inbound_channels
+                        .iter()
+                        .position(|item| item == &channel)
+                        .context("channel is not ignoring inbound")?;
+                    ignore_inbound_channels.remove(index);
+                    save_config(&config)?;
+                    crate::tm_println!("resumed inbound messages for {id} channel {channel}");
+                    return Ok(0);
+                }
+                let target = poster
+                    .as_ref()
+                    .or(mention.as_ref())
+                    .context("choose --mention, --poster, or --ignore-inbound")?;
                 let bindings = channel_agents
                     .get_mut(&channel)
                     .context("no such channel binding")?;
@@ -1139,6 +1199,7 @@ fn validate_account(account: &MessengerAccount) -> Result<()> {
             owner,
             allow_channel_posts,
             channel_agents,
+            ignore_inbound_channels,
         } => {
             validate_account_id(id)?;
             if session.trim().is_empty() {
@@ -1153,11 +1214,17 @@ fn validate_account(account: &MessengerAccount) -> Result<()> {
                 {
                     bail!("--owner needs a Slack member ID");
                 }
-                if *allow_channel_posts || !channel_agents.is_empty() {
+                if *allow_channel_posts
+                    || !channel_agents.is_empty()
+                    || !ignore_inbound_channels.is_empty()
+                {
                     bail!(
                         "Slack account `{id}` uses a private DM. Channel posting and bindings require a channel account"
                     );
                 }
+            }
+            for channel in ignore_inbound_channels {
+                validate_slack_channel(channel, "ignored inbound channel")?;
             }
             for (channel, bindings) in channel_agents {
                 validate_slack_channel(channel, "channel agent channel")?;
@@ -2143,6 +2210,7 @@ mod tests {
             owner: None,
             allow_channel_posts: true,
             channel_agents: Default::default(),
+            ignore_inbound_channels: Vec::new(),
         }
     }
 
@@ -2168,6 +2236,11 @@ mod tests {
                 account.bound_references(),
                 vec!["global:triumph", "global:demo-app-sunsama", "p123"]
             );
+            json["ignoreInboundChannels"] = serde_json::json!(["C0ROUTER01"]);
+            validate_account(&serde_json::from_value(json.clone()).unwrap()).unwrap();
+            let mut bad_ignore = json.clone();
+            bad_ignore["ignoreInboundChannels"] = serde_json::json!(["D0DIRECT001"]);
+            assert!(validate_account(&serde_json::from_value(bad_ignore).unwrap()).is_err());
             json["channelAgents"]["D0DIRECT001"] = "global:demo-app-sunsama".into();
             assert!(validate_account(&serde_json::from_value(json).unwrap()).is_err());
         }

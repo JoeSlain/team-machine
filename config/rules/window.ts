@@ -266,6 +266,7 @@ export type AdmitHeavyEntry = {
   scopes?: string[]
   successor_of?: string | null
   hold_cores?: boolean
+  quiet_yields_heavy?: boolean
 }
 
 export type AdmitHeavyHostAdmission = {
@@ -432,6 +433,10 @@ function quietBlocksLaterHeavy(
   policy: AdmitHeavyPolicy,
   nowMs: number,
 ): boolean {
+  if (quiet.quiet_yields_heavy) {
+    return !(lightHeavy(heavy) && !!quiet.noise_wait)
+      && (!!heavy.movable || !quietYieldsToHeavy(grants, quiet, policy, nowMs))
+  }
   const fullSizeHeld = countedHeavy(grants).some(
     (grant) => !lightHeavy(grant) && !grant.service && quiet.successor_of !== grant.id,
   )

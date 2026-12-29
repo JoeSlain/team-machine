@@ -173,7 +173,7 @@ pub(crate) struct DirectCarrierInfo {
     header_revision: u8,
 }
 
-const DIRECT_CARRIER_HEADER_REVISION: u8 = 2;
+const DIRECT_CARRIER_HEADER_REVISION: u8 = 3;
 
 fn direct_carrier_info_path() -> Result<PathBuf> {
     Ok(crate::paths::state_dir()?.join("direct-carrier.info"))
@@ -1627,7 +1627,9 @@ fn handle_connection(
     // capability requests carry their own proof (verified by the sidecar) and never present the PIN, so they obey the credentialed lockout up front and are not exposed to the anonymous class. for the PIN path, authenticate the PIN before consulting the lockout: a valid credential must never be refused because the IP was previously locked, and a correct PIN clears both classes. the PIN arrives as a header (REST) or query param (WebSocket/WebView cannot set headers), mirroring the daemon's access_token. a signed peer machine is like a capability request: its own credential, authorized upstream. snapshot at authentication so incomplete headers cannot retain a revoked credential.
     let pin = pin.read().unwrap().clone();
     let paired_machine = is_paired_machine_request(&header_block);
-    if capability || paired_machine {
+    // an invited person has no PIN: the sidecar and daemon check the sealed packet, and neither gets our bearer.
+    let sidecar = capability || is_member_request(&header_block);
+    if sidecar || paired_machine {
         if throttle_locked(throttle, &client_key, CredentialClass::Presented) {
             let _ = stream.write_all(RESP_429);
             return;
@@ -1741,11 +1743,7 @@ fn handle_connection(
         header_block.push_str("\r\nContent-Length: 0");
     }
 
-    let selected_target = if capability {
-        capability_target
-    } else {
-        target
-    };
+    let selected_target = if sidecar { capability_target } else { target };
     let mut upstream = match TcpStream::connect(selected_target) {
         Ok(s) => {
             let _ = s.set_nodelay(true);
@@ -1763,7 +1761,7 @@ fn handle_connection(
     // inject the daemon's bearer for a PIN-authenticated client, which has none. a PIN is not a daemon credential, so one presented as `Authorization` (Zero's HTTP sync has no other header) is replaced like no header; any other Authorization is the client's own. a paired machine is excluded: it authenticates by signature, and injecting the daemon's credential into a request we have not verified would hand it what the signature check decides.
     let authorization_carried_the_pin = authorization_bearer(&header_block)
         .is_some_and(|value| constant_time_eq(value.as_bytes(), pin.as_bytes()));
-    let token = if !capability
+    let token = if !sidecar
         && !paired_machine
         && (authorization_carried_the_pin || header_value(&header_block, "authorization").is_none())
     {
@@ -1949,6 +1947,14 @@ fn is_capability_request(header_block: &str) -> bool {
             })
         })
         .unwrap_or(false)
+}
+
+/// the one route a person we invited may reach, matched exactly: the sidecar serves nothing else without capability proof.
+fn is_member_request(header_block: &str) -> bool {
+    let mut line = header_block.lines().next().unwrap_or_default().split(' ');
+    let (method, path) = (line.next(), line.next());
+    path == Some("/api/access/member")
+        && (method == Some("POST") || method == Some("GET") && is_websocket_upgrade(header_block))
 }
 
 /// a complete paired-machine credential set: another Mac signs every request with the ed25519 key recorded at pairing and has no reason to know the phone's PIN (demanding one would hand the fleet a human secret or leave `list`, `send` and `attach` without a tunnel route).
@@ -2198,6 +2204,27 @@ mod tests {
             );
             assert!(response.starts_with("HTTP/1.1 200 OK"));
             assert!(response.ends_with("sidecar"));
+
+            // an invited person reaches the sidecar on their own route and nothing else.
+            let member = |target: &str| {
+                send_request(
+                    port,
+                    &format!("{target} HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\njoin"),
+                )
+            };
+            assert!(member("POST /api/access/member").ends_with("join"));
+            for refused in [
+                "GET /api/access/member",
+                "POST /api/access/member?x",
+                "POST /api/access/member/../sessions",
+                "POST /api/access",
+            ] {
+                let response = member(refused);
+                assert!(
+                    response.starts_with("HTTP/1.1 403") || response.starts_with("HTTP/1.1 429"),
+                    "{refused}: {response}"
+                );
+            }
         }
 
         {
