@@ -1604,6 +1604,42 @@ fn decide_quiet(
     }
 }
 
+/// the quiet request admitted next: highest asked priority, oldest on a tie. a later request never passes an earlier one across queued heavy work it must itself wait for, since that work waits on the earlier one.
+fn quiet_head<'a>(
+    queue: impl Iterator<Item = &'a WindowEntry>,
+    policy: &MachinePolicy,
+    now_ms: u64,
+    me: Option<&str>,
+) -> Option<&'a WindowEntry> {
+    let mut head: Option<&WindowEntry> = None;
+    for entry in queue {
+        if Some(entry.id.as_str()) == me || entry.queued_quiet(policy, now_ms) {
+            if head.is_none_or(|head| asked_priority(entry) > asked_priority(head)) {
+                head = Some(entry);
+            }
+        } else if head.is_some()
+            && entry.kind == WindowKind::Heavy
+            && (entry.heavy_barrier() || !entry.scopes.is_empty())
+        {
+            break;
+        }
+    }
+    head
+}
+
+/// the quiet request `me` waits behind, if it is not next itself.
+fn quiet_ahead<'a>(
+    state: &'a WindowState,
+    me: &'a WindowEntry,
+    policy: &MachinePolicy,
+    now_ms: u64,
+) -> Option<&'a WindowEntry> {
+    let queued = state.pending.iter().any(|entry| entry.id == me.id);
+    let queue = state.pending.iter().chain((!queued).then_some(me));
+    quiet_head(queue, policy, now_ms, Some(&me.id))
+        .filter(|head| head.id != me.id && !simulator_claim_outranks(policy, me, head))
+}
+
 pub(crate) fn quiet_queue_wait(
     state: &WindowState,
     me: &WindowEntry,
@@ -1618,13 +1654,9 @@ pub(crate) fn quiet_queue_wait(
         return Some(Decision::Wait("another quiet window is held".into()));
     }
     let passed = successor_passes(state, me, policy, measured);
-    let earlier = || state.pending.iter().take_while(|entry| entry.id != me.id);
+    let mut earlier = state.pending.iter().take_while(|entry| entry.id != me.id);
     if passed.is_none()
-        && let Some(entry) = earlier().find(|entry| {
-            entry.queued_quiet(policy, measured.now_ms)
-                && asked_priority(entry) >= asked_priority(me)
-        })
-        && !simulator_claim_outranks(policy, me, entry)
+        && let Some(entry) = quiet_ahead(state, me, policy, measured.now_ms)
     {
         return Some(Decision::Wait(earlier_quiet_reason(
             state,
@@ -1633,7 +1665,7 @@ pub(crate) fn quiet_queue_wait(
             measured.now_ms,
         )));
     }
-    if let Some(entry) = earlier().find(|entry| {
+    if let Some(entry) = earlier.find(|entry| {
         entry.heavy_barrier()
             && !passed
                 .as_ref()
@@ -1691,11 +1723,8 @@ pub(crate) fn simulator_heavy_wait(
         if me.successor_of.is_some() {
             return None;
         }
-        state
-            .pending
-            .iter()
-            .take_while(|entry| entry.id != me.id)
-            .find(|entry| entry.queued_quiet(policy, now_ms))
+        let earlier = state.pending.iter().take_while(|entry| entry.id != me.id);
+        quiet_head(earlier, policy, now_ms, None)
             .filter(|entry| !(light_heavy(me) && entry.noise_wait))
             .map(|entry| earlier_quiet_reason(state, entry, policy, now_ms))
     })
@@ -1799,6 +1828,8 @@ fn scope_wait(state: &WindowState, me: &WindowEntry, passed: &[&str]) -> Option<
         .filter(rival)
         .filter(|p| !p.unavailable && !p.quiet_deferred)
         .filter(|p| !passed.contains(&p.id.as_str()))
+        // quiet requests are exclusive, so quiet_head alone orders them.
+        .filter(|p| !(me.kind == WindowKind::Quiet && p.kind == WindowKind::Quiet))
         .filter(|p| !(light_heavy(me) && p.kind == WindowKind::Quiet && p.noise_wait))
         .find_map(|p| shared(p).map(|scope| (scope, p)))
         .map(|(scope, p)| {
@@ -2001,7 +2032,7 @@ fn earlier_quiet_reason(
     )
 }
 
-/// only the first live quiet request is admitted next, so only its outside-tree CPU sample matters. a successor passes earlier requests and its ancestor, but an unrelated quiet holder still blocks sampling; on a host isolating simulators, a later waiter that inherited this host's live simulator claim also samples.
+/// only the head quiet request is admitted next, so only its outside-tree CPU sample matters. a successor passes queued requests and its ancestor, but an unrelated quiet holder still blocks sampling; on a host isolating simulators, a waiter that inherited this host's live simulator claim also samples.
 pub fn quiet_needs_sample(
     state: &WindowState,
     me: &WindowEntry,
@@ -2019,11 +2050,7 @@ pub fn quiet_needs_sample(
     me.successor_of
         .as_ref()
         .is_some_and(|id| state.grants.iter().any(|grant| &grant.id == id))
-        || state
-            .pending
-            .iter()
-            .find(|p| p.queued_quiet(policy, now_ms))
-            .is_none_or(|first| first.id == me.id || simulator_claim_outranks(policy, me, first))
+        || quiet_ahead(state, me, policy, now_ms).is_none()
 }
 
 fn simulator_claim_outranks(
@@ -4090,6 +4117,72 @@ mod tests {
         }
         assert_eq!(state.recent_quiet_runs.len(), super::MAX_RECENT_QUIET_RUNS);
         assert_eq!(state.recent_quiet_runs.last().unwrap().ended_ms, 195_000);
+    }
+
+    #[test]
+    fn quiet_requests_go_by_priority_then_age() {
+        let policy = crate::config_engine::machine_policy(
+            &Default::default(),
+            &Default::default(),
+            "air",
+            "air",
+        );
+        let measured = Measured {
+            host: MeasuredHost::default(),
+            cores: 8,
+            governor_paused_jobs: 0,
+            recovery_idle_percent: 20.0,
+            cpu_idle_percent: Some(90.0),
+            gpu_busy_percent: None,
+            free_disk_gib: Some(100.0),
+            home_free_disk_gib: Some(100.0),
+            memory_pressure: Some(MemoryPressureLevel::Normal),
+            memory_available_bytes: Some(16 * 1024 * 1024 * 1024),
+            load_1m: Some(1.0),
+            io_stalled_processes: Some(0),
+            now_ms: 2_000,
+        };
+        // each request that may sample the host, and each the queue would admit.
+        let next = |state: &WindowState| {
+            let pick = |ready: &dyn Fn(&WindowEntry) -> bool| {
+                let quiet = state.pending.iter().filter(|e| e.quiet_barrier());
+                let ready = quiet.filter(|e| ready(e)).map(|e| e.id.clone());
+                ready.collect::<Vec<_>>().join(" ")
+            };
+            (
+                pick(&|e| super::quiet_needs_sample(state, e, &policy, 2_000)),
+                pick(&|e| decide(state, e, &policy, &measured) == Decision::Grant),
+            )
+        };
+        let both = |id: &str| (id.to_owned(), id.to_owned());
+        let quiet = |id: &str, priority| {
+            let mut quiet = entry(id, WindowKind::Quiet);
+            quiet.priority = priority;
+            quiet
+        };
+        let mut state = WindowState {
+            pending: vec![quiet("old", 0), quiet("urgent", 5), quiet("new", 0)],
+            ..Default::default()
+        };
+        assert_eq!(next(&state), both("urgent"));
+        state.grants = vec![quiet("held", 0)];
+        assert_eq!(next(&state), both(""));
+        state.grants.clear();
+        state.pending[1].quiet_deferred = true;
+        assert_eq!(next(&state), both("old"));
+
+        // queued heavy work waits on the older quiet request, so the urgent one cannot hold that back.
+        let mut heavy = entry("heavy", WindowKind::Heavy);
+        heavy.cores = 4;
+        state.pending = vec![quiet("old", 0), heavy, quiet("urgent", 5)];
+        assert_eq!(next(&state), both("old"));
+        state.pending[1].narrow = true;
+        for request in &mut state.pending {
+            request.scopes.push("capture".into());
+        }
+        assert_eq!(next(&state), both("old"));
+        state.pending.remove(1);
+        assert_eq!(next(&state), both("urgent"));
     }
 
     #[test]

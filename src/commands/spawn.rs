@@ -6902,6 +6902,19 @@ fn resolve_spawn_candidate(
                 .join("agents")
                 .join(agent.scope.qualifier())
                 .join(&agent.id),
+            // a private tree holds the session's work and its execution target, so a model switch stays in it.
+            crate::config_engine::AgentWorkspaceKind::Path
+                if !request.lifecycle_managed
+                    && request
+                        .env
+                        .get(crate::agent_holder::SUCCEEDS_ENV)
+                        .and_then(|id| session::load_record_readonly(id).ok())
+                        .is_some_and(|record| {
+                            record.agent.as_deref() == Some(agent.qualified_id.as_str())
+                        }) =>
+            {
+                resolved_cwd
+            }
             crate::config_engine::AgentWorkspaceKind::Path => {
                 let path = agent
                     .value

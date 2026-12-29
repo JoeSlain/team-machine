@@ -86,13 +86,14 @@ pub(crate) fn contended_wait(
     {
         return None;
     }
-    let mut queue = state.pending.iter();
-    let head = queue.find(|entry| entry.queued_quiet(policy, now))?;
+    let head = super::quiet_head(state.pending.iter(), policy, now, None)?;
     if head.id != quiet.id {
         return None;
     }
     // only time actually spent waiting on this head counts against its patience.
-    let blocked = queue
+    let blocked = state
+        .pending
+        .iter()
         .filter(|entry| entry.heavy_barrier() && entry.successor_of.is_none())
         .filter_map(|entry| entry.quiet_blocker.as_ref())
         .filter(|blocker| blocker.id == head.id)

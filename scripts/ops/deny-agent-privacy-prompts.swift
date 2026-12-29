@@ -20,6 +20,8 @@ import Security
 import Vision
 
 let dry = CommandLine.arguments.contains("--dry")
+// a run killed at the schedule's timeout keeps the lines it already printed.
+setlinebuf(stdout)
 
 // macOS or a cache sweep can delete ~/Library/Caches/cua-driver under the live daemon (2026-10-30, stowe-64): it keeps
 // listening on an unlinked socket nobody can reach. kickstart -k restarts the launchd service with a fresh socket.

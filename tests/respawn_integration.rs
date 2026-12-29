@@ -2639,3 +2639,138 @@ fn missing_cwd_continues_the_native_claude_thread_in_the_project() {
         );
     }
 }
+
+#[test]
+fn a_model_switch_keeps_a_path_agents_private_tree_and_shell_mode() {
+    let fixture = relocate_fixture();
+    let home = &fixture.home;
+    let runner = home.join("config/runners/respawn-claude.yaml");
+    let yaml = fs::read_to_string(&runner).unwrap();
+    fs::write(
+        runner,
+        format!("{yaml}options:\n  model:\n    type: enum\n    label: Model\n    values:\n      - value: claude-opus-5-6\n        label: Opus\n      - value: claude-fable-5-2\n        label: Fable\ndefaults:\n  model: claude-opus-5-6\n"),
+    )
+    .unwrap();
+    // answers a launch from the tree's own record, the way the real adapter reuses a live tree.
+    let adapter = home.join("adapter.sh");
+    fs::write(
+        &adapter,
+        "#!/bin/sh\n[ \"$1\" = prepare ] || exit 0\nprintf '{\"cwd\":\"%s\",\"state\":%s}' \"$(pwd -P)\" \"$(cat .tm-execution.json)\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(
+        &adapter,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let engine = home.join("config/engine.yaml");
+    let config = fs::read_to_string(&engine).unwrap();
+    fs::write(
+        engine,
+        format!(
+            "{config}execution_targets:\n  builder:\n    label: Builder\n    adapter: {}\n",
+            adapter.display()
+        ),
+    )
+    .unwrap();
+    let grant = "  - action: workspace.write\n    scope: network\n";
+    let launcher = home.join("config/permissions/launcher.yaml");
+    let grants = fs::read_to_string(&launcher).unwrap();
+    fs::write(launcher, format!("{grants}{grant}")).unwrap();
+    fs::write(
+        home.join("config/permissions/respawn.yaml"),
+        format!("schema: 1\ngrants:\n{grant}"),
+    )
+    .unwrap();
+    let profile = fs::read_to_string(home.join("config/profiles/respawn/profile.md")).unwrap();
+    fs::create_dir_all(home.join("config/profiles/owner")).unwrap();
+    fs::write(
+        home.join("config/profiles/owner/profile.md"),
+        profile.replace(
+            "workspace:\n  kind: project",
+            &format!(
+                "workspace:\n  kind: path\n  path: {}",
+                fixture.repo.display()
+            ),
+        ),
+    )
+    .unwrap();
+    let _daemon = Daemon::spawn_with_path(home, Some(&fixture.path));
+    let busy = "while :; do sleep 1; done";
+    let (mut cotenant, cotenant_record) =
+        start_claude_in(&fixture, &fixture.repo, "cotenant", busy);
+
+    for local_shell in [true, false] {
+        let slug = format!("owner-local-{local_shell}");
+        let tree = managed_tree(home, &fixture.repo, &slug);
+        let state = serde_json::json!({
+            "target": "builder", "state": "live", "slug": slug, "mac": tree,
+            "remote": "/work/tree", "localShell": local_shell
+        });
+        fs::write(tree.join(".tm-execution.json"), state.to_string()).unwrap();
+        let account = serde_json::json!({
+            "provider": "claude", "requested": "active", "strategy": "round_robin",
+            "pool": ["oss"], "name": "oss", "home": fixture.claude_home,
+            "status_at_start": "active"
+        });
+        let binding =
+            serde_json::json!({"id": "builder", "adapter": adapter, "config": {}, "state": state});
+        let mut original = isolated_tm_command(home)
+            .current_dir(&tree)
+            .args(["_session", "--config-cwd", fixture.repo.to_str().unwrap()])
+            .args(["--harness", "claude", "--profile", "global:owner"])
+            .args(["--no-summarizer", "--slug", &slug, "--"])
+            .args(["/bin/sh", "-c", busy])
+            .env("TM_RUNNER", "respawn-claude")
+            .env("TM_RUNNER_MODE", "terminal")
+            .env("TM_RUNNER_OPTIONS", r#"{"model":"claude-opus-5-6"}"#)
+            .env("TM_LAUNCH_ACCOUNT_JSON", account.to_string())
+            .env("TM_EXECUTION_TARGET", binding.to_string())
+            .env("CLAUDE_CONFIG_DIR", &fixture.claude_home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start original");
+        let record = wait_for_slug(home, &slug);
+        wait_for_socket(Path::new(record["socket_path"].as_str().unwrap()));
+        let id = record["id"].as_str().unwrap();
+
+        let (status, body) = http_respawn(
+            home,
+            id,
+            serde_json::json!({"options": {"model": "claude-fable-5-2"}, "confirm_model_change": true, "in_place": true}),
+        );
+        assert!(status.is_success(), "{status}: {body}");
+        original.wait().expect("reap original");
+        let next = wait_for_record_where(home, |next| {
+            next["agent"] == "global:owner"
+                && next["id"] != record["id"]
+                && next["slug"].as_str() == Some(&slug)
+        });
+        assert_eq!(next["cwd"].as_str(), tree.to_str(), "{next}");
+        assert_eq!(next["runner_options"]["model"], "claude-fable-5-2");
+        assert_eq!(next["execution_target"]["id"], "builder");
+        assert_eq!(next["execution_target"]["state"]["localShell"], local_shell);
+        assert_eq!(next["config_context"], record["config_context"]);
+
+        // a new launch still starts in the configured checkout, which other sessions share.
+        let fresh = isolated_tm_command(home)
+            .current_dir(&tree)
+            .args(["run", "--profile", "global:owner", "--in-place"])
+            .args(["--execution-target", "builder", "-p", "hello"])
+            .env("PATH", &fixture.path)
+            .output()
+            .unwrap();
+        refused_with(
+            &fresh,
+            &format!(
+                "would move the shell of every session working in {}",
+                fixture.repo.display()
+            ),
+        );
+        stop_worker(home, next["id"].as_str().unwrap());
+    }
+    stop_worker(home, cotenant_record["id"].as_str().unwrap());
+    cotenant.wait().expect("reap cotenant");
+}

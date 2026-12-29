@@ -892,11 +892,13 @@ function evaluateHeavyCore(
       return { decision: 'wait', reason: quietHeld, charged_cores: heldCores }
     }
   }
+  // same order as quiet_head in src/windows.rs
   let earlierQuiet: AdmitHeavyEntry | undefined
   for (const p of viewPending) {
     if (p.id === me.id) break
     if (queuedQuiet(p, policy, nowMs)) {
-      earlierQuiet = p
+      if (!earlierQuiet || askedPriority(p) > askedPriority(earlierQuiet)) earlierQuiet = p
+    } else if (earlierQuiet && p.kind === 'heavy' && (heavyBarrier(p) || p.scopes?.length)) {
       break
     }
   }
