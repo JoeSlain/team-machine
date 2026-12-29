@@ -996,6 +996,7 @@ enum BackgroundMode {
     Scheduled,
     Light,
     InProcess,
+    QuietIdleInProcess,
     Child { parallel: bool, disk_pressure: bool },
 }
 
@@ -1045,16 +1046,17 @@ fn background_denial(
     // scheduled hooks and cleanup children apply their own quiet gate; let them
     // through while quiet waiters are only draining behind a held heavy job,
     // while keeping full exclusion during held quiet grants and active sampling.
-    let blocked_by_pending_quiet = if matches!(
-        mode,
-        BackgroundMode::Scheduled | BackgroundMode::Child { .. }
-    ) {
-        quiet_starting(state, policy, now)
-    } else {
-        state
+    // long non-interruptible in-process syncs also defer for queued quiet breaks
+    // so they cannot overrun into the next walk.
+    let blocked_by_pending_quiet = match mode {
+        BackgroundMode::Scheduled | BackgroundMode::Child { .. } => {
+            quiet_starting(state, policy, now)
+        }
+        BackgroundMode::QuietIdleInProcess => state.quiet_requested(),
+        BackgroundMode::InProcess | BackgroundMode::Light => state
             .pending
             .iter()
-            .any(|entry| entry.queued_quiet(policy, now))
+            .any(|entry| entry.queued_quiet(policy, now)),
     };
     // interruptible drains can use a batch break even when queued recordings preclude loans.
     let drain_gap = matches!(
@@ -1110,6 +1112,15 @@ impl BackgroundWindow {
     pub(crate) fn try_acquire(command: &str) -> Result<Option<Self>> {
         Ok(
             match Self::acquire_outcome(command, BackgroundMode::InProcess)? {
+                BackgroundAcquire::Granted(window) => Some(*window),
+                BackgroundAcquire::Denied(_) => None,
+            },
+        )
+    }
+
+    pub(crate) fn try_acquire_quiet_idle(command: &str) -> Result<Option<Self>> {
+        Ok(
+            match Self::acquire_outcome(command, BackgroundMode::QuietIdleInProcess)? {
                 BackgroundAcquire::Granted(window) => Some(*window),
                 BackgroundAcquire::Denied(_) => None,
             },
@@ -2478,6 +2489,12 @@ pub(crate) fn load_snapshot(
 pub(crate) fn quiet_active() -> bool {
     recover_quiet_pause();
     snapshot().is_ok_and(|state| state.has_quiet())
+}
+
+/// true when a quiet measurement is held or queued, including during a batch break.
+pub(crate) fn quiet_requested() -> bool {
+    recover_quiet_pause();
+    snapshot().is_ok_and(|state| state.quiet_requested())
 }
 
 /// an explicit, time-boxed operator command yields only to a held quiet grant, or a host whose quiet queue never empties would refuse it forever.
@@ -4392,6 +4409,89 @@ mod tests {
                 4_000,
                 &me,
                 super::BackgroundMode::Scheduled
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn quiet_idle_in_process_defers_for_deferred_quiet_while_disk_cleanup_admits() {
+        let mut measuring = crate::config_engine::machine_policy(
+            &Default::default(),
+            &Default::default(),
+            "mini-16",
+            "mini-16",
+        );
+        measuring.heavy_windows = 0;
+        measuring.quiet_lending = None;
+        measuring.quiet_background_jobs = true;
+
+        let me = entry("maintenance-notes", WindowKind::Heavy);
+        let mut deferred_walk = entry("b136439", WindowKind::Quiet);
+        deferred_walk.priority = 5;
+        deferred_walk.since_ms = 2_000;
+        deferred_walk.quiet_deferred = true;
+
+        let during_break = WindowState {
+            pending: vec![deferred_walk],
+            ..Default::default()
+        };
+        assert_eq!(
+            super::background_denial(
+                &during_break,
+                &measuring,
+                64_000,
+                &me,
+                super::BackgroundMode::QuietIdleInProcess,
+            ),
+            Some(super::BackgroundDenial::Quiet)
+        );
+        assert_eq!(
+            super::background_denial(
+                &during_break,
+                &measuring,
+                64_000,
+                &me,
+                super::BackgroundMode::Child {
+                    parallel: false,
+                    disk_pressure: true,
+                },
+            ),
+            None
+        );
+        assert_eq!(
+            super::background_denial(
+                &during_break,
+                &measuring,
+                64_000,
+                &me,
+                super::BackgroundMode::Child {
+                    parallel: false,
+                    disk_pressure: false,
+                },
+            ),
+            None
+        );
+        assert_eq!(
+            super::background_denial(
+                &during_break,
+                &measuring,
+                64_000,
+                &me,
+                super::BackgroundMode::InProcess,
+            ),
+            None
+        );
+
+        // once the quiet queue drains, the deferred notes sync admits cleanly.
+        let idle = WindowState::default();
+        assert_eq!(
+            super::background_denial(
+                &idle,
+                &measuring,
+                160_000,
+                &me,
+                super::BackgroundMode::QuietIdleInProcess,
             ),
             None
         );

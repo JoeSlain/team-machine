@@ -2099,6 +2099,109 @@ fn rejected_note_archive_push_keeps_live_notes_and_published_archive_is_monotoni
 }
 
 #[test]
+fn commit_notes_sync_defers_during_quiet_break_and_publishes_after_walk() {
+    let (_env, _home) = crate::test_env::EnvGuard::isolated_home();
+    let temp = tempfile::tempdir().unwrap();
+    let (source, remote, _) = archive_test_lanes(temp.path());
+    let (dir, lane) = lane_target(&source);
+    let lane = lane.unwrap();
+    ensure_lane_marker(&dir, &lane).unwrap();
+    let (shard, _) = notes_shard("origin").unwrap();
+
+    let mut record = sample();
+    let note_id = format!("{:020}:test:{}", now_ms(), notes::machine_tag());
+    let live_key = format!("{TASK_NOTE_PREFIX}{note_id}");
+    let flushed_key = format!("{TASK_NOTE_FLUSHED_PREFIX}{note_id}");
+    let text = "defer during quiet break and publish after";
+    record.extra.insert(live_key.clone(), text.into());
+    write_cache_record(&dir, &record).unwrap();
+
+    let pid = std::process::id();
+    let started_ms = crate::windows::process_started_ms(pid).unwrap();
+    crate::windows::with_gate(|state| {
+        state.pending.push(crate::windows::WindowEntry {
+            id: "quiet-walk-break".into(),
+            kind: crate::windows::WindowKind::Quiet,
+            cores: 0,
+            resource_sized: false,
+            requires_console: false,
+            movable: false,
+            priority: 5,
+            boost: None,
+            memory_mib: 0,
+            memory_exempt: false,
+            scopes: Vec::new(),
+            successor_of: None,
+            hold_cores: false,
+            profile: None,
+            service: false,
+            independent: None,
+            holder_pid: pid,
+            holder_started_ms: started_ms,
+            pgid: None,
+            maintenance_reserves_core: false,
+            members: Vec::new(),
+            session: None,
+            command: "quiet homepage walk".into(),
+            job_kind: String::new(),
+            expected_memory_mib: None,
+            argv: Some(Vec::new()),
+            since_ms: now_ms(),
+            granted_ms: None,
+            lease_ms: None,
+            borrowed_quiet: false,
+            command_started_ms: None,
+            waiting_for: Some(
+                "throttled between quiet batches (26s left; 5 queued, 90s cadence)".into(),
+            ),
+            quiet_blocker: None,
+            quiet_wait: None,
+            noise_wait: false,
+            alone_since_ms: None,
+            unavailable: false,
+            quiet_deferred: true,
+            yielded: 0,
+            min_cpu_idle_percent: None,
+            max_gpu_busy_percent: None,
+            max_load_1m: None,
+            narrow: false,
+        });
+    })
+    .unwrap();
+
+    // while a quiet walk is queued in a batch break, notes sync defers without stamping or pushing.
+    sync_lane_notes(&dir, &lane, None).unwrap();
+    assert!(notes_sync_due(&dir));
+    let still_pending = load_record(&dir, &record.id).unwrap();
+    assert!(still_pending.extra.contains_key(&live_key));
+    assert!(!still_pending.field_marks.contains_key(&flushed_key));
+    assert!(
+        git(&remote, &["for-each-ref", &shard]).trim().is_empty(),
+        "notes should not push while a quiet walk is deferred in a batch break"
+    );
+
+    // once the quiet queue drains, the next sync publishes the deferred note cleanly.
+    crate::windows::with_gate(|state| state.pending.clear()).unwrap();
+    sync_lane_notes(&dir, &lane, None).unwrap();
+    assert!(!notes_sync_due(&dir));
+    let published = load_record(&dir, &record.id).unwrap();
+    assert!(published.field_marks.contains_key(&flushed_key));
+    assert!(!published.extra.contains_key(&live_key));
+    let marker = git_input(
+        &lane,
+        &["hash-object", "--stdin"],
+        format!("team-machine task notes {}", record.id).as_bytes(),
+    )
+    .unwrap();
+    let show = ["notes", &format!("--ref={shard}"), "show", &marker];
+    let remote_note = git(&remote, &show);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&remote_note).unwrap()["text"],
+        text
+    );
+}
+
+#[test]
 fn a_task_with_thousands_of_flushed_notes_moves_lanes_whole_and_under_the_record_limit() {
     let (_env, _home) = crate::test_env::EnvGuard::isolated_home();
     let temp = tempfile::tempdir().unwrap();

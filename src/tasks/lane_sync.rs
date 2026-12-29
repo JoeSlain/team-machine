@@ -15,7 +15,8 @@ pub(super) fn lane_sync_full(dir: &Path, lane: &GitTaskLane, task_ids: &[String]
     let Some(lane_lock) = lane_sync_turn(dir)? else {
         return Ok(());
     };
-    let Some(window) = crate::windows::BackgroundWindow::try_acquire("task lane sync")? else {
+    let Some(window) = crate::windows::BackgroundWindow::try_acquire_quiet_idle("task lane sync")?
+    else {
         return Ok(());
     };
     // checked after the lock so a sync that waited out the operator's lock-and-drain still sees a hold created before the drain.
@@ -316,7 +317,7 @@ pub(super) fn sync_lane_notes(
     let Some(remote) = lane.remote.as_deref() else {
         return Ok(());
     };
-    if crate::windows::quiet_active() || !notes_sync_due(dir) {
+    if crate::windows::quiet_requested() || !notes_sync_due(dir) {
         return Ok(());
     }
     let Some(_turn) = notes_sync_turn(dir)? else {
@@ -325,7 +326,9 @@ pub(super) fn sync_lane_notes(
     if dir.join(LANE_RELOCATION_HOLD_FILE).exists() || !notes_sync_due(dir) {
         return Ok(());
     }
-    let Some(_window) = crate::windows::BackgroundWindow::try_acquire("commit notes sync")? else {
+    let Some(_window) =
+        crate::windows::BackgroundWindow::try_acquire_quiet_idle("commit notes sync")?
+    else {
         return Ok(());
     };
     let result = notes::flush(dir, lane, remote, inputs).and_then(|synced| {
