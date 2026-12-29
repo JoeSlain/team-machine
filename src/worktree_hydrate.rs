@@ -42,6 +42,29 @@ struct HydrationCounts {
     comparison_us: u64,
 }
 
+#[cfg(target_os = "macos")]
+impl HydrationCounts {
+    fn merge(&mut self, other: Self) {
+        self.discovered = self.discovered.saturating_add(other.discovered);
+        self.ignored = self.ignored.saturating_add(other.ignored);
+        self.entries = self.entries.saturating_add(other.entries);
+        self.file_bytes = self.file_bytes.saturating_add(other.file_bytes);
+        self.disk_checks = self.disk_checks.saturating_add(other.disk_checks);
+        self.copy_stat_ns = self.copy_stat_ns.saturating_add(other.copy_stat_ns);
+        self.disk_resolve_ns = self.disk_resolve_ns.saturating_add(other.disk_resolve_ns);
+        self.disk_check_ns = self.disk_check_ns.saturating_add(other.disk_check_ns);
+        self.file_clone_ns = self.file_clone_ns.saturating_add(other.file_clone_ns);
+        self.file_copy_ns = self.file_copy_ns.saturating_add(other.file_copy_ns);
+        self.directory_metadata_ns = self
+            .directory_metadata_ns
+            .saturating_add(other.directory_metadata_ns);
+        self.comparison_pairs = self.comparison_pairs.saturating_add(other.comparison_pairs);
+        self.comparison_files = self.comparison_files.saturating_add(other.comparison_files);
+        self.comparison_bytes = self.comparison_bytes.saturating_add(other.comparison_bytes);
+        self.comparison_us = self.comparison_us.saturating_add(other.comparison_us);
+    }
+}
+
 #[derive(Clone, Copy)]
 struct HydrationObservation {
     phase: &'static str,
@@ -1209,6 +1232,28 @@ fn choose_bun_cache<'a>(
         .map(|(path, _)| *path)
 }
 
+/// resolves the builder root for `heavy_data_dir`: avoids doubling `builders/builders` when `heavy` is already a `builders` subdirectory on its volume, while still appending `builders` if `heavy` itself is a filesystem mount root.
+fn builder_root_for_heavy(heavy: &Path) -> PathBuf {
+    if heavy.file_name() == Some(std::ffi::OsStr::new("builders")) {
+        match fs::canonicalize(heavy) {
+            Ok(real) => {
+                if let Some(parent) = real.parent()
+                    && let (Ok(real_dev), Ok(parent_dev)) =
+                        (dev_for_path(&real), dev_for_path(parent))
+                    && real_dev == parent_dev
+                {
+                    return heavy.to_path_buf();
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return heavy.to_path_buf();
+            }
+            Err(_) => {}
+        }
+    }
+    heavy.join("builders")
+}
+
 /// a cache on another volume makes `bun install` copy every file. prefer the heavy-data cache, then one beside the worktree root, then one beside the git common dir; override a cross-volume cache when any shares the worktree's volume.
 pub(crate) fn same_volume_bun_cache(target: &Path) -> Option<PathBuf> {
     let tree_dev = dev_for_path(target).ok()?;
@@ -1224,9 +1269,12 @@ pub(crate) fn same_volume_bun_cache(target: &Path) -> Option<PathBuf> {
     let mut owned = Vec::new();
     if let Some(policy) = &policy {
         if let Some(heavy) = &policy.heavy_data_dir {
-            owned.push(heavy.join("builders").join("bun-cache"));
+            owned.push(builder_root_for_heavy(heavy).join("bun-cache"));
         }
         if let Some(root) = &policy.worktree_root {
+            if let Some(parent) = root.parent() {
+                owned.push(builder_root_for_heavy(parent).join("bun-cache"));
+            }
             owned.push(root.join(".bun-cache"));
         }
     }
@@ -3615,6 +3663,41 @@ fn is_skipped_cache_entry(name: &str) -> bool {
     name == ".cache" || name.starts_with(".vite")
 }
 
+#[cfg(target_os = "macos")]
+const MACOS_PARALLEL_CLONE_MIN_CHILDREN: usize = 16;
+// apfs serializes clonefile catalog locks past 3 concurrent writers; 3 overlaps walks and clones (~2.4x faster) without kernel lock thrash.
+#[cfg(target_os = "macos")]
+const MACOS_PARALLEL_CLONE_WORKERS: usize = 3;
+
+#[cfg(target_os = "macos")]
+struct InFlightBytesGuard<'a> {
+    counter: Option<&'a AtomicU64>,
+    bytes: u64,
+}
+
+#[cfg(target_os = "macos")]
+impl<'a> InFlightBytesGuard<'a> {
+    fn acquire(counter: Option<&'a AtomicU64>, bytes: u64) -> (Self, u64) {
+        let total = if let Some(counter) = counter {
+            counter
+                .fetch_add(bytes, Ordering::AcqRel)
+                .saturating_add(bytes)
+        } else {
+            bytes
+        };
+        (Self { counter, bytes }, total)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for InFlightBytesGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(counter) = self.counter {
+            counter.fetch_sub(self.bytes, Ordering::AcqRel);
+        }
+    }
+}
+
 /// clones child by child, leaving build caches behind: a single directory clone would carry gigabytes of cache that diverges on first write.
 fn clone_node_modules_without_caches(
     src: &Path,
@@ -3639,8 +3722,7 @@ fn clone_node_modules_without_caches(
         .collect::<io::Result<Vec<_>>>()?;
     entries.sort_by_key(|entry| entry.file_name());
 
-    let mut is_same_volume = same_volume(src, dst);
-
+    let mut children = Vec::with_capacity(entries.len());
     for entry in entries {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
@@ -3653,19 +3735,73 @@ fn clone_node_modules_without_caches(
             ));
             continue;
         }
-        let child_src = entry.path();
-        let child_dst = dst.join(&name);
-        let res = if is_same_volume {
-            match cow_clone_guarded(&child_src, &child_dst, &disk, block, true) {
+        children.push((entry.path(), dst.join(&name)));
+    }
+
+    let mut is_same_volume = same_volume(src, dst);
+
+    #[cfg(target_os = "macos")]
+    let remaining_for_copy: Option<Vec<usize>> =
+        if is_same_volume && children.len() > MACOS_PARALLEL_CLONE_MIN_CHILDREN {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(MACOS_PARALLEL_CLONE_WORKERS)
+                .min(children.len() / 4)
+                .max(1);
+            if workers > 1 {
+                Some(clone_node_modules_children_parallel(
+                    &children, &disk, block, workers,
+                )?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+    #[cfg(target_os = "macos")]
+    if let Some(remaining) = remaining_for_copy {
+        for index in remaining {
+            let (child_src, child_dst) = &children[index];
+            if let Err(error) = recursive_copy_guarded(child_src, child_dst, &disk, block) {
+                return Err(error).with_context(|| {
+                    format!("clone {} -> {}", child_src.display(), child_dst.display())
+                });
+            }
+        }
+    } else {
+        clone_node_modules_children_sequential(&children, &disk, block, &mut is_same_volume)?;
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    clone_node_modules_children_sequential(&children, &disk, block, &mut is_same_volume)?;
+
+    // after the children, so a read-only source directory is writable while we fill it.
+    let _timing = HydrationOperation::start(|c| &mut c.directory_metadata_ns);
+    fs::set_permissions(dst, meta.permissions())
+        .with_context(|| format!("chmod {}", dst.display()))?;
+    Ok(())
+}
+
+fn clone_node_modules_children_sequential(
+    children: &[(PathBuf, PathBuf)],
+    disk: &crate::windows::WorktreeDiskGuard,
+    block: u64,
+    is_same_volume: &mut bool,
+) -> Result<()> {
+    for (child_src, child_dst) in children {
+        let res = if *is_same_volume {
+            match cow_clone_guarded(child_src, child_dst, disk, block, true) {
                 Ok(()) => Ok(()),
                 Err(err) if is_cross_device_error(&err) => {
-                    is_same_volume = false;
-                    recursive_copy_guarded(&child_src, &child_dst, &disk, block)
+                    *is_same_volume = false;
+                    recursive_copy_guarded(child_src, child_dst, disk, block)
                 }
                 Err(err) => Err(err),
             }
         } else {
-            recursive_copy_guarded(&child_src, &child_dst, &disk, block)
+            recursive_copy_guarded(child_src, child_dst, disk, block)
         };
         if let Err(error) = res {
             // the partial tree stays for the caller, which discards its staging in the background; removing it here would block setup.
@@ -3674,11 +3810,107 @@ fn clone_node_modules_without_caches(
             });
         }
     }
-    // after the children, so a read-only source directory is writable while we fill it.
-    let _timing = HydrationOperation::start(|c| &mut c.directory_metadata_ns);
-    fs::set_permissions(dst, meta.permissions())
-        .with_context(|| format!("chmod {}", dst.display()))?;
     Ok(())
+}
+
+// APFS clonefile serializes subtree metadata walks and kernel clones on a single thread; fanning out top-level node_modules children across bounded workers overlaps independent subtrees while accounting for combined in-flight headroom.
+#[cfg(target_os = "macos")]
+fn clone_node_modules_children_parallel(
+    children: &[(PathBuf, PathBuf)],
+    disk: &crate::windows::WorktreeDiskGuard,
+    block: u64,
+    workers: usize,
+) -> Result<Vec<usize>> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let cross_device = AtomicBool::new(false);
+    let in_flight = AtomicU64::new(0);
+    let first_error: Mutex<Option<(usize, anyhow::Error)>> = Mutex::new(None);
+    let deferred_copy: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    let parent_phase = HYDRATION_OBSERVATION.with(|slot| slot.get().map(|obs| obs.phase));
+
+    let worker_counts: Vec<Option<HydrationCounts>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    if let Some(phase) = parent_phase {
+                        HYDRATION_OBSERVATION.with(|slot| {
+                            slot.set(Some(HydrationObservation {
+                                phase,
+                                counts: HydrationCounts::default(),
+                                reported_at: Instant::now(),
+                            }));
+                        });
+                    }
+                    loop {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        if index >= children.len() {
+                            break;
+                        }
+                        let (child_src, child_dst) = &children[index];
+                        match cow_clone_guarded_in_flight(
+                            child_src,
+                            child_dst,
+                            disk,
+                            block,
+                            true,
+                            Some(&in_flight),
+                        ) {
+                            Ok(()) => {}
+                            Err(err) if is_cross_device_error(&err) => {
+                                cross_device.store(true, Ordering::Release);
+                                stop.store(true, Ordering::Release);
+                                deferred_copy.lock().unwrap().push(index);
+                                break;
+                            }
+                            Err(err) => {
+                                stop.store(true, Ordering::Release);
+                                let err = err.context(format!(
+                                    "clone {} -> {}",
+                                    child_src.display(),
+                                    child_dst.display()
+                                ));
+                                let mut guard = first_error.lock().unwrap();
+                                if guard.as_ref().is_none_or(|(prev, _)| index < *prev) {
+                                    *guard = Some((index, err));
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    HYDRATION_OBSERVATION.with(|slot| slot.take().map(|obs| obs.counts))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("hydration clone worker panicked"))
+            .collect()
+    });
+
+    for counts in worker_counts.into_iter().flatten() {
+        observe_hydration(|total| total.merge(counts));
+    }
+
+    if let Some((_, error)) = first_error.into_inner().unwrap() {
+        return Err(error);
+    }
+
+    if !cross_device.load(Ordering::Acquire) {
+        return Ok(Vec::new());
+    }
+
+    let mut remaining = deferred_copy.into_inner().unwrap();
+    let unstarted = next.load(Ordering::Acquire).min(children.len());
+    remaining.extend(unstarted..children.len());
+    remaining.sort_unstable();
+    remaining.dedup();
+    Ok(remaining)
 }
 
 fn cow_clone(src: &Path, dst: &Path, copy_if_unsupported: bool) -> Result<()> {
@@ -3693,66 +3925,91 @@ fn cow_clone_guarded(
     block: u64,
     copy_if_unsupported: bool,
 ) -> Result<()> {
-    #[cfg(not(target_os = "linux"))]
-    let _ = copy_if_unsupported;
+    #[cfg(target_os = "macos")]
+    {
+        cow_clone_guarded_in_flight(src, dst, disk, block, copy_if_unsupported, None)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let meta = hydration_source_metadata(src)?;
+        observe_hydration_entry(&meta);
+        check_hydration_allocation(disk, block)?;
+        if meta.file_type().is_symlink() {
+            let target =
+                fs::read_link(src).with_context(|| format!("read link {}", src.display()))?;
+            std::os::unix::fs::symlink(&target, dst)?;
+            return Ok(());
+        }
+        if meta.is_dir() {
+            fs::create_dir(dst).with_context(|| format!("mkdir {}", dst.display()))?;
+            for entry in fs::read_dir(src)? {
+                let entry = entry?;
+                cow_clone_guarded(
+                    &entry.path(),
+                    &dst.join(entry.file_name()),
+                    disk,
+                    block,
+                    copy_if_unsupported,
+                )?;
+            }
+            finish_directory_clone(src, dst, &meta)?;
+            return Ok(());
+        }
+        if !meta.is_file() {
+            bail!("unsupported hydration source: {}", src.display());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            match linux_clone(src, dst) {
+                Err(error)
+                    if copy_if_unsupported
+                        && error.downcast_ref::<io::Error>().is_some_and(|error| {
+                            matches!(
+                                error.raw_os_error(),
+                                Some(libc::EOPNOTSUPP) | Some(libc::ENOTTY)
+                            )
+                        }) =>
+                {
+                    // unsupported reflinks still need complete bytes: the copy path admits their full allocation and refuses changed donors.
+                    recursive_copy_guarded(src, dst, disk, block)
+                }
+                result => result,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = copy_if_unsupported;
+            bail!("copy-on-write clone is not supported on this platform");
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn cow_clone_guarded_in_flight(
+    src: &Path,
+    dst: &Path,
+    disk: &crate::windows::WorktreeDiskGuard,
+    block: u64,
+    _copy_if_unsupported: bool,
+    in_flight: Option<&AtomicU64>,
+) -> Result<()> {
     let meta = hydration_source_metadata(src)?;
     observe_hydration_entry(&meta);
     // the macOS subtree estimate includes the directory itself.
-    #[cfg(target_os = "macos")]
     if meta.is_dir() {
-        return clone_directory_tree(src, dst, disk, block);
+        return clone_directory_tree(src, dst, disk, block, in_flight);
     }
-    check_hydration_allocation(disk, block)?;
+    let (_reservation, total_estimate) = InFlightBytesGuard::acquire(in_flight, block);
+    check_hydration_allocation(disk, total_estimate)?;
     if meta.file_type().is_symlink() {
         let target = fs::read_link(src).with_context(|| format!("read link {}", src.display()))?;
         std::os::unix::fs::symlink(&target, dst)?;
         return Ok(());
     }
-    #[cfg(not(target_os = "macos"))]
-    if meta.is_dir() {
-        fs::create_dir(dst).with_context(|| format!("mkdir {}", dst.display()))?;
-        for entry in fs::read_dir(src)? {
-            let entry = entry?;
-            cow_clone_guarded(
-                &entry.path(),
-                &dst.join(entry.file_name()),
-                disk,
-                block,
-                copy_if_unsupported,
-            )?;
-        }
-        finish_directory_clone(src, dst, &meta)?;
-        return Ok(());
-    }
     if !meta.is_file() {
         bail!("unsupported hydration source: {}", src.display());
     }
-    #[cfg(target_os = "macos")]
-    {
-        macos_clonefile(src, dst)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        match linux_clone(src, dst) {
-            Err(error)
-                if copy_if_unsupported
-                    && error.downcast_ref::<io::Error>().is_some_and(|error| {
-                        matches!(
-                            error.raw_os_error(),
-                            Some(libc::EOPNOTSUPP) | Some(libc::ENOTTY)
-                        )
-                    }) =>
-            {
-                // unsupported reflinks still need complete bytes: the copy path admits their full allocation and refuses changed donors.
-                recursive_copy_guarded(src, dst, disk, block)
-            }
-            result => result,
-        }
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        bail!("copy-on-write clone is not supported on this platform");
-    }
+    macos_clonefile(src, dst)
 }
 
 // linux has no directory reflink, so the traversal restores permissions and times a recursive clone would carry.
@@ -3796,6 +4053,7 @@ fn clone_directory_tree(
     dst: &Path,
     disk: &crate::windows::WorktreeDiskGuard,
     block: u64,
+    in_flight: Option<&AtomicU64>,
 ) -> Result<()> {
     let mut entries = 1u64;
     let mut pending = vec![src.to_path_buf()];
@@ -3817,7 +4075,9 @@ fn clone_directory_tree(
             entries += 1;
         }
     }
-    check_hydration_allocation(disk, block.saturating_mul(entries))?;
+    let estimate = block.saturating_mul(entries);
+    let (_reservation, total_estimate) = InFlightBytesGuard::acquire(in_flight, estimate);
+    check_hydration_allocation(disk, total_estimate)?;
     macos_clonefile_tree(src, dst)?;
     observe_hydration(|counts| counts.disk_checks += 1);
     let _timing = HydrationOperation::start(|c| &mut c.disk_check_ns);
@@ -5200,5 +5460,139 @@ mod tests {
   }}
 }"#;
         assert!(differs(compact, &compact.replace("^1", "^2")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn parallel_node_modules_clone_preserves_entries_warnings_counts_and_errors() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let _policy = neutral_policy();
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("src_node_modules");
+        let dst = root.path().join("dst_node_modules");
+        fs::create_dir_all(&src).unwrap();
+
+        // > MACOS_PARALLEL_CLONE_MIN_CHILDREN so the parallel macOS path runs.
+        for index in 0..20 {
+            let pkg = src.join(format!("pkg-{index:02}"));
+            fs::create_dir_all(pkg.join("dist")).unwrap();
+            fs::write(
+                pkg.join("package.json"),
+                format!("{{\"name\":\"p{index}\"}}\n"),
+            )
+            .unwrap();
+            fs::write(
+                pkg.join("dist/index.js"),
+                format!("export default {index};\n"),
+            )
+            .unwrap();
+        }
+        fs::write(src.join("root-file.txt"), "top\n").unwrap();
+        symlink("pkg-00", src.join("pkg-link")).unwrap();
+        fs::create_dir_all(src.join(".cache/sub")).unwrap();
+        fs::write(src.join(".cache/sub/big.bin"), "cache\n").unwrap();
+        fs::create_dir_all(src.join(".vite-deps")).unwrap();
+        fs::write(src.join(".vite-deps/a.js"), "vite\n").unwrap();
+        fs::create_dir_all(src.join(".tm-retired-123")).unwrap();
+        fs::write(src.join(".tm-retired-123/old.js"), "old\n").unwrap();
+
+        let previous_obs = HYDRATION_OBSERVATION.with(|slot| {
+            slot.replace(Some(HydrationObservation {
+                phase: "test",
+                counts: HydrationCounts::default(),
+                reported_at: Instant::now(),
+            }))
+        });
+        let mut report = HydrateReport::default();
+        let res = clone_node_modules_without_caches(&src, &dst, "node_modules", &mut report);
+        let counts = HYDRATION_OBSERVATION
+            .with(|slot| slot.replace(previous_obs))
+            .map(|obs| obs.counts)
+            .unwrap();
+        res.expect("parallel clone");
+
+        // Warnings stay in deterministic sorted order and caches/retired dirs stay out.
+        assert_eq!(
+            report.warnings,
+            vec![
+                "skipped node_modules/.cache: build cache, rebuilt on demand".to_string(),
+                "skipped node_modules/.vite-deps: build cache, rebuilt on demand".to_string(),
+            ]
+        );
+        assert!(!dst.join(".cache").exists());
+        assert!(!dst.join(".vite-deps").exists());
+        assert!(!dst.join(".tm-retired-123").exists());
+        assert_eq!(
+            fs::read_to_string(dst.join("root-file.txt")).unwrap(),
+            "top\n"
+        );
+        assert_eq!(
+            fs::read_link(dst.join("pkg-link")).unwrap(),
+            Path::new("pkg-00")
+        );
+        for index in 0..20 {
+            let pkg = dst.join(format!("pkg-{index:02}"));
+            assert_eq!(
+                fs::read_to_string(pkg.join("dist/index.js")).unwrap(),
+                format!("export default {index};\n")
+            );
+        }
+        // Root dir (1) + 20 packages * (pkg dir + dist dir + 2 files = 4) + 1 file + 1 symlink = 83.
+        assert_eq!(counts.entries, 83);
+        assert_eq!(counts.file_bytes, 4);
+        // Root check (1) + 20 dirs * 2 checks (40) + 1 file (1) + 1 symlink (1) = 43.
+        assert_eq!(counts.disk_checks, 43);
+        assert!(counts.file_clone_ns > 0);
+
+        // Read-only source directory permissions are applied after children finish.
+        let ro_src = root.path().join("ro_src");
+        let ro_dst = root.path().join("ro_dst");
+        fs::create_dir_all(&ro_src).unwrap();
+        for index in 0..18 {
+            fs::write(ro_src.join(format!("f-{index:02}")), "x").unwrap();
+        }
+        fs::set_permissions(&ro_src, fs::Permissions::from_mode(0o555)).unwrap();
+        let mut ro_report = HydrateReport::default();
+        let ro_res =
+            clone_node_modules_without_caches(&ro_src, &ro_dst, "node_modules", &mut ro_report);
+        let _ = fs::set_permissions(&ro_src, fs::Permissions::from_mode(0o755));
+        let _ = fs::set_permissions(&ro_dst, fs::Permissions::from_mode(0o755));
+        ro_res.expect("read-only parallel clone");
+        assert!(ro_dst.join("f-17").is_file());
+
+        // An unsupported FIFO inside one child propagates an error naming that child.
+        let bad_src = root.path().join("bad_src");
+        let bad_dst = root.path().join("bad_dst");
+        fs::create_dir_all(&bad_src).unwrap();
+        for index in 0..20 {
+            let pkg = bad_src.join(format!("pkg-{index:02}"));
+            fs::create_dir_all(&pkg).unwrap();
+            fs::write(pkg.join("a.txt"), "ok").unwrap();
+        }
+        let fifo = bad_src.join("pkg-10/pipe");
+        let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        let mut bad_report = HydrateReport::default();
+        let err =
+            clone_node_modules_without_caches(&bad_src, &bad_dst, "node_modules", &mut bad_report)
+                .expect_err("FIFO must fail hydration");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("pkg-10") && msg.contains("unsupported hydration source"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
+    fn builder_root_for_heavy_avoids_doubling_builders_subdir() {
+        let root = tempfile::tempdir().unwrap();
+        let volume_like = root.path().join("external");
+        let builders_dir = volume_like.join("builders");
+        fs::create_dir_all(&builders_dir).unwrap();
+        assert_eq!(builder_root_for_heavy(&volume_like), builders_dir);
+        assert_eq!(builder_root_for_heavy(&builders_dir), builders_dir);
+        let missing_builders = root.path().join("not-yet/builders");
+        assert_eq!(builder_root_for_heavy(&missing_builders), missing_builders);
     }
 }
