@@ -222,7 +222,8 @@ function processInventory(): Processes {
     const match = row.match(/^\s*(\d+)\s+(\d+)\s+(\S+)\s+(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)\s+(.+)$/)
     if (!match) throw new Error('unreadable process inventory')
     const [, pid, parent, state, days, hours, minutes, seconds, args] = match
-    if (state?.startsWith('Z')) continue
+    // macos can leave a process exiting (E) for hours with its arguments gone.
+    if (state?.startsWith('Z') || (state?.includes('E') && missingArgs.test(args!))) continue
     const executable = executables.get(Number(pid))
     // ps can catch a simulator service mid-exec. read its arguments with the liveness check.
     const command = args && !missingArgs.test(args) ? args : executable && liveCommand(pid!)

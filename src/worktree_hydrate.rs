@@ -2494,20 +2494,8 @@ fn is_bun_workspace_version_line(trimmed: &str) -> bool {
     let Some(inner) = value.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
         return false;
     };
-    // single-line JSON string literal only; any unescaped quote means multiple tokens on this line.
-    let mut escaped = false;
-    for byte in inner.bytes() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if byte == b'\\' {
-            escaped = true;
-        } else if byte == b'"' {
-            return false;
-        }
-    }
-    !escaped
+    // bun writes plain semver. keep escapes and multi-field lines verbatim.
+    !inner.contains(['"', '\\'])
 }
 
 // workspace release commits rewrite only `"version"` lines under `"workspaces"` in bun.lock,
@@ -2521,7 +2509,9 @@ fn hash_bun_lockfile(hasher: &mut aws_lc_rs::digest::Context, buf: &[u8]) {
     let mut depth: usize = 0;
     let mut in_workspaces = false;
     let mut in_block_comment = false;
+    let mut remaining = buf;
     for line in text.split_inclusive('\n') {
+        remaining = &remaining[line.len()..];
         let trimmed = line.trim();
         if in_workspaces
             && depth == 3
@@ -2531,13 +2521,6 @@ fn hash_bun_lockfile(hasher: &mut aws_lc_rs::digest::Context, buf: &[u8]) {
             continue;
         }
         hasher.update(line.as_bytes());
-        let entered_workspaces = !in_workspaces
-            && depth == 1
-            && !in_block_comment
-            && trimmed
-                .strip_prefix("\"workspaces\"")
-                .and_then(|rest| rest.trim_start().strip_prefix(':'))
-                .is_some();
         let bytes = line.as_bytes();
         let mut i = 0;
         let mut in_string = false;
@@ -2576,16 +2559,21 @@ fn hash_bun_lockfile(hasher: &mut aws_lc_rs::digest::Context, buf: &[u8]) {
             }
             match b {
                 b'"' => in_string = true,
-                b'{' => {
+                b'{' | b'[' => {
                     depth += 1;
-                    if entered_workspaces && depth == 2 {
-                        in_workspaces = true;
+                    if b == b'{' && depth == 2 {
+                        in_workspaces = line[..i]
+                            .trim()
+                            .strip_prefix("\"workspaces\"")
+                            .is_some_and(|rest| rest.trim() == ":");
                     }
                 }
-                b'}' => {
+                b'}' | b']' => {
                     depth = depth.saturating_sub(1);
-                    if in_workspaces && depth <= 1 {
-                        in_workspaces = false;
+                    if in_workspaces && depth == 1 {
+                        // the entire closing line is already hashed, including any following key.
+                        hasher.update(remaining);
+                        return;
                     }
                 }
                 _ => {}
@@ -5196,32 +5184,21 @@ mod tests {
 "#
             )
         };
-        fs::write(
-            a.path().join("bun.lock"),
-            make("0.1.4308", "^1.0.0", "1.0.0"),
-        )
-        .unwrap();
-        fs::write(
-            b.path().join("bun.lock"),
-            make("0.1.4312", "^1.0.0", "1.0.0"),
-        )
-        .unwrap();
-        assert!(!should_skip_node_modules_lockfile("node_modules", a.path(), b.path()).unwrap());
+        let differs = |left: &str, right: &str| {
+            fs::write(a.path().join("bun.lock"), left).unwrap();
+            fs::write(b.path().join("bun.lock"), right).unwrap();
+            should_skip_node_modules_lockfile("node_modules", a.path(), b.path()).unwrap()
+        };
+        let base = make("0.1.4308", "^1.0.0", "1.0.0");
+        assert!(!differs(&base, &make("0.1.4312", "^1.0.0", "1.0.0")));
+        assert!(differs(&base, &make("0.1.4312", "^2.0.0", "1.0.0")));
+        assert!(differs(&base, &make("0.1.4312", "^1.0.0", "1.0.1")));
 
-        // a dependency literally named "version" at depth 3 must invalidate.
-        fs::write(
-            b.path().join("bun.lock"),
-            make("0.1.4312", "^2.0.0", "1.0.0"),
-        )
-        .unwrap();
-        assert!(should_skip_node_modules_lockfile("node_modules", a.path(), b.path()).unwrap());
-
-        // a package entry change outside workspaces must invalidate.
-        fs::write(
-            b.path().join("bun.lock"),
-            make("0.1.4312", "^1.0.0", "1.0.1"),
-        )
-        .unwrap();
-        assert!(should_skip_node_modules_lockfile("node_modules", a.path(), b.path()).unwrap());
+        let compact = r#"{
+  "workspaces": {"": {}}, "catalogs": {"local": {
+    "version": "^1.0.0",
+  }}
+}"#;
+        assert!(differs(compact, &compact.replace("^1", "^2")));
     }
 }
