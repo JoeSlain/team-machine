@@ -1083,6 +1083,7 @@ fn run_in_window_terms(
     let mut simulator_owner = None;
 
     let mut policy_read = Instant::now();
+    let mut quiet_work_free = std::cell::OnceCell::new();
 
     let started = Instant::now();
     let mut last_reason = String::new();
@@ -1146,6 +1147,7 @@ fn run_in_window_terms(
         if policy_read.elapsed() >= POLICY_REREAD {
             (host_policy, configured, job_on_home) = local_window_config(&machine)?;
             policy = profiled_policy(host_policy.clone(), profile.as_ref(), continuing);
+            quiet_work_free.take();
             policy_read = Instant::now();
         }
         let admission_timeout = me.quiet_wait.map_or(timeout, |quiet| quiet.limit(&policy));
@@ -1225,6 +1227,16 @@ fn run_in_window_terms(
         } else {
             None
         };
+        // quiet admission checks home. its batch schedule needs the work disk too.
+        let free_disk_gib = if kind == WindowKind::Quiet && !job_on_home {
+            *quiet_work_free.get_or_init(|| {
+                windows::disk_free_bytes(&host_policy)
+                    .ok()
+                    .map(|bytes| bytes as f64 / 2f64.powi(30))
+            })
+        } else {
+            measured.free_disk_gib
+        };
         // the rule is a script a starved host can run past its deadline; the
         // waiter keeps its place and asks again, giving up on a rule that stays down.
         measured.host.admission = match crate::window_policy::evaluate_local(
@@ -1235,8 +1247,9 @@ fn run_in_window_terms(
                 load_1m: measured.load_1m,
                 cpu_idle_percent: measured.cpu_idle_percent,
                 io_stalled_processes: measured.io_stalled_processes,
+                free_disk_gib,
+                home_free_disk_gib: measured.home_free_disk_gib,
                 quiet_queue,
-                // fleet ranking fields are unused for a local grant.
                 ..Default::default()
             },
             crate::window_policy::Terms {
