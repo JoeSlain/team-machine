@@ -5164,16 +5164,14 @@ pub(crate) fn publish_account_change(files: &[(PathBuf, Option<Vec<u8>>)]) -> Re
     publish_registry_change_locked(files)
 }
 
-pub(crate) fn publish_registry_change_locked(
-    files: &[(PathBuf, Option<Vec<u8>>)],
-) -> Result<String> {
-    let repo = context_repo()?;
+/// whether someone else's edits would go out with a registry change published now.
+pub(crate) fn other_unpublished_edits() -> Result<bool> {
     let registry = format!(
         ":(exclude,literal){}",
         crate::account_credentials::REGISTRY_SOURCE
     );
-    if !git(
-        &repo,
+    let status = git(
+        &context_repo()?,
         &[
             "status",
             "--porcelain",
@@ -5183,10 +5181,15 @@ pub(crate) fn publish_registry_change_locked(
             ":(exclude)accounts",
             &registry,
         ],
-    )?
-    .trim()
-    .is_empty()
-    {
+    )?;
+    Ok(!status.trim().is_empty())
+}
+
+pub(crate) fn publish_registry_change_locked(
+    files: &[(PathBuf, Option<Vec<u8>>)],
+) -> Result<String> {
+    let repo = context_repo()?;
+    if other_unpublished_edits()? {
         bail!(
             "context has other unpublished edits; publish them before changing the fleet registry"
         );

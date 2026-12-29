@@ -881,9 +881,11 @@ pub(crate) fn quiet_background_heavy_cap_ms(policy: &MachinePolicy) -> Option<u6
 }
 
 pub(crate) fn quiet_may_yield_heavy(quiet: &WindowEntry, policy: &MachinePolicy) -> bool {
-    if quiet.kind != WindowKind::Quiet || quiet.unavailable || quiet.quiet_deferred {
-        return false;
-    }
+    quiet.quiet_barrier() && quiet_requests_background_heavy(quiet, policy)
+}
+
+// scheduling decides whether to defer this request, so it cannot use the previous deferral.
+pub(crate) fn quiet_requests_background_heavy(quiet: &WindowEntry, policy: &MachinePolicy) -> bool {
     let Some(cap_ms) = quiet_background_heavy_cap_ms(policy) else {
         return false;
     };
@@ -900,6 +902,7 @@ pub(crate) fn quiet_may_yield_heavy(quiet: &WindowEntry, policy: &MachinePolicy)
 /// priority during a short bounded quiet walk. preserves release/CI priority,
 /// services, maintenance, lending, independent producers, scoped/console/capture
 /// work, hold-cores grants and unowned (`session: None`) jobs.
+#[cfg(any(target_os = "macos", test))]
 pub(crate) fn grant_eligible_to_yield_structurally(grant: &WindowEntry) -> bool {
     grant.kind == WindowKind::Heavy
         && asked_priority(grant) < UNNICED_PRIORITY

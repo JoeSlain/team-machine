@@ -217,51 +217,28 @@ describe('decideAdmitHeavy', () => {
     expect(headDrain.draining_whole_host_head).toBe('whole')
   })
 
-  test('blocks new narrow/one-core probes behind a yielding short quiet walk', () => {
+  test('a quiet walk only holds up work with an available scope', () => {
     const now = 1_000_000
-    const heldFull = entry('h-managed', { cores: 4, granted_ms: now - 30_000 })
-    const quietYielding = entry('q-walk', {
-      kind: 'quiet',
-      cores: 0,
-      priority: 5,
-      since_ms: now - 5_000,
-      quiet_yields_heavy: true,
+    const held = entry('h-managed', { granted_ms: now - 30_000, scopes: ['simulator'] })
+    const walk = entry('q-walk', {
+      kind: 'quiet', cores: 0, priority: 5, since_ms: now - 5_000, quiet_yields_heavy: true,
     })
-    const quietDraining = entry('q-drain', {
-      kind: 'quiet',
-      cores: 0,
-      priority: 5,
-      since_ms: now - 5_000,
-      quiet_yields_heavy: false,
-    })
-    const preview = entry('preview-1c', {
-      cores: 1,
-      narrow: true,
-      since_ms: now,
-    })
-    const blocked = decideAdmitHeavy(
-      {
-        grants: [heldFull],
-        pending: [quietYielding, preview],
-        measured: baseMeasured({ cores: 18, now_ms: now }),
-        policy: basePolicy(),
-      },
-      { operation: 'admit_heavy', entry: preview },
+    const preview = entry('preview-1c', { cores: 1, narrow: true })
+    const admit = (job: AdmitHeavyEntry, quiet = walk, grants = [held]) => decideAdmitHeavy(
+      { grants, pending: [quiet, job], measured: baseMeasured({ cores: 18 }), policy: basePolicy() },
+      { operation: 'admit_heavy', entry: job },
     )
+    const blocked = admit(preview)
     expect(blocked.decision).toBe('wait')
-    expect(blocked.quiet_blocker).toBe('q-walk')
+    expect(blocked.quiet_blocker).toBe(walk.id)
+    expect(admit(preview, { ...walk, quiet_yields_heavy: false }).decision).toBe('allow')
 
-    // when quiet is still waiting to drain full-size heavy grants, narrow probes keep existing bypass.
-    const allowedWhileDraining = decideAdmitHeavy(
-      {
-        grants: [heldFull],
-        pending: [quietDraining, preview],
-        measured: baseMeasured({ cores: 18, now_ms: now }),
-        policy: basePolicy(),
-      },
-      { operation: 'admit_heavy', entry: preview },
-    )
-    expect(allowedWhileDraining.decision).toBe('allow')
+    const build = entry('build', { scopes: held.scopes })
+    const waiting = admit(build)
+    expect(waiting.decision).toBe('wait')
+    expect(waiting.reason).toContain('scope simulator is held')
+    expect(waiting.quiet_blocker).toBeUndefined()
+    expect(admit(build, walk, []).quiet_blocker).toBe(walk.id)
   })
 })
 

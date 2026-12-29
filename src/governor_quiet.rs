@@ -227,10 +227,8 @@ fn boot_ms() -> Result<u64> {
     crate::startup_recovery::platform_boot_time_ms().context("OS boot time unavailable")
 }
 
-// noise_wait is set by the admission gate only after the queue and resource
-// checks pass. a heavy backfill must restore normal priority.
-// on a host opted into `quiet_background_heavy`, one bounded short quiet walk
-// (`<= 120s`) may also lower eligible managed work while those grants yield.
+// the gate sets alone_since_ms after queue and resource checks. unlike
+// noise_wait it stays set through the fresh sample after lowering priority.
 fn waiting_with(
     state: &WindowState,
     id: &str,
@@ -240,22 +238,20 @@ fn waiting_with(
     let Some(entry) = state.pending.iter().find(|entry| {
         entry.id == id
             && entry.kind == WindowKind::Quiet
+            && entry.alone_since_ms.is_some()
             && !entry.unavailable
             && !entry.quiet_deferred
             && windows::holder_alive(entry.holder_pid, entry.holder_started_ms)
     }) else {
         return false;
     };
-    if state.grants.is_empty() {
-        return entry.noise_wait;
-    }
-    !state
-        .grants
-        .iter()
-        .any(|grant| grant.kind == WindowKind::Quiet)
-        && windows::quiet_may_yield_heavy(entry, policy)
-        && entry.alone_since_ms.is_some()
-        && !windows::quiet_is_draining_with(state, entry, policy, grant_yields)
+    state.grants.is_empty()
+        || (windows::quiet_may_yield_heavy(entry, policy)
+            && !state
+                .grants
+                .iter()
+                .any(|grant| grant.kind == WindowKind::Quiet)
+            && !windows::quiet_is_draining_with(state, entry, policy, grant_yields))
 }
 
 fn waiting(state: &WindowState, id: &str, policy: &crate::config_engine::MachinePolicy) -> bool {

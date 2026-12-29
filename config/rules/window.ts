@@ -7,6 +7,7 @@ export type QuietRunRecord = {
 export type QuietQueueFacts = {
   held: boolean
   pending: number
+  background_heavy?: boolean
   oldest_pending_ms?: number
   last_ended_ms?: number
   recent_runs?: QuietRunRecord[]
@@ -126,7 +127,7 @@ export function decideQuietSchedule(
       }
     }
   }
-  const rawDebounceMs = quietDebounceMs(pending)
+  const rawDebounceMs = queue.background_heavy ? 0 : quietDebounceMs(pending)
   const debounceMs = queue.admission_timeout_ms !== undefined
     ? Math.min(rawDebounceMs, Math.max(0, queue.admission_timeout_ms - QUIET_DEBOUNCE_HEADROOM_MS))
     : rawDebounceMs
@@ -911,10 +912,13 @@ function evaluateHeavyCore(
     ? earlierQuiet
     : undefined
   if (me.successor_of == null && !(light && policy.quiet_admits_narrow) && quietBlocker) {
+    // a held scope would still block the job if the quiet request left.
+    const heldScope = scopeWait(fullGrants, [], me)
     return {
       decision: 'wait',
-      reason: earlierQuietReason(viewGrants, quietBlocker, policy, nowMs),
-      quiet_blocker: quietBlocker.id,
+      reason: heldScope ?? earlierQuietReason(viewGrants, quietBlocker, policy, nowMs),
+      quiet_blocker: heldScope ? undefined : quietBlocker.id,
+      scopeBlocked: !!heldScope,
       charged_cores: heldCores,
     }
   }

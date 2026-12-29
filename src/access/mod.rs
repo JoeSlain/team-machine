@@ -119,7 +119,8 @@ impl Registry {
             "access configuration changed"
         );
         fleet["access"] = policy;
-        if managed {
+        // sharing is read from this file, so it never waits on someone else's unfinished edits: their publish carries it.
+        if managed && !crate::global_context::other_unpublished_edits()? {
             crate::global_context::publish_registry_change_locked(&[(
                 file,
                 Some(serde_json::to_vec_pretty(&fleet)?),

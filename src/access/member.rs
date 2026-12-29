@@ -886,3 +886,40 @@ fn revocation_invalidates_encrypted_commands_and_queued_prompts_across_regrant()
         socket.join().unwrap();
     })
 }
+
+#[test]
+fn sharing_saves_while_someone_else_has_unpublished_context_edits() {
+    crate::test_env::with_temp_team_machine_home(|_| {
+        let repo = crate::global_context::context_repo().unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let writer = crate::machine::Machine::load_or_init().unwrap();
+        std::fs::write(
+            repo.join("context.toml"),
+            format!("version = 1\n[git]\nwriter_machine = {:?}\n[[targets]]\nid = 'test'\nharness = 'muse'\n", writer.id()),
+        )
+        .unwrap();
+        let git = |args: &[&str]| {
+            let run = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(run.status.success(), "git {args:?}");
+            String::from_utf8(run.stdout).unwrap()
+        };
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&["commit", "-qm", "base"]);
+        std::fs::write(repo.join("draft.ts"), "half finished").unwrap();
+        let head = git(&["rev-parse", "HEAD"]);
+
+        let mut db = load().unwrap();
+        db.people.insert("p_alex".into(), "Alex".into());
+        db.commit().unwrap();
+
+        assert_eq!(load().unwrap().people["p_alex"], "Alex");
+        assert_eq!(git(&["rev-parse", "HEAD"]), head);
+        assert!(git(&["status", "--porcelain"]).contains("?? draft.ts"));
+    })
+}

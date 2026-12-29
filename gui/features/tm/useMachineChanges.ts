@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { Alert } from '~/interface/platform/alert'
 import { Linking } from '~/interface/platform/linking'
 import { isLoopbackDaemonUrl } from './localDaemonToken'
+import { IS_MOBILE } from './platform'
 import { TeamMachineClient } from './api'
 import { activeCloudBootstrapMachineID, cloudConnectionMode, machineRequest } from './cloud/cloudConnectionRuntime'
 import { useTeamMachineConnectionValue } from './store'
@@ -81,7 +82,8 @@ export function promptToJoin(join: (link: string) => Promise<unknown>) {
 export function MachineInvitationListener() {
   const { join } = useMachineChanges()
   const connection = useTeamMachineConnectionValue()
-  const local = cloudConnectionMode() !== 'edge' && isLoopbackDaemonUrl(connection.url)
+  // a phone never joins a fleet as a machine, and its join links are a person's invitation
+  const local = !IS_MOBILE && cloudConnectionMode() !== 'edge' && isLoopbackDaemonUrl(connection.url)
   useEffect(() => {
     if (!local) return
     let active = true

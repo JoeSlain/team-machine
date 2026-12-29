@@ -1223,7 +1223,7 @@ fn run_in_window_terms(
                 admission_timeout.map(|limit| u64::try_from(limit.as_millis()).unwrap_or(u64::MAX));
             windows::snapshot()
                 .ok()
-                .map(|state| quiet_queue_facts(&state, &me, local_agents, timeout_ms))
+                .map(|state| quiet_queue_facts(&state, &me, &policy, local_agents, timeout_ms))
         } else {
             None
         };
@@ -4289,6 +4289,7 @@ fn status(all: bool, json: bool) -> Result<i32> {
 fn quiet_queue_facts(
     state: &windows::WindowState,
     me: &WindowEntry,
+    policy: &crate::config_engine::MachinePolicy,
     local_active_sessions: u32,
     admission_timeout_ms: Option<u64>,
 ) -> crate::window_policy::QuietQueueFacts {
@@ -4324,6 +4325,7 @@ fn quiet_queue_facts(
     crate::window_policy::QuietQueueFacts {
         held,
         pending,
+        background_heavy: windows::quiet_requests_background_heavy(me, policy),
         oldest_pending_ms,
         last_ended_ms: state.recent_quiet_runs.last().map(|run| run.ended_ms),
         recent_runs: state.recent_quiet_runs.clone(),

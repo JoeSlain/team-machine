@@ -2136,9 +2136,14 @@ fn apply_durable_agent_instructions(
 const STATE_WORKSPACE_ROLE_FILE: &str = "AGENTS.md";
 const STATE_WORKSPACE_ROLE_MARKER: &str = "AGENTS.md.team-machine";
 
-/// agy has no system-prompt flag and reads its role from the state workspace; every other harness gets
-/// the role through the launch, so a role file an earlier agy launch wrote would load as a second, older role
-/// after a runner change. retire exactly the bytes this launch would have written (or the bytes the
+/// agy, muse and grok read AGENTS.md from the folder they start in, and a state workspace belongs to one agent.
+fn reads_role_from_workspace(harness: crate::harness::Harness) -> bool {
+    use crate::harness::Harness;
+    matches!(harness, Harness::Agy | Harness::Muse | Harness::Grok)
+}
+
+/// claude and codex get the role through the launch, so a role file an earlier launch wrote would load as a
+/// second, older role after a runner change. retire exactly the bytes this launch would have written (or the bytes the
 /// sidecar records) and leave every other file alone: a hand-written instruction stays where its author put it.
 fn sync_state_workspace_role(
     workspace: &Path,
@@ -2167,14 +2172,14 @@ fn sync_state_workspace_role(
         recorded.as_deref() == Some(crate::federation::sha256_hex(bytes).as_str())
             || bytes == role.as_bytes()
     });
-    if harness == crate::harness::Harness::Agy {
+    if reads_role_from_workspace(harness) {
         if existing
             .as_deref()
             .is_some_and(|bytes| bytes != role.as_bytes())
             && !generated_by_team_machine
         {
             bail!(
-                "refusing to overwrite user-authored {}; move it aside so the agy launch can write the agent role",
+                "refusing to overwrite user-authored {}; move it aside so the launch can write the agent role",
                 path.display()
             );
         }
@@ -6929,21 +6934,35 @@ fn resolve_spawn_candidate(
                 }
             }
         };
-        if agent.value.definition.workspace.kind == crate::config_engine::AgentWorkspaceKind::State
-            && !request.dry_run
-            && !probe
+        let role_harness = crate::harness::Harness::detect(&plan.command);
+        let state_workspace = agent.value.definition.workspace.kind
+            == crate::config_engine::AgentWorkspaceKind::State;
+        if request.lifecycle_managed
+            && !instructions.trim().is_empty()
+            && match role_harness {
+                crate::harness::Harness::Muse | crate::harness::Harness::Grok => !state_workspace,
+                crate::harness::Harness::Pi
+                | crate::harness::Harness::OpenCode
+                | crate::harness::Harness::Fx => true,
+                _ => false,
+            }
         {
+            bail!(
+                "standing agent `{}` would start on {} without its instructions; {}",
+                agent.id,
+                role_harness.as_str(),
+                if reads_role_from_workspace(role_harness) {
+                    "give it `workspace: 'state'` so they can be written there"
+                } else {
+                    "choose a model on another harness"
+                }
+            );
+        }
+        if state_workspace && !request.dry_run && !probe {
             fs::create_dir_all(&resolved_cwd).with_context(|| {
                 format!("create agent state workspace {}", resolved_cwd.display())
             })?;
-            // agy has no system-prompt flag and reads its workspace AGENTS.md: a state workspace belongs to this
-            // agent alone, so the body is written there. every other harness gets the role through the launch, so the
-            // file is reconciled rather than left with an older runner's role.
-            sync_state_workspace_role(
-                &resolved_cwd,
-                &instructions,
-                crate::harness::Harness::detect(&plan.command),
-            )?;
+            sync_state_workspace_role(&resolved_cwd, &instructions, role_harness)?;
         }
     }
     // prepare the winning launch plan's harness home once, after resolved_cwd (including agent
@@ -9962,9 +9981,15 @@ mod tests {
         sync_state_workspace_role(dir.path(), role, crate::harness::Harness::Claude).unwrap();
         assert!(!path.exists());
 
-        sync_state_workspace_role(dir.path(), role, crate::harness::Harness::Agy).unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), role.as_bytes());
-        assert!(marker.exists());
+        for harness in [
+            crate::harness::Harness::Agy,
+            crate::harness::Harness::Muse,
+            crate::harness::Harness::Grok,
+        ] {
+            sync_state_workspace_role(dir.path(), role, harness).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), role.as_bytes());
+            assert!(marker.exists());
+        }
         sync_state_workspace_role(dir.path(), role, crate::harness::Harness::Codex).unwrap();
         assert!(!path.exists());
         assert!(!marker.exists());

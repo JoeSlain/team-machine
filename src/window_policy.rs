@@ -35,6 +35,8 @@ pub struct QuietRunRecord {
 pub(crate) struct QuietQueueFacts {
     pub held: bool,
     pub pending: u32,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub background_heavy: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub oldest_pending_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
