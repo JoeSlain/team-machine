@@ -6,7 +6,11 @@ order: 4.5
 
 A bot is an [agent](/concepts/agents-and-skills) that Team Machine keeps running. Give it a job such as watching releases, answering support or keeping disks clear, and message it whenever you want something from it.
 
-Bots have their own section at the top of the chat list. The agents a bot starts are folded underneath it, with a count of how many there are. Hold a bot, or right-click it on a computer, to change its icon.
+Bots have their own section at the top of the chat list. The agents a bot starts are folded underneath it, with a count of how many there are.
+
+## Change a bot
+
+Hold a bot, or right-click it on a computer, and choose **Configure…** to set its name, icon, the models it uses in order and whether it always runs. The bot uses the new settings the next time it starts, and you can switch the running one right away.
 
 ## Create a bot
 

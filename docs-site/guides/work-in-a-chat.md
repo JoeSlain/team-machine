@@ -1,10 +1,14 @@
 ---
 title: Work in a chat
-description: Rewind or fork a chat, plan first, snooze it, mark up pictures and start without a project.
+description: Name, rewind or fork a chat, plan first, hand it off, snooze it, mark up pictures and start without a project.
 order: 0.5
 ---
 
 These work in the iPhone, Mac and web apps. Hold a message or a chat on a phone, or right-click it on a computer, to open its menu.
+
+## Name a chat
+
+Type a name when you start a chat, or choose **Organize**, then **Rename** in its menu later. The name stays as you typed it.
 
 ## Go back to an earlier message
 
@@ -20,6 +24,18 @@ Choose a chat's mode when you start it, or change it while it runs. In plan mode
 ## See what an agent is doing
 
 A working chat shows the agent's to-do list, its thinking, the output of its commands and the helpers it started. You can change its model or effort without waiting for the turn to end.
+
+## Hand a chat off
+
+Choose **Handoff** in a chat's menu. **Quick Handoff** continues the work in a fresh chat, and **Replace** lets you pick another model, account or machine first. If the agent is working, choose when it happens:
+
+- **Immediately** interrupts the turn.
+- **At End of Turn** waits for the agent to finish. A row in the chat shows the handoff is waiting, and you can cancel it there.
+- **Ask Agent** lets the agent hand off when it reaches a good point.
+
+## Keep something beside the chat
+
+On an open iPhone Duo or an iPad, tap **Beside** on a floating card to keep it next to the chat. It stays there when you pick another chat.
 
 ## Snooze a chat
 

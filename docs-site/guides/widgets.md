@@ -4,9 +4,13 @@ description: Put live numbers, charts and lists on the Dashboard, Tasks and Code
 order: 7
 ---
 
-Widgets show live information on the Dashboard, Tasks and Code pages. Commits and Tasks come with Team Machine, and you can add your own for anything a script can measure, such as a release, a queue or a server.
+Widgets show live information on the Dashboard, Tasks and Code pages. Commits, Tasks and Automations come with Team Machine, and you can add your own for anything a script can measure, such as a release, a queue or a server.
 
 Hold a widget on a phone, or right-click it on a computer, to edit the page's widgets, change its size or remove it. A widget offers only the sizes it was made with.
+
+## See what runs on a schedule
+
+**Automations** lists the schedules on every machine, when each last ran and whether it worked. On an iPhone, swipe the bottom bar to its second page to open it.
 
 ## Ask an agent for one
 

@@ -1,11 +1,12 @@
-- Bots have their own section, each with an icon you can change.
-- Group and filter chats by what they need.
-- Commits show the agent and model that made them, and open the chat.
-- Holding a chat or a bot opens a shorter menu.
-- On a closed iPhone Duo, sheets use the full width.
-- The dashboard fits its sheet, with Edit under the last widget.
-- A finished background job is one quiet line in a chat.
-- Code stays drawn when you scroll a commit fast to its end.
-- Fixed Home jumping to the bottom, and rows moving while closed agents reload.
-- Fixed the app opening on the wrong screen after unfolding.
+- On an open iPhone Duo or an iPad, a card can sit beside the chat. Tap Beside on the card. It stays when you pick another chat or restart the app.
+- On the open Duo, swipe from the left edge to see your chats over it.
+- Name a chat when you start it, or rename it later from its menu.
+- Automations shows what runs on a schedule on every machine. Swipe the bottom bar to find it.
+- Hand off a chat now, at the end of its turn, or let the agent pick the moment.
+- Configure a bot from its menu: name, icon, models and whether it always runs. There are many more icons.
+- The chat list no longer shows rows for staffing slots, and folded groups stay folded after a restart.
+- A plug marks a chat whose commands run on another machine.
+- Fixed filters showing chats that didn't match, and moving a chat opening it.
+- Fixed an invitation being called invalid on a phone with no Mac.
+- Forms stay clear of the closed Duo's side buttons.
 - Some of these need the latest Team Machine on your Mac.
