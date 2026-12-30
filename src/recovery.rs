@@ -323,7 +323,14 @@ pub(crate) fn initialize_capture_index(cwd: &Path, index_path: &Path) -> Result<
     let source = String::from_utf8(output.stdout)?;
     // git reads a missing index file as empty; seed from HEAD so `add -u` keeps tracked files instead of writing an empty tree.
     if Path::new(source.trim()).exists() {
+        // git rechecks files no older than the index, so a copy with a newer time hides a same-size edit made in the second it was staged.
+        let modified = std::fs::metadata(source.trim())?.modified()?;
         std::fs::copy(source.trim(), index_path).context("copy capture index")?;
+        std::fs::File::options()
+            .write(true)
+            .open(index_path)?
+            .set_modified(modified)
+            .context("keep capture index time")?;
     } else {
         let _ = git_output(cwd, &["read-tree", "HEAD"], Some(index_path));
     }

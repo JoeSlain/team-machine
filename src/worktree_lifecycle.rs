@@ -6478,6 +6478,8 @@ fn broken_owned_worktrees(snapshot: &drift::DriftSnapshot, live: &LiveSessions) 
     broken_owned
 }
 
+const SNAPSHOTTED_IDLE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
 fn sweep_with_snapshot_scoped(
     snapshot: &drift::DriftSnapshot,
     apply: bool,
@@ -6790,7 +6792,26 @@ fn sweep_with_snapshot_scoped(
             true
         } else if unmanaged_strict {
             // never on a lock claim, never on unpublished work: only a clean tree idle past the long grace whose commits the remote is asked for again here. the scan reports zero unpublished commits for a checkout with no remotes, which reads as published, but that door counts all of its history as unpublished, so trusting the row would remove local-only commits on a timer. a stale lock from a dead session still pins the tree; `prune --all` releases it. the clean grace, not the dirty one: a clean published tree holds nothing to lose, and hand-made proof trees (7 GB each) filled the host waiting out a day.
-            lock_holder.is_none() && clean && idle.as_millis() > u128::from(clean_idle)
+            // an explicit remove that found edits left a snapshot and the tree; a week untouched ends that wait. refs are named by folder alone, so the snapshot must match this tree.
+            lock_holder.is_none()
+                && published
+                && if clean {
+                    idle.as_millis() > u128::from(clean_idle)
+                } else {
+                    idle > SNAPSHOTTED_IDLE
+                        && git(
+                            path,
+                            &[
+                                // a matching diff rewrites the index, which reads as a fresh write.
+                                "-c",
+                                "diff.autoRefreshIndex=false",
+                                "diff",
+                                "--quiet",
+                                &format!("refs/recovery/{}", unmanaged_snapshot_name(path)),
+                            ],
+                        )
+                        .is_ok()
+                }
         } else if clean {
             managed
                 .as_ref()
@@ -6831,7 +6852,13 @@ fn sweep_with_snapshot_scoped(
             ));
             continue;
         }
-        if unmanaged_strict && observation.unpublished {
+        if unmanaged_strict
+            && (observation.unpublished
+                || (observation.dirty()
+                    && observation.source.last_write_ms(path).is_none_or(|at| {
+                        u128::from(now_ms.saturating_sub(at)) <= SNAPSHOTTED_IDLE.as_millis()
+                    })))
+        {
             continue;
         }
         let creation = if let Some(managed) = managed.as_ref().filter(|m| interrupted_creation(m)) {
@@ -6953,7 +6980,7 @@ fn sweep_with_snapshot_scoped(
             report.rows.push(ReleaseReport {
                 path: row.path.clone(),
                 worktree_id: managed.as_ref().map(|m| m.managed_worktree_id.clone()),
-                action: if clean {
+                action: if clean || unmanaged_strict {
                     ReleaseAction::Removed
                 } else {
                     ReleaseAction::Preserved
@@ -7547,7 +7574,7 @@ fn release_unmanaged_locked(
     let unpublished = observation.unpublished;
     let mut preserved_refs = Vec::new();
     if dirty || unpublished || force_preserve {
-        let name = format!("worktrees/unmanaged-{}", unmanaged_slug(path));
+        let name = unmanaged_snapshot_name(path);
         let refname = format!("refs/recovery/{name}");
         let snapshot_ref = match recovery::preserve_tracked_worktree(
             &display,
@@ -7668,6 +7695,10 @@ fn release_unmanaged_locked(
 
 /// Directory names are user input; refnames are not. Keep what git allows and
 /// flatten the rest, so the snapshot ref always writes.
+fn unmanaged_snapshot_name(path: &Path) -> String {
+    format!("worktrees/unmanaged-{}", unmanaged_slug(path))
+}
+
 fn unmanaged_slug(path: &Path) -> String {
     let name = path
         .file_name()
@@ -11358,6 +11389,8 @@ mod tests {
         let locked = tree("locked");
         let recent = tree("recent");
         let cwd_live = tree("cwd-live");
+        let snapshotted = tree("snapshotted");
+        let snapshotted_recent = tree("snapshotted-recent");
         for branch in [
             "br-old-clean",
             "br-hours-clean",
@@ -11365,10 +11398,33 @@ mod tests {
             "br-locked",
             "br-recent",
             "br-cwd-live",
+            "br-snapshotted",
+            "br-snapshotted-recent",
         ] {
             git_ok(&repo, &["merge", "-q", "--ff-only", branch]);
         }
         git_ok(&repo, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+
+        // an explicit remove snapshots edits and leaves the tree. only one then sits for over a week.
+        for path in [&snapshotted, &snapshotted_recent] {
+            fs::write(path.join("README.md"), "edit\n").unwrap();
+            let kept = release_unmanaged(path, "closer", false).unwrap();
+            assert_eq!(kept.action, ReleaseAction::Preserved, "{kept:?}");
+        }
+        let week_old = std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60);
+        let git_dir = PathBuf::from(git_stdout(&snapshotted, &["rev-parse", "--git-dir"]).trim());
+        for path in [
+            snapshotted.join("README.md"),
+            snapshotted.clone(),
+            git_dir.join("HEAD"),
+            git_dir.join("logs/HEAD"),
+            git_dir.join("index"),
+        ] {
+            fs::File::open(&path)
+                .unwrap()
+                .set_modified(week_old)
+                .unwrap();
+        }
 
         // a live lock holder elsewhere and a live session standing in its tree.
         let elsewhere = root.path().join("elsewhere");
@@ -11399,6 +11455,7 @@ mod tests {
 
         let old_ms = now_ms().saturating_sub(26 * 60 * 60 * 1000);
         let hours_ms = now_ms().saturating_sub(2 * 60 * 60 * 1000);
+        let week_ms = now_ms().saturating_sub(8 * 24 * 60 * 60 * 1000);
         let row = |path: &Path, dirty_total: usize, unpub_count: u32, owner_at: u64| {
             drift::WorktreeDrift {
                 unpublished_local_commits: Some(unpub_count),
@@ -11422,6 +11479,8 @@ mod tests {
                 row(&locked, 0, 0, old_ms),
                 row(&recent, 0, 0, now),
                 row(&cwd_live, 0, 0, old_ms),
+                row(&snapshotted, 1, 0, week_ms),
+                row(&snapshotted_recent, 1, 0, week_ms),
                 row(&managed_live, 0, 0, old_ms),
             ],
             now,
@@ -11465,6 +11524,14 @@ mod tests {
             "a clean published tree past the clean grace is gone: {report:?}"
         );
         assert!(
+            !snapshotted.exists(),
+            "a snapshotted tree untouched for a week is gone: {report:?}"
+        );
+        assert!(
+            !ref_missing(&repo, "refs/recovery/worktrees/unmanaged-snapshotted"),
+            "its snapshot ref stays"
+        );
+        assert!(
             ref_missing(&repo, "refs/recovery/worktrees/unmanaged-old-clean"),
             "a clean tree writes no snapshot ref: {report:?}"
         );
@@ -11478,6 +11545,10 @@ mod tests {
             (&locked, "a lock keeps the tree"),
             (&recent, "a recent touch keeps the tree"),
             (&cwd_live, "a live cwd keeps the tree"),
+            (
+                &snapshotted_recent,
+                "a write within the week keeps a snapshotted tree",
+            ),
             (
                 &managed_live,
                 "a live creator and lock keep an idle managed tree",
