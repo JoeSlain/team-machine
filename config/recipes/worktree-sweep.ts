@@ -163,6 +163,7 @@ export default (async ({ ctx, args, state, events }) => {
   async function alertBacklog(found: string[], now: number) {
     const breaches: Breach[] = []
     const crowded = state.get<Record<string, number>>('crowded_since') ?? {}
+    const drained = state.get<Record<string, number>>('drained_at') ?? {}
     for (const root of found) {
       if (roomy(root)) {
         delete crowded[root]
@@ -170,7 +171,7 @@ export default (async ({ ctx, args, state, events }) => {
       }
       // entries may wait while the drive has room, or for days behind a drain that is still deleting
       // on a paced drive, so the alert window starts when both stop.
-      if (now - Math.max((crowded[root] ??= now), drainedAt(ctx.stateDir, root)) < alertMs) continue
+      if (now - Math.max((crowded[root] ??= now), drained[root] ?? 0) < alertMs) continue
       for (const bin of bins) {
         const found = await breach(join(root, bin), retiredEntries(join(root, bin)), alertMs, now, true)
         if (found) breaches.push(found)
@@ -211,6 +212,11 @@ export default (async ({ ctx, args, state, events }) => {
       paused.push(...(readHold()?.mounts ?? []), ...found.filter(onHeldVolume))
       found = found.filter(root => !paused.includes(root))
     }
+    // a cleanup pass that a quiet or heavy window turns away reports nothing removed, so every tick keeps
+    // the last one that did.
+    const drained = state.get<Record<string, number>>('drained_at') ?? {}
+    for (const root of found) drained[root] = Math.max(drained[root] ?? 0, drainedAt(ctx.stateDir, root))
+    state.put('drained_at', drained)
     const budget = underPressure(found, locations.floorGib, now) ? '480' : '240'
     const run = await tm(['git', 'worktree', 'prune', '--apply', '--scheduled', discover ? 'discover' : 'resume',
       '--budget-secs', budget, '--json'], 10 * 60 * second, { ...process.env, TM_PRUNE_PAUSED_ROOTS: JSON.stringify(paused) })
