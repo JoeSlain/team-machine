@@ -106,12 +106,16 @@ export async function acceptSlackEnvelope(
   state: MessengerStateStore,
   deliver: (route: MessengerRoute) => Promise<void>,
   resolveReply?: (text: string) => Promise<string | undefined>,
+  chooseSession?: (route: Omit<MessengerRoute, 'status'>) => Promise<string>,
 ) {
   const answer = envelope.type === 'interactive' && slackAnswerRoute(account, envelope.body)
   const routes = envelope.type === 'events_api' ? await slackRoutes(account, self, envelope.body, state) : answer ? [answer] : []
   const [first] = routes
-  if (first && envelope.type === 'events_api' && account.owner && !state.state.routes[first.clientMessageId]) {
-    first.inboundText = await resolveReply?.(first.inboundText) ?? first.inboundText
+  if (first && envelope.type === 'events_api' && !state.state.routes[first.clientMessageId]) {
+    const reply = account.owner ? await resolveReply?.(first.inboundText) : undefined
+    if (reply) first.inboundText = reply
+    // a channel with its own agents already says who hears it
+    else if (chooseSession && !account.channelAgents[first.channelId!]) first.sessionReference = await chooseSession(first)
   }
   if (routes.length) await state.beginInbound(...routes)
   await envelope.ack()
@@ -126,6 +130,7 @@ export async function startSlack(
   state: MessengerStateStore,
   deliver: (route: MessengerRoute) => Promise<void>,
   resolveReply: (text: string) => Promise<string | undefined>,
+  chooseSession: (route: Omit<MessengerRoute, 'status'>) => Promise<string>,
 ) {
   const identity = await slackApi(account.botToken, 'auth.test')
   if (identity.team_id !== account.teamId || !identity.user_id || !identity.bot_id) {
@@ -133,7 +138,7 @@ export async function startSlack(
   }
   const self = { userId: identity.user_id as string, botId: identity.bot_id as string }
   const socket = new SlackSocket(account.appToken, (envelope) =>
-    acceptSlackEnvelope(envelope, account, self, state, deliver, resolveReply).catch(() => {
+    acceptSlackEnvelope(envelope, account, self, state, deliver, resolveReply, chooseSession).catch(() => {
       console.error(`[team-machine messenger] Slack ${account.id}: inbound not accepted; inspect local queue and binding`)
     }), () => console.error(`[team-machine messenger] Slack ${account.id}: transport error`))
   try {

@@ -3,10 +3,9 @@ import * as UI from 'one/ui'
 import { useEffect, useMemo, useState, type ReactNode } from 'react'
 import { startPendingSessionLaunch } from '~/features/tm/pendingSessionLaunch'
 import { IS_NON_MAC_DESKTOP } from '~/features/tm/platform'
-import { effortOptionsForAgent, modelOptionsForAgent } from '~/features/tm/spawnModel'
 import { useTeamMachineCommands, useTeamMachineConnected, useTeamMachineConnection, useTeamMachineOnboardingSyncLoaded, useTeamMachineOverviewRowData } from '~/features/tm/store'
 import { connectionScopeWarning } from '~/features/tm/connectionProfile'
-import { ArrowLeft, ChevronDown, Folder, GitBranch, Monitor } from '~/interface/icons/lucide'
+import { ArrowLeft, ChevronDown, Folder, GitBranch, Mic, Monitor, Square } from '~/interface/icons/lucide'
 import { column, fill, row, textSize } from '~/interface/layout'
 import { ComposerFrame, composerColumn } from '../../Composer'
 import { ComposerSurface } from '../../ComposerChrome'
@@ -14,12 +13,14 @@ import { toolbarPill, toolbarStaticPill, toolbarValue } from '../../composerTool
 import { LaunchSignIn } from '../../LaunchSignIn'
 import { LaunchWhoPicker } from '../../LaunchWhoPicker'
 import { useNewChatProjectPref } from '../../mobile/launchRecipePref'
-import { checkoutChoices, checkoutSelection, chooseCheckout, NO_PROJECT, shortRef } from '~/features/launch/launchCheckout'
+import { NO_PROJECT, shortRef } from '~/features/launch/launchCheckout'
+import { parseWhoChoice, type LaunchField, type LaunchFieldId } from '~/features/launch/launchFields'
+import { FLASH_FILL } from '../../flashFill'
 import { useLaunchForm, type LaunchSheetRequest } from '~/screens/launch/LaunchSheetHost'
+import type { LaunchMic } from '~/screens/launch/useLaunchMic'
 import { machineLaunchNotice } from '~/features/launch/machinePicker'
 import { MachineAdmissionNotice } from '../../mobile/MachineStatusIndicators'
 import { useSpawnMenuItemsForRows } from '../../mobile/useSpawnMenuItems'
-import { confirmSessionSpeed } from '../../SessionSpeedMark'
 import { COMPOSER_GLYPH, COMPOSER_GLYPH_STROKE, NEW_CHAT_INSET } from '../../style'
 import { useComposer } from '../../useComposer'
 import { WorkspaceMenu, type WorkspaceMenuItem } from '../../WorkspaceMenu'
@@ -43,6 +44,9 @@ const admission = style(column, {
 })
 
 const noop = () => {}
+
+const menuItems = (field: LaunchField | undefined): WorkspaceMenuItem[] =>
+  (field?.options ?? []).map(({ id, label, detail, disabled }) => ({ id, title: label, subtitle: detail, disabled, checked: id === field?.value }))
 
 // a new chat is an empty chat: the composer, centered, with the launch choices in
 // its controls. sending launches the chat on the last project and model used.
@@ -86,11 +90,17 @@ export function NewChatPane() {
     },
     onTranscribeVoice: commands.transcribeVoice,
   })
-  const providers = form.launchTargets
-    .filter((option) => option.kind === 'agent' && !option.customAgent)
-    .map((option) => ({ id: option.agent, label: option.label, models: modelOptionsForAgent(form.catalog, option.agent) }))
+  const { fields } = form.choices
+  const flashes = (id: LaunchFieldId) => !!form.mic?.flash.includes(id)
+  const providers = new Set(fields.who?.options.flatMap(({ id }) => {
+    const choice = parseWhoChoice(id)
+    return 'provider' in choice ? [choice.provider] : []
+  }))
+  const chosenWho = parseWhoChoice(fields.who?.value ?? '')
+  const provider = 'provider' in chosenWho ? chosenWho.provider : undefined
   const machines = form.machines
-  const project = form.workspaces.find((item) => item.id === form.workspaceId)
+  const workspaces = fields.project!.options.filter((item) => item.id !== NO_PROJECT.id)
+  const project = workspaces.find((item) => item.id === fields.project!.value)
   const machine = machines.find((item) => item.id === form.selectedMachineId)
   // a chosen folder runs on this machine, so the browser lists its folders
   const selfMachineId = machines.find((item) => item.isSelf)?.id
@@ -98,7 +108,7 @@ export function NewChatPane() {
   const launchBlocked = form.machineNotice?.status === 'deny'
   const error = composer.error || form.error || form.profilesError || (form.createTree ? form.checkout.basesError : undefined)
   const { checkout } = form
-  const checkoutChoice = checkoutSelection(form)
+  const checkoutChoice = fields.checkout!.value
   const [editingFolder, setEditingFolder] = useState(chooseFolder === '1')
   useEffect(() => {
     if (!focused || typeof window === 'undefined') return
@@ -125,12 +135,12 @@ export function NewChatPane() {
     scopeWarning: connection.scopeWarning,
     loaded: onboardingSyncLoaded,
     hasParticipantScope: () => Boolean(connectionScopeWarning(connection.url)),
-    isEmpty: rows.sessionRows.length === 0 && form.workspaces.length === 0,
+    isEmpty: rows.sessionRows.length === 0 && workspaces.length === 0,
   })
   const onboarding = useOnboarding({
     ...onboardingReady,
     sessions: rows.sessionRows,
-    workspaces: form.workspaces.length,
+    workspaces: workspaces.length,
   })
   const [onboardingStep, setOnboardingStep] = useState<OnboardingStepId>('agents')
   const step = onboarding ? onboardingStep : 'start'
@@ -147,22 +157,24 @@ export function NewChatPane() {
       .filter((path) => !existingPaths.has(path))
       .map((path) => ({ id: `folder:${path}`, title: folderLabel(path), subtitle: displayFolderPath(path, home), checked: checkout.folder === path }))
     return [
-      ...form.workspaces.map((item) => ({ ...item, checked: checkout.folder === undefined && item.id === form.workspaceId })),
+      ...workspaces.map(({ id, label, detail, disabled }) => ({
+        id, title: label, subtitle: detail, disabled, checked: checkout.folder === undefined && id === project?.id,
+      })),
       ...recentItems,
       { id: 'folder:add', title: 'Add a Folder…' },
       { id: NO_PROJECT.id, title: 'Start Without a Project', checked: checkout.folder === NO_PROJECT.folder },
     ]
-  }, [checkout.folder, form.workspaceId, form.workspaces, home, recentFolders, rows.worktreeRows])
+  }, [checkout.folder, project, workspaces, home, recentFolders, rows.worktreeRows])
   const projectLabel = checkout.folder === NO_PROJECT.folder ? NO_PROJECT.title : checkout.folder !== undefined
     ? (checkout.folder.trim() ? folderLabel(checkout.folder) : 'Choose folder')
-    : (project?.title ?? 'Choose folder')
+    : (project?.label ?? 'Choose folder')
   const providerRefusal = useMemo(() => {
     const matching = form.catalog?.runners.runners.filter(
-      (runner) => runner.available && runner.presentation.provider === form.agent,
+      (runner) => runner.available && runner.presentation.provider === provider,
     ) ?? []
     if (!matching.length || matching.some((runner) => !runner.agent_refusal)) return undefined
     return matching[0]?.agent_refusal?.trim() || undefined
-  }, [form.catalog, form.agent])
+  }, [form.catalog, provider])
 
   function handleProjectSelect(id: string) {
     if (id === 'folder:add') {
@@ -180,7 +192,7 @@ export function NewChatPane() {
       return
     }
     setEditingFolder(false)
-    form.onWorkspaceSelect(id)
+    form.choose('project', id)
   }
 
   return (
@@ -216,8 +228,8 @@ export function NewChatPane() {
               if (checkout.folder === undefined) checkout.useFolder(HOME_FOLDER)
               // the first chat runs on a provider that is signed in, not the last one picked
               const ready = readyProviderIds(localStatus?.providers ?? [])
-              const launchable = ready.find((id) => providers.some((provider) => provider.id === id))
-              if (launchable && !ready.includes(form.agent)) form.onAgentChange(launchable)
+              const launchable = ready.find((id) => providers.has(id))
+              if (launchable && !ready.includes(provider ?? '')) form.onProviderChange(launchable)
               setOnboardingStep('phone')
             }}
           />
@@ -234,10 +246,12 @@ export function NewChatPane() {
             send={launchBlocked ? { ...composer.send, available: false, enabled: false } : composer.send}
             leading={
               <>
+                {form.mic ? <SpeakChip mic={form.mic} /> : null}
                 <ChoiceChip
                   icon={<Folder size={COMPOSER_GLYPH} strokeWidth={COMPOSER_GLYPH_STROKE} color="color10" />}
                   label={projectLabel}
                   title="Project"
+                  flash={flashes('project')}
                   items={projectItems}
                   onSelect={handleProjectSelect}
                 />
@@ -247,23 +261,25 @@ export function NewChatPane() {
                     label={checkoutChoice === 'current' ? 'This checkout' : checkoutChoice === 'new' ? 'New worktree'
                       : checkoutChoice === 'folder' ? 'Folder' : checkout.tree?.branch || 'Existing worktree'}
                     title="Checkout"
-                    items={checkoutChoices(form).map((item) => ({ ...item, checked: item.id === checkoutChoice }))}
+                    flash={flashes('checkout')}
+                    items={menuItems(fields.checkout)}
                     onSelect={(id) => {
                       setEditingFolder(id === 'folder')
-                      if (id !== 'folder') chooseCheckout(form, id)
+                      if (id !== 'folder') form.choose('checkout', id)
                     }}
                   />
                 ) : null}
                 {form.createTree ? (
                   <ChoiceChip label={`From ${shortRef(checkout.base)}`} title="Base branch" showSingle
-                    items={checkout.bases.map((ref) => ({ id: ref, title: shortRef(ref), checked: ref === checkout.base }))}
-                    onSelect={checkout.onBaseChange} />
+                    items={menuItems(fields.base)}
+                    onSelect={(id) => form.choose('base', id)} />
                 ) : null}
                 {machines.length > 1 || form.machineNotice ? (
                   <ChoiceChip
                     icon={<Monitor size={COMPOSER_GLYPH} strokeWidth={COMPOSER_GLYPH_STROKE} color="color10" />}
                     label={machine?.label ?? 'Machine'}
                     title="Machine"
+                    flash={flashes('machine')}
                     items={machines.map((item) => {
                       const notice = machineLaunchNotice(item)
                       return {
@@ -275,7 +291,7 @@ export function NewChatPane() {
                         subtitleWarning: notice?.status === 'warn',
                       }
                     })}
-                    onSelect={(id) => form.onMachineChange(id)}
+                    onSelect={(id) => form.choose('machine', id)}
                     showSingle={!!form.machineNotice}
                   />
                 ) : null}
@@ -284,29 +300,22 @@ export function NewChatPane() {
             model={
               <LaunchWhoPicker
                 chip
-                providers={providers}
-                provider={form.agent}
-                model={form.model}
-                efforts={effortOptionsForAgent(form.catalog, form.agent, form.model)}
-                effort={form.effort}
-                speeds={form.speedOptions}
-                speed={form.serviceTier}
-                approvals={form.approvalOptions}
-                approval={form.approval}
-                onApproval={form.onApprovalChange}
-                onModel={(provider, model) => form.onModelChange(model, provider === form.agent ? undefined : provider)}
-                onEffort={(effort) => form.onEffortChange(effort)}
-                onSpeed={(speed) => {
-                  if (speed !== form.serviceTier) confirmSessionSpeed(speed, () => form.onSpeedChange(speed))
-                }}
+                flash={flashes('who') || flashes('effort') || flashes('speed') || flashes('approval')}
+                who={fields.who}
+                effort={fields.effort}
+                speed={fields.speed}
+                approval={fields.approval}
+                onChoose={form.choose}
               />
             }
-            below={form.machineNotice ? (
+            below={form.micNote ? (
+              <div {...admission}><span {...micHint}>{form.micNote}</span></div>
+            ) : form.machineNotice ? (
               <div {...admission}><MachineAdmissionNotice notice={form.machineNotice} /></div>
             ) : providerRefusal ? (
               <div {...admission}>
                 <span {...providerHint}>{providerRefusal}</span>
-                <LaunchSignIn error={providerRefusal} provider={form.agent} />
+                <LaunchSignIn error={providerRefusal} provider={provider ?? ''} />
               </div>
             ) : null}
           />
@@ -332,20 +341,35 @@ export function NewChatPane() {
 }
 
 const providerHint = style(textSize[2], { color: 'var(--orange10)' })
+const micHint = style(textSize[2], { color: 'var(--color11)' })
 const startTitle = style(textSize[6], { fontWeight: '600', color: 'var(--color12)', paddingInline: NEW_CHAT_INSET })
 
-function ChoiceChip({ icon, label, title, items, onSelect, showSingle }: {
+// says the options out loud; the composer's own microphone dictates the message
+function SpeakChip({ mic }: { mic: LaunchMic }) {
+  const live = mic.phase === 'listening'
+  return (
+    <UI.Button aria-label={live ? 'Stop and fill in the options' : 'Say the options'} aria-pressed={live} disabled={mic.phase === 'filling'} onClick={mic.press}>
+      <div {...toolbarPill} style={{ flexShrink: 0 }}>
+        {live ? <Square size={COMPOSER_GLYPH} strokeWidth={COMPOSER_GLYPH_STROKE} color="red10" /> : <Mic size={COMPOSER_GLYPH} strokeWidth={COMPOSER_GLYPH_STROKE} color="color10" />}
+        {mic.phase === 'idle' ? null : <span {...toolbarValue}>{live ? 'Listening' : 'Filling in'}</span>}
+      </div>
+    </UI.Button>
+  )
+}
+
+function ChoiceChip({ icon, label, title, items, onSelect, showSingle, flash }: {
   icon?: ReactNode
   label: string
   title: string
   items: WorkspaceMenuItem[]
   onSelect: (id: string) => void
   showSingle?: boolean
+  flash?: boolean
 }) {
   const many = items.length > 1 || (items.length === 1 && !!showSingle)
   return (
     <WorkspaceMenu items={items} title={title} triggerLabel={`${title}: ${label}`} onSelect={onSelect} showSingle={showSingle} fixed>
-      <div {...(many ? toolbarPill : toolbarStaticPill)} style={{ flexShrink: 0 }}>
+      <div {...(many ? toolbarPill : toolbarStaticPill)} style={{ flexShrink: 0, ...(flash ? { backgroundColor: FLASH_FILL } : undefined) }}>
         {icon}
         <span {...toolbarValue}>{label}</span>
         {many ? <ChevronDown size={12} color="color10" /> : null}

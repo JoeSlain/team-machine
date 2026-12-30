@@ -1,3 +1,4 @@
+import type { SFSymbolName } from 'one'
 import type { ReactNode } from 'react'
 
 export type DialogAction = {
@@ -5,6 +6,16 @@ export type DialogAction = {
   onPress: () => void
   disabled?: boolean
   destructive?: boolean
+}
+
+// a button in an iPhone sheet's bar; live fills it red while it is recording
+export type SheetAction = {
+  label: string
+  systemImage: SFSymbolName
+  live?: boolean
+  disabled?: boolean
+  testID?: string
+  onPress: () => void
 }
 
 export type DialogProps = {
@@ -38,5 +49,7 @@ export type DialogProps = {
       selection?: string
       onSelect: (value: string) => void
     }
+    // one more button in the bar, beside the primary action
+    action?: SheetAction
   }
 }

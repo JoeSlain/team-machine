@@ -288,6 +288,20 @@ pub const ROUTE_AUTHORIZATION_INVENTORY: &[RouteAuthorizationRule] = &[
         [SessionContentRead]
     ),
     rule!(
+        "GET",
+        "/api/messenger/accounts/{id}/routes",
+        Principal,
+        HandlerResolved,
+        [SessionContentRead]
+    ),
+    rule!(
+        "POST",
+        "/api/messenger/accounts/{id}/routes",
+        Principal,
+        HandlerResolved,
+        [SessionSend]
+    ),
+    rule!(
         "POST",
         "/api/messenger/accounts/{id}/inbound",
         Principal,
@@ -453,7 +467,7 @@ pub const ROUTE_AUTHORIZATION_INVENTORY: &[RouteAuthorizationRule] = &[
         "/api/accounts/login",
         Principal,
         LocalMachine,
-        [AccountWrite]
+        [AccountWrite, SpeechTranscribe]
     ),
     rule!(
         "GET",

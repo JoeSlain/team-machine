@@ -5,6 +5,7 @@ import { IS_MACOS } from '~/features/tm/platform'
 import { useModelSetting, useModelSettings } from '~/features/tm/modelSettings'
 import { style } from 'one'
 import { row } from '~/interface/layout'
+import { DecisionModelRow } from './DecisionModelSettings'
 import { SettingsScreenChrome } from './SettingsScreenChrome'
 import { compactSettings, MenuChoice, NavRow, Row, Section, settingsNote, settingsRowTitle, settingsRowValue, SwitchRow } from './SettingsScreenRows'
 import { SettingsPaneContext, useOpenSettingsPage } from './settingsPanes'
@@ -53,6 +54,7 @@ function ModelsSections() {
     <>
       <Section>
         <MenuRow testID="settings-start-model" label="New chats start with" options={offered} value={startModel} onChange={setStartModel} />
+        <DecisionModelRow />
         {error && <Row><span {...settingsNote}>{error}</span></Row>}
       </Section>
       {providers.map(({ id, label, models }) => (

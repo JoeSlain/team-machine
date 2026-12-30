@@ -1045,6 +1045,10 @@ fn routed_app(state: &AppState) -> RoutedApp {
             get(messenger_account_binding_handler),
         )
         .route(
+            "/api/messenger/accounts/{id}/routes",
+            get(messenger_account_routes_handler).post(messenger_account_choose_route_handler),
+        )
+        .route(
             "/api/messenger/accounts/{id}/inbound",
             post(messenger_account_inbound_handler),
         )

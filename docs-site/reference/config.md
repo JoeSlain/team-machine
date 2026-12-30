@@ -197,6 +197,7 @@ Placement, windows, disk floors, execution targets, machine overrides and the en
 | `authorization` | object | Session permissions and the claims the daemon mints to authorize a caller. |
 | `contributor_repos` | object[] | repositories whose origin clears contributor models; every other repository is private. See specs/model-selection.md. |
 | `coordinator` | object | Retain the configured inbox destination for deployments with the old coordinator setting. The profile owns its own workspace and lifecycle. |
+| `decision_model` | object | a model that picks from given choices. setting one turns on the New Chat microphone, channel routes and `ctx.decide` in scripts; `rules/decision-model.ts` answers in its place. |
 | `diagnostics` | object | Fields: `log_filter`, `verbose`, `federation_trace` |
 | `disk` | object | Disk inventory roots behind `tm machine disk report`, as HOME-relative paths (an absolute path is used as-is). Empty is neutral: only worktree registry, trash, sidecar and temporary roots are inventoried. |
 | `effort_levels` | map<string, map<string, string>> | General effort levels mapped per model (`model -> level -> raw effort`). |
@@ -254,6 +255,16 @@ Retain the configured inbox destination for deployments with the old coordinator
 | --- | --- | --- |
 | `profile` | string |  |
 | `workspace` | string |  |
+
+#### `decision_model`
+
+a model that picks from given choices. setting one turns on the New Chat microphone, channel routes and `ctx.decide` in scripts; `rules/decision-model.ts` answers in its place.
+
+| Key | Type | Notes |
+| --- | --- | --- |
+| `account` | string | Cloudflare account id, for a `cloudflare/` model. |
+| `key_file` | string | file holding the service's API key, read on the machine that asks. |
+| `model` | string | `cloudflare/clef`, `cloudflare/jev` or `openrouter/jev`. |
 
 #### `diagnostics`
 

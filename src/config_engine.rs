@@ -195,6 +195,8 @@ pub struct EngineFile {
     pub placement: PlacementSettings,
     #[serde(default, skip_serializing_if = "LaunchSettings::is_default")]
     pub launch: LaunchSettings,
+    #[serde(default, skip_serializing_if = "DecisionModelSettings::is_default")]
+    pub decision_model: DecisionModelSettings,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub machine_pools: MachinesSettings,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -559,6 +561,28 @@ pub struct LaunchSettings {
     /// machine whose policy allows none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub simulator_repos: Vec<String>,
+}
+
+/// a model that picks from given choices. setting one turns on the New Chat microphone, channel
+/// routes and `ctx.decide` in scripts; `rules/decision-model.ts` answers in its place.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionModelSettings {
+    /// `cloudflare/clef`, `cloudflare/jev` or `openrouter/jev`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Cloudflare account id, for a `cloudflare/` model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// file holding the service's API key, read on the machine that asks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_file: Option<String>,
+}
+
+impl DecisionModelSettings {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 impl LaunchSettings {
@@ -1391,6 +1415,7 @@ impl Default for EngineFile {
             diagnostics: DiagnosticsSettings::default(),
             placement: PlacementSettings::default(),
             launch: LaunchSettings::default(),
+            decision_model: DecisionModelSettings::default(),
             load_governor: LoadGovernorSettings::default(),
             machine_pools: MachinesSettings::new(),
             machines: MachinesSettings::new(),

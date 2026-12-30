@@ -20,6 +20,8 @@ type AccountRuntime = {
   slack?: Awaited<ReturnType<typeof startSlack>>;
   ready: boolean;
   resolvedSessionId?: string;
+  // what `channels/<account>.ts` lets messages reach, and each one's live session
+  routes: Map<string, string | undefined>;
   providerError?: string;
   inboundError?: string;
   outboundError?: string;
@@ -128,7 +130,7 @@ async function runConfig(
       runtime.slack = await startSlack(account, state, async (route) => {
         await deliverInbound(client, runtime, route, state, sendingInbound);
         await drainReplies(state.pendingReplies(), accounts, state, draining);
-      }, (text) => resolveInboxReply(client, state, account, text));
+      }, (text) => resolveInboxReply(client, state, account, text), (route) => chooseSession(client, runtime, state, route));
       runtime.ready = true;
       runtime.providerError = undefined;
     } catch {
@@ -137,8 +139,9 @@ async function runConfig(
   };
 
   for (const account of config.accounts) {
-    const runtime: AccountRuntime = { account, ready: false };
+    const runtime: AccountRuntime = { account, ready: false, routes: new Map() };
     accounts.set(account.id, runtime);
+    await refreshRoutes(client, runtime);
     if (account.platform === "slack") {
       await connectSlack(runtime);
       continue;
@@ -272,7 +275,9 @@ async function handleInbound(
     createdAtMs: Date.now(),
     inboundText: answer ?? text,
     messageId: message.id,
-    sessionReference: account.session,
+    sessionReference: answer || state.state.routes[deliveryId]
+      ? account.session
+      : await chooseSession(client, runtime, state, { accountId: account.id, inboundText: message.text }),
     platform: "telegram",
     threadId: message.threadId,
   });
@@ -337,10 +342,12 @@ export function deliverInbound(
   const operation = (async () => {
     const configured = route.sessionReference;
     if (runtime.account.platform === "slack") {
-      const current = slackBindings(runtime.account, route.channelId).some(({ session, mention }) =>
+      const bindings: { session: string; mention?: string }[] = slackBindings(runtime.account, route.channelId);
+      const routed = bindings.length > 0 && !runtime.account.channelAgents[route.channelId!] ? [...runtime.routes.keys()] : [];
+      const current = [...bindings, ...routed.map((session) => ({ session, mention: undefined }))].some(({ session, mention }) =>
         session === configured && route.clientMessageId === `messenger:slack:${route.accountId}:${route.channelId}:${route.messageId}${mention ? ':' + mention : ''}`);
       if (!current) return state.rejectInbound(route.clientMessageId);
-    } else if (configured !== runtime.account.session) {
+    } else if (configured !== runtime.account.session && !runtime.routes.has(configured!)) {
       throw new Error("stored route binding no longer matches configured agent");
     }
     const delivery = await client.send(route);
@@ -357,6 +364,7 @@ export function deliverInbound(
     if (!delivery.sessionId) throw new Error("daemon ingress returned no canonical target");
     // the account's own binding; a channel's agent is resolved per delivery
     if (configured === runtime.account.session) runtime.resolvedSessionId = delivery.sessionId;
+    if (runtime.routes.has(configured!)) runtime.routes.set(configured!, delivery.sessionId);
     await state.bindInbound(route.clientMessageId, delivery.sessionId);
     await state.acceptInbound(route.clientMessageId, delivery.receipt);
     runtime.inboundError = undefined;
@@ -384,6 +392,7 @@ async function refreshBindings(
       });
       continue;
     }
+    await refreshRoutes(client, runtime);
     try {
       runtime.resolvedSessionId = await client.resolveSession(runtime.account.id);
       const offlineSlack = runtime.slack && !runtime.slack.socket.isActive();
@@ -424,6 +433,10 @@ function updateFollower(
     if (runtime.resolvedSessionId)
       sessions.set(runtime.resolvedSessionId, state.cursor(runtime.resolvedSessionId));
     else allResolved = false;
+    for (const session of runtime.routes.values()) {
+      if (session) sessions.set(session, state.cursor(session));
+      else allResolved = false;
+    }
   }
   // an unresolved account may still own a stored cursor
   if (allResolved) state.retainCursors(new Set(sessions.keys()));
@@ -442,7 +455,7 @@ async function drainReplies(
       const runtime = accounts.get(reply.accountId);
       if (!runtime?.ready) return;
       const route = state.state.routes[reply.clientMessageId];
-      if (!route || route.sessionReference !== runtime.account.session) return;
+      if (!route || (route.sessionReference !== runtime.account.session && !runtime.routes.has(route.sessionReference!))) return;
       draining.add(reply.clientMessageId);
       try {
         if (runtime.account.platform === "slack") {
@@ -507,6 +520,38 @@ async function publishPrivateInbox(client: TeamMachineClient, accounts: Map<stri
     } catch {
       runtime.inboxError = "Could not read questions and shares. Team Machine will retry.";
     }
+  }
+}
+
+// a failed read keeps the last routes, so messages already sent to one still count
+async function refreshRoutes(client: TeamMachineClient, runtime: AccountRuntime) {
+  try {
+    runtime.routes = new Map((await client.channelRoutes(runtime.account.id)).map(({ session, sessionId }) => [session, sessionId]));
+  } catch (error) {
+    console.error(`[team-machine messenger] ${runtime.account.id} routes:`, errorText(error));
+  }
+}
+
+// a thread stays with whoever got its first message. anything else is the daemon's choice,
+// and a message it cannot place goes to the account's own session.
+export async function chooseSession(
+  client: Pick<TeamMachineClient, "chooseRoute">,
+  runtime: Pick<AccountRuntime, "account" | "routes">,
+  state: MessengerStateStore,
+  route: { accountId: string; channelId?: string; threadId?: string; inboundText: string },
+) {
+  const { account, routes } = runtime;
+  // `answer <question id>` names a question asked by the account's own session
+  if (routes.size === 0 || (privateOwner(account) && /^\s*answer\s/.test(route.inboundText))) return account.session;
+  const earlier = route.threadId && Object.values(state.state.routes).find((r) =>
+    r.accountId === route.accountId && r.channelId === route.channelId && r.threadId === route.threadId);
+  if (earlier && earlier.sessionReference && (earlier.sessionReference === account.session || routes.has(earlier.sessionReference))) return earlier.sessionReference;
+  try {
+    const session = await client.chooseRoute(account.id, route.inboundText);
+    return routes.has(session) ? session : account.session;
+  } catch (error) {
+    console.error(`[team-machine messenger] ${account.id} route:`, errorText(error));
+    return account.session;
   }
 }
 

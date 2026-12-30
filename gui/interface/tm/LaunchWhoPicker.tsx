@@ -1,6 +1,8 @@
+import { FLASH_FILL } from './flashFill'
 import { style } from 'one'
 import type { ReactNode } from 'react'
 import { ChevronDown } from '~/interface/icons/lucide'
+import { parseWhoChoice, type ChooseLaunch, type LaunchField } from '~/features/launch/launchFields'
 import { row } from '~/interface/layout'
 import { effortDisplayLabel } from '~/features/tm/effort'
 import { modelFullLabel } from '~/features/tm/spawnModel'
@@ -12,68 +14,48 @@ import { ModelChipLabel } from './ComposerModelChip'
 import { RecipeMenu, type RecipeMenuOption } from './RecipeMenu'
 import { SessionSpeedMark } from './SessionSpeedMark'
 
-export type LaunchWhoProvider = {
-  id: string
-  label: string
-  disabled?: boolean
-  models: readonly RecipeMenuOption[]
-}
-
-// a model is named by its provider and id together: two providers can offer the same id
-const modelKey = (provider: string, model: string) => `${provider}/${model}`
-
 const macRow = style(row, { minHeight: 38, paddingInline: 12, paddingBlock: 6, alignItems: 'center' })
 
 // the new chat's model row: the composer's model picker, offering every
 // provider's models at once. the chip is the composer's own model chip; the Mac's
 // form row uses native pop-ups.
-export function LaunchWhoPicker({
-  providers,
-  provider,
-  model,
-  efforts,
-  effort,
-  speeds,
-  speed,
-  approvals,
-  approval,
-  onModel,
-  onEffort,
-  onSpeed,
-  onApproval,
-  chip = false,
-}: {
-  providers: readonly LaunchWhoProvider[]
-  provider: string
-  model?: string
-  efforts: readonly RecipeMenuOption[]
-  effort?: string
-  speeds: readonly RecipeMenuOption[]
-  speed: string
-  approvals: readonly RecipeMenuOption[]
-  approval?: string
-  onModel: (provider: string, model: string | undefined) => void
-  onEffort: (effort: string | undefined) => void
-  onSpeed: (speed: string) => void
-  onApproval: (approval: string) => void
+export function LaunchWhoPicker({ who, effort: effortField, speed: speedField, approval: approvalField, onChoose, chip = false, flash = false }: {
+  who?: LaunchField
+  effort?: LaunchField
+  speed?: LaunchField
+  approval?: LaunchField
+  onChoose: ChooseLaunch
   // drawn as the composer's model chip rather than a form row
   chip?: boolean
+  // the chip lit for a moment, when speech set it
+  flash?: boolean
 }) {
-  const groups = providers.map((item) => ({
-    label: item.label,
-    options: (item.models.length ? item.models : [{ id: '', label: 'Default' }]).map((option) => ({
-      id: modelKey(item.id, option.id),
-      label: option.label,
-      disabled: item.disabled,
-    })),
-  }))
-  const selected = modelKey(provider, model ?? '')
-  const pickModel = (key: string) => {
-    const split = key.indexOf('/')
-    const next = key.slice(split + 1)
-    onModel(key.slice(0, split), next || undefined)
+  const byProvider = new Map<string, { label: string; options: RecipeMenuOption[] }>()
+  for (const option of who?.options ?? []) {
+    const choice = parseWhoChoice(option.id)
+    // the form has its own Group control; the chip is the composer's only one
+    if ('group' in choice && !chip) continue
+    const [key, label] = 'group' in choice ? ['', 'Group'] : [choice.provider, option.detail ?? choice.provider]
+    const group = byProvider.get(key) ?? { label, options: [] }
+    group.options.push({ id: option.id, label: option.label, disabled: option.disabled })
+    byProvider.set(key, group)
   }
-  const providerLabel = providers.find((item) => item.id === provider)?.label ?? provider
+  const groups = [...byProvider.values()]
+  const selected = who?.value ?? ''
+  const chosen = parseWhoChoice(selected)
+  const provider = 'provider' in chosen ? chosen.provider : ''
+  const model = 'provider' in chosen ? chosen.model : undefined
+  const efforts = effortField?.options ?? []
+  const effort = effortField?.value
+  const speeds = speedField?.options ?? []
+  const speed = speedField?.value ?? 'default'
+  const approvals = approvalField?.options ?? []
+  const approval = approvalField?.value
+  const pickModel = (id: string) => onChoose('who', id)
+  const onEffort = (id: string) => onChoose('effort', id)
+  const onSpeed = (id: string) => onChoose('speed', id)
+  const onApproval = (id: string) => onChoose('approval', id)
+  const providerLabel = byProvider.get(provider)?.label ?? provider
   const modelName = groups.flatMap((group) => group.options).find((option) => option.id === selected)?.label
     ?? (model ? modelFullLabel(model) : providerLabel)
   const effortName = effortDisplayLabel(effort)
@@ -95,7 +77,7 @@ export function LaunchWhoPicker({
           effortName={effortName}
           disabled={false}
           onModel={pickModel}
-          onEffort={(id) => onEffort(id || undefined)}
+          onEffort={onEffort}
           onSpeed={onSpeed}
         />
       </div>
@@ -113,7 +95,7 @@ export function LaunchWhoPicker({
       onModel={pickModel}
       efforts={efforts}
       effort={effort}
-      onEffort={(id) => onEffort(id || undefined)}
+      onEffort={onEffort}
       speeds={speeds}
       speed={speed}
       onSpeed={onSpeed}
@@ -122,8 +104,10 @@ export function LaunchWhoPicker({
   )
   if (chip) {
     return menu(
-      <ModelChipLabel harness={provider} model={modelName} effort={effortName} speed={speed} hasChoice plain
-        mode={approval === approvals[0]?.id ? undefined : approvals.find((option) => option.id === approval)?.label} />,
+      <div style={{ borderRadius: 999, backgroundColor: flash ? FLASH_FILL : undefined }}>
+        <ModelChipLabel harness={provider} model={modelName} effort={effortName} speed={speed} hasChoice plain
+          mode={approval === approvals[0]?.id ? undefined : approvals.find((option) => option.id === approval)?.label} />
+      </div>,
       'tm-menu-trigger',
       'top',
     )

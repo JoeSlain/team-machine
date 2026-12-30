@@ -4,6 +4,7 @@ import { DialogSurface } from '~/ui/Dialog'
 import { CloudSyncScreen } from './CloudSyncScreen'
 import { CustomDictionaryScreen } from './CustomDictionaryScreen'
 import { SettingsDiagnosticsScreen } from './SettingsDiagnosticsScreen'
+import { DecisionModelSettings } from './DecisionModelSettings'
 import { ModelSettings, ModelsSettings } from './ModelsSettings'
 import { AutomationsSettings, StorageSettings } from './SettingsMachine'
 import { SettingsScreen } from './SettingsScreen'
@@ -20,6 +21,7 @@ const PAGES: Record<string, () => ReactNode> = {
   voice: () => <SettingsScreen subpage="voice" />,
   automations: AutomationsSettings,
   models: ModelsSettings,
+  'decision-model': DecisionModelSettings,
   storage: StorageSettings,
   cloud: CloudSyncScreen,
   'custom-dictionary': CustomDictionaryScreen,

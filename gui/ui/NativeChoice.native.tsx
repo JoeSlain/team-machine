@@ -34,6 +34,7 @@ export const NativeChoice = memo(function NativeChoice({
   menu,
   segmented: forceSegmented,
   hideRowSeparators,
+  flash,
 }: NativeChoiceProps) {
   // a disabled option cannot be offered by a SwiftUI Picker, so it drops out
   // unless it is the current choice the row has to show.
@@ -58,6 +59,7 @@ export const NativeChoice = memo(function NativeChoice({
         pickerStyle: segmented ? 'segmented' : 'menu',
         disabled: allDisabled,
         listRowSeparator: hideRowSeparators ? { visibility: 'hidden', edges: 'all' } : undefined,
+        foregroundStyle: flash ? systemColor.systemBlue : undefined,
       }}
       onSelectionChange={(value) => {
         if (value !== NO_SELECTION && value !== selected) onSelect(value)

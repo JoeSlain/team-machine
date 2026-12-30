@@ -41,6 +41,7 @@ mod conversation;
 mod crypto;
 mod cursors;
 mod daemon_restart;
+mod decision_model;
 mod delivery;
 mod delivery_policy;
 mod diag;

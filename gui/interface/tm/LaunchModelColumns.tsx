@@ -17,6 +17,7 @@ export type LaunchModelColumnsProps = {
   accounts?: { id: string; label: string; disabled?: boolean }[]
   selectedAccountId?: string
   onSelectAccount?: (accountId: string) => void
+  flash?: { who?: boolean; effort?: boolean; account?: boolean }
 }
 
 const grid = style(row, {

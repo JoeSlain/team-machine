@@ -1,4 +1,4 @@
-import type { ApiAgentCatalog } from './api'
+import type { ApiAgentCatalog, ApiRunner } from './api'
 import { launchGroups, launchModels, launchProviders, recipeFor } from './catalogProfiles'
 import { effortDisplayLabel } from './effort'
 import { modelDisplayLabel } from './spawnModel'
@@ -98,6 +98,19 @@ export function providerDotCssColor(providerId: string): string {
 }
 
 // quiet rotation preview shown under a group ("Sol, Neon, Opus").
+// the most tokens a runner can hold before it compacts, where that can be set at all
+export const maxCompactAt = (runner: ApiRunner | undefined) =>
+  runner?.compaction ? runner.compaction.context_window - 1 : runner?.adapter === 'claude' ? 1_000_000 : undefined
+
+const memberId = (raw: string) => raw.replace(/^(?:model|group|agent):/, '')
+
+// a group may start any member, so it takes no more than the smallest one can
+export function groupMaxCompactAt(catalog: ApiAgentCatalog, groupId: string | undefined): number | undefined {
+  const members = catalog.groups?.find((item) => item.id === groupId)?.runners?.map(memberId) ?? []
+  const limits = catalog.runners.runners.flatMap((runner) => members.includes(runner.id) ? maxCompactAt(runner) ?? [] : [])
+  return limits.length ? Math.min(...limits) : undefined
+}
+
 export function groupMembersPreview(catalog: ApiAgentCatalog, groupId: string, maxItems = 4): string | undefined {
   const group = catalog.groups?.find((item) => item.id === groupId)
   if (!group) return undefined
@@ -117,7 +130,7 @@ export function groupMembersPreview(catalog: ApiAgentCatalog, groupId: string, m
   if (rawMembers.length) {
     const runnerById = new Map(catalog.runners.runners.map((runner) => [runner.id, runner]))
     for (const raw of rawMembers) {
-      const bare = raw.replace(/^(?:model|group|agent):/, '')
+      const bare = memberId(raw)
       const runner = runnerById.get(bare)
       const model = typeof runner?.defaults.model === 'string' ? runner.defaults.model : undefined
       pushLabel(model ? modelDisplayLabel(model) : runner?.presentation.label || modelDisplayLabel(bare))

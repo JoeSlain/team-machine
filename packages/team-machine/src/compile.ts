@@ -632,8 +632,17 @@ export async function compile(roots: string[], machine: { id: string; label: str
   const channels: Obj = {}
   for (const { name, file } of byFolder('channels')) {
     sources.add(file)
-    const { [KIND as any]: _kind, ...spec } = (await load(file, 'channel')) as ChannelSpec & Obj
-    channels[name] = spec
+    const { [KIND as any]: _kind, routes = {}, ...spec } = (await load(file, 'channel')) as ChannelSpec & Obj
+    if (typeof spec.session !== 'string' || !spec.session) fail(file, 'session names the session or agent this channel talks to')
+    const session = (id: string) => id in agents ? `global:${id}` : id
+    channels[name] = {
+      ...spec,
+      session: session(spec.session),
+      routes: Object.entries(routes).map(([id, handles]) => {
+        if (typeof handles !== 'string' || !handles.trim()) fail(file, `routes.${id} needs a few words on what it handles`)
+        return { name: id, session: session(id), handles }
+      }),
+    }
   }
 
   const skills: Obj = {}

@@ -30,6 +30,12 @@ pub(super) enum Request {
         system: String,
         text: String,
     },
+    /// answers questions with the machine's decision model
+    Decide {
+        r#use: String,
+        state: serde_json::Map<String, Json>,
+        questions: serde_json::Map<String, Json>,
+    },
     Install {
         provider: String,
     },
@@ -310,9 +316,14 @@ pub(super) async fn handle(
     Extension(attempts): Extension<Attempts>,
     axum::Json(request): axum::Json<Request>,
 ) -> Result<impl IntoResponse, ApiError> {
+    // whoever may speak to a chat may have what they said understood
+    let action = match request {
+        Request::Decide { .. } => crate::authorization::Action::SpeechTranscribe,
+        _ => crate::authorization::Action::AccountWrite,
+    };
     require_actor(
         &actor,
-        crate::authorization::Action::AccountWrite,
+        action,
         &crate::authorization::Resource::machine(state.machine_id.as_ref()),
     )?;
     let reply = |data| ([(header::CACHE_CONTROL, "no-store")], axum::Json(data));
@@ -364,6 +375,22 @@ pub(super) async fn handle(
                 ApiError::bad_request("The model did not answer.")
             })?;
             Ok(reply(serde_json::json!({ "text": text })))
+        }
+        Request::Decide {
+            r#use,
+            state: facts,
+            questions,
+        } => {
+            let request =
+                serde_json::json!({ "use": r#use, "state": facts, "questions": questions });
+            let answers = tokio::task::spawn_blocking(move || crate::decision_model::ask(&request))
+                .await
+                .map_err(|_| ApiError::internal("The decision model did not answer."))?
+                .map_err(|error| {
+                    tracing::warn!("ask the decision model: {error:#}");
+                    ApiError::bad_request(format!("The decision model did not answer: {error}"))
+                })?;
+            Ok(reply(serde_json::json!({ "answers": answers })))
         }
         Request::Install { provider } => {
             if !actor.has_operator_tier_authority() {

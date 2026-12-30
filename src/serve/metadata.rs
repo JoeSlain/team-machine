@@ -76,7 +76,7 @@ pub(super) struct ContextProposeResponse {
         messenger_telegram_setup_handler,
         messenger_telegram_setup_status_handler, messenger_telegram_setup_cancel_handler,
         messenger_account_remove_handler,
-        messenger_account_binding_handler, messenger_account_inbound_handler, messenger_account_post_handler, messenger_account_react_handler,
+        messenger_account_binding_handler, messenger_account_routes_handler, messenger_account_choose_route_handler, messenger_account_inbound_handler, messenger_account_post_handler, messenger_account_react_handler,
         runners_handler, agents_handler, workflow_start_handler, workflow_run_handler,
         accounts_handler, scopes_handler,
         sessions_handler, session_handler, context_handler, terminal_diag_handler, terminal_handler, transcript_handler,
@@ -728,6 +728,60 @@ pub(super) async fn messenger_account_binding_handler(
     ))
 }
 
+fn require_messenger_bridge(
+    state: &AppState,
+    actor: &crate::authorization::Actor,
+) -> Result<(), ApiError> {
+    if actor.kind != crate::authorization::ActorKind::Service
+        || actor.id
+            != crate::commands::messenger_ingress::messenger_bridge_subject(&state.machine_id)
+    {
+        return Err(ApiError::forbidden(
+            "messenger ingress requires the registered service actor",
+        ));
+    }
+    Ok(())
+}
+
+#[utoipa::path(get, path = "/api/messenger/accounts/{id}/routes", tag = "meta",
+    params(("id" = String, Path)),
+    responses((status = 200, body = [crate::commands::messenger_ingress::ChannelTarget])))]
+pub(super) async fn messenger_account_routes_handler(
+    State(state): State<AppState>,
+    Extension(actor): Extension<crate::authorization::Actor>,
+    Path(id): Path<String>,
+) -> Result<axum::Json<Vec<crate::commands::messenger_ingress::ChannelTarget>>, ApiError> {
+    require_messenger_bridge(&state, &actor)?;
+    let machine_id = state.machine_id.clone();
+    tokio::task::spawn_blocking(move || {
+        crate::commands::messenger_ingress::channel_targets(&id, &machine_id)
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("channel routes join: {error}")))?
+    .map(axum::Json)
+    .map_err(|error| ApiError::bad_request(format!("{error:#}")))
+}
+
+#[utoipa::path(post, path = "/api/messenger/accounts/{id}/routes", tag = "meta",
+    params(("id" = String, Path)),
+    request_body = crate::commands::messenger_ingress::ChooseRouteRequest,
+    responses((status = 200, body = crate::commands::messenger_ingress::ChannelTarget)))]
+pub(super) async fn messenger_account_choose_route_handler(
+    State(state): State<AppState>,
+    Extension(actor): Extension<crate::authorization::Actor>,
+    Path(id): Path<String>,
+    axum::Json(body): axum::Json<crate::commands::messenger_ingress::ChooseRouteRequest>,
+) -> Result<axum::Json<crate::commands::messenger_ingress::ChannelTarget>, ApiError> {
+    require_messenger_bridge(&state, &actor)?;
+    tokio::task::spawn_blocking(move || {
+        crate::commands::messenger_ingress::choose_route(&id, &body.message)
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("choose route join: {error}")))?
+    .map(axum::Json)
+    .map_err(|error| ApiError::bad_request(format!("{error:#}")))
+}
+
 #[utoipa::path(post, path = "/api/messenger/accounts/{id}/inbound", tag = "meta",
     params(("id" = String, Path)),
     request_body = crate::commands::messenger_ingress::InboundRequest,
@@ -740,14 +794,7 @@ pub(super) async fn messenger_account_inbound_handler(
     Path(id): Path<String>,
     axum::Json(body): axum::Json<crate::commands::messenger_ingress::InboundRequest>,
 ) -> Result<axum::Json<crate::commands::messenger_ingress::InboundDeliveryResponse>, ApiError> {
-    if actor.kind != crate::authorization::ActorKind::Service
-        || actor.id
-            != crate::commands::messenger_ingress::messenger_bridge_subject(&state.machine_id)
-    {
-        return Err(ApiError::forbidden(
-            "messenger ingress requires the registered service actor",
-        ));
-    }
+    require_messenger_bridge(&state, &actor)?;
     let machine_id = state.machine_id.clone();
     let route = body.route.clone();
     let account_id = id.clone();

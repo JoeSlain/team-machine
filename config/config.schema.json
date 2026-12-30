@@ -256,6 +256,9 @@
         "launch": {
           "$ref": "#/$defs/LaunchSettings"
         },
+        "decision_model": {
+          "$ref": "#/$defs/DecisionModelSettings"
+        },
         "machine_pools": {
           "type": "object",
           "additionalProperties": {
@@ -1043,6 +1046,34 @@
           "items": {
             "type": "string"
           }
+        }
+      },
+      "additionalProperties": false
+    },
+    "DecisionModelSettings": {
+      "description": "a model that picks from given choices. setting one turns on the New Chat microphone, channel\nroutes and `ctx.decide` in scripts; `rules/decision-model.ts` answers in its place.",
+      "type": "object",
+      "properties": {
+        "model": {
+          "description": "`cloudflare/clef`, `cloudflare/jev` or `openrouter/jev`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "account": {
+          "description": "Cloudflare account id, for a `cloudflare/` model.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key_file": {
+          "description": "file holding the service's API key, read on the machine that asks.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "additionalProperties": false

@@ -4,7 +4,7 @@ import { useSession } from '~/features/session/useSession'
 import { useTasksByStatus } from '~/features/tasks/useTasks'
 import { TeamMachineClient, type ApiHandoffFidelity, type ApiLaunchSpec, type ApiSpawnRequest } from '~/features/tm/api'
 import { cloudConnectionMode } from '~/features/tm/cloud/cloudConnectionRuntime'
-import { encodeWhoFallbacks, type WhoFallbackEntry } from '~/features/tm/launchWho'
+import { encodeWhoFallbacks, maxCompactAt, newFallbackId, suggestedNextFallback, type WhoFallbackEntry } from '~/features/tm/launchWho'
 import { randomID } from '~/features/tm/encryption/random'
 import { chooseHandoff } from '~/interface/tm/handoffChoice'
 import { startQuickHandoff, type PendingCheckout, type RunPendingLaunch } from '~/features/tm/pendingSessionLaunch'
@@ -24,6 +24,9 @@ import { suggestedBranchName, type HandoffMode, type SiblingSheetMode, type Spaw
 import { getLaunchRecipesPref, writeLaunchRecipePref, writeNewChatProjectPref } from '~/interface/tm/mobile/launchRecipePref'
 import { useLatestRef, useStableCallback } from '~/interface/tm/useStableCallback'
 import { useStableValue } from '~/interface/tm/mobile/useStableMenuActions'
+import { useLaunchFields } from './useLaunchFields'
+import { launchMicNote, useLaunchMic } from './useLaunchMic'
+import { useLaunchWho } from './useLaunchWho'
 
 const MAX_PICKER_TASKS = 80
 
@@ -262,7 +265,6 @@ export function useLaunchForm({
   const sourceShell = seed && onSourceWorkspace && useSourceShell
     ? spawn.executionTargets.find((target) => target.id === source?.execution_target)?.id
     : undefined
-  const smartRoutingKey = selectedMachineId ?? 'default'
   const who = fallbacks.length > 1 ? encodeWhoFallbacks(fallbacks, catalog.catalog) : []
   const fallbackEffortLevel = fallbacks.length > 1 && fallbacks[0]?.kind === 'group'
     ? fallbacks[0].effort
@@ -289,9 +291,9 @@ export function useLaunchForm({
   const modelCompactAt = spawn.runner?.options.model?.values.find((choice) => choice.value === spawn.profile.model)?.compact_at
   const compactAt = configuredCompactAt == null ? modelCompactAt
     : modelCompactAt == null ? configuredCompactAt : Math.min(configuredCompactAt, modelCompactAt)
-  const compactWindow = compactAt == null ? undefined : runnerCompaction
-    ? { max_compact_at: runnerCompaction.context_window - 1, compact_at: compactAt }
-    : spawn.runner?.adapter === 'claude' ? { max_compact_at: 1_000_000, compact_at: compactAt } : undefined
+  const compactLimit = maxCompactAt(spawn.runner)
+  const compactWindow = compactAt == null || compactLimit == null ? undefined
+    : { max_compact_at: compactLimit, compact_at: compactAt }
 
   // returns why the launch was refused, so an inline composer keeps its draft
   const create = useStableCallback((message?: string): string | undefined => {
@@ -482,23 +484,65 @@ export function useLaunchForm({
   const shownRefs = refs?.id === refsTreeId ? refs : undefined
 
   const isNewChat = request.mode === 'new' || request.mode === 'new-chat'
+  const hasSource = !isNewChat && !!source
+  const isChild = request.mode === 'child'
   const resetCheckout = () => {
     setCheckoutTreeId(undefined)
     setCheckoutBase(undefined)
     setFolder(undefined)
     spawn.setCreateTree(false)
   }
-  return {
+  const checkout: LaunchCheckout = {
+    tree,
+    defaultTree,
+    trees: checkoutTrees,
+    base,
+    bases: [...new Set([base, 'HEAD', ...(shownRefs?.refs ?? [])])],
+    basesError: shownRefs?.error,
+    folder,
+    useCurrent: resetCheckout,
+    useExisting: (id: string) => {
+      resetCheckout()
+      setCheckoutTreeId(id)
+    },
+    useFolder: (path: string) => {
+      resetCheckout()
+      setFolder(path)
+    },
+    onBaseChange: setCheckoutBase,
+  }
+  const onMachineChange = (id: string | undefined) => {
+    const machine = machineOptions.find((item) => item.id === id)
+    if (id && (!machine || machine.disabled)) return
+    void One.Haptics.selection()
+    setMachineId(id)
+    spawn.setError('')
+    if (request.checkout) resetCheckout()
+    else if (machine && !machine.isSelf) spawn.setCreateTree(false)
+  }
+  const onCreateTreeChange = (next: boolean) => {
+    spawn.setCreateTree(next)
+    if (next && !spawn.branch.trim()) spawn.setBranch(suggestedBranchName(workspaceName || 'chat'))
+  }
+  const inFallbackMode = fallbacks.length > 1
+  const { agent, model, effort } = spawn.profile
+  const whoState = useLaunchWho({
+    open,
+    resetKey: selectedMachineId ?? 'default',
+    agent,
+    targets: spawn.launchTargets,
+    selectedId: spawn.selectedLaunchTargetId,
+    preset: hasSource || !!request.agent,
+    inFallbackMode,
+    onTarget: spawn.setLaunchTarget,
+  })
+  const { choices, choose } = useLaunchFields({
+    who: whoState,
     catalog: catalog.catalog,
-    agent: spawn.profile.agent,
-    profiles: spawn.profiles,
-    launchTargets: spawn.launchTargets,
-    profilesError: catalog.error || (catalog.loading ? 'Loading launch catalog…' : undefined),
-    selectedProfileId: spawn.agentProfile,
-    selectedLaunchTargetId: spawn.selectedLaunchTargetId,
-    smartRoutingResetKey: smartRoutingKey,
-    model: spawn.profile.model,
-    effort: spawn.profile.effort,
+    agent,
+    model,
+    effort,
+    effortLevel,
     harness: spawn.profile.harness,
     serviceTier: spawn.profile.serviceTier,
     speedOptions: spawn.speedOptions,
@@ -506,103 +550,113 @@ export function useLaunchForm({
     approvalOptions: spawn.approvalOptions,
     compactAt: spawn.compactAt,
     compactWindow,
-    machines: machineOptions,
-    machineNotice,
-    selectedMachineId,
-    autoMachine: machineId === undefined,
-    onMachineChange: (id) => {
-      const machine = machineOptions.find((item) => item.id === id)
-      if (id && (!machine || machine.disabled)) return
-      void One.Haptics.selection()
-      setMachineId(id)
-      spawn.setError('')
-      if (request.checkout) resetCheckout()
-      else if (machine && !machine.isSelf) spawn.setCreateTree(false)
-    },
+    inFallbackMode,
+    profiles: spawn.profiles,
+    profileId: spawn.agentProfile,
     workspaces: workspaceOptions,
     workspaceId: selectedWorkspaceId === sourceWorkspaceId && sourcePrimary ? sourcePrimary.groupKey : selectedWorkspaceId,
-    onWorkspaceSelect: (id) => {
+    offerNoProject: !isChild && context === 'fresh',
+    machines: machineOptions,
+    machineId: selectedMachineId,
+    autoMachine: machineId === undefined,
+    shellLabel: spawn.executionLocalLabel,
+    shells: spawn.executionTargets,
+    shellId: executionTarget,
+    checkout,
+    createTree: spawn.createTree,
+    canCreateTree,
+    task,
+    tasks: taskOptions,
+    onWorkspace: (id) => {
       setWorkspaceId(id)
       setMachineId(undefined)
       setTask(undefined)
       resetCheckout()
     },
-    executionLocalLabel: spawn.executionLocalLabel,
-    executionTargets: spawn.executionTargets,
-    selectedExecutionTargetId: executionTarget,
-    onExecutionTargetChange: (id) => {
+    onMachine: onMachineChange,
+    onShell: (id) => {
       // a shell binds its whole tree, so a remote shell gets a tree of its own
-      if (id && canCreateTree) {
-        spawn.setCreateTree(true)
-        if (!spawn.branch.trim()) spawn.setBranch(suggestedBranchName(workspaceName || 'chat'))
-      }
+      if (id && canCreateTree) onCreateTreeChange(true)
       setUseSourceShell(false)
       spawn.setExecutionTarget(id)
     },
+    onProfile: spawn.setAgentProfile,
+    onModel: (next, provider) => {
+      if (provider !== agent) spawn.setAgent(provider)
+      spawn.patchProfile({ agent: provider, model: next })
+      writeLaunchRecipePref(provider, { model: next })
+    },
+    onEffort: (next) => {
+      spawn.patchProfile({ effort: next })
+      writeLaunchRecipePref(agent, { effort: next })
+    },
+    onEffortLevel: setEffortLevel,
+    onHarness: (harness) => spawn.patchProfile({ harness }),
+    onSpeed: (serviceTier) => spawn.patchProfile({ serviceTier }),
+    onApproval: (approval) => spawn.patchProfile({ approval }),
+    onCompactAt: spawn.setCompactAt,
+    onCreateTree: onCreateTreeChange,
+    onTask: setTask,
+  })
+  const mic = useLaunchMic({ enabled: open && !!catalog.catalog.decision_model, choices, choose, loading: catalog.loading })
+  return {
+    catalog: catalog.catalog,
+    choices,
+    choose,
+    mic,
+    micNote: launchMicNote(mic, choices),
+    whoMode: whoState.mode,
+    onWhoModeChange: whoState.setMode,
+    onProviderChange: whoState.pickProvider,
+    profilesError: catalog.error || (catalog.loading ? 'Loading launch catalog…' : undefined),
+    machines: machineOptions,
+    machineNotice,
+    selectedMachineId,
+    autoMachine: machineId === undefined,
+    onMachineChange,
     createTree: spawn.createTree,
     canCreateTree,
     branch: spawn.branch,
     path: spawn.path,
-    onCreateTreeChange: (next) => {
-      spawn.setCreateTree(next)
-      if (next && !spawn.branch.trim()) spawn.setBranch(suggestedBranchName(workspaceName || 'chat'))
-    },
+    onCreateTreeChange,
     onBranchChange: spawn.setBranch,
     onPathChange: spawn.setPath,
     handoffMode: mode,
     onHandoffModeChange: setMode,
     launchContext: context,
     onLaunchContextChange: setContext,
-    hasSource: !isNewChat && !!source,
-    presetProvider: !!request.agent,
+    hasSource,
     sourceSlug: !isNewChat ? (source?.slug || source?.id) : undefined,
-    child: request.mode === 'child',
+    child: isChild,
     name,
     onNameChange: mode === 'replace' && !!source ? undefined : setName,
-    task,
-    taskOptions,
-    onTaskChange: setTask,
-    effortLevel,
-    onEffortLevelChange: setEffortLevel,
     fallbacks,
-    onFallbacksChange: setFallbacks,
+    onAddFallback: () => {
+      if (inFallbackMode) return setFallbacks([...fallbacks, suggestedNextFallback(fallbacks, catalog.catalog)])
+      const first: WhoFallbackEntry = whoState.mode === 'group' && whoState.group
+        ? { id: newFallbackId(), kind: 'group', groupId: whoState.group.agent, effort: effortLevel ?? 'standard' }
+        : { id: newFallbackId(), kind: 'model', providerId: agent || whoState.providers[0]?.agent || 'claude', modelId: model, effort }
+      setFallbacks([first, suggestedNextFallback([first], catalog.catalog)])
+    },
+    onFallbacksChange: (next) => {
+      if (next.length > 1) return setFallbacks(next)
+      // the last entry left becomes the plain choice again
+      const [only] = next
+      if (only?.kind === 'group') {
+        whoState.pickGroup(only.groupId)
+        setEffortLevel(only.effort)
+      } else if (only) {
+        whoState.leaveGroup()
+        whoState.routeSmart()
+        if (only.providerId !== agent) spawn.setAgent(only.providerId)
+        spawn.patchProfile({ agent: only.providerId, model: only.modelId, effort: only.effort })
+        writeLaunchRecipePref(only.providerId, { model: only.modelId, ...(only.effort ? { effort: only.effort } : null) })
+      }
+      setFallbacks([])
+    },
     creating: spawn.spawning,
     error: spawn.error,
-    onAgentChange: spawn.setAgent,
-    onLaunchTargetChange: spawn.setLaunchTarget,
-    onProfileChange: spawn.setAgentProfile,
-    onModelChange: (model, provider) => {
-      if (provider) spawn.setAgent(provider)
-      spawn.patchProfile({ agent: provider, model })
-      writeLaunchRecipePref(provider ?? spawn.profile.agent, { model })
-    },
-    onEffortChange: (effort) => {
-      spawn.patchProfile({ effort })
-      writeLaunchRecipePref(spawn.profile.agent, { effort })
-    },
-    onHarnessChange: (harness) => spawn.patchProfile({ harness }),
-    onSpeedChange: (serviceTier) => spawn.patchProfile({ serviceTier }),
-    onApprovalChange: (approval) => spawn.patchProfile({ approval }),
-    onCompactAtChange: spawn.setCompactAt,
     onCreate: create,
-    checkout: {
-      tree,
-      defaultTree,
-      trees: checkoutTrees,
-      base,
-      bases: [...new Set([base, 'HEAD', ...(shownRefs?.refs ?? [])])],
-      basesError: shownRefs?.error,
-      folder,
-      useCurrent: resetCheckout,
-      useExisting: (id: string) => {
-        resetCheckout()
-        setCheckoutTreeId(id)
-      },
-      useFolder: (path: string) => {
-        resetCheckout()
-        setFolder(path)
-      },
-      onBaseChange: setCheckoutBase,
-    } satisfies LaunchCheckout,
+    checkout,
   } satisfies LaunchFormFields
 }

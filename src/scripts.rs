@@ -38,6 +38,9 @@ pub(crate) struct ScriptContext {
     pub arch: &'static str,
     pub use_keychain: bool,
     pub machine: MachineRef,
+    /// what `ctx.decide` asks; absent when no decision model is set up
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_model: Option<crate::decision_model::DecisionModel>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -84,6 +87,7 @@ pub(crate) fn script_context(cwd: &Path) -> ScriptContext {
         arch,
         use_keychain,
         machine,
+        decision_model: crate::decision_model::configured(),
     }
 }
 

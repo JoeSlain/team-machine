@@ -60,8 +60,22 @@ pub enum AgentRequest {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct CatalogDecisionModel {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// rules/decision-model.ts answers in the model's place
+    pub custom: bool,
+    /// the channels it sorts messages for: each route's name and what it handles
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub channels: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct AgentCatalog {
+    /// the machine's decision model, absent when none is set up
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_model: Option<CatalogDecisionModel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_local_label: Option<String>,
     #[serde(default)]
@@ -1160,6 +1174,11 @@ fn catalog_static_build(
     }
     Ok((
         AgentCatalog {
+            decision_model: crate::decision_model::configured().map(|model| CatalogDecisionModel {
+                model: model.settings.model,
+                custom: model.rule.is_some(),
+                channels: crate::commands::messenger::routed_channels(),
+            }),
             execution_local_label: snapshot
                 .engine
                 .as_ref()

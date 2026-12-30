@@ -1,6 +1,7 @@
 import { One, systemColor } from 'one'
 import { iOS } from 'one/ios'
 import { HarnessTile } from './modelLogos'
+import { FLASH_FILL } from './flashFill'
 
 const Swift = iOS
 
@@ -17,6 +18,8 @@ export type LaunchModelColumnsProps = {
   accounts?: { id: string; label: string; disabled?: boolean }[]
   selectedAccountId?: string
   onSelectAccount?: (accountId: string) => void
+  // the rows to light for a moment, when speech set them
+  flash?: { who?: boolean; effort?: boolean; account?: boolean }
 }
 
 const PILL_ACTIVE_BG = 'rgba(120, 120, 128, 0.2)'
@@ -27,8 +30,9 @@ const CELL_PAD = 10
 const EDGE_INSET = 16
 
 // every pill is plain rounded text; selection is the only colour
-function Pill({ label, active, disabled, onPress }: {
+function Pill({ label, active, flash, disabled, onPress }: {
   label: string
+  flash?: boolean
   active: boolean
   disabled?: boolean
   onPress: () => void
@@ -49,7 +53,7 @@ function Pill({ label, active, disabled, onPress }: {
           paddingTrailing: 12,
           paddingTop: 8,
           paddingBottom: 8,
-          background: active ? PILL_ACTIVE_BG : undefined,
+          background: active ? (flash ? FLASH_FILL : PILL_ACTIVE_BG) : undefined,
           cornerRadius: 9,
         }}
       >
@@ -69,8 +73,9 @@ function Pill({ label, active, disabled, onPress }: {
 
 // a provider is its mark first, as on a home screen: the tile carries the brand, the
 // name sits small underneath, and selection is a fill behind both
-function ProviderCell({ id, label, active, disabled, onPress }: {
+function ProviderCell({ id, label, active, flash, disabled, onPress }: {
   id: string
+  flash?: boolean
   label: string
   active: boolean
   disabled?: boolean
@@ -93,7 +98,7 @@ function ProviderCell({ id, label, active, disabled, onPress }: {
           paddingTrailing: CELL_PAD,
           paddingTop: 7,
           paddingBottom: 6,
-          background: active ? PILL_ACTIVE_BG : undefined,
+          background: active ? (flash ? FLASH_FILL : PILL_ACTIVE_BG) : undefined,
           cornerRadius: 14,
         }}
       >
@@ -144,6 +149,7 @@ export function LaunchModelColumns({
   accounts = [],
   selectedAccountId,
   onSelectAccount,
+  flash,
 }: LaunchModelColumnsProps) {
   return (
     <Swift.VStack alignment="leading" spacing={9} swiftStyle={{ listRowInsets: { edges: 'all', length: 0 }, paddingTop: 8, paddingBottom: 4 }}>
@@ -154,6 +160,7 @@ export function LaunchModelColumns({
             id={provider.id}
             label={provider.label}
             active={provider.id === selectedProviderId}
+            flash={flash?.who}
             disabled={provider.disabled}
             onPress={() => onSelectProvider(provider.id)}
           />
@@ -166,6 +173,7 @@ export function LaunchModelColumns({
               key={model.id || 'default'}
               label={model.label}
               active={(selectedModelId ?? '') === model.id}
+              flash={flash?.who}
               onPress={() => onSelectModel(model.id || undefined)}
             />
           ))}
@@ -178,6 +186,7 @@ export function LaunchModelColumns({
               key={effort.id}
               label={effort.label}
               active={effort.id === (selectedEffortId ?? efforts[0]?.id)}
+              flash={flash?.effort}
               onPress={() => onSelectEffort?.(effort.id || undefined)}
             />
           ))}

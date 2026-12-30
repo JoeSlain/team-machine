@@ -34,26 +34,27 @@ pub fn is_service_token(candidate: &str) -> bool {
     })
 }
 
-/// routes the dedicated messenger service token may use: `GET /ws`, `GET /api/messenger/accounts/{id}/binding` and `POST /api/messenger/accounts/{id}/inbound`; everything else is forbidden.
+/// routes the dedicated messenger service token may use: `GET /ws`, an account's `binding`, `inbox` and `routes`, and posting to its `inbound` and `routes`; everything else is forbidden.
 pub fn is_allowed_messenger_service_route(method: &axum::http::Method, path: &str) -> bool {
     if method == axum::http::Method::GET && path == "/ws" {
         return true;
     }
     if let Some(rest) = path.strip_prefix("/api/messenger/accounts/") {
-        let suffix = match *method {
+        match *method {
             axum::http::Method::GET => {
                 return rest.split_once('/').is_some_and(|(id, action)| {
                     !id.is_empty()
-                        && (matches!(action, "binding" | "inbox")
+                        && (matches!(action, "binding" | "inbox" | "routes")
                             || action.starts_with("inbox-file/"))
                 });
             }
-            axum::http::Method::POST => "/inbound",
+            axum::http::Method::POST => {
+                return rest.split_once('/').is_some_and(|(id, action)| {
+                    !id.is_empty() && matches!(action, "inbound" | "routes")
+                });
+            }
             _ => return false,
         };
-        return rest
-            .strip_suffix(suffix)
-            .is_some_and(|id| !id.is_empty() && !id.contains('/'));
     }
     false
 }
@@ -301,6 +302,92 @@ pub fn resolve_binding_reference(session_ref: &str, machine_id: &str) -> Result<
         })
         .transpose()?
         .context("configured agent has no live session")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct ChannelTarget {
+    /// the reference a message to this target carries
+    pub session: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, utoipa::ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ChooseRouteRequest {
+    pub message: String,
+}
+
+fn channel_file(account_id: &str) -> Result<Option<crate::commands::messenger::ChannelFile>> {
+    crate::tree::global()?;
+    let config = crate::commands::messenger::load_config()?
+        .context("no messenger configuration; add an account first")?;
+    let account = config
+        .accounts
+        .iter()
+        .find(|a| a.id() == account_id)
+        .with_context(|| format!("messenger account `{account_id}` not found"))?;
+    Ok(account.channel_file().cloned())
+}
+
+/// every session `channels/<account>.ts` lets this account's messages reach.
+pub(crate) fn channel_targets(account_id: &str, machine_id: &str) -> Result<Vec<ChannelTarget>> {
+    let file = channel_file(account_id)?;
+    Ok(file
+        .iter()
+        .flat_map(|file| file.sessions())
+        .map(|session| ChannelTarget {
+            session: session.to_owned(),
+            session_id: resolve_binding_reference(session, machine_id).ok(),
+        })
+        .collect())
+}
+
+// clear messages score 0.4 and up on clef; ones no route really fits stay under 0.2.
+const CLEAR: f64 = 0.35;
+
+/// which of the channel's sessions hears `message`. its own session does when no route
+/// clearly fits, or when nothing can decide.
+pub(crate) fn choose_route(account_id: &str, message: &str) -> Result<ChannelTarget> {
+    const NONE: &str = "none";
+    let file = channel_file(account_id)?.with_context(|| format!("no channels/{account_id}.ts"))?;
+    let mut session = file.session;
+    if !file.routes.is_empty() && crate::decision_model::configured().is_some() {
+        let mut options: serde_json::Map<String, serde_json::Value> = file
+            .routes
+            .iter()
+            .map(|route| (route.name.clone(), route.handles.clone().into()))
+            .collect();
+        options.insert(NONE.into(), "anything else, or not clear".into());
+        let answers = crate::decision_model::ask(&serde_json::json!({
+            "use": "channel",
+            "state": { "channel": account_id, "message": message },
+            "questions": { "target": {
+                "type": "choice",
+                "ask": "Which one should handle this message? Pick none unless the message is clearly about what one of them handles.",
+                "options": options,
+            } },
+        }));
+        match answers {
+            Ok(answers) => {
+                let target = &answers["target"];
+                if target["confidence"].as_f64().unwrap_or(0.0) >= CLEAR
+                    && let Some(route) = file
+                        .routes
+                        .into_iter()
+                        .find(|route| target["choice"] == route.name.as_str())
+                {
+                    session = route.session;
+                }
+            }
+            Err(error) => eprintln!("[tm serve] channel {account_id}: {error:#}"),
+        }
+    }
+    Ok(ChannelTarget {
+        session,
+        session_id: None,
+    })
 }
 
 type PreparedInbound = (Option<String>, Option<String>, String, String, String, bool);
@@ -1097,6 +1184,7 @@ mod tests {
             allow_channel_posts: false,
             channel_agents: Default::default(),
             ignore_inbound_channels: Vec::new(),
+            channel: None,
         };
         let route = MessengerRoute {
             account_id: "demo-app_partner".into(),

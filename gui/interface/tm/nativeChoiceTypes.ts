@@ -14,6 +14,8 @@ export type NativeChoiceProps = {
   // keep compact multi-step ladders (e.g. 5 effort steps) segmented when labels fit.
   segmented?: boolean
   hideRowSeparators?: boolean
+  // lit for a moment, when something other than a tap set it
+  flash?: boolean
 }
 
 export type NativeDisclosureProps = {

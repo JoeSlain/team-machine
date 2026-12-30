@@ -1,3 +1,4 @@
+import { FLASH_FILL } from '../flashFill'
 import { style } from 'one'
 import * as UI from 'one/ui'
 import { memo } from 'react'
@@ -77,6 +78,7 @@ export const MachineChip = memo(function MachineChip({
   testId,
   description,
   flat,
+  flash,
 }: {
   machine: MachineChipMachine
   selected: boolean
@@ -85,10 +87,13 @@ export const MachineChip = memo(function MachineChip({
   testId?: string
   description: string
   flat?: boolean
+  // lit for a moment, when speech chose it
+  flash?: boolean
 }) {
   return (
     <UI.Button
       {...(flat ? (selected ? selectedFlatMachineChip : flatMachineChip) : selected ? selectedMachineChip : machineChip)}
+      style={disabled ? { opacity: 0.45 } : flash && selected ? { backgroundColor: FLASH_FILL } : undefined}
       data-testid={testId}
       onClick={disabled ? undefined : onPress}
       aria-disabled={disabled}

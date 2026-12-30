@@ -62,6 +62,7 @@ A rule is a decision the engine asks for and then enforces. The engine passes wh
 | `governor` | which processes the load governor pauses or resumes |
 | `mail-delivery`, `respawn`, `owner-status`, `fleet-idle`, `process-hygiene`, `launch-prompt`, `resume-provider` | message timing, handoff limits, owner notes, idle alerts, reaping, launch briefs, resume summaries |
 | `task-create`, `task-update`, `task-slots`, `session-resume` | gates that allow, warn or block those actions |
+| `decision-model` | answers multiple-choice questions in place of the [decision model](/guides/decision-model) |
 | `tool-call` | guards matched on every agent tool call |
 
 Guards in `rules/tool-call.ts` are data the engine matches itself, so a tool call never waits for a script:

@@ -48,7 +48,7 @@ export function Dialog(props: DialogProps) {
   const { nativeSheet, primary } = props
   if (!nativeSheet || !primary) return <SheetDialog {...props} />
   const { open, onOpenChange, onClosed, children, closeLabel, title } = props
-  const { titleMenu } = nativeSheet
+  const { titleMenu, action } = nativeSheet
   const confirm = { label: primary.label, disabled: !!primary.disabled, onPress: primary.onPress }
   return (
     <NativeFormSheet
@@ -58,9 +58,10 @@ export function Dialog(props: DialogProps) {
       title={title}
       closeLabel={closeLabel}
       confirm={confirm}
+      action={action}
       principal={
         titleMenu ? (
-          <Swift.Slot width={240} height={TITLE_MENU_HEIGHT}>
+          <Swift.Slot width={action ? 192 : 240} height={TITLE_MENU_HEIGHT}>
             <Swift.Menu
               accessibilityLabel={title}
               items={titleMenu.options.map((option) => ({

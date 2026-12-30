@@ -46,6 +46,7 @@ export function useVoiceTranscription({
   ownerKey,
   sttEngine,
   customDictionary,
+  expectedWords = [],
   conformanceTranscript,
   onFinish,
   onRecordStart,
@@ -300,7 +301,7 @@ export function useVoiceTranscription({
     }
 
     const engine = createSystemSpeechEngine({
-      contextualStrings: resolvedCustomDictionary,
+      contextualStrings: [...expectedWords, ...resolvedCustomDictionary],
     })
     systemSpeechEngineRef.current = engine
 

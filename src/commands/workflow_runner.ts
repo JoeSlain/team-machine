@@ -32,6 +32,13 @@ const load = (path: string) => import(pathToFileURL(realpathSync(path)).href).ca
   importFailed = true;
   throw error;
 });
+// asks the decision model from inside a script, through the same entry the daemon uses.
+const withDecide = (ctx: any) => ({ ...ctx, decide: async (request: any) => {
+  const { decisionModel, ...rest } = ctx;
+  if (!decisionModel) throw new Error('no decision model is set up; set decision_model in fleet.ts or add rules/decision-model.ts');
+  const { module, ...setup } = decisionModel;
+  return (await load(module)).default({ ctx: rest, ...setup, request: { use: 'script', ...request } });
+} });
 // a tree file's default export is a define* object; anything else is a plain function of its input.
 const invokeModule = async (spec: any) => {
   if (spec.cwd) process.chdir(spec.cwd);
@@ -42,7 +49,7 @@ const invokeModule = async (spec: any) => {
   let result;
   if (kind) {
     const base = input.ctx ?? {};
-    const ctx = { ...base, ctx: base, args: input.args ?? [], event: input.event, tm: input.tm, state: input.state, events: input.events };
+    const ctx = { ...withDecide(base), ctx: base, args: input.args ?? [], event: input.event, tm: input.tm, state: input.state, events: input.events };
     if (kind === 'rule') {
       if (typeof value.decide !== 'function') throw new Error(`rule ${spec.path} has no decide`);
       result = 'request' in input ? await value.decide(ctx, input.request) : await value.decide(ctx, input.event);
@@ -207,7 +214,7 @@ let failed = false;
   };
   const mod = await import(pathToFileURL(command).href);
   if (mod.default?.[KIND] !== 'script') throw new Error(`${command} does not export defineScript(...)`);
-  const result = await mod.default.run(ctx, run);
+  const result = await mod.default.run(withDecide(ctx ?? {}), run);
   await new Promise((resolve) => writeProtocol(JSON.stringify({ done: true, result: result === undefined ? null : result }) + '\n', resolve));
 })().catch(async (error) => {
   failed = true;

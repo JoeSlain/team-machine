@@ -22,6 +22,8 @@ export type UseVoiceTranscriptionOptions = {
   ownerKey?: string
   sttEngine?: SttEngineId
   customDictionary?: readonly string[]
+  // names likely to be said here, for a recognizer that takes hints, ahead of the dictionary
+  expectedWords?: readonly string[]
   conformanceTranscript?: string
   // a recorder without its own recognizer hands the audio here
   transcribe?: (audio: VoiceAudio) => Promise<string>

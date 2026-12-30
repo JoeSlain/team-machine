@@ -449,6 +449,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/messenger/accounts/{id}/routes": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["messenger_account_routes_handler"];
+        put?: never;
+        post: operations["messenger_account_choose_route_handler"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/messenger/telegram/setups": {
         parameters: {
             query?: never;
@@ -1939,6 +1955,7 @@ export interface components {
             permissions: string;
         };
         AgentCatalog: {
+            decision_model?: null | components["schemas"]["CatalogDecisionModel"];
             execution_local_label?: string | null;
             execution_targets?: components["schemas"]["CatalogEntry"][];
             /** Format: int32 */
@@ -2227,6 +2244,17 @@ export interface components {
             relative_path: string;
             content_base64: string;
         };
+        CatalogDecisionModel: {
+            model?: string | null;
+            /** @description rules/decision-model.ts answers in the model's place */
+            custom: boolean;
+            /** @description the channels it sorts messages for: each route's name and what it handles */
+            channels?: {
+                [key: string]: {
+                    [key: string]: string;
+                };
+            };
+        };
         CatalogEntry: {
             id: string;
             label: string;
@@ -2274,6 +2302,11 @@ export interface components {
         ChangeSetScope: "session" | "working_tree";
         /** @enum {string} */
         ChangeStatus: "modified" | "added" | "deleted" | "renamed" | "untracked" | "binary";
+        ChannelTarget: {
+            /** @description the reference a message to this target carries */
+            session: string;
+            sessionId?: string | null;
+        };
         ChatControls: {
             named?: boolean;
             /** Format: int64 */
@@ -2285,6 +2318,9 @@ export interface components {
             attention_settled_ms?: number | null;
             /** Format: int64 */
             attention_snooze_until_ms?: number | null;
+        };
+        ChooseRouteRequest: {
+            message: string;
         };
         ChunksResponse: {
             chunks: components["schemas"]["SummaryChunk"][];
@@ -3186,6 +3222,11 @@ export interface components {
              * @description Processes in uninterruptible wait (`U` on macOS, `D` on Linux) indicating stalled storage I/O.
              */
             io_stalled_processes?: number | null;
+            /**
+             * Format: double
+             * @description percent of the last minute in which every task waited on storage. linux only.
+             */
+            io_full_avg60?: number | null;
             /** Format: int32 */
             live_sessions?: number | null;
             /** Format: int32 */
@@ -5421,6 +5462,10 @@ export interface components {
              * @description full-size requests waiting on capacity. the raw queue also includes scope conflicts.
              */
             heavy_waiting: number;
+            /** @description Last observed admission blockers for the same capacity queue, grouped on the owning host. */
+            heavy_wait_reasons?: {
+                [key: string]: number;
+            };
             /**
              * Format: int32
              * @description cores requested by those waiters.
@@ -6733,6 +6778,52 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["MessengerPostResponse"];
+                };
+            };
+        };
+    };
+    messenger_account_routes_handler: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChannelTarget"][];
+                };
+            };
+        };
+    };
+    messenger_account_choose_route_handler: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ChooseRouteRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ChannelTarget"];
                 };
             };
         };

@@ -331,6 +331,8 @@ export type ApiAgentCatalog = {
   // configured order. absent or empty hides the choice.
   execution_local_label?: string
   execution_targets?: ApiExecutionTarget[]
+  // the model that answers multiple-choice questions, absent when none is set up
+  decision_model?: { model?: string | null; custom: boolean; channels?: Record<string, Record<string, string>> } | null
   provider_capabilities?: ApiProviderCapabilityCatalog
   provider_account_refusals?: Record<string, Record<string, string>>
   // the configured app dock (presentation.dock in engine.yaml); empty or absent

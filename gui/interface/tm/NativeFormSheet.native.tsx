@@ -1,11 +1,13 @@
 import { systemColor, type SFSymbolName } from 'one'
 import { iOS } from 'one/ios'
 import { startTransition, useCallback, useEffect, useState, type ComponentProps, type ReactNode } from 'react'
+import type { SheetAction } from './dialogTypes'
 import { useHeldValue } from './mobile/useStableMenuActions'
 import { SheetSides } from '~/interface/platform/SheetSides'
 
 const Swift = iOS
 const ACTIVE_LEADING_STYLE = { buttonStyle: 'borderedProminent', tint: systemColor.systemBlue } as const
+const LIVE_ACTION_STYLE = { buttonStyle: 'borderedProminent', tint: systemColor.systemRed } as const
 const DETENTS = {
   form: ['medium', 'large'],
   compact: [{ height: 260 }, 'large'],
@@ -23,6 +25,8 @@ type SheetContent = {
   onBack?: () => void
   leading?: { label: string; systemImage: SFSymbolName; active?: boolean; testID?: string; onPress: () => void }
   confirm?: { label: string; disabled: boolean; testID?: string; onPress: () => void }
+  // one more action beside confirm
+  action?: SheetAction
   children: ReactNode
 }
 
@@ -44,6 +48,7 @@ export function NativeFormSheet({
   onBack,
   leading,
   confirm,
+  action,
   children,
 }: {
   open: boolean
@@ -63,6 +68,8 @@ export function NativeFormSheet({
   // an action at the leading edge of a sheet that dismisses with Done.
   leading?: { label: string; systemImage: SFSymbolName; active?: boolean; testID?: string; onPress: () => void }
   confirm?: { label: string; disabled: boolean; testID?: string; onPress: () => void }
+  // one more action beside confirm
+  action?: SheetAction
   children: ReactNode
 }) {
   const [presentation, setPresentation] = useState({ open, revision: 0 })
@@ -78,10 +85,10 @@ export function NativeFormSheet({
     startTransition(() => setDismissedRevision((previous) => Math.max(previous, revision)))
   }, [revision])
   const dismissed = !open && dismissedRevision === revision
-  const live: SheetContent = { title, principal, dismiss, closeLabel, closeTestID, onBack, leading, confirm, children }
+  const live: SheetContent = { title, principal, dismiss, closeLabel, closeTestID, onBack, leading, confirm, action, children }
   const active = useHeldValue<SheetContent | undefined>(
     (previous) => (open ? live : dismissed ? undefined : previous),
-    [children, closeLabel, closeTestID, confirm, dismiss, dismissed, leading, onBack, open, principal, title],
+    [action, children, closeLabel, closeTestID, confirm, dismiss, dismissed, leading, onBack, open, principal, title],
   )
   // if UIKit drops a dismissal callback (for instance after a competing
   // presentation), unmount once the slide window passes so no sheet host stays behind.
@@ -161,6 +168,17 @@ export function NativeFormSheet({
           ) : active.dismiss === 'done' ? (
             <Swift.ToolbarItem placement="confirmationAction">
               <Swift.Button testID={active.closeTestID} label="Done" buttonRole="confirm" onPress={close} />
+            </Swift.ToolbarItem>
+          ) : null}
+          {active.action ? (
+            <Swift.ToolbarItem placement="topBarTrailing">
+              <Swift.Button
+                testID={active.action.testID}
+                label={active.action.label}
+                systemImage={active.action.systemImage}
+                swiftStyle={{ ...(active.action.live ? LIVE_ACTION_STYLE : null), disabled: active.action.disabled }}
+                onPress={active.action.onPress}
+              />
             </Swift.ToolbarItem>
           ) : null}
         </Swift.Toolbar>

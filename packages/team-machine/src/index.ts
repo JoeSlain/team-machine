@@ -2,6 +2,7 @@
 // its name is its id, and its default export is one of these define* calls.
 import type { PluginSpec } from './plugins.js'
 import type { TeamMachine } from './client.js'
+import type { DecisionAnswers, DecisionQuestions, DecisionRequest } from './decide.js'
 import type {
   HookMessage,
   HookReply,
@@ -14,6 +15,8 @@ import type {
 } from './contracts.js'
 
 export * from './contracts.js'
+export { askDecisionModel } from './decide.js'
+export type { DecisionAnswers, DecisionModelSettings, DecisionQuestion, DecisionQuestions, DecisionRequest } from './decide.js'
 export type { Session, Task, TeamMachine, components } from './client.js'
 export type { ModelReply, ModelRequest, SidecarContext, SidecarDefinition, SidecarSession, TranscriptItem } from './sidecar.js'
 
@@ -32,6 +35,8 @@ const brand = <K extends string, T extends object>(kind: K, value: T): Defined<K
 /** what every run, decide and command receives */
 export interface Ctx extends ScriptContext {
   machine: { id: string; label: string }
+  /** ask the decision model; throws when none is set up */
+  decide<const Q extends DecisionQuestions>(request: Omit<DecisionRequest<Q>, 'use'> & { use?: string }): Promise<DecisionAnswers<Q>>
 }
 
 /** a long-running schedule also gets the daemon client, durable state and the live event stream */
@@ -256,6 +261,8 @@ export interface Decisions {
   'launch-prompt': { request: Record<string, unknown>; decision: { assignment?: string | null; intro?: string | null } }
   'resume-provider': { request: string; decision: Record<string, unknown> | null }
   'session-parent': { request: SessionParentRequest; decision: SessionParentDecision }
+  /** answers every question put to the decision model, in place of the configured one */
+  'decision-model': { request: DecisionRequest; decision: DecisionAnswers }
   'tool-call': { request: EventEnvelope; decision: HookReply | void }
   'task-create': { request: EventEnvelope; decision: HookReply | void }
   'task-update': { request: EventEnvelope; decision: HookReply | void }
@@ -353,6 +360,9 @@ export interface ChannelSpec {
   kind: 'telegram' | 'slack'
   /** the session or standing agent the channel talks to */
   session: string
+  /** other sessions or agents on this channel and what each one handles. the decision model
+   *  picks one per message, and a message that fits none goes to `session` */
+  routes?: Record<string, string>
   /** a secret name from `tm secret`, never the token itself */
   token?: { secret: string }
   [field: string]: unknown
