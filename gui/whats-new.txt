@@ -1,5 +1,4 @@
-- On an open iPhone Duo or an iPad, a card can sit beside the chat. Tap Beside on the card. It stays when you pick another chat or restart the app.
-- On the open Duo, swipe from the left edge to see your chats over it.
+- On an open iPhone Duo or an iPad, a card can sit beside the chat. Tap Beside on the card.
 - Name a chat when you start it, or rename it later from its menu.
 - Automations shows what runs on a schedule on every machine. Swipe the bottom bar to find it.
 - Hand off a chat now, at the end of its turn, or let the agent pick the moment.
