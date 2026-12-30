@@ -23,6 +23,35 @@ let dry = CommandLine.arguments.contains("--dry")
 // a run killed at the schedule's timeout keeps the lines it already printed.
 setlinebuf(stdout)
 
+// a reboot locks the signing keychain, and every codesign that looks up an identity then raises a password prompt nobody sees.
+func unlockSigningKeychains(_ keychains: [SecKeychain], password: () throws -> String) {
+  // a wrong password fails here instead of raising the same prompt.
+  guard SecKeychainSetUserInteractionAllowed(false) == errSecSuccess else { return }
+  for keychain in keychains {
+    var length = UInt32(PATH_MAX)
+    var buffer = [CChar](repeating: 0, count: Int(PATH_MAX))
+    var status = SecKeychainStatus()
+    guard SecKeychainGetPath(keychain, &length, &buffer) == errSecSuccess else { continue }
+    let name = (String(cString: buffer) as NSString).lastPathComponent
+    guard name.range(of: "^tm-signing(-[0-9]+)?\\.keychain-db$", options: .regularExpression) != nil,
+          SecKeychainGetStatus(keychain, &status) == errSecSuccess,
+          status & SecKeychainStatus(kSecUnlockStateStatus) == 0 else { continue }
+    if dry { print("would unlock \(name)"); continue }
+    guard let pass = try? password() else { print("cannot unlock \(name): no readable password file"); continue }
+    var settings = SecKeychainSettings(version: UInt32(SEC_KEYCHAIN_SETTINGS_VERS1), lockOnSleep: false, useLockInterval: false, lockInterval: UInt32(Int32.max))
+    var result = SecKeychainUnlock(keychain, UInt32(pass.utf8.count), pass, true)
+    if result == errSecSuccess { result = SecKeychainSetSettings(keychain, &settings) }
+    print(result == errSecSuccess ? "unlocked \(name)" : "cannot unlock \(name): error \(result)")
+  }
+}
+
+var searchList: CFArray?
+if SecKeychainCopySearchList(&searchList) == errSecSuccess {
+  unlockSigningKeychains(searchList as? [SecKeychain] ?? []) {
+    try String(contentsOfFile: NSHomeDirectory() + "/.tm-signing/pass", encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+}
+
 // macOS or a cache sweep can delete ~/Library/Caches/cua-driver under the live daemon (2026-10-30, stowe-64): it keeps
 // listening on an unlinked socket nobody can reach. kickstart -k restarts the launchd service with a fresh socket.
 let socketPath = NSHomeDirectory() + "/Library/Caches/cua-driver/cua-driver.sock"
@@ -653,12 +682,12 @@ for pass in 0..<4 {
     // chrome and electron apps ("<app> Key") start without a keychain and ask to create one; cancelling keeps their own store.
     let isStoreKeychainMissing = tree.range(of: "A keychain cannot be found to store “(Chrome|Chromium|[^”]+ Key)\\.”", options: .regularExpression) != nil
     // a host can carry a numbered copy (tm-signing-2) when the original keychain was recreated.
-    let signingRequester = ["codesign", "security"].first {
-      tree.range(of: "\($0) wants to use the “tm-signing(-[0-9]+)?” keychain.", options: .regularExpression) != nil
+    let keychainRequester = ["codesign", "security"].first {
+      tree.range(of: "\($0) wants to use the “(tm-signing(-[0-9]+)?|login)” keychain.", options: .regularExpression) != nil
     }
     let disk = tree.contains("diskutil wants to make changes.") &&
       tree.contains("Enter your password to continue with “diskutil”.")
-    let cancelRequester = disk ? "diskutil" : signingRequester
+    let cancelRequester = disk ? "diskutil" : keychainRequester
     let label = disk ? "authorization" : "keychain"
     guard queued || isChromiumSafeStorage || isSecureStore || isAntigravity || cancelRequester != nil || isStoreKeychainMissing else {
       let summary = securityAgentSummary(tree)
@@ -668,7 +697,7 @@ for pass in 0..<4 {
     }
     let request = isChromiumSafeStorage ? "Chromium Safe Storage" : isSwiftPackageKeychain ? "\(githubRequester!) github.com"
       : isStoreKeychainMissing ? "app storage keychain" : isSecureStore ? "One SecureStore"
-      : assistant ? "MDM-disabled assistantd" : systemRequest ? "system login keychain" : disk ? "diskutil" : signingRequester != nil ? "tm-signing" : "Antigravity storage"
+      : assistant ? "MDM-disabled assistantd" : systemRequest ? "system login keychain" : disk ? "diskutil" : keychainRequester != nil ? (tree.contains(" wants to use the “login” keychain.") ? "system login keychain" : "tm-signing") : "Antigravity storage"
     let activeMatches: (String) -> Bool = isSecureStore
       ? { line in
         if let proofBuild { return line.contains("/\(proofBuild.name).app/Contents/MacOS/") }

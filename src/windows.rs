@@ -3042,6 +3042,9 @@ fn heavy_wait_reason(reason: Option<&str>) -> &'static str {
     if rest.starts_with(" processes are stalled in disk wait") {
         return "disk_stall";
     }
+    if rest.starts_with(" heavy jobs held, ") || reason.starts_with("draining ") {
+        return "heavy_held";
+    }
     match reason {
         r if r.starts_with("an earlier heavy request")
             || r.starts_with("a higher-priority heavy request") =>
