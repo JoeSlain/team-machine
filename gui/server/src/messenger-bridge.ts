@@ -9,9 +9,9 @@ import {
   type MessengerConfig,
   type MessengerAccountConfig,
 } from "./messenger/config";
-import { answerButtons, clientMessageId, inboxAnswerMessage, messengerPrompt, parseAnswerButton } from "./messenger/protocol";
-import { MessengerStateStore, type OutboundReply } from "./messenger/state";
-import { ActivityFollower, TeamMachineClient } from "./messenger/team-machine";
+import { answerButtons, clientMessageId, inboxAnswerMessage, messageText, messengerPrompt, parseAnswerButton } from "./messenger/protocol";
+import { MessengerStateStore, type MessengerRoute, type OutboundReply } from "./messenger/state";
+import { ActivityFollower, TeamMachineClient, type RecentMessage } from "./messenger/team-machine";
 import { startSlack } from "./messenger/slack";
 import { acknowledgeTelegramCallback, pollTelegram, postTelegramQuestion, postTelegram, telegramMessage, type TelegramMessage } from "./messenger/telegram";
 
@@ -20,8 +20,12 @@ type AccountRuntime = {
   slack?: Awaited<ReturnType<typeof startSlack>>;
   ready: boolean;
   resolvedSessionId?: string;
-  // what `channels/<account>.ts` lets messages reach, and each one's live session
-  routes: Map<string, string | undefined>;
+  // what `channels/<account>.ts` lets messages reach, and each one's live session. unset until read
+  routes?: Map<string, string | undefined>;
+  // its own `route` function decides
+  scripted?: boolean;
+  // the last decision under way in each thread
+  deciding: Map<string, Promise<unknown>>;
   providerError?: string;
   inboundError?: string;
   outboundError?: string;
@@ -105,9 +109,6 @@ async function runConfig(
   signal: AbortSignal,
 ) {
   const client = await TeamMachineClient.fromServeInfo(serveInfoPath);
-  await state.migrateBindings(
-    new Map(config.accounts.map((account) => [account.id, account.session])),
-  );
   const accounts = new Map<string, AccountRuntime>();
   const statuses = new Map<string, AccountStatus>();
   const draining = new Set<string>();
@@ -130,7 +131,7 @@ async function runConfig(
       runtime.slack = await startSlack(account, state, async (route) => {
         await deliverInbound(client, runtime, route, state, sendingInbound);
         await drainReplies(state.pendingReplies(), accounts, state, draining);
-      }, (text) => resolveInboxReply(client, state, account, text), (route) => chooseSession(client, runtime, state, route));
+      }, (text) => resolveInboxReply(client, state, account, text), runtime);
       runtime.ready = true;
       runtime.providerError = undefined;
     } catch {
@@ -139,7 +140,7 @@ async function runConfig(
   };
 
   for (const account of config.accounts) {
-    const runtime: AccountRuntime = { account, ready: false, routes: new Map() };
+    const runtime: AccountRuntime = { account, ready: false, deciding: new Map() };
     accounts.set(account.id, runtime);
     await refreshRoutes(client, runtime);
     if (account.platform === "slack") {
@@ -275,9 +276,8 @@ async function handleInbound(
     createdAtMs: Date.now(),
     inboundText: answer ?? text,
     messageId: message.id,
-    sessionReference: answer || state.state.routes[deliveryId]
-      ? account.session
-      : await chooseSession(client, runtime, state, { accountId: account.id, inboundText: message.text }),
+    sessionReference: answer || runtime.routes?.size === 0 ? account.session : undefined,
+    mentionsBot: message.isDM || message.mention || undefined,
     platform: "telegram",
     threadId: message.threadId,
   });
@@ -304,7 +304,7 @@ async function retryPendingInbound(
     if (!runtime?.ready) continue;
     // a channel bound to its own agent gets its own attempt per refresh
     const target = `${route.accountId}:${route.sessionReference ?? ""}`;
-    if (!runtime.resolvedSessionId || route.sessionReference !== runtime.account.session) {
+    if (route.sessionReference && (!runtime.resolvedSessionId || route.sessionReference !== runtime.account.session)) {
       if (offlineAttempted.has(target)) continue;
       offlineAttempted.add(target);
     }
@@ -340,14 +340,22 @@ export function deliverInbound(
   const existing = sending.get(route.clientMessageId);
   if (existing) return existing;
   const operation = (async () => {
+    const bindings: { session: string; mention?: string }[] = runtime.account.platform === "slack" ? slackBindings(runtime.account, route.channelId) : [];
+    if (runtime.account.platform === "slack" && !bindings.length) return state.rejectInbound(route.clientMessageId);
+    if (!runtime.routes) throw new Error("the channel's routes are not read yet");
+    if (!route.sessionReference) {
+      const session = await decideSession(client, runtime, state, route);
+      if (session === null) return state.rejectInbound(route.clientMessageId);
+      await state.assignInbound(route.clientMessageId, session);
+    }
     const configured = route.sessionReference;
-    if (runtime.account.platform === "slack") {
-      const bindings: { session: string; mention?: string }[] = slackBindings(runtime.account, route.channelId);
-      const routed = bindings.length > 0 && !runtime.account.channelAgents[route.channelId!] ? [...runtime.routes.keys()] : [];
+    // the daemon keeps who a channel's function chose, and delivers to nobody else
+    if (runtime.account.platform === "slack" && !runtime.scripted) {
+      const routed = !runtime.account.channelAgents[route.channelId!] ? [...runtime.routes.keys()] : [];
       const current = [...bindings, ...routed.map((session) => ({ session, mention: undefined }))].some(({ session, mention }) =>
         session === configured && route.clientMessageId === `messenger:slack:${route.accountId}:${route.channelId}:${route.messageId}${mention ? ':' + mention : ''}`);
       if (!current) return state.rejectInbound(route.clientMessageId);
-    } else if (configured !== runtime.account.session && !runtime.routes.has(configured!)) {
+    } else if (!runtime.scripted && configured !== runtime.account.session && !runtime.routes.has(configured!)) {
       throw new Error("stored route binding no longer matches configured agent");
     }
     const delivery = await client.send(route);
@@ -364,7 +372,7 @@ export function deliverInbound(
     if (!delivery.sessionId) throw new Error("daemon ingress returned no canonical target");
     // the account's own binding; a channel's agent is resolved per delivery
     if (configured === runtime.account.session) runtime.resolvedSessionId = delivery.sessionId;
-    if (runtime.routes.has(configured!)) runtime.routes.set(configured!, delivery.sessionId);
+    if (runtime.scripted || runtime.routes.has(configured!)) runtime.routes.set(configured!, delivery.sessionId);
     await state.bindInbound(route.clientMessageId, delivery.sessionId);
     await state.acceptInbound(route.clientMessageId, delivery.receipt);
     runtime.inboundError = undefined;
@@ -433,7 +441,8 @@ function updateFollower(
     if (runtime.resolvedSessionId)
       sessions.set(runtime.resolvedSessionId, state.cursor(runtime.resolvedSessionId));
     else allResolved = false;
-    for (const session of runtime.routes.values()) {
+    if (!runtime.routes) allResolved = false;
+    for (const session of runtime.routes?.values() ?? []) {
       if (session) sessions.set(session, state.cursor(session));
       else allResolved = false;
     }
@@ -455,7 +464,7 @@ async function drainReplies(
       const runtime = accounts.get(reply.accountId);
       if (!runtime?.ready) return;
       const route = state.state.routes[reply.clientMessageId];
-      if (!route || (route.sessionReference !== runtime.account.session && !runtime.routes.has(route.sessionReference!))) return;
+      if (!route || (route.sessionReference !== runtime.account.session && !runtime.scripted && !runtime.routes?.has(route.sessionReference!))) return;
       draining.add(reply.clientMessageId);
       try {
         if (runtime.account.platform === "slack") {
@@ -526,33 +535,94 @@ async function publishPrivateInbox(client: TeamMachineClient, accounts: Map<stri
 // a failed read keeps the last routes, so messages already sent to one still count
 async function refreshRoutes(client: TeamMachineClient, runtime: AccountRuntime) {
   try {
-    runtime.routes = new Map((await client.channelRoutes(runtime.account.id)).map(({ session, sessionId }) => [session, sessionId]));
+    const { scripted, targets } = await client.channelRoutes(runtime.account.id);
+    runtime.scripted = scripted;
+    runtime.routes = new Map(targets.map(({ session, sessionId }) => [session, sessionId]));
   } catch (error) {
     console.error(`[team-machine messenger] ${runtime.account.id} routes:`, errorText(error));
   }
 }
 
-// a thread stays with whoever got its first message. anything else is the daemon's choice,
-// and a message it cannot place goes to the account's own session.
-export async function chooseSession(
+// how long a message waits for a daemon that cannot answer before it goes to the account's session
+const UNDECIDED_MS = 5 * 60_000;
+const RECENT_TIMEOUT_MS = 5_000;
+
+// one decision at a time in a thread, so each knows who has it
+export async function decideSession(
   client: Pick<TeamMachineClient, "chooseRoute">,
-  runtime: Pick<AccountRuntime, "account" | "routes">,
+  runtime: Pick<AccountRuntime, "account" | "routes" | "scripted" | "deciding" | "slack">,
   state: MessengerStateStore,
-  route: { accountId: string; channelId?: string; threadId?: string; inboundText: string },
+  route: MessengerRoute,
+): Promise<string | null> {
+  const thread = `${route.channelId ?? ""}:${route.threadId}`;
+  const decision = (runtime.deciding.get(thread) ?? Promise.resolve()).catch(() => {}).then(() => choose(client, runtime, state, route));
+  runtime.deciding.set(thread, decision);
+  try {
+    return await decision;
+  } finally {
+    if (runtime.deciding.get(thread) === decision) runtime.deciding.delete(thread);
+  }
+}
+
+// a channel's own function decides every message. otherwise a thread stays with whoever got its
+// first message, and a message the daemon cannot place goes to the account's own session.
+async function choose(
+  client: Pick<TeamMachineClient, "chooseRoute">,
+  runtime: Pick<AccountRuntime, "account" | "routes" | "scripted" | "slack">,
+  state: MessengerStateStore,
+  route: MessengerRoute,
 ) {
-  const { account, routes } = runtime;
+  const { account, scripted } = runtime;
+  const routes = runtime.routes!;
   // `answer <question id>` names a question asked by the account's own session
   if (routes.size === 0 || (privateOwner(account) && /^\s*answer\s/.test(route.inboundText))) return account.session;
-  const earlier = route.threadId && Object.values(state.state.routes).find((r) =>
+  const thread = Object.values(state.state.routes).filter((r) => r !== route &&
     r.accountId === route.accountId && r.channelId === route.channelId && r.threadId === route.threadId);
-  if (earlier && earlier.sessionReference && (earlier.sessionReference === account.session || routes.has(earlier.sessionReference))) return earlier.sessionReference;
+  if (!scripted) {
+    const earlier = thread.find((r) => r.sessionReference)?.sessionReference;
+    if (earlier && (earlier === account.session || routes.has(earlier))) return earlier;
+  }
   try {
-    const session = await client.chooseRoute(account.id, route.inboundText);
-    return routes.has(session) ? session : account.session;
+    const session = await client.chooseRoute(account.id, route.clientMessageId, {
+      channel: route.channelId ?? route.threadId.split(":")[1]!,
+      thread: route.threadId,
+      author: route.authorId ?? "unknown",
+      text: messageText(route),
+      files: route.files?.map((file) => file.name) ?? [],
+      mentionsBot: !!route.mentionsBot,
+      recent: scripted ? await recentMessages(runtime, thread, route) : [],
+    });
+    return scripted || (session && routes.has(session)) ? session : account.session;
   } catch (error) {
+    if (scripted && Date.now() - route.createdAtMs < UNDECIDED_MS) throw error;
     console.error(`[team-machine messenger] ${account.id} route:`, errorText(error));
     return account.session;
   }
+}
+
+async function recentMessages(runtime: Pick<AccountRuntime, "account" | "slack">, thread: MessengerRoute[], route: MessengerRoute): Promise<RecentMessage[]> {
+  if (runtime.slack) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("Slack took too long")), RECENT_TIMEOUT_MS); });
+    try {
+      return await Promise.race([runtime.slack.recent(route), late]);
+    } catch (error) {
+      console.error(`[team-machine messenger] ${runtime.account.id} earlier messages:`, errorText(error));
+      return [];
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  // telegram has no way to read a chat back, so these are the ones that reached this bot
+  return thread
+    .flatMap((r) => [
+      { author: r.authorId ?? "unknown", text: messageText(r), at: r.createdAtMs },
+      ...(r.outboundText ? [{ author: "bot", text: r.outboundText, at: r.repliedAtMs ?? r.createdAtMs }] : []),
+    ])
+    .filter((message) => message.at <= route.createdAtMs)
+    .sort((a, b) => a.at - b.at)
+    .slice(-6)
+    .map(({ author, text, at }) => ({ author, text, secondsBefore: Math.round((route.createdAtMs - at) / 1000) }));
 }
 
 export async function resolveInboxReply(

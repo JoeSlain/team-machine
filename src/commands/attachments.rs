@@ -97,7 +97,7 @@ pub fn stage_for_send(
 }
 
 /// only a header hint: the daemon sniffs images and UTF-8 text from the bytes.
-fn content_type_for(path: &Path) -> &'static str {
+pub(crate) fn content_type_for(path: &Path) -> &'static str {
     let ext = path
         .extension()
         .map(|ext| ext.to_string_lossy().to_ascii_lowercase())

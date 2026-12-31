@@ -234,6 +234,9 @@ pub(crate) struct ChannelFile {
     pub session: String,
     #[serde(default)]
     pub routes: Vec<ChannelRoute>,
+    /// the file itself, when its `route` function chooses instead
+    #[serde(default)]
+    pub route: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -834,6 +837,9 @@ pub fn run(request: MessengerRequest) -> Result<i32> {
                                 id,
                                 session
                             );
+                            if account.channel_file().is_some_and(|f| f.route.is_some()) {
+                                crate::tm_println!("{id} -> whoever channels/{id}.ts chooses");
+                            }
                             for route in account.channel_file().iter().flat_map(|f| &f.routes) {
                                 crate::tm_println!("{id} {} -> {}", route.handles, route.session);
                             }

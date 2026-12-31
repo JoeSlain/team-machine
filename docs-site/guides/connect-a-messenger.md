@@ -53,7 +53,7 @@ tm setup messenger add-slack my-slack --session work --owner U0123456789 --token
 
 Open the app's **Messages** tab to chat with the session. Use a separate bot for partner channels. See [Slack App Home setup](https://docs.slack.dev/surfaces/app-home/).
 
-To share one bot between several agents, [route its messages](/guides/decision-model#route-a-channels-messages) by what each agent handles.
+To share one bot between several agents, [route its messages](/guides/decision-model#route-a-channels-messages) by what each agent handles, or [decide with your own function](/guides/decision-model#decide-with-your-own-function).
 
 ### Grant a fleet session permission to post
 

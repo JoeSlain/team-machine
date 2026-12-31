@@ -2001,7 +2001,7 @@ pub(super) async fn upload_attachment_handler(
     Ok((status, axum::Json(body)))
 }
 
-async fn stage_attachment(
+pub(super) async fn stage_attachment(
     state: &AppState,
     actor: &crate::authorization::Actor,
     session_ref: &str,

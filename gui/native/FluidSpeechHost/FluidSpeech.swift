@@ -314,26 +314,7 @@ private final class AudioCapture: @unchecked Sendable {
       let target = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 16000, channels: 1, interleaved: false)
     else { throw FluidSpeechError.noInput }
 
-    var converter: AVAudioConverter?
-    let tap: AVAudioNodeTapBlock = { buffer, _ in
-      if converter?.inputFormat != buffer.format { converter = AVAudioConverter(from: buffer.format, to: target) }
-      guard let converter else { return }
-      let capacity = AVAudioFrameCount(Double(buffer.frameLength) * 16000 / buffer.format.sampleRate) + 16
-      guard let out = AVAudioPCMBuffer(pcmFormat: target, frameCapacity: capacity) else { return }
-      var consumed = false
-      var error: NSError?
-      converter.convert(to: out, error: &error) { _, status in
-        if consumed {
-          status.pointee = .noDataNow
-          return nil
-        }
-        consumed = true
-        status.pointee = .haveData
-        return buffer
-      }
-      guard error == nil, let channel = out.floatChannelData?[0] else { return }
-      sampleBuffer.append(UnsafeBufferPointer(start: channel, count: Int(out.frameLength)))
-    }
+    let tap = dictationTap(to: target, append: sampleBuffer.append)
     // taps accept 100–400 ms, including on lower-rate bluetooth routes.
     let frames = AVAudioFrameCount(inputFormat.sampleRate / 10)
     if #available(iOS 27, *) {

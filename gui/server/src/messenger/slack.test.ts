@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os'
 import { SlackSocket } from './slack-transport'
 
 import type { SlackAccountConfig } from './config'
-import { acceptSlackEnvelope, slackRoute } from './slack'
-import { MessengerStateStore } from './state'
+import { acceptSlackEnvelope, slackRecent, slackRoute } from './slack'
+import { MessengerStateStore, type MessengerRoute } from './state'
 
 const roots: string[] = []
 afterEach(async () => {
@@ -41,6 +41,36 @@ describe('Slack Connect ingress authority and durability', () => {
     expect(slackRoute(privateAccount, self, { ...direct, event: { ...direct.event, user: 'UGUEST' } })).toBeNull()
     expect(slackRoute(privateAccount, self, { ...direct, event: { ...direct.event, channel: 'CSHARED' } })).toBeNull()
     expect(slackRoute(privateAccount, self, { ...direct, event: { ...direct.event, user_team: 'TEXTERNAL' } })).toBeNull()
+  })
+
+  test("a channel's own function gets files, tags and the messages before", async () => {
+    const { state } = await store()
+    const event = { type: 'message', subtype: 'file_share', ts: '100.001', thread_ts: '90.001', text: '', user: 'UPARTNER', team: 'TPARTNER', channel: 'CPARTNER', files: [{ name: 'log.txt', url_private_download: 'https://files.slack.com/log.txt' }] }
+    const send = (more: object, scripted: boolean) => {
+      const heard: MessengerRoute[] = []
+      return acceptSlackEnvelope({ type: 'events_api', body: { ...body, event: { ...event, ...more } }, ack: async () => {} }, account, self, state,
+        async (route) => { heard.push(route) }, undefined, { scripted, routes: new Map([[account.session, undefined]]) }).then(() => heard)
+    }
+    expect(await send({}, false)).toEqual([])
+    const [file] = await send({}, true)
+    expect(file).toMatchObject({ inboundText: '', files: [{ name: 'log.txt', url: 'https://files.slack.com/log.txt' }] })
+    expect([file!.sessionReference, file!.mentionsBot]).toEqual([undefined, undefined])
+    expect((await send({ ts: '101.001', text: '<@UWORKSPACEBOT> look' }, true))[0]!.mentionsBot).toBe(true)
+
+    const asked: string[] = []
+    const server = Bun.serve({ port: 0, async fetch(request) {
+      asked.push(`${new URL(request.url).pathname} ${new URLSearchParams(await request.text()).get('ts')}`)
+      const messages = Array.from({ length: 8 }, (_, n) => ({ ts: `${91 + n}.001`, user: 'UPARTNER', text: `m${n}` }))
+      return Response.json({ ok: true, messages: [...messages, { ts: '99.001', user: 'UWORKSPACEBOT', text: 'on it' }, { ts: '99.5', subtype: 'channel_join', user: 'UX', text: 'joined' }, { ts: '100.001', user: 'UPARTNER', text: 'itself' }] })
+    } })
+    try {
+      const recent = await slackRecent('xoxb-test', self, file!, `${server.url}`)
+      expect(asked).toEqual(['/conversations.replies 90.001'])
+      expect(recent.map((m) => m.text)).toEqual(['m3', 'm4', 'm5', 'm6', 'm7', 'on it'])
+      expect(recent.at(-1)).toEqual({ author: 'bot', text: 'on it', secondsBefore: 1 })
+    } finally {
+      await server.stop(true)
+    }
   })
 
   test('shares a channel with an inbox but wakes each named bot only for tags and its threads', async () => {

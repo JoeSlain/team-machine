@@ -1,3 +1,4 @@
+import { setTimeout } from 'node:timers/promises'
 import { readFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { pathToFileURL } from 'node:url'
@@ -67,12 +68,19 @@ export async function askDecisionModel<Q extends DecisionQuestions>(
   if (!settings.key_file) throw new Error('decision_model.key_file is not set')
   const target = endpoint(settings, { state: request.state, questions: wire(request.questions) })
   const key = (await readFile(settings.key_file.replace(/^~(?=\/)/, process.env.TM_OWNER_HOME ?? homedir()), 'utf8')).trim()
-  const response = await fetch(target.url, {
+  const signal = AbortSignal.timeout(TIMEOUT_MS)
+  const post = () => fetch(target.url, {
     method: 'POST',
     headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
     body: JSON.stringify(target.body),
-    signal: AbortSignal.timeout(TIMEOUT_MS),
+    signal,
   })
+  let response = await post()
+  if (response.status === 429 || response.status >= 500) {
+    // one more try, soon enough to finish inside the same limit
+    await setTimeout(Math.min(Number(response.headers.get('retry-after')) * 1000 || 1000, 3000))
+    response = await post()
+  }
   const reply = (await response.json().catch(() => ({}))) as Json
   if (!response.ok || reply.success === false) {
     const problem = reply.error?.message ?? reply.errors?.[0]?.message ?? 'no details'

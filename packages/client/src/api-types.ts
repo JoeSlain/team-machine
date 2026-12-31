@@ -2302,10 +2302,24 @@ export interface components {
         ChangeSetScope: "session" | "working_tree";
         /** @enum {string} */
         ChangeStatus: "modified" | "added" | "deleted" | "renamed" | "untracked" | "binary";
+        ChannelMessage: {
+            channel: string;
+            thread: string;
+            author: string;
+            text: string;
+            files?: string[];
+            mentionsBot?: boolean;
+            recent?: components["schemas"]["RecentMessage"][];
+        };
         ChannelTarget: {
             /** @description the reference a message to this target carries */
             session: string;
             sessionId?: string | null;
+        };
+        ChannelTargets: {
+            /** @description a `route` function chooses, so the bridge gathers what it is given */
+            scripted: boolean;
+            targets: components["schemas"]["ChannelTarget"][];
         };
         ChatControls: {
             named?: boolean;
@@ -2320,7 +2334,12 @@ export interface components {
             attention_snooze_until_ms?: number | null;
         };
         ChooseRouteRequest: {
-            message: string;
+            messageId: string;
+            message: components["schemas"]["ChannelMessage"];
+        };
+        ChosenRoute: {
+            /** @description none when nobody hears the message */
+            session?: string | null;
         };
         ChunksResponse: {
             chunks: components["schemas"]["SummaryChunk"][];
@@ -3343,6 +3362,10 @@ export interface components {
         };
         /** @enum {string} */
         MemoryPressureLevel: "normal" | "warning" | "critical";
+        MessengerFile: {
+            name: string;
+            url: string;
+        };
         MessengerOverview: {
             configuredAccounts: components["schemas"]["PublicMessengerAccount"][];
             pendingSetups: components["schemas"]["TelegramSetup"][];
@@ -3386,6 +3409,8 @@ export interface components {
             status?: string | null;
             threadId: string;
             turnId?: string | null;
+            files?: components["schemas"]["MessengerFile"][];
+            mentionsBot?: boolean;
         };
         ModelUsage: {
             /** Format: int64 */
@@ -3682,6 +3707,12 @@ export interface components {
         ReapReason: "age" | "budget";
         /** @enum {string} */
         ReapedMarkerState: "prepared" | "complete" | "error";
+        RecentMessage: {
+            author: string;
+            text: string;
+            /** Format: int64 */
+            secondsBefore: number;
+        };
         /** @enum {string} */
         RelationshipScope: "self" | "parent" | "children" | "team" | "project" | "machine" | "network";
         RemoteGitSource: {
@@ -6798,7 +6829,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ChannelTarget"][];
+                    "application/json": components["schemas"]["ChannelTargets"];
                 };
             };
         };
@@ -6823,7 +6854,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ChannelTarget"];
+                    "application/json": components["schemas"]["ChosenRoute"];
                 };
             };
         };

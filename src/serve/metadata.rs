@@ -745,12 +745,12 @@ fn require_messenger_bridge(
 
 #[utoipa::path(get, path = "/api/messenger/accounts/{id}/routes", tag = "meta",
     params(("id" = String, Path)),
-    responses((status = 200, body = [crate::commands::messenger_ingress::ChannelTarget])))]
+    responses((status = 200, body = crate::commands::messenger_ingress::ChannelTargets)))]
 pub(super) async fn messenger_account_routes_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<crate::authorization::Actor>,
     Path(id): Path<String>,
-) -> Result<axum::Json<Vec<crate::commands::messenger_ingress::ChannelTarget>>, ApiError> {
+) -> Result<axum::Json<crate::commands::messenger_ingress::ChannelTargets>, ApiError> {
     require_messenger_bridge(&state, &actor)?;
     let machine_id = state.machine_id.clone();
     tokio::task::spawn_blocking(move || {
@@ -765,16 +765,16 @@ pub(super) async fn messenger_account_routes_handler(
 #[utoipa::path(post, path = "/api/messenger/accounts/{id}/routes", tag = "meta",
     params(("id" = String, Path)),
     request_body = crate::commands::messenger_ingress::ChooseRouteRequest,
-    responses((status = 200, body = crate::commands::messenger_ingress::ChannelTarget)))]
+    responses((status = 200, body = crate::commands::messenger_ingress::ChosenRoute)))]
 pub(super) async fn messenger_account_choose_route_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<crate::authorization::Actor>,
     Path(id): Path<String>,
     axum::Json(body): axum::Json<crate::commands::messenger_ingress::ChooseRouteRequest>,
-) -> Result<axum::Json<crate::commands::messenger_ingress::ChannelTarget>, ApiError> {
+) -> Result<axum::Json<crate::commands::messenger_ingress::ChosenRoute>, ApiError> {
     require_messenger_bridge(&state, &actor)?;
     tokio::task::spawn_blocking(move || {
-        crate::commands::messenger_ingress::choose_route(&id, &body.message)
+        crate::commands::messenger_ingress::choose_route(&id, &body)
     })
     .await
     .map_err(|error| ApiError::internal(format!("choose route join: {error}")))?
@@ -805,6 +805,17 @@ pub(super) async fn messenger_account_inbound_handler(
         .await
         .map_err(|error| ApiError::internal(format!("prepare inbound join: {error}")))?
         .map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
+
+    let message_id = client_message_id.clone();
+    let choice =
+        tokio::task::spawn_blocking(move || crate::commands::messenger_route::chosen(&message_id))
+            .await
+            .map_err(|error| ApiError::internal(format!("messenger choice join: {error}")))?;
+    if let Some(choice) = choice {
+        return deliver_chosen(&state, &id, body.route, actor, choice, &platform)
+            .await
+            .map(axum::Json);
+    }
 
     let Some(target_session_id) = target_session_id else {
         let starting = on_demand.is_some();
@@ -908,6 +919,251 @@ pub(super) async fn messenger_account_inbound_handler(
             receipt: None,
         },
     ))
+}
+
+/// how long a message waits for the agent it was meant for to start
+const CHOSEN_START_MS: u64 = 5 * 60 * 1000;
+
+/// delivers to whoever the channel's `route` function chose, on any machine, and to the channel's
+/// own session when that one is not running.
+async fn deliver_chosen(
+    state: &AppState,
+    account: &str,
+    route: crate::commands::messenger_ingress::MessengerRoute,
+    actor: crate::authorization::Actor,
+    choice: crate::commands::messenger_route::Choice,
+    platform: &str,
+) -> Result<crate::commands::messenger_ingress::InboundDeliveryResponse, ApiError> {
+    use crate::commands::{messenger_ingress as ingress, messenger_route};
+    use crate::delivery::SendDelivery;
+
+    let Some(first) = choice.session.clone() else {
+        return Err(ApiError::bad_request("nobody was chosen for this message"));
+    };
+    let (name, machine) = (account.to_string(), state.machine_id.to_string());
+    let usual = tokio::task::spawn_blocking(move || ingress::channel_targets(&name, &machine))
+        .await
+        .map_err(|error| ApiError::internal(format!("channel routes join: {error}")))?
+        .map_err(|error| ApiError::bad_request(format!("{error:#}")))?
+        .targets
+        .into_iter()
+        .next()
+        .map(|target| target.session);
+    let mut targets = vec![(first.clone(), choice.note.clone())];
+    if let Some(usual) = usual.filter(|usual| *usual != first) {
+        targets.push((usual, Some(format!("`{first}` is not running"))));
+    }
+    let waited = crate::session::now_ms().saturating_sub(choice.at_ms) >= CHOSEN_START_MS;
+    let last = targets.len() - 1;
+    let mut offline = "nobody chosen for this message is running".to_string();
+    for (index, (reference, note)) in targets.into_iter().enumerate() {
+        match send_to_chosen(
+            state,
+            account,
+            &route,
+            &actor,
+            platform,
+            &reference,
+            note.as_deref(),
+        )
+        .await
+        {
+            Ok((_, SendDelivery::Offline { reason })) => offline = reason,
+            Ok((session_id, delivery)) => {
+                let (message_id, to) = (route.client_message_id.clone(), session_id.clone());
+                tokio::task::spawn_blocking(move || {
+                    messenger_route::delivered(&message_id, &reference, &to)
+                })
+                .await
+                .map_err(|error| ApiError::internal(format!("messenger choice join: {error}")))?
+                .map_err(|error| ApiError::internal(format!("{error:#}")))?;
+                return Ok(ingress::InboundDeliveryResponse {
+                    delivery,
+                    session_id: Some(session_id),
+                    starting: false,
+                    receipt: None,
+                });
+            }
+            // it may have arrived: the same target is tried again until it has waited long enough
+            Err(error) if error.status.is_server_error() && !waited => return Err(error),
+            Err(error) => offline = error.message,
+        }
+        if platform == "slack"
+            && (index == last || !waited)
+            && start_on_demand(state, &reference).await?
+        {
+            return Ok(ingress::InboundDeliveryResponse {
+                delivery: SendDelivery::Offline { reason: offline },
+                session_id: None,
+                starting: true,
+                receipt: None,
+            });
+        }
+    }
+    Ok(ingress::InboundDeliveryResponse {
+        delivery: SendDelivery::Offline { reason: offline },
+        session_id: None,
+        starting: false,
+        receipt: None,
+    })
+}
+
+/// a configured agent that nobody paused is started by the next reconcile
+async fn start_on_demand(state: &AppState, reference: &str) -> Result<bool, ApiError> {
+    let Some(name) = reference.strip_prefix("global:").map(str::to_string) else {
+        return Ok(false);
+    };
+    let (agent, machine) = (reference.to_string(), state.machine_id.to_string());
+    let may_start = tokio::task::spawn_blocking(move || -> Result<bool> {
+        Ok(
+            crate::tree::global().is_ok_and(|tree| tree.agents.contains_key(&name))
+                && crate::agent_desired_state::get(&agent, &machine)?
+                    != crate::agent_desired_state::DesiredRuntimeState::Stopped,
+        )
+    })
+    .await
+    .map_err(|error| ApiError::internal(format!("agent state join: {error}")))?
+    .map_err(|error| ApiError::internal(format!("{error:#}")))?;
+    if may_start {
+        state
+            .agent_demand
+            .lock()
+            .await
+            .insert(reference.to_string());
+        *state.agent_lifecycle_next_reconcile.lock().await = Instant::now();
+    }
+    Ok(may_start)
+}
+
+async fn send_to_chosen(
+    state: &AppState,
+    account: &str,
+    route: &crate::commands::messenger_ingress::MessengerRoute,
+    actor: &crate::authorization::Actor,
+    platform: &str,
+    reference: &str,
+    note: Option<&str>,
+) -> Result<(String, crate::delivery::SendDelivery), ApiError> {
+    use crate::commands::{
+        attachments::content_type_for, messenger_ingress as ingress, messenger_route,
+    };
+    use crate::delivery::SendDelivery;
+
+    let session_id = resolve_operational_ref(state, reference).await?;
+    let remote = is_remote_session(state, &session_id).await;
+    if !remote && !live_local_session_exists(&session_id).await {
+        let reason = format!("`{reference}` is not running");
+        return Ok((session_id, SendDelivery::Offline { reason }));
+    }
+    // replies on telegram are read from the session itself, which only its own machine can do
+    if remote && platform != "slack" {
+        let reason = format!("`{reference}` runs on another machine, which only Slack can reach");
+        return Ok((session_id, SendDelivery::Offline { reason }));
+    }
+    let mut actor = actor.clone();
+    let mut source = format!("messenger:{platform}:{account}");
+    if remote {
+        // another machine knows this one's services by their registered name, not its bridge
+        source = format!("service:messenger@{}", state.machine_id);
+        actor.id = source.clone();
+        actor.machine_id = Some(state.machine_id.to_string());
+    }
+
+    let mut text = ingress::format_inbound_prompt(
+        route,
+        platform,
+        &messenger_route::instructions(route, note),
+    );
+    if platform != "slack"
+        && let Some(note) = note
+    {
+        text = format!("This came to you because {note}.\n\n{text}");
+    }
+    for file in &route.files {
+        let staged = match ingress::read_slack_file(account, file).await {
+            Ok(bytes) if bytes.is_empty() => Err("it is empty".to_string()),
+            Ok(bytes) if bytes.len() > MAX_IMAGE_ATTACHMENT_BYTES => {
+                Err("it is over 10 MB".to_string())
+            }
+            Ok(bytes) => stage_attachment(
+                state,
+                &actor,
+                &session_id,
+                Some(file.name.clone()),
+                bytes.into(),
+                Some(content_type_for(std::path::Path::new(&file.name)).to_string()),
+                None,
+            )
+            .await
+            .map_err(|error| error.message),
+            Err(error) => Err(format!("{error:#}")),
+        };
+        // the sender chose the name: quoted, it stays on its own line
+        text.push_str(&match staged {
+            Ok(Some(staged)) => format!("\n\nAttached file {:?}: {}", file.name, staged.path),
+            Ok(None) => String::new(),
+            Err(reason) => {
+                format!("\n\nAttached file {:?} did not arrive: {reason}", file.name)
+            }
+        });
+    }
+
+    let delivery = safe_send(
+        state,
+        SafeSendRequest {
+            id: &session_id,
+            text: &text,
+            enter: true,
+            source_session: Some(source),
+            client_message_id: Some(route.client_message_id.clone()),
+            bypass_attached_human: false,
+            priority: SendPriority::Regular,
+            hold: None,
+            actor,
+        },
+    )
+    .await?;
+    Ok((session_id, delivery))
+}
+
+/// whether the channel's `route` function chose this session for the thread it is posting in
+async fn chosen_for_thread(
+    state: &AppState,
+    account: &str,
+    actor: &crate::authorization::Actor,
+    body: &crate::commands::messenger_ingress::MessengerPostRequest,
+) -> bool {
+    let (Some(channel), Some(thread)) = (body.channel.clone(), body.thread.clone()) else {
+        return false;
+    };
+    if actor.kind != crate::authorization::ActorKind::AgentSession {
+        return false;
+    }
+    let account = account.to_string();
+    let choices = tokio::task::spawn_blocking(move || {
+        crate::commands::messenger_route::thread_choices(&account, &channel, &thread)
+    })
+    .await
+    .unwrap_or_default();
+    if choices
+        .iter()
+        .any(|choice| choice.session_id.as_deref() == Some(actor.id.as_str()))
+    {
+        return true;
+    }
+    // its successor, after a handoff
+    let mut sessions: Vec<String> = choices.into_iter().filter_map(|c| c.session).collect();
+    sessions.sort();
+    sessions.dedup();
+    for session in sessions {
+        if resolve_operational_ref(state, &session)
+            .await
+            .is_ok_and(|id| id == actor.id)
+        {
+            return true;
+        }
+    }
+    false
 }
 
 async fn messenger_private_target(
@@ -1147,9 +1403,14 @@ pub(super) async fn messenger_account_post_handler(
     } else {
         actor
     };
+    let chosen = chosen_for_thread(&state, &id, &actor, &body).await;
     let (post, actor, id, body) = tokio::task::spawn_blocking(move || {
-        crate::commands::messenger_ingress::prepare_post(&id, &host, &actor, &body)
-            .map(|post| (post, actor, id, body))
+        if chosen {
+            crate::commands::messenger_ingress::prepare_chosen_post(&id, &actor, &body)
+        } else {
+            crate::commands::messenger_ingress::prepare_post(&id, &host, &actor, &body)
+        }
+        .map(|post| (post, actor, id, body))
     })
     .await
     .map_err(|error| ApiError::internal(format!("prepare post join: {error}")))?

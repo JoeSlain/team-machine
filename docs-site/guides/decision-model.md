@@ -59,6 +59,43 @@ export default defineChannel({
 
 A message that fits none of the routes goes to `session`, and so does every message while the model is unavailable. Replies in a Slack thread stay with whoever got its first message. In Telegram each message is routed separately. Slack channels bound to their own agent are not routed.
 
+### Decide with your own function
+
+Set `route` instead of `routes` to decide each message yourself. Return the agent, session or slug that hears it, or `null` for nobody.
+
+```ts
+// ~/.team-machine/config/channels/work.ts
+import { defineChannel } from 'team-machine'
+
+export default defineChannel({
+  kind: 'slack',
+  session: 'helper',
+  route: async (ctx, message) => {
+    if (message.holder) return message.holder
+    const { ask } = await ctx.decide({
+      state: { text: message.text, recent: message.recent },
+      questions: { ask: { type: 'yes_no', ask: 'Does this want the agent to do something?' } },
+    })
+    return ask.yes > 0.4 || message.mentionsBot ? 'web-bot' : null
+  },
+})
+```
+
+`ctx.decide` needs a decision model. A function that does not call it works without one.
+
+| `message` field | What it is |
+| --- | --- |
+| `channel`, `thread`, `author` | where it was said, and the messenger's id for who said it |
+| `text` | what they wrote |
+| `files` | names of its attachments |
+| `mentionsBot` | it tags the bot, or was sent to it privately |
+| `holder` | who was last chosen in this thread |
+| `recent` | up to six earlier messages, oldest first, each with `author`, `text` and `secondsBefore`. The bot's own have the author `bot` |
+
+In Slack the chosen agent can be on any of your machines. It gets the message and its files (up to 10 MB each), and can reply only in that thread. Files need the `files:read` bot scope. In Telegram the agent must be on the machine that runs the messenger, messages are text only, and `recent` holds only what reached the bot.
+
+If the function fails, takes longer than 15 seconds, or names someone who is not running, `session` hears the message. A paused or stopped agent counts as not running, and an agent that starts on demand is started. Slack channels bound to their own agent do not use the function.
+
 ## Ask from a script
 
 Rules, schedules, events and scripts can call `ctx.decide`.

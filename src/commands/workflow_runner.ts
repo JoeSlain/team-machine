@@ -56,6 +56,9 @@ const invokeModule = async (spec: any) => {
     } else if (kind === 'schedule' || kind === 'event') {
       result = await value.run(ctx, input.event);
       if (typeof result === 'string') result = { output: result };
+    } else if (kind === 'channel') {
+      result = await value.route(ctx, input.request);
+      if (result === undefined) throw new Error('it returned nothing; return null when nobody should hear a message');
     } else {
       throw new Error(`${spec.path} is a ${kind}, which the engine does not run`);
     }

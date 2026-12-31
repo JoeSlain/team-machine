@@ -356,6 +356,23 @@ export const defineScript = (script: ScriptSpec): Script => brand('script', scri
 
 // ---------------------------------------------------------------- channels/<name>.ts
 
+/** one message in a channel, as its `route` function sees it */
+export interface ChannelMessage {
+  channel: string
+  thread: string
+  /** the messenger's user id */
+  author: string
+  text: string
+  /** names of its attachments. whoever hears the message gets the files */
+  files: string[]
+  /** it tags the bot, or was sent to it privately */
+  mentionsBot: boolean
+  /** who has this thread now */
+  holder?: string
+  /** up to six messages before this one, oldest first. the bot's own have the author `bot` */
+  recent: { author: string; text: string; secondsBefore: number }[]
+}
+
 export interface ChannelSpec {
   kind: 'telegram' | 'slack'
   /** the session or standing agent the channel talks to */
@@ -363,6 +380,9 @@ export interface ChannelSpec {
   /** other sessions or agents on this channel and what each one handles. the decision model
    *  picks one per message, and a message that fits none goes to `session` */
   routes?: Record<string, string>
+  /** your own choice, in place of `routes`: the session, slug or agent that hears a message, or
+   *  null for nobody. `session` hears it when this fails or the one it names is not running */
+  route?(ctx: Ctx, message: ChannelMessage): MaybePromise<string | null>
   /** a secret name from `tm secret`, never the token itself */
   token?: { secret: string }
   [field: string]: unknown

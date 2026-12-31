@@ -4,7 +4,17 @@ import type { ActivityFrame, MessengerRoute } from "./state";
 
 type ServeInfo = { addr: string };
 type SessionView = { id?: string };
-export type ChannelRoute = { session: string; sessionId?: string };
+export type ChannelRoutes = { scripted: boolean; targets: { session: string; sessionId?: string }[] };
+export type RecentMessage = { author: string; text: string; secondsBefore: number };
+export type ChannelMessage = {
+  channel: string;
+  thread: string;
+  author: string;
+  text: string;
+  files: string[];
+  mentionsBot: boolean;
+  recent: RecentMessage[];
+};
 type SendDelivery = { reason?: string; status: string; sessionId?: string; starting?: boolean; receipt?: string };
 
 export type PrivateInboxItem = {
@@ -56,18 +66,20 @@ export class TeamMachineClient {
       headers: this.headers(), signal: AbortSignal.timeout(10_000),
     });
     if (!response.ok) throw await daemonError(response, "Channel routes unavailable");
-    return await response.json() as ChannelRoute[];
+    return await response.json() as ChannelRoutes;
   }
 
-  async chooseRoute(accountId: string, message: string) {
+  // null when nobody hears it
+  async chooseRoute(accountId: string, messageId: string, message: ChannelMessage) {
     const response = await fetch(`${this.origin}/api/messenger/accounts/${encodeURIComponent(accountId)}/routes`, {
       method: "POST",
       headers: { ...this.headers(), "content-type": "application/json" },
-      body: JSON.stringify({ message }),
-      signal: AbortSignal.timeout(10_000),
+      body: JSON.stringify({ messageId, message }),
+      // longer than the daemon gives a channel's own function
+      signal: AbortSignal.timeout(20_000),
     });
     if (!response.ok) throw await daemonError(response, "Channel route unavailable");
-    return (await response.json() as ChannelRoute).session;
+    return (await response.json() as { session: string | null }).session;
   }
 
   async send(route: MessengerRoute) {
@@ -77,7 +89,7 @@ export class TeamMachineClient {
         method: "POST",
         headers: { ...this.headers(), "content-type": "application/json" },
         body: JSON.stringify({ route }),
-        signal: AbortSignal.timeout(10_000),
+        signal: AbortSignal.timeout(route.files?.length ? 90_000 : 10_000),
       },
     );
     if (!response.ok) throw await daemonError(response, "Team Machine rejected the message");

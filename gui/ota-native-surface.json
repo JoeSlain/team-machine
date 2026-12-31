@@ -18,8 +18,9 @@
     "source:native/CloudProxyHost/CloudProxy.d.swift.ts@53316dc414e8dbb1",
     "source:native/CloudProxyHost/CloudProxy.swift@97438c6f571b204b",
     "source:native/CloudProxyHost/Package.swift@c641398c3cedfa74",
+    "source:native/FluidSpeechHost/DictationAudio.swift@9f5b9537b81adb17",
     "source:native/FluidSpeechHost/FluidSpeech.d.swift.ts@ecc50f274c2c4790",
-    "source:native/FluidSpeechHost/FluidSpeech.swift@9a06ab18b5c4cf0c",
+    "source:native/FluidSpeechHost/FluidSpeech.swift@25d266c3aa743d48",
     "source:native/FluidSpeechHost/Package.swift@bb7e97431da9a3ef",
     "source:native/FluidSpeechHost/VoiceCall.d.swift.ts@a763d8ed290c9bc5",
     "source:native/FluidSpeechHost/VoiceCall.swift@27550c3260d3f296",
@@ -45,5 +46,5 @@
     "source:scripts/ios-v3-packages/Package.resolved@6a1155fe790668ab",
     "source:scripts/ios-v3-packages/Package.swift@3fc71dfbe9aeb7f1"
   ],
-  "fingerprint": "96cb45115d539479"
+  "fingerprint": "d49b2b16e124485e"
 }

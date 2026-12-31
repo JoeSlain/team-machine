@@ -75,6 +75,7 @@ pub mod mail;
 pub(crate) mod mcp;
 pub mod messenger;
 pub mod messenger_ingress;
+pub mod messenger_route;
 pub mod model_api;
 pub mod network;
 pub mod new;

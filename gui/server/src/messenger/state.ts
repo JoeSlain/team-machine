@@ -25,6 +25,8 @@ export type MessengerRoute = {
   status: "pending" | "accepted" | "completed";
   threadId: string;
   turnId?: string;
+  files?: { name: string; url: string }[];
+  mentionsBot?: boolean;
 };
 
 export type MessengerState = {
@@ -115,10 +117,10 @@ export class MessengerStateStore {
     await this.flush();
   }
 
-  async migrateBindings(references: Map<string, string>) {
-    for (const route of Object.values(this.state.routes)) {
-      if (route.status !== "completed" && !route.sessionReference) route.sessionReference = references.get(route.accountId);
-    }
+  async assignInbound(clientMessageId: string, sessionReference: string) {
+    const route = this.state.routes[clientMessageId];
+    if (!route || route.status !== "pending") throw new Error("route is not pending");
+    route.sessionReference = sessionReference;
     await this.flush();
   }
 
