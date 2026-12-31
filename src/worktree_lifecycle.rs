@@ -7929,7 +7929,7 @@ impl ProcessPins {
         )
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", test))]
     fn inspect_output(
         output: std::io::Result<std::process::Output>,
     ) -> std::result::Result<ProcessSnapshot, String> {
@@ -7939,7 +7939,15 @@ impl ProcessPins {
         // and unsuccessful scans still hold every tree.
         let mut inaccessible_mounts = Vec::new();
         let known_warnings = stderr.lines().all(|line| {
-            if line.trim() == "Output information may be incomplete." {
+            let detail = line.trim();
+            // a dead mount also gets the device number lsof took from the mount table.
+            let assumed_device = detail
+                .strip_prefix("assuming \"dev=")
+                .and_then(|rest| rest.strip_suffix("\" from mount table"))
+                .is_some_and(|dev| {
+                    !dev.is_empty() && dev.bytes().all(|byte| byte.is_ascii_hexdigit())
+                });
+            if assumed_device || detail == "Output information may be incomplete." {
                 return !inaccessible_mounts.is_empty();
             }
             let Some((filesystem, mount)) = line
@@ -10160,6 +10168,46 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dead_mount_warnings_hold_only_trees_on_that_mount() {
+        use std::os::unix::process::ExitStatusExt;
+        let scan = |code: i32, stderr: &str| {
+            ProcessPins::inspect_output(Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(code << 8),
+                stdout: b"p7\ncbun\nfcwd\nn/fixture/busy\n".to_vec(),
+                stderr: stderr.as_bytes().to_vec(),
+            }))
+        };
+        let assumed = "      assuming \"dev=1000014\" from mount table\n";
+        let warning = format!(
+            "lsof: WARNING: can't stat() hfs file system /fixture/dead-vol\n      \
+             Output information may be incomplete.\n{assumed}"
+        );
+        let snapshot = scan(0, &warning).unwrap();
+        assert!(
+            snapshot
+                .paths_for(Path::new("/fixture/dead-vol/tree"))
+                .is_err()
+        );
+        assert_eq!(
+            snapshot
+                .paths_for(Path::new("/fixture/busy"))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            snapshot
+                .paths_for(Path::new("/fixture/clean"))
+                .unwrap()
+                .is_empty()
+        );
+
+        assert!(scan(1, &warning).is_err());
+        assert!(scan(0, assumed).is_err());
+        assert!(scan(0, &format!("{warning}lsof: WARNING: something new\n")).is_err());
+    }
 
     fn git_ok(dir: &Path, args: &[&str]) {
         let status = Command::new("git")
