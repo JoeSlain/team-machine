@@ -287,7 +287,7 @@ func securityAgentWindows(_ windows: [[String: Any]]) -> [[String: Any]] {
 let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
 let prompts = windows.filter { $0[kCGWindowOwnerName as String] as? String == "UserNotificationCenter" }
 let authorizationPrompts = securityAgentWindows(windows)
-let accessibilityPrompts = windows.filter { $0[kCGWindowOwnerName as String] as? String == "universalAccessAuthWarn" }
+let universalAccessPrompts = windows.filter { $0[kCGWindowOwnerName as String] as? String == "universalAccessAuthWarn" }
 let launchServicesPrompts = windows.filter { $0[kCGWindowOwnerName as String] as? String == "CoreServicesUIAgent" && ($0[kCGWindowLayer as String] as? Int ?? 0) > 0 }
 // a reused session reanimates its last click on every inspection; each run owns and removes its cursor.
 let session = "deny-agent-prompts-\(ProcessInfo.processInfo.processIdentifier)"
@@ -495,23 +495,33 @@ func packageRequesters(_ processes: [String], tool: String) -> (managed: Bool, s
   return (managed, candidates.isEmpty ? "" : " [\(candidates.joined(separator: ", "))]")
 }
 
+// a log lookup takes seconds: by then a dialog can be gone, or its helper can be showing a request nothing here has read.
+func stillOpen(_ window: [String: Any]) -> Bool {
+  let current = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as? [[String: Any]] ?? []
+  let id = { (window: [String: Any]) in window[kCGWindowNumber as String] as? Int }
+  let owned = current.filter { $0[kCGWindowOwnerPID as String] as? Int == window[kCGWindowOwnerPID as String] as? Int }.map(id)
+  return owned.contains(id(window)) && Set(owned).isSubset(of: windows.map(id))
+}
+
 // a dialog helper whose windows nothing here can read or answer is ended: launchd or the next request replaces it,
-// and a requester that still needs the access asks again and surfaces itself. The accessibility request helper held
+// and a requester that still needs the access asks again and surfaces itself. universalAccessAuthWarn shows Screen
+// Recording requests as well as Accessibility ones, so its line names the helper and never a permission. It held
 // a window open for 18 days on ci-64 (agents get that access through the MDM profile); one CoreServicesUIAgent held
 // ten stacked "no application set to open the URL" and "damaged application" dialogs, which no click reliably clears.
-func endDialogHelper(_ windows: [[String: Any]], executable: String, label: String) throws {
-  for window in windows {
+func endDialogHelper(_ stuck: [[String: Any]], executable: String, label: String) throws {
+  for window in stuck {
     guard let pid = window[kCGWindowOwnerPID as String] as? Int, let target = pid_t(exactly: pid),
           let id = window[kCGWindowNumber as String] as? Int,
-          try processList()?.contains("\(pid) 1 \(getuid()) \(executable)") == true else { continue }
-    if dry { print("\(label) window \(id): would end its dialog helper"); continue }
+          try processList()?.contains("\(pid) 1 \(getuid()) \(executable)") == true, stillOpen(window) else { continue }
+    let helper = "its dialog helper PID \(pid)" + (processStart(target).map { " started \($0.ISO8601Format())" } ?? "")
+    if dry { print("\(label) window \(id): would end \(helper)"); continue }
     kill(target, SIGTERM)
     usleep(200_000)
     if kill(target, 0) == 0 { _ = kill(target, SIGKILL) }
-    print("\(label) window \(id): ended its dialog helper")
+    print("\(label) window \(id): ended \(helper)")
   }
 }
-try endDialogHelper(accessibilityPrompts, executable: "/System/Library/PrivateFrameworks/UniversalAccess.framework/Versions/A/Resources/universalAccessAuthWarn.app/Contents/MacOS/universalAccessAuthWarn", label: "accessibility")
+try endDialogHelper(universalAccessPrompts, executable: "/System/Library/PrivateFrameworks/UniversalAccess.framework/Versions/A/Resources/universalAccessAuthWarn.app/Contents/MacOS/universalAccessAuthWarn", label: "universalAccessAuthWarn")
 
 func processStart(_ pid: pid_t) -> Date? {
   var info = kinfo_proc()
@@ -542,14 +552,14 @@ func signedBuild(_ pid: pid_t) -> String? {
 
 // the helper's log hides what a dialog is about but names each client that connects to it. syspolicyd connects as
 // the helper starts and shows gatekeeper's checks; any other client connects as it asks.
-func launchServicesRequester(_ helper: pid_t) -> String {
-  guard let started = processStart(helper) else { return "requester not found" }
-  let now = Date()
+// checking is true while gatekeeper's own progress window is up, which closes itself.
+func launchServicesRequester(_ helper: pid_t, now: Date = Date()) -> (requester: String, checking: Bool) {
+  guard let started = processStart(helper) else { return ("requester not found", false) }
   let clock = DateFormatter()
   clock.locale = Locale(identifier: "en_US_POSIX")
   clock.dateFormat = "yyyy-MM-dd HH:mm:ssZ"
-  let predicate = "processIdentifier == \(helper) AND ((category == \"connection\" AND eventMessage CONTAINS \".peer[\") OR (category == \"code-evaluation\" AND eventMessage CONTAINS \"startProgressForInfo\") OR (category == \"uiagent\" AND eventMessage BEGINSWITH \"displaying \"))"
-  let spans = [(started.addingTimeInterval(-1), started.addingTimeInterval(10)), (max(started, now.addingTimeInterval(-120)), now.addingTimeInterval(1))]
+  let predicate = "processIdentifier == \(helper) AND ((category == \"connection\" AND eventMessage CONTAINS \".peer[\") OR (category == \"code-evaluation\" AND eventMessage CONTAINS \"ProgressForInfo\") OR (category == \"uiagent\" AND eventMessage BEGINSWITH \"displaying \"))"
+  let spans = [(started.addingTimeInterval(-1), started.addingTimeInterval(10)), (max(started, now.addingTimeInterval(-1800)), now.addingTimeInterval(1))]
   // the scan has 50 seconds in all, so a slow log store costs the attribution and never the answer.
   let searches = spans.compactMap { from, to -> (Process, Pipe)? in
     let search = Process()
@@ -565,6 +575,7 @@ func launchServicesRequester(_ helper: pid_t) -> String {
   clock.dateFormat = "yyyy-MM-dd HH:mm:ss.SSSSSSZ"
   var clients: [(service: String, pid: pid_t, at: Date)] = []
   var check: Date?
+  var progress: [Date: Bool] = [:]
   var dialogs: [Date: Bool] = [:]
   for (search, output) in searches {
     let data = output.fileHandleForReading.readDataToEndOfFile()
@@ -573,8 +584,11 @@ func launchServicesRequester(_ helper: pid_t) -> String {
       guard let event = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
             let message = event["eventMessage"] as? String,
             let at = (event["timestamp"] as? String).flatMap(clock.date) else { continue }
+      if event["category"] as? String == "code-evaluation" { progress[at] = message.contains("startProgressForInfo") }
+      // a long check needs the whole span; an older dialog or client says nothing about the one open now.
+      guard at <= started.addingTimeInterval(10) || at >= now.addingTimeInterval(-120) else { continue }
       switch event["category"] as? String {
-      case "code-evaluation": check = at
+      case "code-evaluation": if progress[at] == true { check = at }
       case "uiagent": dialogs[at] = check.map { at.timeIntervalSince($0) < 1 } ?? false
       default:
         guard let match = message.firstMatch(of: #/name=com\.apple\.coreservices\.(code-evaluation|quarantine-resolver)\.peer\[(\d+)\]/#),
@@ -583,25 +597,31 @@ func launchServicesRequester(_ helper: pid_t) -> String {
       }
     }
   }
+  let checking = progress.sorted { $0.key < $1.key }.reduce(0) { max(0, $0 + ($1.value ? 1 : -1)) } > 0
   // several dialogs may have come and gone, so only a cause they all share belongs to the one still open.
   guard let shown = dialogs.keys.max(), let isCheck = dialogs[shown],
-        isCheck ? dialogs.values.allSatisfy({ $0 }) : dialogs.count == 1 else { return "requester not found" }
+        isCheck ? dialogs.values.allSatisfy({ $0 }) : dialogs.count == 1 else { return ("requester not found", checking) }
   let kind = isCheck ? "Gatekeeper check" : "open request"
   let client = clients.last {
     $0.at <= shown && (isCheck ? $0.service == "code-evaluation"
       : $0.service == "quarantine-resolver" && shown.timeIntervalSince($0.at) < 2)
   }
   // a pid that started after it connected belongs to another process now.
-  guard let client, let start = processStart(client.pid), start <= client.at else { return "\(kind), requester not found" }
-  return "\(kind) from PID \(client.pid) \(signedBuild(client.pid) ?? "with no valid signature")"
+  guard let client, let start = processStart(client.pid), start <= client.at else { return ("\(kind), requester not found", checking) }
+  return ("\(kind) from PID \(client.pid) \(signedBuild(client.pid) ?? "with no valid signature")", checking)
 }
 let launchServicesHelpers = Dictionary(grouping: launchServicesPrompts) { $0[kCGWindowOwnerPID as String] as? Int ?? 0 }
-for (pid, windows) in launchServicesHelpers {
+var stuckLaunchServices: [[String: Any]] = []
+for (pid, dialogs) in launchServicesHelpers {
+  let found = launchServicesRequester(pid_t(pid))
   // the log never says which window a dialog is, so a stack of them stays unattributed.
-  let requester = windows.count == 1 ? launchServicesRequester(pid_t(pid)) : "requester not found, \(windows.count) dialogs open"
-  for window in windows { print("launch-services window \(window[kCGWindowNumber as String] as? Int ?? 0): \(requester)") }
+  let detail = found.checking ? "Gatekeeper check in progress, left alone"
+    : dialogs.count == 1 ? found.requester : "requester not found, \(dialogs.count) dialogs open"
+  let open = dialogs.filter(stillOpen)
+  for window in open { print("launch-services window \(window[kCGWindowNumber as String] as? Int ?? 0): \(detail)") }
+  if !found.checking { stuckLaunchServices += open }
 }
-try endDialogHelper(launchServicesPrompts, executable: "/System/Library/CoreServices/CoreServicesUIAgent.app/Contents/MacOS/CoreServicesUIAgent", label: "launch-services")
+try endDialogHelper(stuckLaunchServices, executable: "/System/Library/CoreServices/CoreServicesUIAgent.app/Contents/MacOS/CoreServicesUIAgent", label: "launch-services")
 
 func securityAgentSummary(_ tree: String) -> String {
   let text = tree.split(separator: "\n")
@@ -632,7 +652,7 @@ func inspectSecurityAgentWindow(_ window: [String: Any], session: String) -> Str
 }
 
 let needsCua = !prompts.isEmpty || !authorizationPrompts.isEmpty
-let noPrompts = !needsCua && accessibilityPrompts.isEmpty && launchServicesPrompts.isEmpty
+let noPrompts = !needsCua && universalAccessPrompts.isEmpty && launchServicesPrompts.isEmpty
 if needsCua { _ = cua("start_session", ["session": session]) }
 else if noPrompts { print("no pending system prompts") }
 

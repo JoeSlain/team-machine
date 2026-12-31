@@ -2133,25 +2133,41 @@ pub fn with_peek_reads<T>(f: impl FnOnce() -> T) -> T {
 
 /// an unread log is dropped after this long so the cache holds only logs someone is looking at. a decoded log is ~1.3x its file.
 const SHARED_LOG_IDLE: Duration = Duration::from_secs(60);
-const SHARED_LOG_CACHE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// perf: live logs that together exceed the cap evict each other and every read
+/// decodes a whole file again. pro-128 held 202 MB of them against 128 MB, so a
+/// machine with more memory keeps more.
+fn shared_log_cache_bytes() -> u64 {
+    static BYTES: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+        // safety: sysconf reads a constant and has no other effect.
+        let (pages, size) = unsafe {
+            (
+                libc::sysconf(libc::_SC_PHYS_PAGES),
+                libc::sysconf(libc::_SC_PAGESIZE),
+            )
+        };
+        let memory = u64::try_from(pages).unwrap_or(0) * u64::try_from(size).unwrap_or(0);
+        (memory / 256).max(128 * 1024 * 1024)
+    });
+    *BYTES
+}
 
 pub fn trim_shared_logs() {
     let now = Instant::now();
+    let cap = shared_log_cache_bytes();
     let mut logs = SHARED_LOGS.lock().unwrap_or_else(|e| e.into_inner());
     let mut cached_bytes = 0_u64;
     logs.retain(|_, log| {
         log.try_lock().map_or(true, |log| {
             let bytes = log.cached_bytes();
-            if now.saturating_duration_since(log.last_read) >= SHARED_LOG_IDLE
-                || bytes > SHARED_LOG_CACHE_BYTES
-            {
+            if now.saturating_duration_since(log.last_read) >= SHARED_LOG_IDLE || bytes > cap {
                 return false;
             }
             cached_bytes = cached_bytes.saturating_add(bytes);
             true
         })
     });
-    if cached_bytes > SHARED_LOG_CACHE_BYTES {
+    if cached_bytes > cap {
         let mut oldest: Vec<_> = logs
             .iter()
             .filter_map(|(path, log)| {
@@ -2163,7 +2179,7 @@ pub fn trim_shared_logs() {
         for (_, bytes, path) in oldest {
             logs.remove(&path);
             cached_bytes = cached_bytes.saturating_sub(bytes);
-            if cached_bytes <= SHARED_LOG_CACHE_BYTES {
+            if cached_bytes <= cap {
                 break;
             }
         }
