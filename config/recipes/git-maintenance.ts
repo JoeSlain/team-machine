@@ -1,4 +1,4 @@
-import { lock, turnWaiting } from '../lib/maintenance'
+import { guardWaiting, lock, turnWaiting } from '../lib/maintenance'
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
@@ -183,11 +183,17 @@ function maintain(repo: string, stateDir: string, lockDir: string, recoveryFloor
     const batch = tune('RepackBatchBytes', 1024 ** 3)
     // a waiting transfer gets the volume between completed git commands, only where the full index
     // stands: never inside a narrowed compaction or between a repack and the index of its packs.
-    // the rest of the pass waits for the next one.
+    // so does disk cleanup once this turn has run a minute, so one that queues often cannot end
+    // every pass before it packs. the rest of the pass waits for the next one.
     let handedOver = false
-    const yieldToTransfer = () => {
-      handedOver ||= turnWaiting(stateDir, 'transfer')
-      if (handedOver) result.issue ??= 'handed the volume to a waiting transfer'
+    let turnStarted = 0
+    const yieldVolume = () => {
+      if (handedOver) return true
+      const waiting = turnWaiting(stateDir, 'transfer') ? 'transfer'
+        : Date.now() - turnStarted >= 60_000 && (turnWaiting(stateDir, 'drain') || guardWaiting(stateDir)) ? 'disk cleanup'
+        : undefined
+      handedOver = waiting !== undefined
+      if (handedOver) result.issue ??= `handed the volume to a waiting ${waiting}`
       return handedOver
     }
     const withVolume = (operation: () => void) => {
@@ -219,6 +225,7 @@ function maintain(repo: string, stateDir: string, lockDir: string, recoveryFloor
         return
       }
       held.push(fd)
+      turnStarted = Date.now()
       try {
         if (onHold(stateDir, objects)) result.issue ??= 'volume maintenance on hold'
         else operation()
@@ -262,12 +269,12 @@ function maintain(repo: string, stateDir: string, lockDir: string, recoveryFloor
         run([...write, '--stdin-packs'], indexes.join('\n') + '\n')
       }
       const sidecar = (name: string) => join(packDir, name.slice(0, -4) + '.promisor')
-      // a waiting transfer takes the volume before a kind narrows the index or, after the slow verify,
+      // a waiting turn takes the volume before a kind narrows the index or, after the slow verify,
       // before its repack; the finally restores the full index. a compaction that already gave way once
-      // since its last completion runs through, so a stream of transfers cannot starve recovery.
+      // since its last completion runs through, so a stream of waiting turns cannot starve recovery.
       const mayYield = last('compactYield') <= last('compact')
       const giveWay = () => {
-        if (!mayYield || !yieldToTransfer()) return false
+        if (!mayYield || !yieldVolume()) return false
         stamp(stampPrefix + 'compactYield')
         return true
       }
@@ -296,7 +303,7 @@ function maintain(repo: string, stateDir: string, lockDir: string, recoveryFloor
           index([...indexes, ...folded])
           run(['multi-pack-index', 'expire'])
           // the finally restores the full index before the lock is released.
-          if (promisor && yieldToTransfer()) return
+          if (promisor && yieldVolume()) return
         }
         stamp(stampPrefix + 'compact')
         result.operations.push('compact')
@@ -358,7 +365,7 @@ function maintain(repo: string, stateDir: string, lockDir: string, recoveryFloor
         const budget = Math.min(batch, free) - looseBytes
         const keep = packBacklog && budget > 0 ? repackArguments(packDir, budget, names) : undefined
         if (compactDue) compact()
-        if (yieldToTransfer()) return
+        if (yieldVolume()) return
         attempt('packing', () => {
           if (keep && !(partial && hasIndex())) {
             run([...base, 'repack', '--geometric=2', '-d', '-l', '--no-pack-kept-objects', '--no-write-bitmap-index', '--no-write-midx', ...keep])
@@ -392,7 +399,7 @@ function maintain(repo: string, stateDir: string, lockDir: string, recoveryFloor
         const pruned = pruneTemporaryRefs(run, entries)
         if (pruned) result.operations.push(`pruned ${pruned} full-clone temporary refs`)
       })
-      if (yieldToTransfer()) return
+      if (yieldVolume()) return
       maintenance(['--schedule=hourly'], [
         '-c', 'maintenance.pack-refs.enabled=true', '-c', 'maintenance.pack-refs.schedule=hourly',
       ])

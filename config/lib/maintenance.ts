@@ -1,5 +1,5 @@
 import { dlopen } from 'bun:ffi'
-import { closeSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync } from 'node:fs'
+import { closeSync, fstatSync, lstatSync, openSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 
 // loaded on first lock, not at import: compiling the config imports this file and must not run native code.
@@ -28,6 +28,22 @@ export function turnWaiting(stateDir: string, kind: 'transfer' | 'drain') {
     try {
       process.kill(Number(name.slice(prefix.length)), 0)
       return readFileSync(join(stateDir, name), 'utf8') === kind
+    } catch {
+      return false
+    }
+  })
+}
+
+// a linux disk guard queues on the volume lock with flock(1) and leaves no marker. every other
+// cleaner waits inside its own process.
+export function guardWaiting(stateDir: string) {
+  if (process.platform !== 'linux') return false
+  const inode = `:${statSync(join(stateDir, 'maintenance-volume.lock')).ino} `
+  return readFileSync('/proc/locks', 'utf8').split('\n').some(line => {
+    if (!line.includes('->') || !line.includes(inode)) return false
+    const pid = line.match(/(?:READ|WRITE)\s+(\d+)/)?.[1]
+    try {
+      return readFileSync(`/proc/${pid}/cmdline`, 'utf8').startsWith('flock\0')
     } catch {
       return false
     }
