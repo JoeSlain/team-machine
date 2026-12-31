@@ -946,10 +946,11 @@ function evaluateHeavyCore(
     if (policy.heavy_backfill_secs === 0 || memoryWait(viewGrants, me, policy) !== undefined) {
       return false
     }
-    const drainSince = ahead.since_ms + backfillPatienceMs
-    const outranked = effectivePriority(ahead, policy, nowMs) > effectivePriority(me, policy, nowMs)
-      && memoryWait(viewGrants, ahead, policy) !== undefined
-    const patient = outranked || nowMs >= drainSince
+    // perf: reserve the next opening for overdue priority work. a 55s release
+    // comparison waited 347s while smaller builds could take its cores.
+    const patient = nowMs >= ahead.since_ms + backfillPatienceMs
+      || (effectivePriority(ahead, policy, nowMs) > effectivePriority(me, policy, nowMs)
+        && (overdue(ahead) || memoryWait(viewGrants, ahead, policy) !== undefined))
     const quietAllows = quietBlocker === undefined
     let memoryBeside = true
     if (policy.heavy_memory_mib != null) {
