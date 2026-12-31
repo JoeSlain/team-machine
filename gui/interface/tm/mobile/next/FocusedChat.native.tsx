@@ -877,18 +877,20 @@ const ConnectedSessionFeed = memo(function ConnectedSessionFeed({
   const conversation = useTeamMachineConversation()
   const phoneChatRead = usePhoneChatRead()
   const prepared = phoneChatRead?.sessionId === sessionId
+  const ownsWindow = conversation.windowSessionId === sessionId
+  const windowReady = ownsWindow && conversation.initialWindowReady
   useLayoutEffect(() => {
     // a release can arrive after commit but before the list reports its size.
-    if (prepared && !phoneChatRead.opening && conversation.initialWindowReady) {
+    if (prepared && !phoneChatRead.opening && windowReady) {
       preparePhoneChatCard(sessionId, 'ready')
     }
-  }, [conversation.initialWindowReady, phoneChatRead, prepared, sessionId])
+  }, [phoneChatRead, prepared, sessionId, windowReady])
   const sessionLoaded = useSessionConversationLoaded(sessionId)
   const animateOpening = !sessionId.startsWith('pending-session-')
   const navigation = useNavigation()
   // keep a ready transcript in the first frame. mount late rows after the native push.
   const [entering, setEntering] = useState(
-    active && prepared && phoneChatRead.opening && !conversation.initialWindowReady,
+    active && prepared && phoneChatRead.opening && ownsWindow && !windowReady,
   )
   if (entering && !active) setEntering(false)
   useLayoutEffect(() => {
@@ -902,9 +904,9 @@ const ConnectedSessionFeed = memo(function ConnectedSessionFeed({
     () =>
       withoutRequestRow(selectSessionActivity(
         storedActivity,
-        prepared || selected ? conversation.immediateActivity : undefined,
+        ownsWindow ? conversation.immediateActivity : undefined,
       ) ?? EMPTY_ACTIVITY, request),
-    [conversation.immediateActivity, prepared, request, selected, storedActivity],
+    [conversation.immediateActivity, ownsWindow, request, storedActivity],
   )
   return (
     <SessionFeed
@@ -926,7 +928,7 @@ const ConnectedSessionFeed = memo(function ConnectedSessionFeed({
       followComposerGrowth={followComposerGrowth}
       animateOpening={animateOpening}
       loaded={showEmpty || (animateOpening
-        ? !entering && (prepared || selected) && conversation.initialWindowReady
+        ? !entering && windowReady
         : sessionLoaded)}
       hasMore={selected ? conversation.conversationHasMore : undefined}
       loadingOlder={selected && conversation.conversationLoadingOlder}

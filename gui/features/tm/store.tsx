@@ -1096,6 +1096,8 @@ export type TeamMachineSessionGitChanges = Pick<
 export type TeamMachineCommands = ReturnType<typeof useTeamMachineStoreRuntime>['commands']
 export type TeamMachineConversation = {
   conversationSessionId: string | undefined
+  // the chat whose first messages can be shown. a new screen first reads the last one's conversation.
+  windowSessionId: string | undefined
   initialWindowReady: boolean
   immediateActivity?: TeamMachineDetail['activityBySession'][string]
   immediateLoaded?: boolean
@@ -1186,7 +1188,6 @@ function useConversationWindow({
     selectedTimelineResult: messages.result,
     snapshotNextSeq: messages.nextSeq,
     setModel,
-    requireInitialWindow: opening,
   })
   const { hasMore: conversationHasMore, loadingOlder: conversationLoadingOlder, loadOlder: loadOlderMessages } = messages
   const { immediateActivity, immediateLoaded } = bridge
@@ -1195,6 +1196,7 @@ function useConversationWindow({
   const conversation = useMemo<TeamMachineConversation>(
     () => ({
       conversationSessionId,
+      windowSessionId: sessionId,
       initialWindowReady,
       immediateActivity,
       immediateLoaded,
@@ -1210,6 +1212,7 @@ function useConversationWindow({
       immediateLoaded,
       initialWindowReady,
       loadOlderMessages,
+      sessionId,
     ],
   )
   return { entries: messages.entries, result: messages.result, conversation }
