@@ -382,7 +382,12 @@ function maintain(repo: string, stateDir: string, lockDir: string, recoveryFloor
 
     if (hourlyDue) withVolume(() => {
       // a killed fetch leaves its partial pack behind, and these clones run no gc to collect it.
-      for (const name of names) if (name.startsWith('tmp_pack_') && age(name) > 24 * hour) rmSync(join(packDir, name), { force: true })
+      // killed after the pack was finished, it leaves the marker that stops every repack from folding that pack.
+      for (const name of names) {
+        const path = join(packDir, name)
+        if (!existsSync(path) || age(name) <= 24 * hour) continue
+        if (name.startsWith('tmp_pack_') || (name.endsWith('.keep') && readFileSync(path, 'utf8').startsWith('fetch-pack '))) rmSync(path, { force: true })
+      }
       attempt('temporary refs', () => {
         const pruned = pruneTemporaryRefs(run, entries)
         if (pruned) result.operations.push(`pruned ${pruned} full-clone temporary refs`)
