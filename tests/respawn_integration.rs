@@ -11,7 +11,21 @@ mod support;
 
 /// respawn rebuilds a session from its runner, so the runner and the original launch must name the
 /// same command.
-const WORKER_SCRIPT: &str = "import os,signal,time; signal.signal(signal.SIGHUP, signal.SIG_IGN); print('TM_TEST_LAUNCH_CONTEXT=' + os.environ.get('TM_TEST_LAUNCH_CONTEXT', 'missing'), flush=True); time.sleep(60)";
+const WORKER_SCRIPT: &str = r#"
+import os, signal, subprocess, sys, time
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+jobs = os.environ.pop('TM_TEST_JOBS', None)
+if jobs:
+    sleep = "import time; time.sleep(60)"
+    launch = "import subprocess, sys; print(subprocess.Popen([sys.executable, '-c', sys.argv[1]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, start_new_session=True).pid)"
+    build = subprocess.check_output([sys.executable, '-c', launch, sleep], text=True).strip()
+    tool = subprocess.Popen([sys.executable, '-c', sleep], start_new_session=True).pid
+    with open(jobs + '.part', 'w') as out:
+        out.write(f'{build} {tool}')
+    os.rename(jobs + '.part', jobs)
+print('TM_TEST_LAUNCH_CONTEXT=' + os.environ.get('TM_TEST_LAUNCH_CONTEXT', 'missing'), flush=True)
+time.sleep(60)
+"#;
 // exec through sh: a bare `python3` is an unknown harness that runner.blocked_models refuses.
 const WORKER_ARGV: [&str; 6] = [
     "/bin/sh",
@@ -617,6 +631,7 @@ fn start_original_in(home: &Path, cwd: &Path, options: Value) -> (Child, Value) 
         ])
         .args(WORKER_ARGV)
         .env("TM_TEST_LAUNCH_CONTEXT", "original")
+        .env("TM_TEST_JOBS", home.join("original-jobs"))
         .env("TM_RUNNER", "respawn-shell")
         .env("TM_RUNNER_MODE", "control")
         .env("TM_RUNNER_OPTIONS", options.to_string())
@@ -940,6 +955,8 @@ fn respawn_uses_daemon_context_and_preserves_recorded_launch() {
 
     let (mut original, original_record) = start_original(&home);
     let original_id = original_record["id"].as_str().expect("original id");
+    let (build, tool) = original_jobs(&home);
+    assert!(pid_runs(&build) && pid_runs(&tool));
 
     let output = isolated_tm_command(&home)
         .args(["session", "respawn", original_id])
@@ -955,6 +972,8 @@ fn respawn_uses_daemon_context_and_preserves_recorded_launch() {
 
     let resumed = wait_for_record(&home, Some(original_id));
     let resumed_id = resumed["id"].as_str().expect("resumed id");
+    assert!(pid_runs(&build), "the handoff ended a detached build");
+    assert!(!pid_runs(&tool), "the old agent's own tool outlived it");
     for field in [
         "command",
         "cwd",
@@ -1034,6 +1053,35 @@ fn respawn_uses_daemon_context_and_preserves_recorded_launch() {
     }
 
     stop_worker(&home, resumed_id);
+    let started = Instant::now();
+    while pid_runs(&build) {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the build outlived the successor that owned it"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn original_jobs(home: &Path) -> (String, String) {
+    let started = Instant::now();
+    loop {
+        if let Ok(jobs) = fs::read_to_string(home.join("original-jobs")) {
+            let (build, tool) = jobs.split_once(' ').expect("both job pids");
+            return (build.to_string(), tool.to_string());
+        }
+        assert!(started.elapsed() < Duration::from_secs(10), "no jobs");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn pid_runs(pid: &str) -> bool {
+    let output = Command::new("ps")
+        .args(["-o", "stat=", "-p", pid])
+        .output()
+        .expect("ps");
+    let state = String::from_utf8_lossy(&output.stdout);
+    !state.trim().is_empty() && !state.trim().starts_with('Z')
 }
 
 fn start_respawn_child(home: &Path, parent: &str) -> (Child, Value) {

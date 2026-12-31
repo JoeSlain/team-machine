@@ -3583,6 +3583,29 @@ fn end_owned_processes(root_pid: u32, known: u64, include_session: bool, spare_r
     true
 }
 
+/// the processes `session_id` started that still descend from its `leader`.
+#[cfg(unix)]
+pub(crate) fn session_tree(session_id: &str, leader: u32) -> Vec<(u32, u64)> {
+    owned_tree_members(leader, &process_links().unwrap_or_default())
+        .into_iter()
+        .filter_map(|row| Some((row.pid, crate::windows::process_started_ms(row.pid)?)))
+        .filter(|(pid, _)| crate::process_env::process_names_session(*pid, session_id))
+        .collect()
+}
+
+#[cfg(unix)]
+pub(crate) fn end_session_tree(tree: &[(u32, u64)]) {
+    end_captured_processes_with_grace(tree, SESSION_PEER_GRACE);
+}
+
+#[cfg(not(unix))]
+pub(crate) fn session_tree(_session_id: &str, _leader: u32) -> Vec<(u32, u64)> {
+    Vec::new()
+}
+
+#[cfg(not(unix))]
+pub(crate) fn end_session_tree(_tree: &[(u32, u64)]) {}
+
 /// block until `pid` has exited without reaping it, so its pid still names
 /// the session it led.
 #[cfg(unix)]

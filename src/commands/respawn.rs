@@ -1742,12 +1742,17 @@ fn retire_predecessor(record: &SessionRecord, actor: &crate::authorization::Acto
     if crate::session::load_record(&record.id)
         .is_ok_and(|current| crate::session::is_record_live_fresh(&current))
     {
+        // the committed link already gave the successor whatever runs outside
+        // the old agent's own tree. a tool in its own process group leaves that
+        // tree once the agent exits, so name the tree first.
+        let tree = crate::pty::session_tree(&record.id, record.pid);
         crate::commands::control_verbs::stop_with_actor_preserve_children(
             &record.id,
             &crate::events::ActionActor::from(actor),
             Some(crate::events::ActionCause::ORIGIN_INTERNAL_STOP),
         )?;
         wait_for_retirement(&record.id)?;
+        crate::pty::end_session_tree(&tree);
     }
     Ok(())
 }

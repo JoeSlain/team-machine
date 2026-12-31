@@ -469,7 +469,9 @@ pub fn terminate(
                     .is_some_and(|markers| {
                         markers.test_app == (target.proof == Proof::TestApp)
                             && crate::process_env::markers_owner(&markers, this_machine.as_deref())
-                                == Some(target.session.as_str())
+                                .is_some_and(|named| {
+                                    crate::succession::process_heir(named) == target.session
+                                })
                     }),
                 Proof::Lineage => true,
             }
@@ -1612,6 +1614,7 @@ impl Hygiene {
                 self.lineage.insert(key, id.clone());
             }
         }
+        let mut heirs: HashMap<String, String> = HashMap::new();
         let owners: HashMap<u32, Owner> = rows
             .iter()
             .filter(|row| row.uid == own_uid)
@@ -1625,10 +1628,16 @@ impl Hygiene {
                         proof: Proof::Lineage,
                     })
                     .or_else(|| fresh_lineage.get(&row.pid).cloned());
-                (
-                    row.pid,
-                    resolve_owner(row, this_machine.as_deref(), lineage.as_ref()),
-                )
+                let mut owner = resolve_owner(row, this_machine.as_deref(), lineage.as_ref());
+                if let Owner::Session { id, .. } = &mut owner
+                    && !live_ids.contains(id)
+                {
+                    let heir = heirs
+                        .entry(id.clone())
+                        .or_insert_with(|| crate::succession::process_heir(id));
+                    id.clone_from(heir);
+                }
+                (row.pid, owner)
             })
             .collect();
 

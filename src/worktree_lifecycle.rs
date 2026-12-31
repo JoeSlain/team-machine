@@ -5840,7 +5840,9 @@ fn finished_session_orphans(tree: &Path, pins: &ProcessPins, ps_text: &str) -> V
         let Some(start_ms) = crate::session_resources::process_start_ms(pid) else {
             continue;
         };
-        let Some(session) = crate::process_env::process_claimed_session(pid) else {
+        let Some(session) = crate::process_env::process_claimed_session(pid)
+            .map(|named| crate::succession::process_heir(&named))
+        else {
             continue;
         };
         if !crate::session_id::is_canonical(&session) {

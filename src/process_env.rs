@@ -444,16 +444,32 @@ impl TransferredWindows {
     }
 }
 
+/// a handoff passes what the old run left running to its successor, so a
+/// process belongs to the heir of the session its environment names.
+#[derive(Default)]
+struct Heirs(std::collections::HashMap<String, String>);
+
+impl Heirs {
+    fn own(&mut self, pid: u32, session_id: &str) -> bool {
+        let Some(named) = process_claimed_session(pid) else {
+            return false;
+        };
+        let heir = self
+            .0
+            .entry(named.clone())
+            .or_insert_with(|| crate::succession::process_heir(&named));
+        heir == session_id && process_names_session(pid, &named)
+    }
+}
+
 pub fn session_owned_pids(session_id: &str) -> Vec<u32> {
-    let Some(machine_id) = expected_machine_id(session_id) else {
-        return Vec::new();
-    };
+    let mut heirs = Heirs::default();
     let mut transferred = TransferredWindows(None);
     same_user_pids()
         .unwrap_or_default()
         .into_iter()
         .filter(|pid| {
-            process_is_owned_by_session_on_machine(*pid, session_id, machine_id.as_deref())
+            heirs.own(*pid, session_id)
                 && crate::session::pid_is_live(*pid)
                 && !transferred.holds(*pid)
         })
@@ -461,14 +477,15 @@ pub fn session_owned_pids(session_id: &str) -> Vec<u32> {
 }
 
 pub fn session_has_live_process(session_id: &str) -> bool {
-    let Some(machine_id) = expected_machine_id(session_id) else {
+    if expected_machine_id(session_id).is_none() {
         return true;
-    };
+    }
+    let mut heirs = Heirs::default();
     let mut transferred = TransferredWindows(None);
     same_user_pids()
         .map(|pids| {
             pids.into_iter().any(|pid| {
-                process_is_owned_by_session_on_machine(pid, session_id, machine_id.as_deref())
+                heirs.own(pid, session_id)
                     && crate::session::pid_is_live(pid)
                     && !transferred.holds(pid)
             })
@@ -477,6 +494,11 @@ pub fn session_has_live_process(session_id: &str) -> bool {
 }
 
 pub fn process_is_owned_by_session(pid: u32, session_id: &str) -> bool {
+    Heirs::default().own(pid, session_id)
+}
+
+/// the exact run a process was started by, whoever owns it since.
+pub(crate) fn process_names_session(pid: u32, session_id: &str) -> bool {
     let Some(machine_id) = expected_machine_id(session_id) else {
         return false;
     };
@@ -701,7 +723,7 @@ pub(crate) fn markers_session<'a>(
 
 /// a session's recorded PTY leader is still that process, so signalling the recorded pid is safe. two independent proofs, because XNU withholds the environment of a code-signing-restricted target (an Apple platform binary such as `/bin/sleep` on macOS 15) from unentitled callers. `proven_wrapper` is the surviving proof: `tm _session` forked this process and recorded its pid, argv and the parent link stay readable, and a recycled pid cannot become the child of the live wrapper that recorded it.
 pub fn process_is_session_leader(pid: u32, session_id: &str, proven_wrapper: Option<u32>) -> bool {
-    process_is_owned_by_session(pid, session_id)
+    process_names_session(pid, session_id)
         || proven_wrapper.is_some_and(|wrapper| {
             crate::session::pid_is_live(pid)
                 && (pid == wrapper || crate::session::pid_parent(pid) == Some(wrapper))

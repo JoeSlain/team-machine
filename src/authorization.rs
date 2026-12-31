@@ -1015,7 +1015,7 @@ pub(crate) fn verify_send_process_identity(unverified: bool) -> Result<()> {
     let mut pid = std::process::id();
     for _ in 0..256 {
         if let Some(session_id) = crate::process_env::process_claimed_session(pid)
-            && crate::process_env::process_is_owned_by_session(pid, &session_id)
+            && crate::process_env::process_names_session(pid, &session_id)
             && let Ok(record) = crate::session::load_record(&session_id)
             && (record.agent.is_some() || record.harness != crate::harness::Harness::Shell)
             && record.state != crate::state::State::Exited

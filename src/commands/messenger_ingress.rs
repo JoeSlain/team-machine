@@ -84,9 +84,12 @@ pub fn narrow_messenger_bridge_actor(actor: Actor) -> Actor {
             references
         })
         .collect();
+    // perf: this runs for every event a bridge socket sends, so all its
+    // references share one session listing.
+    let mut listing = AgentSessions::naming(references.iter().cloned());
     let targets: Vec<String> = references
-        .into_iter()
-        .filter_map(|reference| resolve_binding_reference(&reference, machine).ok())
+        .iter()
+        .filter_map(|reference| listing.resolve(reference, machine).ok())
         .collect();
     narrow_activity_targets(actor, &targets)
 }
@@ -251,71 +254,98 @@ pub fn resolve_account_binding(account_id: &str, machine_id: &str) -> Result<Str
 }
 
 pub fn resolve_binding_reference(session_ref: &str, machine_id: &str) -> Result<String> {
-    let qualified = session_ref.starts_with("global:") || session_ref.starts_with("project:");
-    if !qualified {
-        // stay in-process: fleet slug resolution would re-enter the daemon.
-        let resolved = crate::session::resolve_local_id(session_ref)?;
-        if let Ok(record) = crate::session::load_record(&resolved) {
-            if !crate::session::is_record_live(&record) {
-                bail!("target session is not live");
-            }
-            if let Some(agent) = record.agent.as_deref()
-                && crate::agent_desired_state::get(agent, machine_id)?
-                    == crate::agent_desired_state::DesiredRuntimeState::Stopped
-            {
-                bail!("target agent is desired-stopped");
-            }
-            return Ok(record.id);
-        }
-        if crate::session_id::is_canonical(session_ref) {
-            bail!("target session no longer exists");
+    AgentSessions::naming([session_ref.to_string()]).resolve(session_ref, machine_id)
+}
+
+/// the unended sessions running any of the named agents, listed once by the
+/// first reference that needs them.
+struct AgentSessions {
+    names: std::collections::BTreeSet<String>,
+    records: Option<Vec<crate::session::SessionRecord>>,
+}
+
+fn runs_agent(record: &crate::session::SessionRecord, name: &str) -> bool {
+    record.agent.as_deref().is_some_and(|agent| {
+        agent == name || agent.split_once(':').is_some_and(|(_, bare)| bare == name)
+    })
+}
+
+impl AgentSessions {
+    fn naming(names: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            names: names.into_iter().collect(),
+            records: None,
         }
     }
-    if crate::agent_desired_state::get(session_ref, machine_id)?
-        == crate::agent_desired_state::DesiredRuntimeState::Stopped
-    {
-        bail!("target agent is desired-stopped");
+
+    fn records(&mut self) -> Result<&[crate::session::SessionRecord]> {
+        if self.records.is_none() {
+            self.records = Some(crate::session::list_records_where(
+                crate::session::ScopeFilter {
+                    scope: None,
+                    all_scopes: true,
+                    include_exited: false,
+                },
+                |record| self.names.iter().any(|name| runs_agent(record, name)),
+            )?);
+        }
+        Ok(self.records.as_deref().unwrap_or_default())
     }
-    let matching: Vec<_> = crate::session::list_records_where(
-        crate::session::ScopeFilter {
-            scope: None,
-            all_scopes: true,
-            include_exited: false,
-        },
-        |record| {
-            record.agent.as_deref().is_some_and(|agent| {
-                agent == session_ref
-                    || (!qualified
-                        && agent
-                            .split_once(':')
-                            .is_some_and(|(_, name)| name == session_ref))
+
+    fn resolve(&mut self, session_ref: &str, machine_id: &str) -> Result<String> {
+        let qualified = session_ref.starts_with("global:") || session_ref.starts_with("project:");
+        if !qualified {
+            // stay in-process: fleet slug resolution would re-enter the daemon.
+            let resolved = crate::session::resolve_local_id(session_ref)?;
+            if let Ok(record) = crate::session::load_record(&resolved) {
+                if !crate::session::is_record_live(&record) {
+                    bail!("target session is not live");
+                }
+                if let Some(agent) = record.agent.as_deref()
+                    && crate::agent_desired_state::get(agent, machine_id)?
+                        == crate::agent_desired_state::DesiredRuntimeState::Stopped
+                {
+                    bail!("target agent is desired-stopped");
+                }
+                return Ok(record.id);
+            }
+            if crate::session_id::is_canonical(session_ref) {
+                bail!("target session no longer exists");
+            }
+        }
+        if crate::agent_desired_state::get(session_ref, machine_id)?
+            == crate::agent_desired_state::DesiredRuntimeState::Stopped
+        {
+            bail!("target agent is desired-stopped");
+        }
+        let matching: Vec<_> = self
+            .records()?
+            .iter()
+            .filter(|record| runs_agent(record, session_ref))
+            .filter(|record| crate::session::is_record_live(record))
+            .collect();
+        let projects: std::collections::HashSet<_> = matching
+            .iter()
+            .map(|record| record.project_id.as_deref())
+            .collect();
+        if projects.len() > 1 {
+            bail!("configured agent binding is ambiguous across projects");
+        }
+        matching
+            .into_iter()
+            .max_by_key(|record| record.started_at_ms)
+            .map(|record| {
+                if let Some(agent) = record.agent.as_deref()
+                    && crate::agent_desired_state::get(agent, machine_id)?
+                        == crate::agent_desired_state::DesiredRuntimeState::Stopped
+                {
+                    bail!("target agent is desired-stopped");
+                }
+                Ok(record.id.clone())
             })
-        },
-    )?
-    .into_iter()
-    .filter(crate::session::is_record_live)
-    .collect();
-    let projects: std::collections::HashSet<_> = matching
-        .iter()
-        .map(|record| record.project_id.as_deref())
-        .collect();
-    if projects.len() > 1 {
-        bail!("configured agent binding is ambiguous across projects");
+            .transpose()?
+            .context("configured agent has no live session")
     }
-    matching
-        .into_iter()
-        .max_by_key(|record| record.started_at_ms)
-        .map(|record| {
-            if let Some(agent) = record.agent.as_deref()
-                && crate::agent_desired_state::get(agent, machine_id)?
-                    == crate::agent_desired_state::DesiredRuntimeState::Stopped
-            {
-                bail!("target agent is desired-stopped");
-            }
-            Ok(record.id)
-        })
-        .transpose()?
-        .context("configured agent has no live session")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]

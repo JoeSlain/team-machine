@@ -6056,6 +6056,16 @@ pub fn current_runtime_global_snapshot() -> Result<Arc<EffectiveConfigSnapshot>>
     })
 }
 
+/// a valid snapshot checked within the last debounce window. perf: locating a
+/// worktree's project runs per session in a listing, and each full check stats
+/// every config file.
+pub fn recent_valid_global_snapshot() -> Result<Arc<EffectiveConfigSnapshot>> {
+    snapshot_from_refresh(
+        refresh_outcome(global_config_context()?, REFRESH_DEBOUNCE),
+        false,
+    )
+}
+
 pub fn runtime_snapshot_at_revision(
     cwd: &Path,
     expected_revision: &str,
