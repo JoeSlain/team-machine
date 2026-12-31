@@ -1,11 +1,13 @@
 import { spawnSync } from 'node:child_process'
 import {
   chmodSync, copyFileSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
-  realpathSync, renameSync, rmSync, symlinkSync, writeFileSync,
+  readdirSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync,
 } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import type {
   HarnessAccountIdentity,
+  HarnessConversationInput,
+  HarnessConversationResult,
   HarnessCredentialsInput,
   HarnessCredentialsResult,
   HarnessLoginInput,
@@ -20,13 +22,15 @@ import type {
 } from 'team-machine'
 import {
   checkFileRestoreConflict,
+  collectConversationFiles,
   isObject,
   MAX_CREDENTIAL_BYTES,
   normalizeHome,
   readRegularCredential,
   toBlob,
+  validateConversationId,
 } from './lib/credentials'
-import { checked, nativeHarness, pathBinary, run } from './lib/native'
+import { checked, inUse, nativeHarness, pathBinary, run } from './lib/native'
 
 const MUSE_AUTH_FILE = 'config/muse/auth.json'
 const VERSION_FILE = '.muse-version'
@@ -86,6 +90,14 @@ function updateMuse(ctx: ScriptContext, launcher: string, install = false) {
     const quoted = `'${vendorLauncher.replaceAll("'", "'\\''")}'`
     writeFileSync(publicLauncher, `#!/bin/sh\nexport MUSE_NO_AUTO_UPDATE=1 MUSE_LAUNCHER_INSTALL=0\nexec ${quoted} "$@"\n`, { mode: 0o755 })
     renameSync(publicLauncher, launcher)
+    // the newest older binary stays: a launcher that read its name before this update may be about to exec it.
+    const age = (entry: string) => lstatSync(join(dir, entry)).mtimeMs
+    const older = readdirSync(dir)
+      .filter((entry) => entry.startsWith('muse-bin-') && entry !== basename(dest))
+      .sort((a, b) => age(b) - age(a))
+    for (const entry of older.slice(1)) {
+      if (!inUse(ctx, join(dir, entry))) rmSync(join(dir, entry), { force: true })
+    }
   } finally {
     rmSync(stage, { recursive: true, force: true })
   }
@@ -332,6 +344,29 @@ async function museProbe(ctx: ScriptContext, env: Record<string, string>): Promi
   }
 }
 
+function walkSubdirsAtDepth(root: string, depth: number): string[] {
+  let level = [root]
+  for (let i = 0; i <= depth; i++) {
+    const next: string[] = []
+    for (const dir of level) {
+      let entries: string[]
+      try {
+        entries = readdirSync(dir)
+      } catch {
+        continue
+      }
+      for (const name of entries) {
+        const child = join(dir, name)
+        if (lstatSync(child, { throwIfNoEntry: false })?.isDirectory()) {
+          next.push(child)
+        }
+      }
+    }
+    level = next
+  }
+  return level
+}
+
 export default nativeHarness('muse', '.local/bin/muse', {
   install(ctx, path) {
     updateMuse(ctx, path, true)
@@ -341,7 +376,7 @@ export default nativeHarness('muse', '.local/bin/muse', {
   loginHint: 'muse login',
   login({ ctx, home }: HarnessLoginInput): HarnessLoginResult {
     ensureProfileDirs(home)
-    return { command: 'muse', args: ['login'], env: museProfileEnv(home, ctx) }
+    return { browserOrigin: 'https://auth.meta.com', command: 'muse', args: ['login'], env: museProfileEnv(home, ctx) }
   },
   credentials({
     ctx,
@@ -401,6 +436,7 @@ export default nativeHarness('muse', '.local/bin/muse', {
         return checkFileRestoreConflict(home, primaryFile ?? MUSE_AUTH_FILE, contentBase64, force)
       case 'afterRestore':
       case 'cleanupKeychain':
+      case 'fromKey':
         return {}
     }
   },
@@ -462,6 +498,35 @@ export default nativeHarness('muse', '.local/bin/muse', {
       env: museProfileEnv(home, ctx),
       cacheFiles: [join(home, MUSE_AUTH_FILE)],
     }
+  },
+  conversation({
+    ctx,
+    sessionId,
+    id: rawId,
+    home: rawHome,
+    source,
+    rewritePaths,
+  }: HarnessConversationInput): HarnessConversationResult {
+    const customHome = normalizeHome(rawHome)
+    const home = customHome ?? join(ctx.loginHome, '.local/share/muse')
+    if (rewritePaths) {
+      return { home, canSwitchAccount: false, files: [], rewrittenPaths: rewritePaths }
+    }
+    const id = validateConversationId(rawId)
+    const sessions = customHome ? join(customHome, 'data/muse/sessions') : join(home, 'sessions')
+    const dated = walkSubdirsAtDepth(sessions, 3).find((dir) => basename(dir) === id)
+    if (!dated && source) {
+      throw new Error(`no muse session directory for ${id}`)
+    }
+    const files = collectConversationFiles({
+      provider: 'muse',
+      sessionId,
+      home,
+      source,
+      required: dated ? [dated] : [],
+      optional: [join(sessions, '.msp-view-v1', id)],
+    })
+    return { home, canSwitchAccount: false, files }
   },
   async usage({ ctx, env }: HarnessUsageInput): Promise<HarnessUsageResult> {
     return museUsageFromObservation(await museProbe(ctx, env), Date.now())

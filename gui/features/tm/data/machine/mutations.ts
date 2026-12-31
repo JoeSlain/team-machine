@@ -4,6 +4,9 @@ import { zql } from '../queryBuilder'
 const writePermission = serverWhere('machine', () => true)
 
 export const mutate = mutations('machine', writePermission, {
+  access: async (_ctx, _input: { revision: number; edit: import('../../access/levels').AccessEdit }) => {},
+  // the catalog brings the change back once the machine that owns the config publishes it
+  setAgent: async (_ctx, _input: { name: string; change: import('../../botSettingsModel').BotChange }) => {},
   setAccountStatus: async (ctx, input: {
     operationId: string
     machineId: string

@@ -1,21 +1,20 @@
 import { style, systemColor, useSystemScheme } from 'one'
 import { iOS } from 'one/ios'
 import { column, fill, row, singleLine } from '~/interface/layout'
-import { clockTime, hourLabel } from '../../textUtils'
 
 const Swift = iOS
 
-// chart marks take plain colors, so each stack color carries its light and dark
-// values beside the system color its legend dot uses.
-export const STACK_COLORS = [
-  { light: '#0088ff', dark: '#0091ff', system: 'systemBlue' },
-  { light: '#ff8d28', dark: '#ff9230', system: 'systemOrange' },
-  { light: '#34c759', dark: '#30d158', system: 'systemGreen' },
-  { light: '#cb30e0', dark: '#db34f2', system: 'systemPurple' },
-  { light: '#00c3d0', dark: '#00d2e0', system: 'systemTeal' },
-  { light: '#ff2d55', dark: '#ff375f', system: 'systemPink' },
-  { light: '#6155f5', dark: '#6d7cff', system: 'systemIndigo' },
-  { light: '#ffcc00', dark: '#ffd60a', system: 'systemYellow' },
+// chart marks take plain colors: the light and dark values of STACK_TINTS
+// (features/widgets/widgetModel.ts), in the same order.
+const STACK_COLORS = [
+  { light: '#0088ff', dark: '#0091ff' },
+  { light: '#ff8d28', dark: '#ff9230' },
+  { light: '#34c759', dark: '#30d158' },
+  { light: '#cb30e0', dark: '#db34f2' },
+  { light: '#00c3d0', dark: '#00d2e0' },
+  { light: '#ff2d55', dark: '#ff375f' },
+  { light: '#6155f5', dark: '#6d7cff' },
+  { light: '#ffcc00', dark: '#ffd60a' },
 ] as const
 
 // the busiest bar takes the accent, with time labels below the chart. stacks,
@@ -125,20 +124,15 @@ export function OverviewChart({
   )
 }
 
-export function chartAxis(start: number, now: number, hourly: boolean): string[] {
-  const label = hourly ? hourLabel : clockTime
-  return [label(start), label(start + (now - start) / 2), 'Now']
-}
-
-export { hourLabel }
-
 // one figure of a row of stats sharing the row's width; a tint marks the
 // figure that wants attention (blocked work, a hot machine).
-export function OverviewStat({ value, label, tint }: { value: string; label: string; tint?: keyof typeof systemColor }) {
+// `detail` names what the figure is measured against ("2h target").
+export function OverviewStat({ value, label, detail, tint }: { value: string; label: string; detail?: string; tint?: keyof typeof systemColor }) {
   return (
     <div {...statColumn}>
       <div {...statValue} style={tint ? { color: systemColor[tint] } : undefined}>{value}</div>
       <div {...statLabel}>{label}</div>
+      {detail ? <div {...statDetail}>{detail}</div> : null}
     </div>
   )
 }
@@ -215,3 +209,4 @@ const statLabel = style(singleLine, {
   lineHeight: '14.33px',
   color: systemColor.secondaryLabel,
 })
+const statDetail = style(statLabel, { color: systemColor.tertiaryLabel })

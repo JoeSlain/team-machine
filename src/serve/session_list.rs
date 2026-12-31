@@ -30,7 +30,7 @@ pub(super) struct SessionsQuery {
     pub(super) lineage: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub(super) struct FederatedSessionListRequest {
     pub(super) scope: Option<String>,
     pub(super) all: bool,
@@ -44,6 +44,8 @@ pub(super) struct FederatedSessionListRequest {
     pub(super) model: Option<String>,
     pub(super) session: Option<String>,
     pub(super) closed_only: bool,
+    #[serde(default)]
+    pub(super) roster_only: bool,
     #[serde(default)]
     pub(super) complete: bool,
     #[serde(default)]
@@ -66,9 +68,8 @@ impl From<SessionsQuery> for FederatedSessionListRequest {
             model: query.model,
             session: query.session,
             closed_only: query.closed_only,
-            complete: false,
             lineage: query.lineage,
-            history_page: None,
+            ..Default::default()
         }
     }
 }
@@ -143,7 +144,8 @@ pub(super) fn load_local_session_records(
     }
     cap_recent_exited_records(&mut records, query.recent_exited, query.ended);
     records.retain(|record| {
-        SessionQueryValues::from_record(record).matches(query)
+        record.visible_in_list(!query.roster_only)
+            && SessionQueryValues::from_record(record).matches(query)
             && (!query.closed_only || !session::is_record_live(record))
     });
     records.sort_by_cached_key(|record| {
@@ -496,7 +498,7 @@ pub(super) fn local_history_page(
             bail!("history archive `{}` changed after the snapshot", record.id);
         }
         normalize_local_record_identity(&mut record, state);
-        session::enrich_latest_summary_read_only(&mut record);
+        session::enrich_latest_summary(&mut record);
         session::enrich_derived_from_events(&mut record);
         let live = session::is_record_live(&record);
         let mut view = session_view(record, live, true, None);
@@ -620,6 +622,7 @@ pub(super) fn project_session_views_for_actor(
         view.record.cwd.clear();
         view.record.pending_question = None;
         view.record.latest_summary = None;
+        view.record.last_error = None;
         view.record.title = None;
         view.record.slug = None;
         view.record.harness_session_id = None;
@@ -639,31 +642,14 @@ pub(super) fn project_session_views_for_actor(
 mod backend_identity_projection_tests {
     use super::*;
 
-    fn observer_actor() -> crate::authorization::Actor {
-        let now = session::now_ms();
-        crate::authorization::Actor {
-            reply_source_session: None,
-            claim_version: crate::authorization::ACTOR_CLAIM_VERSION,
-            permission_profile: None,
-            large_model: false,
-            kind: crate::authorization::ActorKind::AgentSession,
-            id: "p-observer".to_string(),
-            grants: Vec::new(),
-            issued_at_ms: now,
-            expires_at_ms: now + 1_000,
-            machine_id: None,
-            project_id: None,
-            parent_id: None,
-            team_run_id: None,
-        }
-    }
-
     fn backend_receipt(
         provider_id: &str,
         runner_id: &str,
         model: &str,
     ) -> crate::config_engine::LaunchReceipt {
         crate::config_engine::LaunchReceipt {
+            launch_parent: None,
+            holder: None,
             lane_task: None,
             task_id: None,
             compact_at: None,
@@ -720,7 +706,8 @@ mod backend_identity_projection_tests {
             r#"{
                 "id": "ab-muse", "pid": 1, "command": ["claude"],
                 "cwd": "/tmp/proj", "scope": "proj", "harness": "claude",
-                "state": "running", "awaiting_answer": false, "started_at_ms": 1,
+                "state": "errored", "awaiting_answer": false, "started_at_ms": 1,
+                "last_error": "provider response",
                 "socket_path": "/tmp/ab-muse.sock", "pty_log_path": "/tmp/ab-muse.pty.log",
                 "events_path": "/tmp/ab-muse.events.jsonl", "summary_path": "/tmp/ab-muse.md"
             }"#,
@@ -776,11 +763,13 @@ mod backend_identity_projection_tests {
 
     #[test]
     fn fleet_observer_projection_keeps_backend_identity_without_secrets() {
-        let actor = observer_actor();
+        use crate::authorization::{Actor, ActorKind};
+        let actor = Actor::unprivileged(ActorKind::AgentSession, "p-observer", session::now_ms());
         let mut views = vec![muse_view()];
         project_session_views_for_actor(&actor, &mut views);
         let record = &views[0].record;
         assert!(record.provider_env.is_empty());
+        assert!(record.last_error.is_none());
         assert!(record.launch_receipt.is_some());
         assert!(record.runner_schema.is_some());
         assert_eq!(session::backend_provider(record), "meta");
@@ -837,6 +826,37 @@ fn cap_recent_exited_records(records: &mut Vec<SessionRecord>, recent_exited: us
     stopped.truncate(recent_exited);
     live.extend(stopped);
     *records = live;
+}
+
+/// a history rewrite changes a checkout's root commit and so its project id, while cached
+/// identities never expire for git checkouts; drop them when this machine's project ids change.
+pub(super) fn forget_identities_on_project_change(
+    state: &AppState,
+    projects: &[crate::projects::ProjectRecord],
+) {
+    let mut ids: Vec<String> = projects
+        .iter()
+        .filter(|project| {
+            project
+                .machine_id
+                .as_deref()
+                .is_none_or(|id| id == state.machine_id.as_ref())
+        })
+        .map(|project| project.project_id.clone())
+        .collect();
+    ids.sort();
+    let mut known = state
+        .local_project_ids
+        .lock()
+        .expect("local project ids lock poisoned");
+    if *known != ids {
+        state
+            .local_record_identity_cache
+            .lock()
+            .expect("local record identity cache lock poisoned")
+            .clear();
+        *known = ids;
+    }
 }
 
 /// normalize a LOCAL record's identity fields on read: records are written once, so `machine_id`, `project_id` (root commit + machine; an older key split one repo into duplicate picker folders) and `worktree_id` (embeds the project id) are recomputed against the live machine. remote records are never passed here; they keep the id their owner computed.
@@ -1153,11 +1173,18 @@ pub(super) async fn machine_sessions_handler(
     redact_json_response(&views)
 }
 
+#[derive(Deserialize)]
+pub(super) struct CensusOptions {
+    #[serde(default)]
+    roster_only: bool,
+}
+
 pub(super) async fn machine_complete_sessions_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<crate::authorization::Actor>,
     Path(machine_id): Path<String>,
     Query(q): Query<SessionsQuery>,
+    Query(options): Query<CensusOptions>,
 ) -> Result<RedactedJsonResponse, ApiError> {
     paths::validate_machine_id(&machine_id)
         .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
@@ -1166,8 +1193,11 @@ pub(super) async fn machine_complete_sessions_handler(
         crate::authorization::Action::FleetObserve,
         &crate::authorization::Resource::machine(&machine_id),
     )?;
-    let mut query = FederatedSessionListRequest::from(q);
-    query.complete = true;
+    let query = FederatedSessionListRequest {
+        complete: true,
+        roster_only: options.roster_only,
+        ..q.into()
+    };
     let mut views = if machine_id == state.machine_id.as_ref() {
         local_session_views(&state, query).await?
     } else {
@@ -1191,17 +1221,29 @@ pub(super) async fn machine_complete_sessions_handler(
                 "machine `{machine_id}` runs an older daemon without complete session census"
             )));
         }
-        let payload = peer_data_request(
-            &peer,
-            &actor,
-            &format!("__machine_census__{}", actor.id),
-            DataRequestKind::SessionList,
-            serde_json::to_value(query)
-                .map_err(|err| ApiError::internal(format!("encode session census: {err}")))?,
-        )
-        .await
-        .map_err(|err| err.api(StatusCode::BAD_GATEWAY, "read remote machine census"))?;
-        let response: CompleteSessionViews = serde_json::from_value(payload)
+        let query = serde_json::to_value(query)
+            .map_err(|err| ApiError::internal(format!("encode session census: {err}")))?;
+        let question = serde_json::to_string(&(request_principal(&actor), &query))
+            .map_err(|err| ApiError::internal(format!("encode session census: {err}")))?;
+        let (from, asker) = (Arc::clone(&peer), actor.clone());
+        let payload = peer
+            .census_read(question, move || async move {
+                peer_data_request(
+                    &from,
+                    &asker,
+                    &format!("__machine_census__{}", asker.id),
+                    DataRequestKind::SessionList,
+                    query,
+                )
+                .await
+                .map_err(|err| err.message)
+            })
+            .await
+            .map_err(|err| {
+                RemoteDataError::transport(err)
+                    .api(StatusCode::BAD_GATEWAY, "read remote machine census")
+            })?;
+        let response = CompleteSessionViews::deserialize(&*payload)
             .map_err(|err| ApiError::internal(format!("decode remote machine census: {err}")))?;
         response.sessions
     };
@@ -1218,7 +1260,7 @@ pub(super) async fn machine_history_page_handler(
     Extension(actor): Extension<crate::authorization::Actor>,
     Path(machine_id): Path<String>,
     Query(q): Query<SessionsQuery>,
-) -> Result<axum::Json<SessionHistoryPage>, ApiError> {
+) -> Result<RedactedJsonResponse, ApiError> {
     paths::validate_machine_id(&machine_id)
         .map_err(|err| ApiError::bad_request(format!("{err:#}")))?;
     require_actor(
@@ -1281,7 +1323,7 @@ pub(super) async fn machine_history_page_handler(
         view.record.machine_id = Some(machine_id.clone());
     }
     project_session_views_for_actor(&actor, &mut response.sessions);
-    Ok(axum::Json(redact_response(response)?))
+    redact_json_response(&response)
 }
 
 #[derive(Deserialize, utoipa::IntoParams)]

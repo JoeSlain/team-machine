@@ -1,4 +1,4 @@
-//! federation: N Team Machine daemons as one unified view (`plans/remote.md` §7). one daemon is the
+//! federation: N Team Machine daemons as one unified view. one daemon is the
 //! coordinator; participants dial out to it and stay fully usable locally.
 //! owns the `/federation` wire envelope, on-disk state (`network.json`, `peers/`,
 //! `federation/queue/`), pairing, the participant client (`run_participant_client`) and the
@@ -36,7 +36,11 @@ pub const FEDERATION_PROTOCOL_HELD_SEND: u32 = 7;
 pub const FEDERATION_PROTOCOL_FLEET_POLICIES: u32 = 8;
 pub const FEDERATION_PROTOCOL_TASK_SLOT_PREVIEW: u32 = 9;
 pub const FEDERATION_PROTOCOL_FLEET_ACCOUNTS: u32 = 10;
-pub const FEDERATION_PROTOCOL_CURRENT: u32 = FEDERATION_PROTOCOL_FLEET_ACCOUNTS;
+pub const FEDERATION_PROTOCOL_INSTALL_RELEASE: u32 = 11;
+pub const FEDERATION_PROTOCOL_GZIP_SNAPSHOTS: u32 = 12;
+/// participants request only relevant cursors and can gzip session lists back to the coordinator.
+pub const FEDERATION_PROTOCOL_COMPACT_SESSIONS: u32 = 13;
+pub const FEDERATION_PROTOCOL_CURRENT: u32 = FEDERATION_PROTOCOL_COMPACT_SESSIONS;
 pub const FEDERATION_PROTOCOL_MIN_SUPPORTED: u32 = FEDERATION_PROTOCOL_LEGACY;
 
 fn legacy_federation_protocol() -> u32 {
@@ -183,16 +187,33 @@ pub fn current_lan_ips() -> Vec<std::net::Ipv4Addr> {
 }
 
 pub fn lan_header_value() -> Option<String> {
-    let ips = current_lan_ips();
-    if ips.is_empty() {
-        return None;
+    const LAN_HEADER_TTL: Duration = Duration::from_secs(10);
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<(std::time::Instant, Option<String>)>> =
+        std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| {
+        std::sync::Mutex::new((
+            std::time::Instant::now()
+                .checked_sub(LAN_HEADER_TTL)
+                .unwrap_or_else(std::time::Instant::now),
+            None,
+        ))
+    });
+    if let Ok(guard) = cache.lock()
+        && guard.0.elapsed() < LAN_HEADER_TTL
+    {
+        return guard.1.clone();
     }
-    Some(
+    let ips = current_lan_ips();
+    let value = (!ips.is_empty()).then(|| {
         ips.iter()
             .map(std::string::ToString::to_string)
             .collect::<Vec<_>>()
-            .join(","),
-    )
+            .join(",")
+    });
+    if let Ok(mut guard) = cache.lock() {
+        *guard = (std::time::Instant::now(), value.clone());
+    }
+    value
 }
 
 /// at most 8 survive: a corrupt advertisement must not become a long probe list.
@@ -361,6 +382,11 @@ impl PeerRecord {
         crate::paths::read_json_opt(&path)
     }
 
+    /// when this machine was last paired; a re-pair changes it and an unpair clears it.
+    pub fn stored_paired_at_ms(machine_id: &str) -> Result<Option<u64>> {
+        Ok(Self::load_stored(machine_id)?.map(|record| record.paired_at_ms))
+    }
+
     pub fn stored_token_is_stale(
         machine_id: &str,
         now_ms: u64,
@@ -411,9 +437,8 @@ impl PeerRecord {
         if peers.is_empty() {
             return Ok(());
         }
-        let configured = crate::config_engine::runtime_global_engine()?
-            .network
-            .peer_labels;
+        let engine = crate::config_engine::runtime_global_engine()?;
+        let configured = &engine.network.peer_labels;
         let missing: Vec<_> = peers
             .into_iter()
             .filter(|peer| !configured.contains_key(&peer.machine_id))
@@ -505,6 +530,20 @@ fn peer_cursor_journal_path(machine_id: &str) -> Result<std::path::PathBuf> {
 }
 
 impl PeerCursors {
+    pub(crate) fn for_reconnect(
+        &self,
+        version: u32,
+        requested: HashMap<String, u64>,
+    ) -> HashMap<String, u64> {
+        if version < FEDERATION_PROTOCOL_COMPACT_SESSIONS {
+            return self.sessions.clone();
+        }
+        requested
+            .into_keys()
+            .filter_map(|id| self.sessions.get(&id).map(|&seq| (id, seq)))
+            .collect()
+    }
+
     pub fn load(machine_id: &str) -> Result<PeerCursors> {
         let path = paths::peer_cursor_path(machine_id)?;
         let mut cursors: PeerCursors = match fs::read(&path) {
@@ -787,9 +826,9 @@ fn hello_verdict(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum FedClientMsg {
-    /// `resume_from` is the participant's view of per-session last-seq; the coordinator may
-    /// override it. `signature` is the base64 ed25519 signature of [`hello_signing_payload`],
-    /// verified against the stored pubkey before the bearer is trusted.
+    /// since v13 the keys of `resume_from` name live and offline-queued sessions. only the
+    /// coordinator supplies sequence numbers. `signature` is the base64 ed25519 signature of
+    /// [`hello_signing_payload`], verified against the stored pubkey before the bearer is trusted.
     Hello {
         machine: Box<MachineSummary>,
         token: String,
@@ -804,6 +843,8 @@ pub enum FedClientMsg {
         event_seq_mode: FedEventSeqMode,
         #[serde(default)]
         resume_from: HashMap<String, u64>,
+        #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+        share_digests: HashMap<String, String>,
     },
     /// announce-once per connection: a frame the coordinator drops or that dies in the pipe is not
     /// recovered here. [`FedClientMsg::SessionSync`] is what makes a peer's sessions eventually
@@ -843,6 +884,10 @@ pub enum FedClientMsg {
     ShareSync {
         machine_id: String,
         shares: Vec<crate::share::ShareItem>,
+    },
+    /// a plugin row this machine published. an old coordinator drops this frame.
+    PluginValue {
+        row: Box<crate::sync::writer::PluginRow>,
     },
     /// the coordinator stores a replica under the same `item_id`; the origin waiter still polls its
     /// local row. an old coordinator drops this frame.
@@ -1020,6 +1065,10 @@ pub enum FedServerMsg {
     FleetPolicies {
         summary: crate::fleet_policies::PolicySummary,
     },
+    /// a plugin row another machine published. an old participant drops this frame.
+    PluginValue {
+        row: Box<crate::sync::writer::PluginRow>,
+    },
     /// one terminal op from one coordinator-side `/ws` client, forwarded to the owner. the
     /// participant keeps a synthetic local client per `client_id`, so remote viewers get the local
     /// terminal semantics. frames flow back as [`FedClientMsg::TermStream`]. an old participant
@@ -1130,9 +1179,6 @@ pub enum FedCommand {
         priority: crate::delivery::SendPriority,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         bypass_attached_human: bool,
-        /// older peers omit it and read as no override.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        wake_cold: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hold: Option<crate::delivery::SendHold>,
     },
@@ -1340,6 +1386,8 @@ pub enum DataRequestKind {
     Turns,
     Output,
     Changes,
+    /// a value `tm app secret --show` keeps on the owner; its answer skips redaction.
+    Secret,
     SessionGit,
     Handoff,
     WorkflowCatalog,
@@ -1409,6 +1457,8 @@ pub enum FedTermOp {
 pub enum MachineAction {
     Version,
     RestartDaemon,
+    /// installs the latest published release of the channel the machine is on, then restarts it.
+    InstallRelease,
     InstallBinaryUpdate {
         transfer_id: String,
         sha256: String,
@@ -1490,9 +1540,6 @@ pub enum MachineAction {
     ContextProposal {
         target: String,
     },
-    AccountCredentialSave {
-        change: Box<crate::account_credentials::CredentialChange>,
-    },
     SessionMove {
         action: crate::session_move::SessionMoveAction,
     },
@@ -1507,6 +1554,8 @@ pub enum PeerUpdateArtifact {
 
 #[derive(Debug, Clone)]
 pub struct PairToken {
+    pub joined: tokio::sync::watch::Sender<Option<String>>,
+    used: bool,
     pub token: String,
     pub label: String,
     pub expires_at_ms: u64,
@@ -1516,9 +1565,11 @@ impl PairToken {
     pub fn mint(label: String, ttl: Duration) -> PairToken {
         let now = crate::session::now_ms();
         PairToken {
+            joined: tokio::sync::watch::channel(None).0,
+            used: false,
             token: random_hex(24),
             label,
-            expires_at_ms: now + ttl.as_millis() as u64,
+            expires_at_ms: now.saturating_add(ttl.as_millis().try_into().unwrap_or(u64::MAX)),
         }
     }
 
@@ -1800,12 +1851,17 @@ fn unknown_target_refusal(
     )
 }
 
+/// caps concurrent idempotent remote reads per (session, kind) to avoid starving the HTTP pool
+pub(crate) const MAX_INFLIGHT_REMOTE_DATA_PER_SESSION: u32 = 4;
+
 /// holds an outbound channel to the peer's `/federation` WS, the mirrored remote sessions, and
 /// liveness. `event` frames from the peer are forwarded into the coordinator's broadcast bus.
 pub struct PeerFanout {
     pub machine_id: String,
+    /// orders links by when their hello was accepted, so a slow handshake cannot replace a newer link.
+    pub link_seq: u64,
     pub session_prefix: String,
-    label: std::sync::Mutex<String>,
+    label: String,
     pub team_machine_version: Option<String>,
     pub outbound: tokio::sync::mpsc::Sender<FedServerMsg>,
     /// a full bulk queue must not delay stop/move/spawn/command/lifecycle, or a remote stop hangs
@@ -1824,6 +1880,20 @@ pub struct PeerFanout {
     /// until a full `SessionSync` arrives, `sessions` holds only what came since the reconnect, so
     /// missing rows are not evidence those sessions ended.
     synced: std::sync::atomic::AtomicBool,
+    /// the owner refuses reads past its per-key limit, and a refused census drops that machine's
+    /// sessions from the list, so callers past the limit wait here instead.
+    pub census: tokio::sync::Semaphore,
+    census_reads: std::sync::Mutex<HashMap<String, CensusReads>>,
+}
+
+type CensusFuture = futures::future::BoxFuture<'static, Result<Arc<serde_json::Value>, String>>;
+type CensusRead = futures::future::Shared<CensusFuture>;
+
+/// reads of one question to one machine: at most one is running, and one more waits its turn.
+#[derive(Default)]
+struct CensusReads {
+    turn: Arc<Mutex<()>>,
+    next: Option<futures::future::WeakShared<CensusFuture>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1875,10 +1945,12 @@ impl PeerFanout {
             cursors.event_seq_mode = FedEventSeqMode::RawEventLine;
             cursors.rewrite = true;
         }
+        static NEXT_LINK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         PeerFanout {
             machine_id: machine_id.clone(),
+            link_seq: NEXT_LINK.fetch_add(1, std::sync::atomic::Ordering::SeqCst),
             session_prefix,
-            label: std::sync::Mutex::new(label),
+            label,
             team_machine_version,
             outbound,
             control,
@@ -1893,6 +1965,8 @@ impl PeerFanout {
             pending: Mutex::new(HashMap::new()),
             connected: std::sync::atomic::AtomicBool::new(true),
             synced: std::sync::atomic::AtomicBool::new(false),
+            census: tokio::sync::Semaphore::new(MAX_INFLIGHT_REMOTE_DATA_PER_SESSION as usize),
+            census_reads: Default::default(),
         }
     }
 
@@ -1923,6 +1997,55 @@ impl PeerFanout {
         }
         pending.insert(request_id, ack);
         true
+    }
+
+    /// whether nobody is waiting for this request's answer any more.
+    pub async fn abandoned(&self, request_id: &str) -> bool {
+        let mut pending = self.pending.lock().await;
+        let waiting = pending
+            .get(request_id)
+            .is_some_and(|answer| !answer.is_closed());
+        if !waiting {
+            pending.remove(request_id);
+        }
+        !waiting
+    }
+
+    /// callers asking the same `question` share one read. it starts after all of them asked, so
+    /// none is answered from before it asked, and it is dropped once all of them have left.
+    pub fn census_read<F>(
+        self: &Arc<Self>,
+        question: String,
+        read: impl FnOnce() -> F + Send + 'static,
+    ) -> CensusRead
+    where
+        F: std::future::Future<Output = Result<serde_json::Value, String>> + Send + 'static,
+    {
+        use futures::FutureExt as _;
+        let mut reads = self.census_reads.lock().unwrap_or_else(|e| e.into_inner());
+        reads.retain(|_, reads| Arc::strong_count(&reads.turn) > 1);
+        let entry = reads.entry(question.clone()).or_default();
+        if let Some(waiting) = entry.next.as_ref().and_then(|next| next.upgrade()) {
+            return waiting;
+        }
+        let (peer, turn) = (Arc::clone(self), Arc::clone(&entry.turn));
+        let shared = async move {
+            let _turn = turn.lock().await;
+            let _permit = peer.census.acquire().await.map_err(|e| e.to_string())?;
+            if let Some(entry) = peer
+                .census_reads
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(&question)
+            {
+                entry.next = None;
+            }
+            read().await.map(Arc::new)
+        }
+        .boxed()
+        .shared();
+        entry.next = shared.downgrade();
+        shared
     }
 
     pub async fn close_connection(&self) {
@@ -1961,6 +2084,12 @@ impl PeerFanout {
             >= FEDERATION_PROTOCOL_SESSION_CENSUS
     }
 
+    pub fn supports_install_release(&self) -> bool {
+        self.protocol_version
+            .load(std::sync::atomic::Ordering::SeqCst)
+            >= FEDERATION_PROTOCOL_INSTALL_RELEASE
+    }
+
     pub fn supports_task_slot_preview(&self) -> bool {
         self.protocol_version
             .load(std::sync::atomic::Ordering::SeqCst)
@@ -1997,8 +2126,10 @@ impl PeerFanout {
         let Ok(mut latest) = self.load.lock() else {
             return false;
         };
-        let windows_changed = latest.as_ref().and_then(|existing| existing.windows)
-            != load.as_ref().and_then(|incoming| incoming.windows);
+        let windows_changed = latest
+            .as_ref()
+            .and_then(|existing| existing.windows.as_ref())
+            != load.as_ref().and_then(|incoming| incoming.windows.as_ref());
         *latest = load;
         windows_changed
     }
@@ -2023,16 +2154,7 @@ impl PeerFanout {
     }
 
     pub fn label(&self) -> String {
-        self.label
-            .lock()
-            .map(|label| label.clone())
-            .unwrap_or_default()
-    }
-
-    pub fn set_label(&self, label: String) {
-        if let Ok(mut current) = self.label.lock() {
-            *current = label;
-        }
+        self.label.clone()
     }
 
     /// in memory; [`Self::flush_cursors`] makes it durable. replay is idempotent per (session,
@@ -2348,21 +2470,29 @@ impl PairTokenStore {
 
     pub async fn mint(&self, label: String, ttl: Duration) -> PairToken {
         let token = PairToken::mint(label, ttl);
-        self.inner
-            .lock()
-            .await
-            .insert(token.token.clone(), token.clone());
+        let mut entries = self.inner.lock().await;
+        let now = crate::session::now_ms();
+        entries.retain(|_, value| !value.is_expired(now));
+        entries.insert(token.token.clone(), token.clone());
         token
+    }
+
+    pub async fn invitation(&self, token: &str, cancel: bool) -> Option<PairToken> {
+        let mut entries = self.inner.lock().await;
+        if cancel {
+            entries.remove(token)
+        } else {
+            entries.get(token).cloned()
+        }
     }
 
     pub async fn consume(&self, token: &str) -> Option<PairToken> {
         let now = crate::session::now_ms();
         let mut guard = self.inner.lock().await;
         guard.retain(|_, t| !t.is_expired(now));
-        match guard.remove(token) {
-            Some(t) if !t.is_expired(now) => Some(t),
-            _ => None,
-        }
+        let entry = guard.get_mut(token).filter(|entry| !entry.used)?;
+        entry.used = true;
+        Some(entry.clone())
     }
 }
 
@@ -2632,7 +2762,6 @@ mod tests {
                     control_kind: FedSendKind::Send,
                     priority: crate::delivery::SendPriority::Regular,
                     bypass_attached_human: false,
-                    wake_cold: false,
                     hold: None,
                 },
             };

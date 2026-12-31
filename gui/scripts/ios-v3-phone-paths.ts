@@ -40,12 +40,19 @@ export function isGitAncestor(repo: string, tip: string, source: string) {
 }
 
 export const phoneUnreachableExitCode = 69
-export function phoneDeviceUnavailable(device: string) {
+export const macDeviceServiceExitCode = 70
+/** 'mac' when this Mac's CoreDeviceService stopped answering, so the phone is not at fault. */
+export function phoneDeviceUnavailable(device: string): false | 'phone' | 'mac' {
   const readiness = spawnSync('xcrun', [
     'devicectl', 'device', 'info', 'lockState', '--device', device, '--timeout', '8', '--json-output', '-',
   ], { encoding: 'utf8', timeout: 10_000 })
-  return readiness.status !== 0 || JSON.parse(readiness.stdout).result?.passcodeRequired !== false
+  if (readiness.status === 0 && JSON.parse(readiness.stdout).result?.passcodeRequired === false) return false
+  // devicectl bounds its own device wait at 8s, so outliving it means the service itself hung.
+  const hung = readiness.signal !== null || /waiting for CoreDeviceService/.test(readiness.stdout + readiness.stderr)
+  return hung ? 'mac' : 'phone'
 }
+export const unavailableExitCode = (reason: 'phone' | 'mac') =>
+  reason === 'mac' ? macDeviceServiceExitCode : phoneUnreachableExitCode
 
 export async function syncPhoneFramework(
   appRepo: string, appSHA: string, repo: string, branch: string, tip: string,
@@ -74,20 +81,28 @@ async function readPhoneFrameworkPin(appRepo: string, appSHA: string) {
   return pin
 }
 
+/** Team Machine main moved during a pin sync; the next round syncs the newer head. */
+export class AppAdvanced extends Error {
+  constructor(pin: string) { super(`Team Machine main advanced while syncing framework pin ${pin}`) }
+}
+
 async function promotePhoneFramework(appRepo: string, appSHA: string, repo: string, branch: string, tip: string, pin: string) {
-  // contrast lands on one landing branch that is promoted to main, so a pin is on one of the two
-  const { stdout } = await gitRemote(repo, ['ls-remote', 'origin', 'refs/heads/main', 'refs/heads/landing'])
+  // a pin is on Contrast main, on the landing branch that feeds it, or the head of a published One release
+  const { stdout } = await gitRemote(repo, ['ls-remote', 'origin', 'refs/heads/main', 'refs/heads/landing', 'refs/heads/release/one-*'])
   const heads = new Map(stdout.trim().split('\n').map((line) => line.split('\t').reverse() as [string, string]))
   const main = heads.get('refs/heads/main')
   const landing = heads.get('refs/heads/landing')
   if (!main || !landing || !sha40.test(main) || !sha40.test(landing)) throw new Error('Could not read Contrast main and landing')
   await fetchPhoneCommits(repo, main, landing)
-  const authority = isGitAncestor(repo, main, pin) ? 'main' : isGitAncestor(repo, landing, pin) ? 'landing' : undefined
-  if (!authority) throw new Error(`Framework pin ${pin} is not on Contrast main or landing`)
+  const authority = isGitAncestor(repo, main, pin) ? 'main' : isGitAncestor(repo, landing, pin) ? 'landing'
+    : [...heads].find(([ref, sha]) => ref.startsWith('refs/heads/release/') && sha === pin)?.[0]
+  if (!authority) throw new Error(`Framework pin ${pin} is not on Contrast main, landing or a One release branch`)
   const required = pin
   if (isGitAncestor(repo, tip, required)) return { tip, required }
   await fetchPhoneCommits(repo, required)
-  const { stdout: merged } = await gitRemote(repo, ['merge-tree', '--write-tree', tip, required])
+  // the lander regenerates outputs when it promotes landing to main, so main and the landing-fed tip
+  // disagree on them; the tip's landing copy is the newer one.
+  const { stdout: merged } = await gitRemote(repo, ['merge-tree', '--write-tree', '-X', 'ours', tip, required])
   const tree = merged.trim()
   if (!sha40.test(tree)) throw new Error(`Could not merge framework pin ${required} into ${branch}`)
   // the tip's own date keeps the merge identical for the same inputs, so later rounds see no new framework
@@ -97,7 +112,7 @@ async function promotePhoneFramework(appRepo: string, appSHA: string, repo: stri
   ], { cwd: repo, encoding: 'utf8', timeout: 45_000, env: { ...gitEnv, ...(date && { GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date }) } })
   const next = commit.trim()
   const [latestApp] = await remoteHeads(appRepo, 'main')
-  if (latestApp !== appSHA) throw new Error(`Team Machine main advanced while syncing framework pin ${pin}`)
+  if (latestApp !== appSHA) throw new AppAdvanced(pin)
   // remote builders fetch by commit, so the merge goes to the showcase branch; it extends the tip, so the push fast-forwards
   await gitRemote(repo, ['push', '--quiet', 'origin', `${next}:refs/heads/${branch}`])
   console.log(`Built ${next} on ${branch} for Team Machine ${appSHA} using Contrast ${required} from ${authority}`)

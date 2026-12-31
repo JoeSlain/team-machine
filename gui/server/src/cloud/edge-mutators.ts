@@ -33,6 +33,7 @@ import { FLEET_TASK_CONFLICT, parseFleetTaskPut } from '../../../features/tm/clo
 import {
   CLOUD_PRIMARY_KEYS,
   isSessionOwnedCloudTable,
+  replacesPublisher,
   planCloudBatch,
   refusedSessionID,
   type CloudJSONObject,
@@ -179,7 +180,7 @@ const mutators = {
       tailscale_origins: lease.tailscale_origins,
       machine_public_key: lease.machine_public_key,
       encryption_key_fingerprint: lease.encryption_key_fingerprint,
-      online_until_ms: now + 45_000,
+      online_until_ms: now + CLOUD_MACHINE_LEASE_INTERVAL_MS * 3,
       updated_at_ms: now,
       interval_ms: CLOUD_MACHINE_LEASE_INTERVAL_MS,
       source_head_seq: lease.source_head_seq ?? null,
@@ -643,7 +644,7 @@ async function assertRowsOwned(
     } else {
       plannedExistence.set(identity, false)
     }
-    if (!stored) continue
+    if (!stored || replacesPublisher(row)) continue
     if (isSessionOwnedCloudTable(row.table)) {
       const sessionID = requiredString(stored, 'session_id')
       const owner = sessionOwners.get(sessionID) ?? (await storedSessionOwner(tx, sessionID))

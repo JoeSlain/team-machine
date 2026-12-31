@@ -22,6 +22,7 @@ pub struct RespawnRequest {
     pub account_authority: Option<String>,
     pub confirm_model_change: bool,
     pub session: String,
+    pub retry_request: Option<String>,
     pub resume: bool,
     /// An optional handoff file the fresh replacement reads after its brief.
     pub handoff: Option<String>,
@@ -70,10 +71,16 @@ pub enum ResumeMode {
 pub(crate) fn check_resume(record: &SessionRecord, account: Option<&str>) -> Result<ResumeCheck> {
     let original = launch_account_name(record);
     let cfg = crate::config::Config::load_for_cwd(session::config_resolution_cwd(record))?;
+    let provider_key = record
+        .launch_account
+        .as_ref()
+        .map(|metadata| metadata.provider.as_str())
+        .unwrap_or_else(|| record.harness.as_str());
+    let confirm_after = cfg.resume.confirm_after_secs_for(Some(provider_key));
     let mut reason = (!session::is_record_live(record))
         .then_some(record.exited_at_ms.unwrap_or(record.last_state_change_ms))
         .filter(|closed| {
-            cfg.resume.confirm_after_secs.is_some_and(|seconds| {
+            confirm_after.is_some_and(|seconds| {
                 session::now_ms().saturating_sub(*closed) >= seconds.saturating_mul(1000)
             })
         })
@@ -141,6 +148,15 @@ fn summary_resume_prompt(record: &SessionRecord) -> Result<String> {
     ))
 }
 
+/// what a held replacement hands over, or `cancel` for the one already held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum HeldRespawn {
+    Summary,
+    Full,
+    Cancel,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub(crate) struct RespawnDaemonRequest {
     #[serde(flatten)]
@@ -194,6 +210,19 @@ pub(crate) struct RespawnDaemonRequest {
     /// after the successor is ready.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_machine: Option<String>,
+    /// With `resume`, carry on in a new session from just before the message this
+    /// event recorded. `keep_original` leaves this one as it is; without it the
+    /// new one takes over its name, tasks, mail and children.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fork_before: Option<u64>,
+    /// Hold this until the session's turn ends, then replace it with a summary of
+    /// the finished work; `handoff` becomes a note in that summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_turn_end: Option<HeldRespawn>,
+    /// return once the new session runs instead of once its harness is ready: a
+    /// fork retires nothing and waits for the person.
+    #[serde(skip)]
+    pub return_early: bool,
 }
 
 impl std::ops::Deref for RespawnDaemonRequest {
@@ -234,6 +263,8 @@ impl RespawnDaemonRequest {
             "cwd",
             "stop_first",
             "target_machine",
+            "fork_before",
+            "at_turn_end",
         ];
         let defaults = [
             ("tier_authority", serde_json::Value::Null),
@@ -409,7 +440,27 @@ fn respawn_resolved(request: &RespawnRequest, record: SessionRecord) -> Result<R
         })
         .transpose()?;
 
-    // the daemon performs respawn so a session can replace itself.
+    let request_id = match &request.retry_request {
+        Some(id) => {
+            let (_, path) = operation_key(&record.id, id)?;
+            let operation = read_respawn_operation(&path).context(
+                "retry the move on its source machine with the original session and request ids",
+            )?;
+            anyhow::ensure!(
+                operation.predecessor == record.id
+                    && operation.request_id == *id
+                    && operation.predecessor_started_at_ms == Some(record.started_at_ms)
+                    && operation.target_machine.is_some()
+                    && operation.launch_phase == Some(RespawnLaunchPhase::MayLaunch)
+                    && operation.result.is_none()
+                    && operation.abandoned.is_none(),
+                "no unconfirmed move for this session and request"
+            );
+            id.clone()
+        }
+        None => session::mint_launch_token(),
+    };
+    // the daemon checks the original request fingerprint before dispatch.
     let result = respawn_record(
         &record,
         RespawnDaemonRequest {
@@ -420,7 +471,7 @@ fn respawn_resolved(request: &RespawnRequest, record: SessionRecord) -> Result<R
             confirm_model_change: request.confirm_model_change,
             confirm_resume: request.launch.account.is_some()
                 && request.launch.account != launch_account_name(&record),
-            request_id: Some(crate::session::mint_launch_token()),
+            request_id: Some(request_id),
             resume: request.resume,
             keep_original: true,
             idle: request.idle,
@@ -436,6 +487,9 @@ fn respawn_resolved(request: &RespawnRequest, record: SessionRecord) -> Result<R
                         .with_context(|| format!("unknown machine `{target}`"))
                 })
                 .transpose()?,
+            fork_before: None,
+            at_turn_end: None,
+            return_early: false,
         },
     )?;
     // the daemon executor finishes custody, the link and retirement before it
@@ -681,6 +735,9 @@ fn healing_handoff_request(
         cwd: None,
         stop_first: false,
         target_machine: None,
+        fork_before: None,
+        at_turn_end: None,
+        return_early: false,
     }
 }
 
@@ -712,8 +769,8 @@ pub(crate) fn adopt_children(original: &str, replacement: &str) -> Result<Vec<St
     Ok(moved)
 }
 
-/// The fresh replacement's first prompt: its original brief, then the
-/// predecessor's handoff.
+/// The fresh replacement's first prompt: the predecessor's handoff first,
+/// followed by the original brief for background.
 fn fresh_start_prompt(brief: &str, predecessor: &str, handoff: &str) -> String {
     let brief = brief.trim();
     let handoff = crate::tm_message!(
@@ -723,7 +780,7 @@ fn fresh_start_prompt(brief: &str, predecessor: &str, handoff: &str) -> String {
     if brief.is_empty() {
         handoff
     } else {
-        format!("{brief}\n\n{handoff}")
+        format!("{handoff}\n\nOriginal brief for background:\n{brief}")
     }
 }
 
@@ -1160,6 +1217,9 @@ fn reboot_restore_request(
         cwd: None,
         stop_first: false,
         target_machine: None,
+        fork_before: None,
+        at_turn_end: None,
+        return_early: false,
     })
 }
 
@@ -1389,6 +1449,9 @@ fn restore_stopped_children(
             cwd: None,
             stop_first: false,
             target_machine: None,
+            fork_before: None,
+            at_turn_end: None,
+            return_early: false,
         };
         if let Err(error) = respawn_record_on_daemon(&child, request, actor) {
             failures.push(format!("{}: {error:#}", saved.id));
@@ -1491,6 +1554,8 @@ fn transfer_custody(
         targets,
         &result.new_id,
         successor.launch_token.as_deref(),
+        // a rewound chat keeps its conversation and waits for the person
+        !result.resumed,
     )?;
     let transfer_ms = settled_at.elapsed().as_millis() - adopt_ms;
     transfer.revalidate(targets)?;
@@ -1677,12 +1742,17 @@ fn retire_predecessor(record: &SessionRecord, actor: &crate::authorization::Acto
     if crate::session::load_record(&record.id)
         .is_ok_and(|current| crate::session::is_record_live_fresh(&current))
     {
+        // the committed link already gave the successor whatever runs outside
+        // the old agent's own tree. a tool in its own process group leaves that
+        // tree once the agent exits, so name the tree first.
+        let tree = crate::pty::session_tree(&record.id, record.pid);
         crate::commands::control_verbs::stop_with_actor_preserve_children(
             &record.id,
             &crate::events::ActionActor::from(actor),
             Some(crate::events::ActionCause::ORIGIN_INTERNAL_STOP),
         )?;
         wait_for_retirement(&record.id)?;
+        crate::pty::end_session_tree(&tree);
     }
     Ok(())
 }
@@ -1740,7 +1810,11 @@ fn finish_succession(
         && let Some(exact) =
             crate::names::transfer_slug_to_successor(slug, &record.id, &result.new_id)?
     {
-        crate::session::rename_slug(&result.new_id, &exact)?;
+        crate::session::mutate_record(&result.new_id, |successor| {
+            successor.title = record.title.clone().or_else(|| Some(exact.clone()));
+            successor.slug = Some(exact);
+            successor.slug_pinned = true;
+        })?;
     }
     // queued mail belongs to the same agent; the successor is the only run
     // that can still act on it. moves before the predecessor retires, so its
@@ -1831,7 +1905,6 @@ pub(crate) fn release_staged_first_prompt(successor: &str) -> Result<()> {
                 read_stdin: false,
                 attachments: Vec::new(),
                 priority: crate::delivery::SendPriority::Regular,
-                wake_cold: false,
                 unverified: false,
             },
             Some(crate::events::ActionActor::system("respawn")),
@@ -1892,7 +1965,7 @@ fn authorize_succession(record: &SessionRecord, actor: &crate::authorization::Ac
     .map_err(|decision| anyhow::anyhow!(decision.reason))?;
     // an agent cannot turn a person's stop into start intent: only they bring
     // the session back. a managed profile also keeps its machine's desired state.
-    if actor.kind.is_human() {
+    if crate::events::ActionActor::from(actor).speaks_for_a_person() {
         return Ok(());
     }
     if crate::events::read_stop_attribution(&record.events_path)?
@@ -1933,9 +2006,8 @@ pub(crate) fn settle_request_with_remote(
     if request_id.is_empty() || request_id.len() > 200 || request_id.bytes().any(|b| b < 0x20) {
         bail!("invalid respawn request id");
     }
-    let identity = crate::federation::sha256_hex(&serde_json::to_vec(&(&record.id, &request_id))?);
-    let dir = crate::paths::state_dir()?.join("respawn-operations");
-    let path = dir.join(format!("{identity}.json"));
+    let (identity, path) = operation_key(&record.id, &request_id)?;
+    let dir = path.parent().context("respawn receipt has no directory")?;
     let predecessor = crate::federation::sha256_hex(record.id.as_bytes());
     let running = || anyhow::anyhow!("respawn executor still holds this request; nothing settled");
     let _predecessor = crate::session_id::FileLock::try_acquire(
@@ -1944,8 +2016,7 @@ pub(crate) fn settle_request_with_remote(
     .ok_or_else(running)?;
     let _request = crate::session_id::FileLock::try_acquire(&path.with_extension("lock"))?
         .ok_or_else(running)?;
-    let mut operation: RespawnOperation =
-        serde_json::from_slice(&std::fs::read(&path).context("read exact respawn receipt")?)?;
+    let mut operation = read_respawn_operation(&path)?;
     if operation.predecessor != record.id
         || operation.request_id != request_id
         || operation.abandoned.is_some()
@@ -2263,7 +2334,17 @@ fn respawn_operation_outcome(
         }
         _ => Outcome::Pending {
             child_token,
-            resolve: "respawn outcome unknown; a successor may exist, do not retry".to_string(),
+            resolve: if operation.target_machine.is_some()
+                && operation.result.is_none()
+                && operation.launch_phase == Some(RespawnLaunchPhase::MayLaunch)
+            {
+                format!(
+                    "on the source machine, repeat the original command with --retry-request {}",
+                    operation.request_id
+                )
+            } else {
+                "respawn outcome unknown; a successor may exist, do not retry".to_string()
+            },
         },
     }
 }
@@ -2363,11 +2444,8 @@ fn abandon_request_with_process_census(
     if reason.is_empty() {
         bail!("abandoning a respawn request needs a reason");
     }
-    let identity = crate::federation::sha256_hex(&serde_json::to_vec(&(&record.id, &request_id))?);
+    let (identity, path) = operation_key(&record.id, &request_id)?;
     let launch_token = format!("respawn-{identity}");
-    let path = crate::paths::state_dir()?
-        .join("respawn-operations")
-        .join(format!("{identity}.json"));
     let operations_dir = path.parent().context("respawn receipt has no directory")?;
     // the same locks, in the same order, as every executor: once both are held
     // no executor of this request or predecessor is running, since a flock
@@ -2948,6 +3026,33 @@ pub(crate) fn respawn_with_placement(
     if request.resume_mode.is_some() && !request.resume {
         bail!("resume_mode requires resume");
     }
+    if let Some(event_seq) = request.fork_before.take() {
+        anyhow::ensure!(
+            request.resume && request.resume_mode.is_none() && request.cwd.is_none() && !remote,
+            "a fork carries on the conversation in its own folder and machine"
+        );
+        let request_id = request
+            .request_id
+            .get_or_insert_with(session::mint_launch_token)
+            .clone();
+        let take_over = !std::mem::replace(&mut request.keep_original, true);
+        request.return_early = !take_over;
+        let fork = crate::session_fork::fork_before(record, event_seq, &request_id)?;
+        let mut result = respawn_with_placement(&fork, request, actor, placement)?;
+        result.old_id = Some(record.id.clone());
+        if take_over {
+            if let Some(parent) = &record.parent_id {
+                reparent_child(&result.new_id, parent)?;
+            }
+            let (_, path) = operation_key(&record.id, &request_id)?;
+            let creator = crate::events::ActionActor::from(actor);
+            let mut operation = RespawnOperation::new(&record.id, request_id, creator);
+            operation.result = Some(result.clone());
+            write_respawn_operation(&path, &operation)?;
+            complete_succession(record, &result, &mut operation, &path, actor)?;
+        }
+        return Ok(result);
+    }
     if request.resume_mode == Some(ResumeMode::Check) {
         crate::hooks::resume::ResumeDecision::evaluate(record, actor)?;
         return Ok(RespawnResult {
@@ -2997,11 +3102,8 @@ pub(crate) fn respawn_with_placement(
         None => session::mint_launch_token(),
     };
     request.request_id = Some(request_id.clone());
-    let identity = crate::federation::sha256_hex(&serde_json::to_vec(&(&record.id, &request_id))?);
+    let (identity, path) = operation_key(&record.id, &request_id)?;
     let launch_token = format!("respawn-{identity}");
-    let path = crate::paths::state_dir()?
-        .join("respawn-operations")
-        .join(format!("{identity}.json"));
     // one lock per predecessor, always taken before the request lock: two
     // different request ids (a manual respawn and quota healing) for the same
     // predecessor serialize here instead of forking two successors.
@@ -3563,8 +3665,7 @@ pub(crate) fn staged_candidate_pending(record: &SessionRecord) -> Result<bool> {
     let path = crate::paths::state_dir()?
         .join("respawn-operations")
         .join(format!("{identity}.json"));
-    let operation: RespawnOperation =
-        serde_json::from_slice(&std::fs::read(path).context("read staged successor receipt")?)?;
+    let operation = read_respawn_operation(&path).context("read staged successor receipt")?;
     Ok(operation.predecessor != record.id
         && operation.custody_confirmed_at_ms.is_none()
         && !crate::succession::is_committed(&operation.predecessor, &record.id))
@@ -3582,8 +3683,7 @@ pub(crate) fn staged_settlement_hint(record: &SessionRecord) -> Option<(String, 
         .ok()?
         .join("respawn-operations")
         .join(format!("{identity}.json"));
-    let bytes = std::fs::read(path).ok()?;
-    let operation: RespawnOperation = serde_json::from_slice(&bytes).ok()?;
+    let operation = read_respawn_operation(&path).ok()?;
     if operation.predecessor == record.id
         || operation.custody_confirmed_at_ms.is_some()
         || operation.abandoned.is_some()
@@ -3605,17 +3705,22 @@ pub(crate) fn staged_settlement_hint(record: &SessionRecord) -> Option<(String, 
 /// held across intent and launch, so a receipt whose executor died, errored,
 /// was abandoned, or already confirmed custody never bridges.
 pub(crate) fn successor_handover_in_flight(predecessor: &str) -> bool {
+    predecessor_executor_running(predecessor)
+        && unsettled_respawn(predecessor, |operation| operation.error.is_none())
+}
+
+/// the executor holds this lock from intent until the successor's staged first
+/// prompt is released, so its release is the moment a send reaches the successor
+/// after its handoff.
+pub(crate) fn predecessor_executor_running(predecessor: &str) -> bool {
     let Ok(dir) = crate::paths::state_dir().map(|root| root.join("respawn-operations")) else {
         return false;
     };
     let identity = crate::federation::sha256_hex(predecessor.as_bytes());
-    if !matches!(
+    matches!(
         crate::session_id::FileLock::try_acquire(&dir.join(format!("predecessor-{identity}.lock"))),
         Ok(None)
-    ) {
-        return false;
-    }
-    unsettled_respawn(predecessor, |operation| operation.error.is_none())
+    )
 }
 
 /// Run `action` only while `predecessor` belongs to no respawn: no executor holds its lock and no receipt shows its custody unsettled. The lock stays held until `action` returns. `None` means a respawn owns the session until it settles. The reconciler decides a duplicate stop on one task and runs it on another; a respawn starting in between would see its predecessor and unadopted children stopped under it. One that began and returned in between leaves a staged successor with custody unconfirmed, so the receipt is read again under the lock, for any successor.
@@ -3772,22 +3877,29 @@ pub(crate) fn recover_published_launches() -> Result<()> {
             continue;
         }
         let recover = || -> Result<()> {
-            let operation: RespawnOperation = serde_json::from_slice(&std::fs::read(&path)?)?;
+            let operation = read_respawn_operation(&path)?;
             if operation.abandoned.is_some()
                 || operation.error.is_some()
                 || operation.custody_confirmed_at_ms.is_some()
             {
                 return Ok(());
             }
+            let (identity, expected) =
+                operation_key(&operation.predecessor, &operation.request_id)?;
+            anyhow::ensure!(
+                path == expected,
+                "respawn receipt does not match its request"
+            );
+            // only a published child missing its result can need an archived predecessor.
+            if !crate::paths::record_path(&operation.predecessor)?.try_exists()?
+                && (operation.result.is_some()
+                    || session::find_published_live_launch(&format!("respawn-{identity}"))?
+                        .is_none())
+            {
+                return Ok(());
+            }
             let record = session::load_record(&operation.predecessor)?;
             ensure_local(&record)?;
-            let identity = crate::federation::sha256_hex(&serde_json::to_vec(&(
-                &operation.predecessor,
-                &operation.request_id,
-            ))?);
-            if path.file_stem().and_then(|stem| stem.to_str()) != Some(identity.as_str()) {
-                bail!("respawn receipt does not match its request");
-            }
             let predecessor = crate::federation::sha256_hex(record.id.as_bytes());
             let Some(predecessor_lock) = crate::session_id::FileLock::try_acquire(
                 &dir.join(format!("predecessor-{predecessor}.lock")),
@@ -3800,17 +3912,12 @@ pub(crate) fn recover_published_launches() -> Result<()> {
             else {
                 return Ok(());
             };
-            let mut operation: RespawnOperation = serde_json::from_slice(&std::fs::read(&path)?)?;
+            let mut operation = read_respawn_operation(&path)?;
             if operation.result.is_none() {
                 operation.recover_launch(&record, &identity)?;
                 write_respawn_operation(&path, &operation)?;
             }
-            let successor = operation
-                .result
-                .as_ref()
-                .context("missing respawn result")?
-                .new_id
-                .clone();
+            let successor = operation.result.context("missing respawn result")?.new_id;
             drop(request_lock);
             drop(predecessor_lock);
             if session::is_record_live_fresh(&record) {
@@ -4014,6 +4121,14 @@ fn recorded_replacement(
 
 /// read and parse every receipt, concurrently, returning results in `paths` order.
 type ReceiptRead = Result<RespawnOperation>;
+
+fn operation_key(predecessor: &str, request_id: &str) -> Result<(String, PathBuf)> {
+    let identity = crate::federation::sha256_hex(&serde_json::to_vec(&(predecessor, request_id))?);
+    let path = crate::paths::state_dir()?
+        .join("respawn-operations")
+        .join(format!("{identity}.json"));
+    Ok((identity, path))
+}
 
 fn read_respawn_operation(path: &Path) -> ReceiptRead {
     let bytes =
@@ -4491,7 +4606,11 @@ fn respawn_record_unlocked(
             })?;
             Ok(again)
         },
-        crate::commands::spawn::spawn_detached,
+        if request.return_early {
+            crate::commands::spawn::spawn_detached_early
+        } else {
+            crate::commands::spawn::spawn_detached
+        },
     );
     laps.lap("spawn");
     drop(retirement_fence);
@@ -4539,13 +4658,17 @@ fn respawn_record_unlocked(
             )
         })?;
     }
-    // a relocation that cut a turn short restarts it in the new tree. the
-    // adopted launch drops its composed first prompt by design, so the
+    // a resumed relocation that cut a turn short restarts it in the new tree.
+    // the adopted launch drops its composed first prompt by design, so the
     // executor sends the restart itself; without this a self-relocated
     // session would sit idle in its new tree with nobody left to prompt it.
     // plain resume keeps its drop: auto-starting a healed or limit-wedged
-    // turn is a wider behavior change than this relocation owns.
-    if relocation.is_some()
+    // turn is a wider behavior change than this relocation owns. a fresh
+    // replacement has no conversation to continue, and its staged first
+    // prompt starts its turn once custody settles; a send here would reach a
+    // staged candidate that refuses input until then.
+    if resume
+        && relocation.is_some()
         && let Some(restart) = &mid_turn_restart
     {
         crate::control::send(
@@ -4560,7 +4683,6 @@ fn respawn_record_unlocked(
                 read_stdin: false,
                 attachments: Vec::new(),
                 priority: crate::delivery::SendPriority::Regular,
-                wake_cold: false,
                 unverified: false,
             },
             Some(crate::events::ActionActor::system("respawn")),
@@ -4757,7 +4879,7 @@ fn wait_for_session_teardown(session_id: &str) -> Result<()> {
     let started = std::time::Instant::now();
     loop {
         let owned = crate::process_env::session_has_live_process(session_id);
-        let (leader_live, wrapper_live) = crate::session::load_record(session_id)
+        let (leader_live, wrapper_live, socket_live) = crate::session::load_record(session_id)
             .ok()
             .map(|record| {
                 let wrapper = crate::process_env::proven_session_wrapper(&record);
@@ -4766,10 +4888,11 @@ fn wait_for_session_teardown(session_id: &str) -> Result<()> {
                         record.pid, session_id, wrapper,
                     );
                 let wrapper_live = wrapper.is_some_and(crate::session::pid_is_live);
-                (leader, wrapper_live)
+                let socket_live = crate::session::is_record_live_uncached(&record);
+                (leader, wrapper_live, socket_live)
             })
-            .unwrap_or((false, false));
-        if !owned && !leader_live && !wrapper_live {
+            .unwrap_or((false, false, false));
+        if !owned && !leader_live && !wrapper_live && !socket_live {
             return Ok(());
         }
         if started.elapsed() > timeout {
@@ -6499,6 +6622,11 @@ mod tests {
                 );
                 actor.kind = ActorKind::HumanDevice;
                 authorize_succession(&target, &actor).expect("explicit human start authority");
+                actor.kind = ActorKind::Service;
+                assert!(authorize_succession(&target, &actor).is_err());
+                actor.id = "daemon-client@mc-test".into();
+                authorize_succession(&target, &actor)
+                    .expect("the app that stopped a session can bring it back");
                 actor.grants.clear();
                 assert!(authorize_succession(&target, &actor).is_err());
             });
@@ -6777,20 +6905,22 @@ mod tests {
             "grok-work/auth.json",
             r#"{"https://auth.x.ai::b1a00492-073a-47ea-816f-4c329264a828":{"key":"example","user_id":"fixture"}}"#,
         );
-        write("config/engine.yaml", &serde_json::json!({
+        let mut engine = serde_json::json!({
             "schema": 1,
             "runner_groups": {
-                "mixed": [["muse-max"], ["grok-medium"], ["codex-sol-low"]],
+                "mixed": {"who": ["muse-max", "grok-medium", "codex-sol-low"]},
                 "same": ["codex-sol-high"]
             },
             "accounts": {"default_strategy": "round_robin", "providers": {
                 "muse": {"default_account": "work", "accounts": {"work": {"home": home.path().join("muse-work")}}},
                 "grok": {"default_account": "work", "accounts": {"work": {"home": home.path().join("grok-work")}}},
                 "codex": {"default_account": "work", "accounts": {
-                    "work": {"home": home.path().join("codex-work")}, "spare": {"home": home.path().join("codex-spare")}
+                    "work": {"home": home.path().join("codex-work")},
+                    "spare": {"home": home.path().join("codex-spare")}
                 }}
             }}
-        }).to_string());
+        });
+        write("config/engine.yaml", &engine.to_string());
         write(
             "config/permissions/test.yaml",
             "schema: 1\ngrants:\n  - action: session.spawn\n    scope: network\n",
@@ -7003,10 +7133,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(narrowed.permissions.as_deref(), Some("global:worker"));
-        let named = resolve_with(&reselect("profile:worker", None), &actor).unwrap();
-        let receipt: crate::config_engine::LaunchReceipt =
-            serde_json::from_str(&named.env["TM_LAUNCH_RECEIPT"]).unwrap();
-        assert_eq!(receipt.permission_set.as_deref(), Some("global:test"));
+        let mut grouped = reselect("profile:worker", None);
+        grouped.who.clear();
+        grouped.agent = Some("global:worker".into());
+        grouped.group = Some("same".into());
+        let chosen = resolve_with(&grouped, &actor).unwrap();
+        assert_eq!(chosen.runner.as_deref(), Some("codex"));
+        assert_eq!(chosen.agent, grouped.agent);
+        for launch in [
+            chosen,
+            resolve_with(&reselect("profile:worker", None), &actor).unwrap(),
+        ] {
+            let receipt: crate::config_engine::LaunchReceipt =
+                serde_json::from_str(&launch.env["TM_LAUNCH_RECEIPT"]).unwrap();
+            assert_eq!(receipt.permission_set.as_deref(), Some("global:test"));
+        }
 
         write(
             "accounts/state.json",
@@ -7157,6 +7298,10 @@ mod tests {
                 Some("spare")
             );
         }
+        // the recorded account lost access after the original launch.
+        engine["accounts"]["providers"]["codex"]["accounts"]["work"]["unsupported_models"] =
+            serde_json::json!(["gpt-6.1-sol"]);
+        write("config/engine.yaml", &engine.to_string());
         for explicit in [None, Some(false), Some(true)] {
             let mut rec = make_record("codex", "medium", explicit, "same", false);
             rec.runner_options
@@ -7169,6 +7314,11 @@ mod tests {
             )
             .unwrap();
             assert_launch(&resolved, "codex", "medium", explicit);
+            assert_eq!(
+                resolved.launch_account.unwrap().name.as_deref(),
+                Some("spare")
+            );
+            assert!(resolved.env["CODEX_HOME"].ends_with("/codex-spare"));
             rec.id = format!(
                 "fixture-resume-{}",
                 match explicit {
@@ -7186,6 +7336,10 @@ mod tests {
             )
             .unwrap();
             assert_launch(&resolved, "codex", "medium", explicit);
+            assert_eq!(
+                resolved.launch_account.unwrap().name.as_deref(),
+                Some("work")
+            );
         }
         write(
             "config/hooks.yaml",
@@ -7749,5 +7903,21 @@ runner:
             );
             assert!(spawn_request.tier_via_named_agent);
         }
+    }
+
+    #[test]
+    fn fresh_start_prompt_places_handoff_before_original_brief() {
+        let prompt =
+            fresh_start_prompt("Original lane brief", "s123", "Fix the active crash first.");
+        let handoff_pos = prompt
+            .find("Fix the active crash first.")
+            .expect("handoff text present");
+        let brief_pos = prompt
+            .find("Original lane brief")
+            .expect("original brief present");
+        assert!(
+            handoff_pos < brief_pos,
+            "handoff must appear ahead of the original brief:\n{prompt}"
+        );
     }
 }

@@ -733,84 +733,9 @@ fn reconcile_explicit_at(now_ms: u64) -> Result<Vec<ExplicitShareRecord>> {
                 .iter()
                 .any(|record| record.pending_attachment.is_some())
         {
-            match events::read_all_shared(&session.events_path) {
-                Ok(event_log) => {
-                    let mut sent = HashMap::new();
-                    let mut projected_sends = HashMap::new();
-                    for event in event_log.iter() {
-                        match event {
-                            events::Event::Send {
-                                ts_ms,
-                                text,
-                                attachment_ids,
-                                enter: true,
-                                message_id,
-                                ..
-                            } => {
-                                for id in attachment_ids {
-                                    sent.entry(id.clone()).or_insert(*ts_ms);
-                                }
-                                if attachment_ids.is_empty()
-                                    && text.contains("/attachments/att-")
-                                    && let Some(id) = message_id
-                                {
-                                    projected_sends.insert(text.trim(), (*ts_ms, id.as_str()));
-                                }
-                            }
-                            events::Event::Answer {
-                                ts_ms,
-                                text,
-                                enter: true,
-                                ..
-                            }
-                            | events::Event::Command {
-                                ts_ms,
-                                text,
-                                enter: true,
-                                ..
-                            } if text.contains("/attachments/att-") => {
-                                for (id, _) in attachment_references(text) {
-                                    sent.entry(id.to_owned()).or_insert(*ts_ms);
-                                }
-                            }
-                            events::Event::Activity {
-                                ts_ms,
-                                source,
-                                activity:
-                                    crate::activity::Activity::UserMessage {
-                                        text, message_id, ..
-                                    },
-                                ..
-                            } if !source.starts_with("team_machine_")
-                                && text.contains("/attachments/att-") =>
-                            {
-                                let timeline_ts = projected_sends
-                                    .get(text.trim())
-                                    .filter(|(previous_ts, previous_id)| {
-                                        ts_ms.saturating_sub(*previous_ts)
-                                            < events::UserMessageDedup::WINDOW_MS
-                                            && message_id.as_deref().is_none_or(|id| {
-                                                !id.starts_with("local:") || id == *previous_id
-                                            })
-                                    })
-                                    .map_or(*ts_ms, |(previous_ts, _)| *previous_ts);
-                                for (id, _) in attachment_references(text) {
-                                    sent.entry(id.to_owned()).or_insert(timeline_ts);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    if let Err(error) =
-                        recover_held_attachment_sends(session, &event_log, &records, &mut sent)
-                    {
-                        tracing::warn!(session = %session.id, %error, "held attachment recovery deferred");
-                        can_expire_drafts = false;
-                    }
-                    published = promote_attachments(&mut records, &sent);
-                }
-                Err(_) => can_expire_drafts = false,
-            }
+            let (sent, complete) = attachment_sends(&path, session, &records);
+            can_expire_drafts = complete;
+            published = promote_attachments(&mut records, &sent);
             if records.iter().any(|record| {
                 record
                     .pending_attachment
@@ -1157,6 +1082,115 @@ pub(crate) fn staged_image_paths(text: &str) -> Vec<PathBuf> {
 
 pub(crate) fn has_staged_attachment_reference(text: &str) -> bool {
     text.contains("/attachments/att-") && attachment_references(text).next().is_some()
+}
+
+/// when each staged attachment was sent, and whether every source could be read. drafts can wait for
+/// weeks, so the answer is kept until the shares, events, receipts or consumed mail behind it change.
+fn attachment_sends(
+    shares_path: &Path,
+    session: &SessionRecord,
+    records: &[ExplicitShareRecord],
+) -> (HashMap<String, u64>, bool) {
+    static SENDS: crate::session::StampedMemo<
+        [Option<crate::session::FileVersion>; 4],
+        HashMap<String, u64>,
+    > = crate::session::StampedMemo::new();
+    let stamp = || -> Result<_> {
+        Ok([
+            crate::session::file_version(shares_path)?,
+            crate::session::file_version(&session.events_path)?,
+            crate::session::file_version(&events::delivery_receipts_path(&session.events_path))?,
+            crate::session::file_version(&crate::mailbox::consumed_dir(
+                &session.scope,
+                &session.id,
+            )?)?,
+        ])
+    };
+    let Ok(stamp) = stamp() else {
+        return (HashMap::new(), false);
+    };
+    let sends = SENDS.get_or_read(shares_path, stamp, || {
+        let log = events::read_all_shared(&session.events_path).map_err(|_| HashMap::new())?;
+        let mut sent = sends_in_log(&log);
+        match recover_held_attachment_sends(session, &log, records, &mut sent) {
+            Ok(()) => Ok(sent),
+            Err(error) => {
+                tracing::warn!(session = %session.id, %error, "held attachment recovery deferred");
+                Err(sent)
+            }
+        }
+    });
+    match sends {
+        Ok(sent) => (sent, true),
+        Err(sent) => (sent, false),
+    }
+}
+
+fn sends_in_log(log: &[events::Event]) -> HashMap<String, u64> {
+    let mut sent = HashMap::new();
+    let mut projected_sends = HashMap::new();
+    for event in log.iter() {
+        match event {
+            events::Event::Send {
+                ts_ms,
+                text,
+                attachment_ids,
+                enter: true,
+                message_id,
+                ..
+            } => {
+                for id in attachment_ids {
+                    sent.entry(id.clone()).or_insert(*ts_ms);
+                }
+                if attachment_ids.is_empty()
+                    && text.contains("/attachments/att-")
+                    && let Some(id) = message_id
+                {
+                    projected_sends.insert(text.trim(), (*ts_ms, id.as_str()));
+                }
+            }
+            events::Event::Answer {
+                ts_ms,
+                text,
+                enter: true,
+                ..
+            }
+            | events::Event::Command {
+                ts_ms,
+                text,
+                enter: true,
+                ..
+            } if text.contains("/attachments/att-") => {
+                for (id, _) in attachment_references(text) {
+                    sent.entry(id.to_owned()).or_insert(*ts_ms);
+                }
+            }
+            events::Event::Activity {
+                ts_ms,
+                source,
+                activity:
+                    crate::activity::Activity::UserMessage {
+                        text, message_id, ..
+                    },
+                ..
+            } if !source.starts_with("team_machine_") && text.contains("/attachments/att-") => {
+                let timeline_ts = projected_sends
+                    .get(text.trim())
+                    .filter(|(previous_ts, previous_id)| {
+                        ts_ms.saturating_sub(*previous_ts) < events::UserMessageDedup::WINDOW_MS
+                            && message_id
+                                .as_deref()
+                                .is_none_or(|id| !id.starts_with("local:") || id == *previous_id)
+                    })
+                    .map_or(*ts_ms, |(previous_ts, _)| *previous_ts);
+                for (id, _) in attachment_references(text) {
+                    sent.entry(id.to_owned()).or_insert(timeline_ts);
+                }
+            }
+            _ => {}
+        }
+    }
+    sent
 }
 
 fn recover_held_attachment_sends(

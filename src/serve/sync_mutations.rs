@@ -602,11 +602,30 @@ pub(super) async fn apply_sync_mutation(
             )
             .await?;
         }
+        DaemonMutation::Access(input) => {
+            access::owner(&state, &actor)?;
+            tokio::task::spawn_blocking(move || {
+                crate::access::apply(input.edit, Some(input.revision))
+            })
+            .await
+            .map_err(|_| ApiError::internal("access writer failed"))?
+            .map_err(|e| ApiError::bad_request(e.to_string()))?;
+            *state.reference_projection_next_reconcile.lock().await = Instant::now();
+        }
         DaemonMutation::MachineAppendFleetPolicy(input) => {
             let _ = fleet_policy_append_handler(
                 State(state),
                 Extension(actor),
                 axum::Json(input.draft),
+            )
+            .await?;
+        }
+        DaemonMutation::MachineSetAgent(input) => {
+            let _ = tree_enabled_save_handler(
+                State(state),
+                Extension(actor),
+                Path(("agents".into(), input.name)),
+                axum::Json(crate::tree::Setting::Agent(input.change)),
             )
             .await?;
         }
@@ -670,7 +689,6 @@ pub(super) async fn apply_sync_mutation(
                     bypass_attached_human: true,
                     priority: input.priority,
                     hold: input.hold,
-                    wake_cold: false,
                     cloud_service_sender: None,
                 }),
             )

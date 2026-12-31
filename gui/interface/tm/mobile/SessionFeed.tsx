@@ -1,24 +1,28 @@
+import { SharingDivider } from '../access/SharingDivider'
+import { grantsFor, useAccess } from '~/features/tm/access/access'
 import { nowMs } from '~/features/tm/now'
 import { IS_MACOS, IS_MOBILE, IS_WEB } from '~/features/tm/platform'
 import { LoadingSurface, PlaceholderLines } from '~/interface/Loader'
 import { WorkingSpinner } from '../Spinner'
+import { useMacListOverscan } from '../useMacListOverscan'
 import { RunningElapsed } from '../RunningElapsed'
 import { sameSessionMarks } from '../SessionModelChip'
 import { SessionMention } from '../MentionText'
 import { usePendingHandoff, usePendingSessionLaunch } from '~/features/tm/pendingSessionLaunch'
 import { CenteredChatStage, PendingChatState } from './PendingChatState'
-import { HandoffDividerRow, PendingHandoffRow } from './PendingHandoffRow'
+import { HandoffDividerRow, HeldHandoffRow, PendingHandoffRow } from './PendingHandoffRow'
 import { usePredecessorChatRows } from './predecessorChat'
 import { One, useSafeAreaInsets, useSystemScheme, style, systemColor, type Value, type VirtualListHandle, type VirtualListMotion, type VirtualListProps } from 'one'
 import * as UI from 'one/ui'
-import { Values } from 'one/values'
+import { Values, useValue } from 'one/values'
 import { Skinned } from 'one/skin'
 import { useAppSkinId } from '~/interface/skins/skinPref'
 import { Icons } from '~/interface/icons'
 import { AlertCircle, Bell, Bot, Check, ChevronDown, ChevronRight, Code, FileDiff, FileText, GitBranch, Globe, ListChecks, Play, RefreshCw, Reply, Search, Send, Share, Square, Terminal, Timer } from '~/interface/icons/lucide'
 import { Component, createContext, memo, startTransition, useCallback, useContext, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode, type RefObject } from 'react'
-import type { ActivityItem, ActivityOption, ShareItem } from '~/features/tm/types'
+import type { ActivityItem, ActivityOption, PlanStep, ShareItem } from '~/features/tm/types'
 import { sharedMarkdownParts } from '~/features/tm/feed/sharedMarkdown'
+import { useSessionThought } from '~/features/tm/sessionThought'
 import { useOptionalSessionMentionRowsReader, useOptionalTeamMachineConnectionValue, useSessionMentionRows, useSessionStopsActivity, useSessionStreaming, useTeamMachineCommands, useTeamMachineConnected, useTeamMachineSessionsSelector, type TeamMachineSessions } from '~/features/tm/store'
 import { onSessionSend } from '~/features/tm/useTeamMachineActions'
 import { useSession } from '~/features/session/useSession'
@@ -75,7 +79,6 @@ import {
   type FeedEntry,
   type FileBurstEntry,
   type ChatRow,
-  type PlanStep,
   type FleetChip,
   type FleetCommandVerb,
   type ShareReplyRef,
@@ -94,6 +97,7 @@ import { AssistantMessageActions } from './AssistantMessageActions'
 import { useFeedLift, useFeedReserve, useFeedTail } from './sessionFeedMotion'
 import { OUTGOING_BUBBLE_MARGIN, OUTGOING_BUBBLE_SPRING, OutgoingBubbleBody, OutgoingPendingNote, OutgoingRow, useLiftWave } from './OutgoingBubble'
 import { useLatestRef, useStableCallback } from '../useStableCallback'
+import type { ForkChat } from '../useForkChat'
 import { useHeldValue } from './useStableMenuActions'
 import { useMacDensity } from '../macPrefs'
 import { attachmentGroupRenderKey, isUserAttachmentGroup } from '../sessionAttachments'
@@ -104,7 +108,7 @@ import { linkifyMentions } from '../sessionMentions'
 import { openSessionMention } from '../openSessionMention'
 import { shareFileViewUrl } from '../shareUrls'
 import { MobileComposerQuickReplies } from '../MobileComposerQuickReplies'
-import { column, fill, row, singleLine, textSize } from '~/interface/layout'
+import { column, fill, lines, row, singleLine, textSize } from '~/interface/layout'
 import { clockTime } from '../textUtils'
 import { useChatAnchorReveal } from '../chatAnchor'
 
@@ -147,12 +151,15 @@ const EVENT_CHEVRON_SIZE = 15
 // an open activity group's line falls under its chevron
 const EVENT_CARD_INSET = EVENT_ICON_HANG + 18 / 2 - 1
 
+// every activity line, a header or a call inside an open group, keeps one height
+const ACTIVITY_ROW = DESKTOP ? 32 : 30
+
 // every activity row's header: notices, a turn's tool burst, finished work and fleet calls
 const activityHeader = style(row, {
   alignItems: 'center',
   gap: 8,
   minWidth: 0,
-  minHeight: IS_MACOS ? 28 : 30,
+  minHeight: ACTIVITY_ROW,
   marginLeft: EVENT_ICON_HANG,
 })
 const pressableActivityHeader = style(activityHeader, { userSelect: 'none', opacity: { default: 1, active: 0.55 } })
@@ -172,9 +179,7 @@ const activityFailure = style({ color: 'var(--red10)', fontWeight: '400' })
 
 const noticeDetail = style(textSize[2], {
   fontFamily: 'system-ui',
-  fontSize: CHAT_TEXT.detail,
-  lineHeight: `${CHAT_TEXT.detailLineHeight}px`,
-  color: 'var(--color10)',
+  ...ACTIVITY_INK,
   padding: '4px 0',
 })
 const noticeSummary = style(noticeDetail, { whiteSpace: 'pre-wrap' })
@@ -245,6 +250,17 @@ const planStep = style(activityHeader, {
 const PLAN_INK = { done: 'var(--color8)', active: 'var(--color12)', pending: 'var(--color10)' } as const
 const PLAN_ICON = { done: Icons.StepDone, active: Icons.StepActive, pending: Icons.StepPending } as const
 
+// what the agent is thinking about while it works, under everything it has done
+const thoughtRow = style(planStep, { paddingTop: 2, paddingBottom: 2 })
+const ThoughtLine = memo(function ThoughtLine({ sessionId }: { sessionId: string }) {
+  const thought = useSessionThought(sessionId)
+  return thought ? (
+    <div {...thoughtRow} data-testid="session-thought">
+      <span {...activityLabel} style={{ color: 'var(--color8)' }}>{thought}</span>
+    </div>
+  ) : null
+})
+
 const PlanRow = memo(function PlanRow({ steps }: { steps: PlanStep[] }) {
   return (
     <div {...planRow} data-testid="session-plan">
@@ -271,20 +287,18 @@ function DisclosureDetails({ expanded, children }: { expanded: boolean; children
 
 const firstHiddenCallsLabel = style(textSize[2], {
   fontFamily: 'system-ui',
-  fontSize: CHAT_TEXT.detail,
-  lineHeight: `${CHAT_TEXT.detailLineHeight}px`,
+  fontSize: CHAT_TEXT.label,
+  lineHeight: `${CHAT_TEXT.labelLineHeight}px`,
   fontWeight: '400',
   color: 'var(--color8)',
-  padding: '4px 0',
 })
 
 const EARLIER_REVEAL_PAGE = 20
 
 const earlierRevealButton = style(row, {
   alignItems: 'center',
-  gap: 2,
-  minHeight: 26,
-  padding: '2px 0',
+  gap: 8,
+  minHeight: ACTIVITY_ROW,
   alignSelf: 'flex-start',
   userSelect: 'none',
   opacity: { default: 1, active: 0.55 },
@@ -293,19 +307,25 @@ const earlierRevealButton = style(row, {
 const eventItemRow = style(row, {
   alignItems: 'center',
   gap: 8,
-  minHeight: 27,
-  padding: '4px 0',
+  minHeight: ACTIVITY_ROW,
+  // a description on two lines keeps the space a single line has around it
+  paddingTop: (ACTIVITY_ROW - CHAT_TEXT.labelLineHeight) / 2,
+  paddingBottom: (ACTIVITY_ROW - CHAT_TEXT.labelLineHeight) / 2,
   userSelect: 'none',
   opacity: { default: 1, active: 0.55 },
 })
 
 const eventItemText = style(textSize[2], fill, singleLine, {
-  fontSize: CHAT_TEXT.detail,
-  lineHeight: `${CHAT_TEXT.detailLineHeight - 1}px`,
+  fontSize: CHAT_TEXT.label,
+  lineHeight: `${CHAT_TEXT.labelLineHeight}px`,
   color: 'var(--color11)',
   fontFamily: 'var(--f-family-mono)',
   minWidth: 0,
 })
+
+const eventItemNote = style(column, { paddingTop: 6, paddingBottom: 6 })
+
+const eventItemWords = style(eventItemText, lines[2], { fontFamily: 'system-ui', whiteSpace: 'normal' })
 
 const eventIcon = style(column, {
   width: 18,
@@ -340,11 +360,6 @@ const fleetItemTarget = style(fleetItemLabel, activityAnnotation, {
 
 const fleetItemMention = style(fleetItemTarget, {
   color: systemColor.systemBlue,
-})
-
-const fleetItemMeta = style(fleetItemTarget, {
-  fontSize: CHAT_TEXT.detail,
-  lineHeight: `${CHAT_TEXT.detailLineHeight}px`,
 })
 
 const fleetItemMessageWrap = style(column, {
@@ -464,8 +479,8 @@ const outgoingRetry = style(column, {
 const outgoingNote = style(textSize[1], singleLine, {
   marginTop: 3,
   fontFamily: 'system-ui',
-  fontSize: 12,
-  lineHeight: '16px',
+  fontSize: CHAT_TEXT.detail,
+  lineHeight: `${CHAT_TEXT.detailLineHeight}px`,
   color: 'var(--color10)',
   paddingRight: 6,
   maxWidth: '82%',
@@ -485,12 +500,10 @@ const userMessageText = style(column, {
 const quietBubble = DESKTOP
   ? { backgroundColor: 'light-dark(rgba(26, 26, 26, 0.06), rgba(235, 235, 235, 0.08))' }
   : { border: '0.5px solid var(--color5)' }
-// mail from another agent or the daemon arrives, so it is outlined instead
-const incomingBubble = {
-  border: IS_WEB
-    ? '1px solid light-dark(rgba(0, 0, 0, 0.08), rgba(255, 255, 255, 0.09))'
-    : '0.5px solid light-dark(rgba(0, 0, 0, 0.14), rgba(255, 255, 255, 0.14))',
-}
+// mail from another agent or the daemon arrives, so its plate is half as strong
+const incomingBubble = DESKTOP
+  ? { backgroundColor: 'light-dark(rgba(26, 26, 26, 0.03), rgba(235, 235, 235, 0.04))' }
+  : { border: '0.5px solid light-dark(rgba(0, 0, 0, 0.14), rgba(255, 255, 255, 0.14))' }
 
 const userMessageMeasurer = style({
   display: 'block',
@@ -594,7 +607,8 @@ const senderLabelText = style(textSize[1], singleLine, {
 
 const answerQuestion = style(textSize[2], {
   color: 'var(--color10)',
-  lineHeight: '16px',
+  fontSize: CHAT_TEXT.label,
+  lineHeight: `${CHAT_TEXT.labelLineHeight}px`,
   marginBottom: 4,
 })
 
@@ -645,7 +659,8 @@ const questionRow = style(column, {
 const questionPrompt = style(textSize[4], {
   userSelect: 'text',
   color: 'var(--color12)',
-  lineHeight: '21px',
+  fontSize: CHAT_TEXT.body,
+  lineHeight: `${CHAT_TEXT.bodyLineHeight}px`,
   fontWeight: '600',
   minWidth: 0,
 })
@@ -661,6 +676,8 @@ const questionOption = style(column, {
 
 const questionOptionLabel = style(textSize[3], {
   userSelect: 'text',
+  fontSize: CHAT_TEXT.body,
+  lineHeight: `${CHAT_TEXT.bodyLineHeight}px`,
   fontWeight: '600',
   color: 'var(--color12)',
 })
@@ -673,7 +690,8 @@ const answerStatusLabel = style(textSize[2], {
 const questionOptionDescription = style(textSize[2], {
   userSelect: 'text',
   color: 'var(--color10)',
-  lineHeight: '18px',
+  fontSize: CHAT_TEXT.label,
+  lineHeight: `${CHAT_TEXT.labelLineHeight}px`,
 })
 
 // MOBILE_COMPOSER_LIST_GAP is the docking geometry every surface shares (it also
@@ -684,7 +702,7 @@ const questionOptionDescription = style(textSize[2], {
 const CHAT_COMPOSER_BREATHING_ROOM = 27
 const SESSION_FEED_INITIAL_ROWS = 18
 const MOBILE_SESSION_FEED_INITIAL_ROWS = 15
-const MAC_SESSION_FEED_INITIAL_ROWS = 12
+const MAC_SESSION_FEED_INITIAL_ROWS = 8
 const MAC_SESSION_FEED_ESTIMATED_ROW_HEIGHT = 96
 const MAC_SESSION_FEED_OVERSCAN = 1.0
 const MAC_SESSION_FEED_PREFETCH_LOOKAHEAD = 10
@@ -721,15 +739,24 @@ const stillMotion: VirtualListMotion = { append: null, insert: null, move: null,
 const tailThreshold = { threshold: '5%' }
 type FeedScrollEvent = Parameters<NonNullable<VirtualListProps<ChatRow>['onScroll']>>[0]
 
-function TranscriptList({ reserve, restingReserve, topInset, footer, ...props }: VirtualListProps<ChatRow> & {
+function TranscriptList({ reserve, restingReserve, topInset, footer, prefetchLookahead, ...props }: VirtualListProps<ChatRow> & {
   reserve: Value<number>
   restingReserve: number
   topInset: number
 }) {
   const { bottom, spacer } = useFeedTail(reserve, restingReserve)
+  const overscan = useMacListOverscan(MAC_SESSION_FEED_OVERSCAN)
   const contentInset = useMemo(() => ({ top: topInset, bottom }), [bottom, topInset])
   const listFooter = useMemo(() => (spacer ? <>{footer}{spacer}</> : footer), [footer, spacer])
-  return <UI.VirtualList {...props} overscan={IS_MACOS ? MAC_SESSION_FEED_OVERSCAN : undefined} contentInset={contentInset} footer={listFooter} />
+  return (
+    <UI.VirtualList
+      {...props}
+      overscan={IS_MACOS ? overscan : undefined}
+      prefetchLookahead={IS_MACOS ? (overscan ? prefetchLookahead : 0) : prefetchLookahead}
+      contentInset={contentInset}
+      footer={listFooter}
+    />
+  )
 }
 
 type FeedRowFlagsSnapshot = {
@@ -818,6 +845,7 @@ const SessionFeedBody = memo(function SessionFeedBody({
   sessionWorking,
   sessionId,
   onAnswer,
+  onFork,
   topInset,
   composerHeight,
   composerOccupiedHeight,
@@ -831,7 +859,6 @@ const SessionFeedBody = memo(function SessionFeedBody({
   hasMore,
   loadingOlder = false,
   onLoadOlder,
-  onPreparedLayout,
   scrollViewRef,
   conformanceDriver = true,
   quickReplies,
@@ -865,6 +892,8 @@ const SessionFeedBody = memo(function SessionFeedBody({
   topEdge?: 'soft' | 'hard'
   sessionId: string
   onAnswer: (option: { label: string; index: number }) => void
+  // carry on from before one of the person's messages, in a new chat
+  onFork?: ForkChat
   topInset: number
   composerHeight: number
   // card plus hanging chrome. extra above the reserved card grows the footer
@@ -887,7 +916,6 @@ const SessionFeedBody = memo(function SessionFeedBody({
   hasMore?: boolean
   loadingOlder?: boolean
   onLoadOlder?: () => void
-  onPreparedLayout?: () => void
   scrollViewRef?: RefObject<unknown>
   // the overview keeps a few chats mounted. only the visible one owns the
   // conformance scroll driver, so a hidden chat cannot steal it on attach.
@@ -934,14 +962,20 @@ const SessionFeedBody = memo(function SessionFeedBody({
       }
     }
   })
+  const access = useAccess()
   const chat = useMemo(
     // a phone keeps every call in line; desktop folds each finished turn
     () => buildSessionChatSegments(
       displayedActivity, awaiting, sessionLive,
       DESKTOP ? { lastTurnRunning: sessionLive && sessionWorking && !awaiting } : undefined,
-      hasMore ? { omitLeadingDaySeparator: true } : undefined,
+      {
+        omitLeadingDaySeparator: hasMore,
+        sharing: grantsFor(access, sessionId).map(grant => ({
+          ...grant, name: access.people.find(row => row.id === grant.person)?.name,
+        })),
+      },
     ),
-    [awaiting, displayedActivity, hasMore, sessionLive, sessionWorking]
+    [access, awaiting, displayedActivity, hasMore, sessionId, sessionLive, sessionWorking]
   )
   const [toggledRowIds, setToggledRowIds] = useState(() => new Set<string>())
   // how many extra calls each open burst has revealed past its tail, and which
@@ -951,7 +985,7 @@ const SessionFeedBody = memo(function SessionFeedBody({
   const [revealingEarlier, setRevealingEarlier] = useState<ReadonlySet<string>>(() => new Set())
   const revealingEarlierRef = useRef<Set<string>>(new Set())
   const liveKey = liveSlot?.id
-  const predecessorRows = usePredecessorChatRows(sessionId, !hasMore)
+  const predecessorRows = usePredecessorChatRows(sessionId, !hasMore, displayedActivity[0]?.tsMs)
   const listRows = useMemo(() => {
     const own = chat.timelineRows.filter((row) => !row.workId || toggledRowIds.has(row.workId))
     return rowsWithLiveReply(withPredecessorRows(predecessorRows, own), chat.pendingRows, liveSlot)
@@ -1026,7 +1060,8 @@ const SessionFeedBody = memo(function SessionFeedBody({
   const stableOnDeleteMessage = useStableCallback((messageId: string) => {
     commands.discardMessage(sessionId, messageId)
   })
-  const phone = One.platform === 'ios'
+  const stableOnForkMessage = useStableCallback((...args: Parameters<ForkChat>) => onFork?.(...args))
+  const phone = IS_MOBILE
   const feedViewportHeightRef = useRef(0)
   const toggleRowDisclosure = useStableCallback((row: ChatRow) => {
     setTouchedSession(sessionId)
@@ -1054,8 +1089,7 @@ const SessionFeedBody = memo(function SessionFeedBody({
       })
     }, 320)
   })
-  const [atBottom, setAtBottom] = useState(true)
-  const atBottomRef = useRef(true)
+  const atBottom = useValue(true)
   const draggingRef = useRef(false)
   const momentumRef = useRef(false)
   const feedContentHeightRef = useRef(0)
@@ -1074,7 +1108,7 @@ const SessionFeedBody = memo(function SessionFeedBody({
       if (!loaded || preview || displayedActivity !== latestActivity || initialBackfillPagesRef.current === 0) return
       const contentHeight = feedContentHeightRef.current
       const viewportHeight = feedViewportHeightRef.current
-      const bottomInset = One.platform === 'ios' ? 0 : reserveHeight.get()
+      const bottomInset = IS_MOBILE ? 0 : reserveHeight.get()
       if (contentHeight <= 0 || viewportHeight <= 0 || contentHeight + bottomInset + feedTopPadding > viewportHeight + 1) return
       initialBackfillPagesRef.current--
     } else if (!canRequestOlderRef.current) {
@@ -1112,10 +1146,7 @@ const SessionFeedBody = memo(function SessionFeedBody({
   // remain deferred until the scroll settles.
   const trackZeroScroll = useZeroScrollActivity(active)
   const updateFeedPosition = (y: number, followingEnd: boolean) => {
-    if (followingEnd !== atBottomRef.current) {
-      atBottomRef.current = followingEnd
-      startTransition(() => setAtBottom(followingEnd))
-    }
+    atBottom.set(followingEnd)
     if (y > 128) canRequestOlderRef.current = true
     if (y <= 96 && !followingEnd) requestOlder()
   }
@@ -1173,28 +1204,20 @@ const SessionFeedBody = memo(function SessionFeedBody({
     if (!listRef.current) return
     onMomentumScrollEnd()
     canRequestOlderRef.current = false
-    if (!atBottomRef.current) {
-      atBottomRef.current = true
-      setAtBottom(true)
-    }
+    atBottom.set(true)
     listRef.current.scrollToEnd({ animated: true })
   })
   // sending a message while scrolled up jumps to the bottom just like tapping the scroll-to-bottom button.
   useEffect(() => onSessionSend((sentSessionId) => {
     if (sentSessionId !== sessionId) return
-    if (!atBottomRef.current) jumpToLatest()
-  }), [jumpToLatest, sessionId])
-  const reportPreparedLayout = useStableCallback(() => {
-    if (feedViewportHeightRef.current > 0 && feedContentHeightRef.current > 0) onPreparedLayout?.()
-  })
+    if (!atBottom.get()) jumpToLatest()
+  }), [atBottom, jumpToLatest, sessionId])
   const recordViewportHeight = useCallback(({ height }: { height: number }) => {
     feedViewportHeightRef.current = height
-    reportPreparedLayout()
     requestOlder(true)
-  }, [reportPreparedLayout, requestOlder])
+  }, [requestOlder])
   const recordContentHeight = useStableCallback(({ height }: { height: number }) => {
     feedContentHeightRef.current = height
-    reportPreparedLayout()
     requestOlder(true)
   })
   const onListRange = useStableCallback(({ first, end }: { first: number; end: number }) => {
@@ -1290,8 +1313,9 @@ const SessionFeedBody = memo(function SessionFeedBody({
       onAnswer={stableOnAnswer}
       onResendMessage={stableOnResendMessage}
       onDeleteMessage={stableOnDeleteMessage}
+      onForkMessage={onFork ? stableOnForkMessage : undefined}
     />
-  ), [compactMac, revealEarlier, rowFlagsStore, sessionId, stableOnAnswer, stableOnDeleteMessage, stableOnResendMessage, toggleRowDisclosure])
+  ), [compactMac, onFork, revealEarlier, rowFlagsStore, sessionId, stableOnAnswer, stableOnDeleteMessage, stableOnForkMessage, stableOnResendMessage, toggleRowDisclosure])
   const listContentStyle = useMemo(() => contentMaxWidth
     ? { ...feedContentStyle, width: '100%', maxWidth: contentMaxWidth, alignSelf: 'center' }
     : feedContentStyle, [contentMaxWidth])
@@ -1322,11 +1346,12 @@ const SessionFeedBody = memo(function SessionFeedBody({
   const listFooter = useMemo(() => (
     <div {...column}>
       <RowsRenderedMark sessionId={sessionId} />
-      {pendingHandoff ? <PendingHandoffRow handoff={pendingHandoff} /> : null}
+      {pendingHandoff ? <PendingHandoffRow handoff={pendingHandoff} /> : sessionId ? <HeldHandoffRow sessionId={sessionId} /> : null}
       {quickReplies?.length && onPickQuickReply ? (
         <MobileComposerQuickReplies replies={quickReplies} onPick={onPickQuickReply} />
       ) : null}
       {tail}
+      {sessionWorking && sessionId ? <ThoughtLine sessionId={sessionId} /> : null}
       {showFeedSharesFooter ? (
         <RecentSharesRow items={shareItems} sessionId={sessionId} working={sessionWorking} activeTools={activeTools} onOpenBoard={onOpenBoard} />
       ) : null}
@@ -1352,6 +1377,7 @@ const SessionFeedBody = memo(function SessionFeedBody({
         topPadding={feedTopPadding}
         bottomInset={composerReserve}
         bottomReserve={reserveHeight}
+        maxWidth={contentMaxWidth}
       />
     ) : null
   }
@@ -1405,7 +1431,7 @@ const SessionFeedBody = memo(function SessionFeedBody({
             footer={listFooter}
           />
           <JumpToLatest
-            visible={!atBottom}
+            atBottom={atBottom}
             bottom={composerHeight + occupiedExtra + JUMP_TO_LATEST_GAP}
             onPress={jumpToLatest}
           />
@@ -1588,11 +1614,13 @@ function ConversationLoading({
   topPadding,
   bottomInset,
   bottomReserve,
+  maxWidth,
 }: {
   ground?: string
   topPadding: number
   bottomInset: number
   bottomReserve: Value<number>
+  maxWidth?: number
 }) {
   return (
     <CenteredChatStage
@@ -1602,7 +1630,7 @@ function ConversationLoading({
       ground={ground}
       testId="session-feed-loading"
     >
-      <PlaceholderLines widths={CONVERSATION_PLACEHOLDER_LINES} height={12} gap={10} surfaceHeight={84} style={{ maxWidth: 320 }} />
+      <PlaceholderLines widths={CONVERSATION_PLACEHOLDER_LINES} height={12} gap={10} surfaceHeight={84} style={maxWidth ? { maxWidth, marginInline: -6 } : { maxWidth: 320 }} />
     </CenteredChatStage>
   )
 }
@@ -1651,7 +1679,8 @@ function sameChatRow(prev: ChatRow, next: ChatRow): boolean {
   if (prev.tsMs !== next.tsMs || (prev.seq ?? null) !== (next.seq ?? null)) return false
   switch (prev.type) {
     case 'assistant':
-      return next.type === 'assistant' && prev.text === next.text
+    case 'note':
+      return next.type === prev.type && prev.text === next.text
     case 'user':
       return next.type === 'user'
         && prev.text === next.text
@@ -1694,6 +1723,7 @@ function sameChatRow(prev: ChatRow, next: ChatRow): boolean {
           && item.kind === other.kind
           && item.title === other.title
           && (item.body ?? '') === (other.body ?? '')
+          && item.description === other.description
           && (item.status ?? '') === (other.status ?? '')
           && (item.statusDetail ?? '') === (other.statusDetail ?? '')
       })
@@ -1763,6 +1793,7 @@ const TranscriptRow = memo(function TranscriptRow({
   onAnswer,
   onResendMessage,
   onDeleteMessage,
+  onForkMessage,
 }: {
   row: ChatRow
   compactMac: boolean
@@ -1773,6 +1804,7 @@ const TranscriptRow = memo(function TranscriptRow({
   onAnswer: (option: { label: string; index: number }) => void
   onResendMessage?: (messageId: string, text: string) => void
   onDeleteMessage?: (messageId: string) => void
+  onForkMessage?: ForkChat
 }) {
   const readFlags = useCallback(
     () => rowFlagsBitmask(row, rowFlagsStore.current),
@@ -1802,6 +1834,7 @@ const TranscriptRow = memo(function TranscriptRow({
     shares,
     onResend: onResendMessage,
     onDelete: onDeleteMessage,
+    onFork: onForkMessage,
     showAssistantActions: !isLive,
     disclosed,
     keepSpinning,
@@ -1875,6 +1908,7 @@ export function renderChatRow(
     shares?: ReadonlyMap<string, ShareItem>
     onResend?: (messageId: string, text: string) => void
     onDelete?: (messageId: string) => void
+    onFork?: ForkChat
     showAssistantActions?: boolean
     disclosed?: boolean
     keepSpinning?: boolean
@@ -1898,6 +1932,7 @@ export function renderChatRow(
             item={item}
             onResend={messageActions.onResend}
             onDelete={messageActions.onDelete}
+            onFork={messageActions.onFork}
             expanded={messageActions.disclosed === true}
             onToggleExpanded={messageActions.onToggleDisclosure}
           />
@@ -1914,6 +1949,10 @@ export function renderChatRow(
             onToggleRevealed={messageActions.onToggleDisclosure}
             streaming={messageActions.streaming === true}
           />
+        ) : item.type === 'note' ? (
+          <div {...assistantRowColumn} data-testid="session-note">
+            <AssistantMarkdown text={item.text} compact={messageActions.compactMac} note />
+          </div>
         ) : item.type === 'question' ? (
           <QuestionRow
             item={item.item}
@@ -1926,7 +1965,7 @@ export function renderChatRow(
         ) : item.type === 'handoff' ? (
           <HandoffDividerRow from={item.from} to={item.to} tsMs={item.tsMs} />
         ) : item.type === 'notice' ? (
-          startLine ? null : isSpawnNotice(item.text) ? (
+          item.sharing ? <SharingDivider text={item.text} /> : startLine ? null : isSpawnNotice(item.text) ? (
             <SpawnNoticeRow
               sessionId={messageActions.sessionId}
               text={item.text}
@@ -1938,6 +1977,7 @@ export function renderChatRow(
             text={item.text}
             tsMs={item.tsMs}
             detail={item.detail}
+            goal={item.goal}
             expanded={messageActions.disclosed === true}
             onToggleExpanded={messageActions.onToggleDisclosure}
           />
@@ -2002,6 +2042,7 @@ const NoticeRow = memo(function NoticeRow({
   tsMs,
   starter,
   detail: eventDetail,
+  goal,
   expanded,
   onToggleExpanded,
 }: {
@@ -2009,16 +2050,18 @@ const NoticeRow = memo(function NoticeRow({
   tsMs: number
   starter?: string
   detail?: string
+  goal?: 'met' | 'open'
   expanded?: boolean
   onToggleExpanded?: () => void
 }) {
   const time = clockTime(tsMs)
   const { label, meta, detail } = eventDetail === undefined
     ? noticeParts(text, time, starter)
-    : { label: text, meta: time, detail: eventDetail }
+    : { label: text, meta: goal ? !expanded && eventDetail : time, detail: eventDetail }
   const spokenLabel = meta ? `${label} ${meta}` : label
   const expandable = !!detail && !!onToggleExpanded
   const Header = expandable && eventDetail !== undefined ? UI.Button : 'div'
+  const GoalGlyph = PLAN_ICON[goal === 'met' ? 'done' : 'active']
   const isEnded = /^(?:session )?ended\b/i.test(label)
   const isResumed = /^resumed\b/i.test(label)
   return (
@@ -2030,11 +2073,13 @@ const NoticeRow = memo(function NoticeRow({
         aria-expanded={expandable ? !!expanded : undefined}
         onClick={expandable ? onToggleExpanded : undefined}
       >
-        {expandable ? (
+        {expandable && !goal ? (
           <DisclosureChevron expanded={!!expanded} />
         ) : (
           <div {...eventIcon}>
-            {isEnded ? (
+            {goal ? (
+              <GoalGlyph size={EVENT_CHEVRON_SIZE} color="color8" />
+            ) : isEnded ? (
               <Square size={10.5} color="color8" />
             ) : isResumed ? (
               <Play size={10.5} color="color8" />
@@ -2123,7 +2168,10 @@ const EventGroupRow = memo(function EventGroupRow({
   onRevealEarlier?: () => void
 }) {
   const spinning = DESKTOP && (expanded ? row.anyRunning : keepSpinning)
-  const { summary, failure } = (IS_WEB || IS_MACOS) && spinning ? activityGroupLabels(row.summaryCounts, true) : row
+  // closed, the line says what the agent is doing right now, or what its one call did
+  const doing = row.totalCount === 1 || (keepSpinning && !expanded) ? row.latest.description : undefined
+  const counted = (IS_WEB || IS_MACOS) && spinning ? activityGroupLabels(row.summaryCounts, true) : row
+  const { summary, failure } = doing ? { summary: doing, failure: counted.failure } : counted
   // open, the running call's own row carries the clock
   const clockSince = keepSpinning && !expanded && isRunningEvent(row.latest) ? row.latest.tsMs : undefined
   // file cards come from the full burst in first-seen order so later commands
@@ -2201,7 +2249,11 @@ const EventGroupRow = memo(function EventGroupRow({
             )
           ) : null}
           {nonFileItems.map((item) => (
-            <EventItemRow key={item.id} item={item} sessionId={sessionId} live={keepSpinning} />
+            item.kind === 'note' ? (
+              <div key={item.id} {...eventItemNote}>
+                <AssistantMarkdown text={item.body ?? ''} compact note />
+              </div>
+            ) : <EventItemRow key={item.id} item={item} sessionId={sessionId} live={keepSpinning} described={!!doing} />
           ))}
         </DisclosureDetails>
       ) : null}
@@ -2247,11 +2299,12 @@ function openEventItemDetail(item: ChatEventItem, sessionId?: string) {
   const taskId = TASK_CMD_ID_RE.exec(command)?.[1]
   openFeedEventDetail({
     kind: taskId ? 'task' : 'command',
-    title: chip.label || item.title || 'Tool',
+    title: item.description || chip.label || item.title || 'Tool',
     command,
     status: chip.status,
     statusDetail: item.statusDetail,
     sessionId,
+    callId: item.callId,
     taskId,
   })
 }
@@ -2260,19 +2313,23 @@ const EventItemRow = memo(function EventItemRow({
   item,
   sessionId,
   live,
+  described,
 }: {
   item: ChatEventItem
   sessionId?: string
   // the session is still working this burst, so a running call is really running
   live: boolean
+  // the burst's own line already says what this call does, so its row is the command
+  described: boolean
 }) {
-  const text = eventLineText(item)
+  const says = described ? undefined : item.description
+  const text = says ?? eventLineText(item)
   const chip = toolChip(item)
   const running = isRunningEvent(item)
   return (
     <UI.Button {...eventItemRow} aria-label={text} onClick={() => openEventItemDetail(item, sessionId)}>
       <EventIcon facet={chip.facet} running={running} error={isEventError(item)} size={12} />
-      <span {...eventItemText} aria-hidden="true">
+      <span {...(says ? eventItemWords : eventItemText)} aria-hidden="true">
         {text}
       </span>
       {live && running && item.tsMs ? <RunningElapsed since={item.tsMs} /> : null}
@@ -2294,6 +2351,7 @@ const FLEET_VERB_ICONS: Record<FleetCommandVerb, typeof Send> = {
   task: ListChecks,
   wait: Timer,
   git: GitBranch,
+  helper: Bot,
 }
 
 function shortFleetModel(raw: string | null | undefined): string | undefined {
@@ -2395,6 +2453,7 @@ function resolveFleetRowDisplays(
         case 'task': return chip.target ? chip.label.replace(` ${chip.target}`, '') : undefined
         case 'wait': return chip.target ? 'Waiting on' : undefined
         case 'git': return chip.target ? chip.label.replace(` ${chip.target}`, '') : undefined
+        case 'helper': return chip.running ? 'Helper working:' : chip.error ? 'Helper failed:' : 'Helper finished:'
         default: return undefined
       }
     }
@@ -2402,7 +2461,7 @@ function resolveFleetRowDisplays(
     if (!prefix) return { prefix: chip.label, fullLabel: chip.label }
 
     let resolved: { session?: SessionRow; slug?: string; targetId?: string } | undefined
-    if (chip.target) {
+    if (chip.target && chip.verb !== 'helper') {
       const clean = chip.target.replace(/^@/, '')
       const session = sessionByKey.get(clean)
       const mentionRow = mentionByKey?.get(clean)
@@ -2556,16 +2615,17 @@ const FleetRowContent = memo(function FleetRowContent({
         const expanded = canExpand && (singleExpandable ? disclosed : (disclosed !== Boolean(localOverrides[chip.id])))
         const openDetail = () => {
           openFeedEventDetail({
-            kind: chip.taskId ? 'task' : messageBody ? 'message' : 'command',
+            kind: chip.verb === 'helper' ? 'helper' : chip.taskId ? 'task' : messageBody ? 'message' : 'command',
             title: display.fullLabel,
             command: chip.command,
             body: messageBody,
-            recipient: subjectLabel,
+            recipient: chip.verb === 'helper' ? undefined : subjectLabel,
             recipientSessionId: targetId,
             model: display.meta,
             status: chip.item.status,
             statusDetail: chip.item.statusDetail,
             sessionId,
+            callId: chip.item.callId,
             taskId: chip.taskId,
           })
         }
@@ -2632,7 +2692,7 @@ const FleetRowContent = memo(function FleetRowContent({
                     {display.prefix}
                   </span>
                   {subject}
-                  {display.marks ? null : display.meta ? <span {...fleetItemMeta} aria-hidden="true">{display.meta}</span> : null}
+                  {display.marks ? null : display.meta ? <span {...fleetItemTarget} aria-hidden="true">{display.meta}</span> : null}
                 </div>
               </UI.Button>
               {messageBody ? (
@@ -2640,7 +2700,7 @@ const FleetRowContent = memo(function FleetRowContent({
                   <div {...fleetItemMessageWrap}>
                     <MessageMenu text={messageBody}>
                       <ClampedDetail text={messageBody}>
-                        {(shown) => <AssistantMarkdown text={shown} sessionId={sessionId} compact />}
+                        {(shown) => <AssistantMarkdown text={shown} sessionId={sessionId} />}
                       </ClampedDetail>
                     </MessageMenu>
                   </div>
@@ -2723,7 +2783,7 @@ const AgentSenderLink = memo(function AgentSenderLink({
     return undefined
   }, [sessionId, mentionRows])
   const { session } = useSession(desktop && !slug && !knownLabel ? sessionId : undefined)
-  const resolvedLabel = session ? sessionDisplaySlug(session) : undefined
+  const resolvedLabel = session?.slug
   const name = (slug || knownLabel || resolvedLabel)?.replace(/^@/, '')
   const label = desktop ? name ? `@${name}` : 'Agent' : `@${(slug || fallback).replace(/^@/, '')}`
   return (
@@ -2784,12 +2844,14 @@ const UserRow = memo(function UserRow({
   item,
   onResend,
   onDelete,
+  onFork,
   expanded,
   onToggleExpanded,
 }: {
   item: Extract<ChatRow, { type: 'user' }>
   onResend?: (messageId: string, text: string) => void
   onDelete?: (messageId: string) => void
+  onFork?: ForkChat
   expanded: boolean
   onToggleExpanded?: () => void
 }) {
@@ -2828,6 +2890,7 @@ const UserRow = memo(function UserRow({
   const hasPendingActions =
     (sending || queued) && id.startsWith('local:') && !id.startsWith('local:control:') && !!onResend && !!onDelete
   const hasRowActions = hasFailedActions || hasPendingActions
+  const canFork = !!onFork && !sender && !pending && !failed && item.seq !== undefined
   // keep attachment metadata available after the upload settles.
   const labelText = useMemo(() => userMessageAccessibilityPreview(text), [text])
   const previewText = useMemo(() => showPreview ? collapsedUserMessageText(text, collapsedLines) : text, [collapsedLines, showPreview, text])
@@ -2880,12 +2943,12 @@ const UserRow = memo(function UserRow({
       ? `Failed message: ${labelText}`
       : pendingAccessibilityLabel
   const description = collapsible
-    ? `${expanded ? 'Tap to collapse.' : 'Tap to expand.'} Long press to Copy.`
+    ? `${expanded ? 'Tap to collapse.' : 'Tap to expand.'} Long press ${canFork ? 'for Copy, Rewind, and Fork' : 'to Copy'}.`
     : hasFailedActions
       ? 'Long press for Copy, Resend, and Delete'
       : hasPendingActions
         ? 'Long press for Copy, Send Now, and Cancel Send'
-        : 'Long press to Copy'
+        : canFork ? 'Long press for Copy, Rewind, and Fork' : 'Long press to Copy'
   // a message from another agent is prose, not a sent bubble: render it with
   // the same markdown as an assistant turn. the collapsed preview stays plain
   // text so the row keeps its measured clamp.
@@ -3023,6 +3086,7 @@ const UserRow = memo(function UserRow({
       queued={hasPendingActions}
       onResend={hasRowActions ? () => onResend?.(id, rawText ?? text) : undefined}
       onDelete={hasRowActions ? () => onDelete?.(id) : undefined}
+      onFork={canFork ? (rewind) => onFork?.(item.seq!, rawText ?? text, rewind) : undefined}
     >
       {bubble}
     </MessageMenu>

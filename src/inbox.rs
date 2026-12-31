@@ -67,17 +67,39 @@ pub struct InboxPayload {
     pub images: Vec<InboxImageRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replace_key: Option<String>,
-    /// whether a caller is still parked on this question: `tm session inbox ask --no-wait` posts `false`, a timed-out wait sets it `false`, absent means yes. it controls answer routing only; unanswered questions keep their priority and retention until an explicit answer settles them.
+    /// whether a caller is still parked on this question: only `--wait` posts `true`, a timed-out wait sets it `false`, absent means yes. it controls answer routing only; unanswered questions keep their priority and retention until an explicit answer settles them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub awaiting_answer: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_request: Option<SecretRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_shown: Option<SecretShown>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approval_request: Option<ApprovalRequest>,
+}
+
+/// a command an `approval` guard rule held for the owner (`crate::approval`); only a person answers it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct ApprovalRequest {
+    pub command: String,
+    pub cwd: String,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct SecretRequest {
     pub name: String,
     pub public_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+}
+
+/// `tm app secret --show`: the value stays on the posting machine under this item's id; the row carries only what the card draws before a reveal.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct SecretShown {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    pub expires_at_ms: u64,
 }
 
 impl InboxPayload {
@@ -572,10 +594,11 @@ fn post_identified_in(
         });
     }
 
-    // repeat collapse: identical content from one thread bumps a counter instead of inserting, so a watcher firing every 30 seconds is one row marked ×14. `repeat_count` is also what an escalation rule watches. explicit shares and questions are distinct deliveries.
+    // repeat collapse: identical content from one thread bumps a counter instead of inserting, so a watcher firing every 30 seconds is one row marked ×14. `repeat_count` is also what an escalation rule watches. explicit shares, questions and shown secrets are distinct deliveries.
     if identity.is_none()
         && !matches!(kind, InboxKind::Question | InboxKind::Share)
         && !(kind == InboxKind::Update && new.payload.auto_open == Some(true))
+        && new.payload.secret_shown.is_none()
         && let Some(prior) = existing
             .iter()
             .find(|item| item.digest == digest && item.thread_key == thread_key)
@@ -1345,10 +1368,9 @@ fn withdraw_in(
             || origin_is_remote(&current)
             || waiter == WaiterState::Live
             || (current.is_blocking_question() && waiter != WaiterState::Dead)
-            || current
-                .payload
-                .as_ref()
-                .is_some_and(|payload| payload.secret_request.is_some())
+            || current.payload.as_ref().is_some_and(|payload| {
+                payload.secret_request.is_some() || payload.approval_request.is_some()
+            })
         {
             return Ok(current);
         }

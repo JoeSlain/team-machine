@@ -195,6 +195,7 @@ pub(crate) fn route_finish_notice(
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum State {
+    Assigned,
     Blocked,
     Done,
     Needs,
@@ -203,6 +204,7 @@ enum State {
 impl State {
     fn label(self) -> &'static str {
         match self {
+            Self::Assigned => "assigned",
             Self::Blocked => "blocked",
             Self::Done => "done",
             Self::Needs => "needs",
@@ -283,7 +285,12 @@ fn dependency_blocked_mark(task: &TaskRecord, terminal: &BTreeSet<String>) -> Op
         .flatten()
 }
 
-fn notable_state(task: &TaskRecord, dependency_blocked: Option<u64>) -> Option<(State, u64)> {
+fn notable_state(
+    task: &TaskRecord,
+    dependency_blocked: Option<u64>,
+    reader: &str,
+    session: Option<&str>,
+) -> Option<(State, u64)> {
     match task.status {
         TaskStatus::Done => return Some((State::Done, mark_of(task, MARK_STATUS))),
         TaskStatus::Canceled => return None,
@@ -304,12 +311,20 @@ fn notable_state(task: &TaskRecord, dependency_blocked: Option<u64>) -> Option<(
             return Some((state, report.updated_at));
         }
     }
-    (task.status == TaskStatus::Blocked).then(|| {
-        (
+    match task.status {
+        TaskStatus::Blocked => Some((
             State::Blocked,
             dependency_blocked.unwrap_or_else(|| mark_of(task, MARK_STATUS)),
-        )
-    })
+        )),
+        TaskStatus::Open if task.claimed_by.is_none() => task
+            .assignees
+            .iter()
+            .filter(|id| *id == reader || Some(id.as_str()) == session)
+            .map(|id| mark_of(task, &format!("{MARK_ASSIGNED}{id}")))
+            .max()
+            .map(|at| (State::Assigned, at.max(mark_of(task, MARK_STATUS)))),
+        _ => None,
+    }
 }
 
 fn mentions(text: &str, reader: &str) -> bool {
@@ -340,6 +355,9 @@ fn observe(
     let mut next = Cursor::new();
     let mut changes = Vec::new();
     let mut claims = Vec::new();
+    let session = std::env::var("TM_WAIT_SESSION")
+        .ok()
+        .or_else(crate::authorization::current_session);
     let (mut records, terminal) = snapshot(dir, lane)?;
     records.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
     let from_reader =
@@ -349,7 +367,7 @@ fn observe(
         .map(|task| {
             let previous = seen.get(&task.id);
             let dependency_blocked = dependency_blocked_mark(&task, &terminal);
-            let state = notable_state(&task, dependency_blocked);
+            let state = notable_state(&task, dependency_blocked, reader, session.as_deref());
             let state_change = state.filter(|(kind, at)| {
                 previous
                     .and_then(|p| p.state)
@@ -394,7 +412,8 @@ fn observe(
             let notes: Vec<_> = log
                 .entries
                 .into_iter()
-                .filter(|(id, _)| !from_reader(id) && unread(id))
+                // the row names only its newest flushed notes; an older one the log holds is history.
+                .filter(|(id, _)| ids.contains(id) && unread(id))
                 .map(|(_, text)| BoardNote {
                     mentioned: mentions(&text, reader),
                     text,
@@ -462,15 +481,17 @@ impl BoardChange {
     }
 
     fn asks_reader(&self) -> bool {
-        matches!(self.state, Some(State::Blocked | State::Needs))
-            || self.notes.iter().any(|note| {
-                note.mentioned
-                    || note.text.lines().any(|line| {
-                        line.trim_start()
-                            .get(.."blocker:".len())
-                            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("blocker:"))
-                    })
-            })
+        matches!(
+            self.state,
+            Some(State::Assigned | State::Blocked | State::Needs)
+        ) || self.notes.iter().any(|note| {
+            note.mentioned
+                || note.text.lines().any(|line| {
+                    line.trim_start()
+                        .get(.."blocker:".len())
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("blocker:"))
+                })
+        })
     }
 }
 
@@ -538,32 +559,31 @@ fn idle_workers_with_snapshot(
     let Some(rows) = snapshot["sessions"].as_array() else {
         return String::new();
     };
-    render_idle_workers(
+    let candidates = idle_worker_candidates(
         root,
         rows.iter()
             .filter_map(|row| BoardSession::deserialize(row).ok()),
-        claims,
         now_ms(),
         idle_after_ms,
-    )
+    );
+    render_idle_workers(confirm_idle_workers(candidates), claims, idle_after_ms)
 }
 
-fn render_idle_workers(
+fn idle_worker_candidates(
     root: &str,
     rows: impl IntoIterator<Item = BoardSession>,
-    claims: &[BoardClaim],
     now: u64,
     idle_after_ms: u64,
-) -> String {
-    let rows: HashMap<_, _> = rows.into_iter().map(|row| (row.id.clone(), row)).collect();
+) -> Vec<(BoardSession, u64)> {
+    let mut rows: HashMap<_, _> = rows.into_iter().map(|row| (row.id.clone(), row)).collect();
     let edges: Vec<_> = rows
         .values()
         .map(|row| (row.id.as_str(), row.parent_id.as_deref()))
         .collect();
-    let mut idle: Vec<_> = crate::session::descendant_depths(root, &edges)
+    crate::session::descendant_depths(root, &edges)
         .into_iter()
         .filter_map(|(id, _)| {
-            let row = &rows[&id];
+            let row = rows.remove(&id)?;
             let age = now.saturating_sub(row.last_state_change_ms);
             let live = match row.liveness.as_ref() {
                 Some(liveness) => {
@@ -583,11 +603,53 @@ fn render_idle_workers(
                 && age >= idle_after_ms)
                 .then_some((row, age))
         })
-        .collect();
+        .collect()
+}
+
+fn confirm_idle_workers(candidates: Vec<(BoardSession, u64)>) -> Vec<(BoardSession, u64)> {
+    if candidates.is_empty() {
+        return candidates;
+    }
+    let budget = Duration::from_secs(3);
+    let deadline = Instant::now() + budget;
+    let Ok(client) =
+        crate::commands::federated::DaemonClient::load_fleet_with_timeout(Some(budget))
+    else {
+        return Vec::new();
+    };
+    std::thread::scope(|scope| {
+        let client = &client;
+        let probes: Vec<_> = candidates
+            .into_iter()
+            .map(|candidate| {
+                scope.spawn(move || {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    (!remaining.is_zero()
+                        && crate::commands::wait::fleet_confirms_no_wait(
+                            client,
+                            &candidate.0.id,
+                            remaining,
+                        ))
+                    .then_some(candidate)
+                })
+            })
+            .collect();
+        probes
+            .into_iter()
+            .filter_map(|probe| probe.join().ok().flatten())
+            .collect()
+    })
+}
+
+fn render_idle_workers(
+    mut idle: Vec<(BoardSession, u64)>,
+    claims: &[BoardClaim],
+    idle_after_ms: u64,
+) -> String {
     if idle.is_empty() {
         return String::new();
     }
-    idle.sort_unstable_by_key(|(row, age)| (std::cmp::Reverse(*age), &row.id));
+    idle.sort_unstable_by(|(a, age_a), (b, age_b)| age_b.cmp(age_a).then_with(|| a.id.cmp(&b.id)));
     let mut output = format!("idle >= {}:\n", crate::commands::format_age(idle_after_ms));
     for (row, age) in idle {
         let slug = row.slug.as_deref().unwrap_or(&row.id);
@@ -952,6 +1014,24 @@ mod tests {
             assert_eq!(changes[0].notes[0].text, text);
             assert!(board_wake_due(&changes, true, 0));
             assert!(seen[&lane.id].notes.contains(note_id));
+
+            write_json(
+                &archive.join("t-lane.json"),
+                BTreeMap::from([
+                    (note_id, text),
+                    ("00000000000000000100:0:fixture", "blocker: old"),
+                ]),
+            )
+            .unwrap();
+            lane.extra.insert(
+                format!("{TASK_NOTE_PREFIX}00000000000000000300:2:fixture"),
+                "next".into(),
+            );
+            write_record(dir.path(), &lane).unwrap();
+
+            let (_, changes, _) = observe(dir.path(), &lane.id, "lead", &seen, None).unwrap();
+            assert_eq!(changes[0].notes.len(), 1);
+            assert_eq!(changes[0].notes[0].text, "next");
         }
 
         {
@@ -1007,8 +1087,9 @@ mod tests {
                 task: "t-current".to_owned(),
                 session: "nested".to_owned(),
             }];
+            let idle = idle_worker_candidates("lead", rows, now, TEST_IDLE_WORKER_MS);
             assert_eq!(
-                render_idle_workers("lead", rows, &claims, now, TEST_IDLE_WORKER_MS),
+                render_idle_workers(idle, &claims, TEST_IDLE_WORKER_MS),
                 "idle >= 50m:\n  worker-nested (nested)  50m00s  t-current\n"
             );
         }
@@ -1027,6 +1108,7 @@ mod tests {
             let blocker_a = make("t-blocker-a", Some(&lane.id));
             let blocker_b = make("t-blocker-b", Some(&lane.id));
             let mut child = make("t-child", Some(&lane.id));
+            child.assignees.push("worker".into());
             child.status = TaskStatus::InProgress;
             child.field_marks.insert(MARK_STATUS.into(), 100);
             child
@@ -1124,22 +1206,23 @@ mod tests {
             let reported_path = private_path("reported", (&lane.id, "lead")).unwrap();
             write_json(&reported_path, &seen_partial).unwrap();
             write_json(&readers_path, &unblocked).unwrap();
-            let t_old = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000);
-            let t_new = std::time::UNIX_EPOCH + std::time::Duration::from_secs(2_000);
-            fs::OpenOptions::new()
-                .write(true)
-                .open(&reported_path)
-                .unwrap()
-                .set_modified(t_old)
-                .unwrap();
-            fs::OpenOptions::new()
-                .write(true)
-                .open(&readers_path)
-                .unwrap()
-                .set_modified(t_new)
-                .unwrap();
+            for (path, seconds) in [(&reported_path, 1000), (&readers_path, 2000)] {
+                fs::File::options()
+                    .write(true)
+                    .open(path)
+                    .unwrap()
+                    .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(seconds))
+                    .unwrap();
+            }
             let merged = load_watch_cursor(&readers_path, &reported_path, None).unwrap();
             assert_eq!(merged[&child.id].state, None);
+            let (seen, changes, _) =
+                observe(dir.path(), &lane.id, "worker", &merged, None).unwrap();
+            assert_eq!(changes[0].state, Some(State::Assigned));
+            assert!(!board_wake_due(&changes, false, 0));
+            assert!(board_wake_due(&changes, true, 0));
+            let (_, repeated, _) = observe(dir.path(), &lane.id, "worker", &seen, None).unwrap();
+            assert!(repeated.is_empty());
         }
     }
 }

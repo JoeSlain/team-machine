@@ -1,7 +1,7 @@
 import type { components } from '../../../packages/client/src/api-types'
 import type { ShareImageDimensions } from './types'
 import type { Attachment } from '../../interface/tm/composerModel'
-import { workspacePath, workspaceReadQuery, type WorkspaceReadOptions } from '../workspace/workspacePath'
+import { workspacePath } from '../workspace/workspacePath'
 import { apiErrorDetail, TeamMachineHttpError } from './apiError'
 import { envValue } from './env'
 import { frozenDemo, frozenResponse, requireLiveTransport } from './frozenDemo'
@@ -53,6 +53,8 @@ export type ApiRunnerOptionChoice = {
   label: string
   description?: string | null
   compact_at?: number | null
+  starts_at?: string
+  new_chat?: boolean
   compatible_with: Record<string, ApiRunnerOptionValue[]>
 }
 export type ApiRunnerOptionSchema = {
@@ -192,6 +194,7 @@ export type ApiProviderCapabilityEntry = {
     answers?: ApiCapabilityFact
     commands?: ApiCapabilityFact
     terminal_input?: ApiCapabilityFact
+    settings?: ApiCapabilityFact
   }
   history?: {
     resume?: ApiCapabilityFact & { cursor_kind?: string; fallback?: string }
@@ -240,6 +243,8 @@ export type ApiProviderCapabilityCatalog = {
 }
 
 export type ApiSessionCapabilityReceipt = {
+  launch_parent?: string
+  holder?: string
   schema: number
   route_id?: string
   machine_id: string
@@ -278,6 +283,9 @@ export type ApiAgent = {
   runners: string[]
   default_runner?: string | null
   option_defaults: Record<string, ApiRunnerOptionValue>
+  // what its own definition names to run on, in order; absent from a daemon that cannot save it
+  who?: string[]
+  effort_level?: string | null
   lifecycle: {
     activation: string
     placement: string
@@ -323,6 +331,8 @@ export type ApiAgentCatalog = {
   // configured order. absent or empty hides the choice.
   execution_local_label?: string
   execution_targets?: ApiExecutionTarget[]
+  // the model that answers multiple-choice questions, absent when none is set up
+  decision_model?: { model?: string | null; custom: boolean; channels?: Record<string, Record<string, string>> } | null
   provider_capabilities?: ApiProviderCapabilityCatalog
   provider_account_refusals?: Record<string, Record<string, string>>
   // the configured app dock (presentation.dock in engine.yaml); empty or absent
@@ -418,12 +428,20 @@ export type ApiWorkflowStartBody = {
   composer_text?: string
   args: Record<string, string>
 }
+export type ApiWidgetActionBody = {
+  scope: string
+  plugin: string
+  action: string
+  args: Record<string, string>
+}
 export type ApiSpeechConfig = {
   stt_engine: 'system-speech' | 'parakeet-ultra' | 'phonon-2'
   transcription_model?: string | null
   whisper_model_base_url?: string | null
   language?: string | null
   custom_dictionary: string[]
+  // `<provider>/<model>` that tidies dictation; unset leaves it as heard
+  cleanup_model?: string | null
 }
 export type ApiAccountProviderName = 'claude' | 'codex'
 // mirrors AccountStatus in src/accounts.rs. `low` means usable but under the
@@ -450,12 +468,14 @@ export type ApiAccountStatusSnapshot = {
   } | null
   credits_balance?: number | null
   available_usage_resets?: number | null
+  usage_reset_expires_at_ms?: number | null
   available_primary_percent?: number | null
   available_secondary_percent?: number | null
   primary_used_percent?: number | null
   secondary_used_percent?: number | null
   primary_reset_at_ms?: number | null
   secondary_reset_at_ms?: number | null
+  secondary_window_ms?: number | null
   reset_at_ms?: number | null
   last_checked_ms?: number | null
   last_success_ms?: number | null
@@ -468,6 +488,8 @@ export type ApiAccountStatusSnapshot = {
     reset_at_ms: number | null
   }[]
   disabled_agents?: string[]
+  // signs in with an API key: it bills per use and has no plan limits
+  api_key?: boolean
 }
 export type ApiAccountProvider = {
   provider: ApiAccountProviderName | string
@@ -534,14 +556,17 @@ export type ApiTimelineEntry = {
   deletions?: number
   tool_call_id?: string
   options?: { label: string; description?: string }[]
+  steps?: import('./types').PlanStep[]
   marker?: string
   activity_count?: number
   activity_summary?: import('./types').ActivityGroupSummaryCounts
   activity_items?: {
     id: string
+    call_id?: string
     kind: 'tool' | 'file'
     title: string
     body?: string
+    description?: string
     status?: string
     output?: string
     status_detail?: string
@@ -662,6 +687,7 @@ export type ApiLaunchSpec = {
   executionTarget?: string
   promptOverride?: string | null
   slug?: string | null
+  chatName?: string
   compactAt?: number
   effortLevel?: string
   worktree?: string
@@ -685,8 +711,14 @@ export type ApiSpawnSessionResponse = {
   pending?: boolean
 }
 export type ApiRespawnRequest = ApiLaunchSpec & {
+  // the session's machine holds the replacement until this turn ends, or drops the one it holds
+  atTurnEnd?: ApiHandoffFidelity | 'cancel'
   resumeMode?: 'check' | 'summary'
   resume: boolean
+  // carry on in a new chat from just before the message at this position. the new
+  // one takes over from this chat unless keepOriginal leaves both.
+  forkBefore?: number
+  keepOriginal?: boolean
   // the person confirmed the resume check: native resume proceeds despite the
   // reason instead of falling back to a summary prompt that starts a turn.
   confirmResume?: boolean
@@ -712,6 +744,7 @@ export type ApiResumeCheck = {
 export type ApiSessionSettingsOptions = {
   runner: string
   options?: Record<string, ApiRunnerOptionValue>
+  interrupt?: boolean
 }
 export type ApiSessionSettingsResponse = {
   runner: string
@@ -726,6 +759,9 @@ export function apiRespawnSessionBody(options: ApiRespawnRequest) {
     resume: options.resume,
     ...(options.resumeMode ? { resume_mode: options.resumeMode } : null),
     ...(options.confirmResume ? { confirm_resume: true } : null),
+    ...(options.forkBefore === undefined ? null : { fork_before: options.forkBefore }),
+    ...(options.keepOriginal ? { keep_original: true } : null),
+    ...(options.atTurnEnd ? { at_turn_end: options.atTurnEnd } : null),
     ...(options.handoff ? { handoff: options.handoff } : null),
     ...(options.idle ? { idle: true } : null),
     ...(options.targetMachine ? { target_machine: options.targetMachine } : null),
@@ -758,6 +794,7 @@ function apiLaunchSpecBody(options: ApiLaunchSpec): Partial<components['schemas'
     executionTarget,
     promptOverride,
     slug,
+    chatName,
     requestId,
     compactAt,
   } = options
@@ -784,6 +821,7 @@ function apiLaunchSpecBody(options: ApiLaunchSpec): Partial<components['schemas'
     ...(executionTarget ? { execution_target: executionTarget } : null),
     ...(promptOverride ? { prompt_override: promptOverride } : null),
     ...(slug ? { slug } : null),
+    ...(chatName ? { chat_name: chatName } : null),
     ...(compactAt ? { compact_at: compactAt } : null),
   }
 }
@@ -798,6 +836,11 @@ export function apiSpawnBody(options: ApiSpawnRequest = {}) {
     ...(env ? { env } : null),
     ...(summarizerDisabled !== undefined ? { summarizer_disabled: summarizerDisabled } : null),
   }
+}
+
+// /api/spawn keys its durable receipt by launch_token, including through the cloud sidecar.
+export function apiLocalSpawnBody({ requestId = randomID(), ...options }: ApiSpawnRequest & { cwd: string }) {
+  return { ...apiSpawnBody(options), launch_token: `lt-${requestId}` }
 }
 
 export type ApiHandoffFidelity = 'summary' | 'full'
@@ -925,6 +968,8 @@ export type ApiSessionGitActivity = {
 export type ApiCommitDiff = {
   sha: string
   subject: string
+  // Team Machine sessions its trailers name.
+  sessions?: string[]
   repo_root: string
   files: ApiChangeSet['files']
 }
@@ -1058,14 +1103,16 @@ export function isUnconfirmedWorktreeLaunch(error: unknown): boolean {
   return error instanceof TypeError || (error instanceof Error && error.message.startsWith('request timed out'))
 }
 
-// the session id of a spawn the daemon accepted but is still starting past its
-// HTTP budget (deadline_exceeded envelope data). absent for every real refusal.
-function pendingSpawnSessionId(error: unknown) {
-  if (!(error instanceof TeamMachineHttpError) || error.status !== 504) return undefined
-  const envelope = error.body as { error?: { code?: unknown; data?: { pending_session_id?: unknown } } } | null
-  if (envelope?.error?.code !== 'deadline_exceeded') return undefined
-  const id = envelope.error.data?.pending_session_id
-  return typeof id === 'string' && id ? id : undefined
+// a token alone is still unconfirmed. only a session id can take over the pending chat.
+function pendingSpawnResponse(error: unknown): ApiSpawnSessionResponse {
+  if (error instanceof TeamMachineHttpError && error.status === 504) {
+    const envelope = error.body as { error?: { code?: unknown; data?: { pending_session_id?: unknown } } } | null
+    const id = envelope?.error?.data?.pending_session_id
+    if (envelope?.error?.code === 'deadline_exceeded' && typeof id === 'string' && id.trim()) {
+      return { session_id: id, pending: true }
+    }
+  }
+  throw error
 }
 
 const MAX_ATTACHMENT_BYTES = 1024 * 1024 * 1024
@@ -1147,6 +1194,10 @@ export class TeamMachineClient {
   readonly pin?: string
   private readonly route: 'active' | 'daemon'
 
+  async invitePerson(name: string, scope?: string) {
+    return this.post<{ link: string }>('/api/access', { op: 'invite', name, scope, level: 'read' })
+  }
+
   async appendFleetPolicy(draft: PolicyDraft) {
     return this.post<PolicyUpdate>('/api/fleet/policies', draft)
   }
@@ -1159,14 +1210,14 @@ export class TeamMachineClient {
     this.route = route
   }
 
-  wsUrl() {
+  wsUrl(path = '/ws', query: Record<string, string> = {}) {
     requireLiveTransport()
     if (this.route === 'active') requireDaemonConnection('daemon WebSocket')
     // RN's URL has getter-only `protocol`/`pathname` (assignment throws), so build
     // the ws/wss URL by string transform instead of mutating a URL object. The WS
     // handshake can't carry headers, so token + tunnel PIN both ride the query.
-    const wsBase = this.baseUrl.replace(/^http/, 'ws') + '/ws'
-    const params: string[] = []
+    const wsBase = this.baseUrl.replace(/^http/, 'ws') + path
+    const params = Object.entries(query).map(([key, value]) => `${key}=${encodeURIComponent(value)}`)
     if (this.token) params.push(`access_token=${encodeURIComponent(this.token)}`)
     if (this.pin) params.push(`agentbus_pin=${encodeURIComponent(this.pin)}`)
     return params.length ? `${wsBase}?${params.join('&')}` : wsBase
@@ -1188,6 +1239,26 @@ export class TeamMachineClient {
     return this.get<ApiFleetEndpoints>('/api/fleet/endpoints', init)
   }
 
+  async phonePairing(start: boolean, signal: AbortSignal) {
+    return this.post<{ status: 'starting' } | { status: 'ready'; qr_png: string }>(
+      '/api/connect-profile',
+      { start },
+      { signal },
+    )
+  }
+
+  async approveTrustedDevice(requestId: string, fingerprint: string, pin?: string) {
+    return this.post<void>(
+      `/api/cloud/trusted-devices/requests/${encodeURIComponent(requestId)}`,
+      { fingerprint, pin },
+      { timeoutMs: 60_000 },
+    )
+  }
+
+  async startTunnel() {
+    return this.post<void>('/api/tunnel', undefined, { timeoutMs: 45_000 })
+  }
+
   async startWorkflow(sessionId: string, body: ApiWorkflowStartBody) {
     return this.post<ApiWorkflowRun>(
       `/api/sessions/${encodeURIComponent(sessionId)}/workflow-runs`,
@@ -1206,9 +1277,9 @@ export class TeamMachineClient {
     return this.put<ApiSpeechConfig>('/api/config/speech', config)
   }
 
-  // turns a shipped schedule or a model on or off in the config tree
-  async saveTreeEnabled(folder: 'schedules' | 'models', name: string, enabled: boolean) {
-    return this.put<{ publish_required: boolean }>(`/api/config/${folder}/${encodeURIComponent(name)}`, { enabled })
+  // saves one setting of a schedule, model or agent in the config tree
+  async saveTreeSetting(folder: 'schedules' | 'models' | 'agents', name: string, change: import('./fleetPolicy').TreeSetting) {
+    return this.put<{ publish_required: boolean }>(`/api/config/${folder}/${encodeURIComponent(name)}`, change)
   }
 
   async refreshLocalHealth() {
@@ -1234,8 +1305,21 @@ export class TeamMachineClient {
     return this.delete<void>(`/api/messenger/accounts/${encodeURIComponent(id)}`)
   }
 
+  // runs a widget's declared action script on this daemon
+  async runWidgetAction(body: ApiWidgetActionBody) {
+    return this.post<Record<string, never>>('/api/plugins/actions', body)
+  }
+
   async scanLocalServers() {
     return this.post<ApiLocalServerRecord[]>('/api/local-servers/scan', undefined)
+  }
+
+  async changeMachine<T>(action: 'invite' | 'invite/status' | 'join' | 'rename' | 'update', body: unknown) {
+    return this.post<T>('/api/network/' + action, body, { timeoutMs: 180_000, redirect: 'error', cache: 'no-store' })
+  }
+
+  async accountLogin<T>(body: unknown, signal?: AbortSignal) {
+    return this.post<T>('/api/accounts/login', body, { signal, timeoutMs: 310_000, redirect: 'error', cache: 'no-store' })
   }
 
   async refreshAccountUsage({ provider, account }: { provider: string; account: string }) {
@@ -1301,6 +1385,26 @@ export class TeamMachineClient {
       : this.get<ApiChangeSet>(`${endpoint}${query}`, { signal })
   }
 
+  // what one tool call printed. pass the version already on screen to hold the
+  // read until a running call prints more.
+  async toolOutput(sessionId: string, callId: string, seen?: string, signal?: AbortSignal) {
+    const path = `/api/sessions/${encodeURIComponent(sessionId)}/output`
+    const query = `?${new URLSearchParams({ call_id: callId, ...(seen && { seen }) })}`
+    type Read = components['schemas']['ToolOutputRead'] | null
+    return cloudConnectionMode() === 'edge'
+      ? fetchActiveCloudSessionJSON<Read>({ sessionID: sessionId, path, query, signal })
+      : this.get<Read>(`${path}${query}`, { signal })
+  }
+
+  // a `tm app secret --show` value, fetched only when the owner reveals, copies or opens it.
+  async shownSecret(sessionId: string, itemId: string) {
+    const path = `/api/sessions/${encodeURIComponent(sessionId)}/secrets/${encodeURIComponent(itemId)}`
+    type Shown = { value: string }
+    return cloudConnectionMode() === 'edge'
+      ? fetchActiveCloudSessionJSON<Shown>({ sessionID: sessionId, path, query: '' })
+      : this.get<Shown>(path)
+  }
+
   async worktreeGit(id: string, limit = 12, init: RequestInit = {}, remote = false) {
     // a cold remote read waits up to the daemon's own 30s bound; the 12s
     // default gave up first and stranded the Code tab on a timeout error
@@ -1317,18 +1421,8 @@ export class TeamMachineClient {
       ...options,
       requestId: options.requestId ?? randomID(),
     })
-    const send = async (timeoutMs: number) => {
-      try {
-        return await this.post<ApiWorktreeSpawnResponse>(path, body, { timeoutMs })
-      } catch (error) {
-        // a 504 carrying pending_session_id means the daemon accepted this
-        // request and is still starting that session: resolve to it. replaying
-        // the request would only return the same pending answer.
-        const sessionId = pendingSpawnSessionId(error)
-        if (sessionId) return { session_id: sessionId }
-        throw error
-      }
-    }
+    const send = (timeoutMs: number) =>
+      this.post<ApiWorktreeSpawnResponse>(path, body, { timeoutMs }).catch(pendingSpawnResponse)
     try {
       return await send(20_000)
     } catch (error) {
@@ -1341,11 +1435,8 @@ export class TeamMachineClient {
   }
 
   async spawnSession(options: ApiSpawnRequest & { cwd: string }) {
-    return this.post<ApiSpawnSessionResponse>(
-      '/api/spawn',
-      apiSpawnBody({ ...options, requestId: undefined }),
-      { timeoutMs: 60_000 }
-    )
+    return this.post<ApiSpawnSessionResponse>('/api/spawn', apiLocalSpawnBody(options), { timeoutMs: 60_000 })
+      .catch(pendingSpawnResponse)
   }
 
   async spawnMachineCommand(machineId: string, body: Record<string, unknown>) {
@@ -1465,10 +1556,8 @@ export class TeamMachineClient {
   }
 
   // a checkout folder's entries (`tree`) or one file's text (`source`).
-  async workspaceRead(projectId: string, path: string, content: 'tree' | 'source', options?: WorkspaceReadOptions) {
-    const response = await this.requestResponse(
-      `/api/share/view/${workspacePath(path)}?${workspaceReadQuery(projectId, content, options)}`,
-    )
+  async workspaceRead(path: string, query: URLSearchParams) {
+    const response = await this.requestResponse(`/api/share/view/${workspacePath(path)}?${query}`)
     return response.text()
   }
 

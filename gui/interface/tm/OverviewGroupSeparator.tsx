@@ -1,8 +1,12 @@
-import { One, style } from 'one'
+import { IS_MOBILE } from '~/features/tm/platform'
+import { One, style, systemColor } from 'one'
+import { iOS } from 'one/ios'
 import * as UI from 'one/ui'
 import { Skinned } from 'one/skin'
 import { memo, useCallback, useContext } from 'react'
-import { ChevronRight } from '~/interface/icons/lucide'
+import { grantsFor, useAccess } from '~/features/tm/access/access'
+import { openPeopleSheet } from './access/PeopleSheet'
+import { ChevronRight, Users } from '~/interface/icons/lucide'
 import { ink } from '~/interface/ink'
 import { GROUP_SEPARATOR_HEIGHT } from './overviewGridNativeConstants'
 import type { OverviewListGroupItem } from './overviewGridNativeTypes'
@@ -26,10 +30,10 @@ const desktopGroupHeader = style(row, {
 })
 const desktopGroupText = style(textSize.true, {
   fontFamily: 'system-ui',
-  fontSize: 11,
-  lineHeight: '13px',
-  fontWeight: '600',
-  color: ink.secondary,
+  fontSize: 12,
+  lineHeight: '16px',
+  fontWeight: '500',
+  color: ink.tertiary,
 })
 const desktopGroupName = style(desktopGroupText, fill, singleLine)
 const desktopGroupCount = style(desktopGroupText, { fontWeight: '400', fontVariantNumeric: 'tabular-nums' })
@@ -42,6 +46,9 @@ const mobileGroupHeader = style(row, {
   alignSelf: 'stretch',
   alignItems: 'center',
   justifyContent: 'space-between',
+})
+const projectTrigger = style(row, fill, {
+  alignItems: 'center', gap: 5, minWidth: 0,
 })
 const groupLabel = style(textSize[2], fill, singleLine, {
   position: 'relative',
@@ -115,14 +122,17 @@ function useRowsEdge() {
 // as a disclosure row carries its value
 export const OverviewGroupSeparator = memo(function OverviewGroupSeparator({
   name,
+  owner,
   id,
   workspaceGroupKey,
+  projectId,
+  topPadding = 0,
   onNewChat,
   canCreateChat: canCreateChatTarget,
   collapsed = false,
   count,
   onToggleCollapsed,
-}: Pick<OverviewListGroupItem, 'id' | 'name' | 'themeName' | 'workspaceGroupKey' | 'collapsed' | 'count'> & {
+}: Pick<OverviewListGroupItem, 'id' | 'name' | 'owner' | 'projectId' | 'topPadding' | 'themeName' | 'workspaceGroupKey' | 'collapsed' | 'count'> & {
   onNewChat?: (workspaceGroupKey: string) => void
   canCreateChat: boolean
   onToggleCollapsed: (id: string) => void
@@ -139,6 +149,10 @@ export const OverviewGroupSeparator = memo(function OverviewGroupSeparator({
     onNewChat(workspaceGroupKey)
   }, [workspaceGroupKey, onNewChat])
   const expandLabel = count ? `Expand ${name}, ${count} hidden` : `Expand ${name}`
+  const project = projectId && 'project:' + projectId
+  const access = useAccess()
+  const badge = owner || (project && grantsFor(access, project).length)
+    ? <Users size={14} color="color9" aria-label={owner ? `Shared by ${owner}` : 'Shared project'} /> : null
   if (!OVERVIEW_TOUCH_ROWS) {
     return (
       <Skinned skin={groupSkin} {...desktopGroupHeader} style={skinId === 'retro' ? RETRO_EDGE : undefined} data-testid={`overview-group:${id}`}>
@@ -153,6 +167,7 @@ export const OverviewGroupSeparator = memo(function OverviewGroupSeparator({
         >
           {name}
         </UI.Button>
+        {badge}
         {collapsed ? (
           <UI.Button
             {...groupExpandButton}
@@ -180,28 +195,36 @@ export const OverviewGroupSeparator = memo(function OverviewGroupSeparator({
     )
   }
 
-  return (
-    <Skinned skin={groupSkin} {...mobileGroupHeader} style={rowsEdge} data-testid={`overview-group:${id}`}>
-      <UI.Button {...groupLabel} skin={groupTitleSkin} onClick={toggleCollapsed} nativeButton={false} render={<span />}
-        aria-label={collapsed ? expandLabel : `Collapse ${name}`} aria-expanded={!collapsed}>
-        {name}
-      </UI.Button>
+  const header = (
+    <Skinned
+      skin={groupSkin}
+      {...mobileGroupHeader}
+      style={{ height: GROUP_SEPARATOR_HEIGHT + topPadding, paddingTop: 8 + topPadding, ...rowsEdge }}
+      data-testid={`overview-group:${id}`}
+      role="button"
+      onClick={toggleCollapsed}
+      aria-label={collapsed ? expandLabel : `Collapse ${name}`}
+      aria-expanded={!collapsed}
+    >
+      <div {...projectTrigger}>
+        {badge}
+        {project && One.platform === 'ios' ? (
+          <iOS.Text text={name} swiftStyle={{
+            fontSize: 13, fontWeight: 'semibold', foregroundStyle: systemColor.secondaryLabel, lineLimitWithOptionalInt: 1,
+          }} />
+        ) : <Skinned as="span" skin={groupTitleSkin} {...groupLabel}>{owner && name !== `From ${owner}` ? `${name} from ${owner}` : name}</Skinned>}
+      </div>
       {collapsed ? (
-        <UI.Button
-          {...groupExpandButton}
-          data-testid={`overview-group-expand:${id}`}
-          onClick={toggleCollapsed}
-          aria-label={expandLabel}
-        >
+        <div {...groupExpandButton} data-testid={`overview-group-expand:${id}`}>
           {count ? <span {...groupCount}>{count}</span> : null}
           <ChevronRight size={12} color="color9" />
-        </UI.Button>
+        </div>
       ) : null}
       {canCreateChat ? (
         <UI.Button
           {...(collapsed ? groupPlusButtonCollapsed : groupPlusButton)}
           data-testid={`overview-group-plus:${id}`}
-          onClick={startNewChat}
+          onClick={(event) => { event.stopPropagation(); startNewChat() }}
           aria-label={`New chat in ${name}`}
           style={{ marginRight: 2 }}
         >
@@ -211,5 +234,20 @@ export const OverviewGroupSeparator = memo(function OverviewGroupSeparator({
         </UI.Button>
       ) : null}
     </Skinned>
+  )
+  if (!project || !IS_MOBILE) return header
+  return (
+    <UI.ContextMenu.Root>
+      <UI.ContextMenu.Trigger>{header}</UI.ContextMenu.Trigger>
+      <UI.ContextMenu.Popup>
+        <UI.ContextMenu.Group>
+          <UI.ContextMenu.GroupLabel>{name}</UI.ContextMenu.GroupLabel>
+          <UI.ContextMenu.Item label="People…" onClick={() => openPeopleSheet({ id: project, title: name, kind: 'project', helpers: false })}>
+            <UI.ContextMenu.ItemIcon ios={{ name: 'person.2' }} />
+            People…
+          </UI.ContextMenu.Item>
+        </UI.ContextMenu.Group>
+      </UI.ContextMenu.Popup>
+    </UI.ContextMenu.Root>
   )
 })

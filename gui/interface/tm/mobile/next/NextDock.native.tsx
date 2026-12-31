@@ -1,0 +1,217 @@
+import { One, style, systemColor, useIsFocused, useRouter, useWindowSize, type Href, type SFSymbolName } from 'one'
+import { iOS } from 'one/ios'
+import * as UI from 'one/ui'
+import { Activity, useCallback, useLayoutEffect, useRef, useState } from 'react'
+import { DOCK_SHEET_MIN, DOCK_SHEET_MIN_HEIGHT, DockSheetContent, setDockSheetDetent, useDockSheetDetent } from './DockSheet.native'
+import { column, fill, row } from '~/interface/layout'
+import { useDockBesideChat } from './dockSheetColumn'
+import { BoardTasks } from './BoardTasks.native'
+import { CodeView } from './CodeView.native'
+import { Fleet } from './Fleet.native'
+import { FeedList } from './FeedList.native'
+import { SheetStack } from './SheetStack.native'
+import { WidgetDashboard } from './widgets/WidgetDashboard.native'
+import { WidgetPageList } from './widgets/WidgetPageScreen.native'
+import { useSize } from '~/interface/useSize'
+import { reselectTab } from '../tabReselect'
+
+// the phone's dock: its places, a page of icons per swipe. a chat's dock
+// (FocusedChat) adds that chat's own views as a last page.
+export type DockId = 'home' | 'dashboard' | 'tasks' | 'code' | 'fleet' | 'automations'
+type DockItem = { id: DockId; label: string; symbol: string; selectedSymbol?: string; href: Href }
+
+const DOCK_ITEMS: readonly DockItem[] = [
+  { id: 'home', label: 'Home', symbol: 'bubble.left.and.bubble.right', selectedSymbol: 'bubble.left.and.bubble.right.fill', href: '/' },
+  { id: 'dashboard', label: 'Dashboard', symbol: 'gauge.with.dots.needle.67percent', href: '/dashboard' },
+  { id: 'tasks', label: 'Tasks', symbol: 'checklist', href: '/tasks' },
+  { id: 'code', label: 'Code', symbol: 'chevron.left.forwardslash.chevron.right', href: '/code' },
+  { id: 'fleet', label: 'Fleet', symbol: 'server.rack', href: '/fleet' },
+  { id: 'automations', label: 'Automations', symbol: 'clock.arrow.2.circlepath', href: '/widget/automations' },
+]
+const PAGE = 5
+const DOCK_PAGES = [DOCK_ITEMS.slice(0, PAGE), DOCK_ITEMS.slice(PAGE)]
+const RESELECT_TAB = { home: 'chats', dashboard: 'dashboard', tasks: 'tasks', code: 'code', fleet: 'fleet', automations: 'dashboard' } as const
+
+const Swift = iOS
+const VIEW_BAR_HEIGHT = 44
+const BAR_TOP = 5
+const BAR_BOTTOM = 4
+export const DOCK_MIN_HEIGHT = DOCK_SHEET_MIN_HEIGHT
+// the floating sheet's side inset at its resting height
+export const DOCK_SIDE_INSET = 28
+// how far the iPhone's resting sheet's top sits below the safe area plus its detent
+export const DOCK_SAFE_AREA_OVERLAP = One.platform === 'ios' ? 14 : 0
+const DOCK_MIN = DOCK_SHEET_MIN
+
+// a touch-down names the icon the finger started on, so a drag that raises
+// the sheet opens on it.
+function DockRow({ selected, onPressStart, onPress }: {
+  selected: DockId | undefined
+  onPressStart: (item: DockItem) => void
+  onPress: (item: DockItem) => void
+}) {
+  const [width, setWidth] = useState(useWindowSize().width)
+  const measure = useSize((next) => { if (next) setWidth(Math.floor(next)) })
+  return (
+    <div ref={measure} {...pager}>
+      <UI.Scroll axis="x" paging showsHorizontalScrollIndicator={false} style={PAGER}>
+        {DOCK_PAGES.map((page, index) => (
+          <div key={index} {...viewBar} role="tablist" style={{ width }}>
+            {page.map((item) => (
+              <DockButton key={item.id} item={item} selected={item.id === selected} onPressStart={onPressStart} onPress={onPress} />
+            ))}
+          </div>
+        ))}
+      </UI.Scroll>
+    </div>
+  )
+}
+
+function DockButton({ item, selected, onPressStart, onPress }: {
+  item: DockItem
+  selected: boolean
+  onPressStart: (item: DockItem) => void
+  onPress: (item: DockItem) => void
+}) {
+  return (
+    <div
+      {...viewButton}
+      data-testid={`next-dock-${item.id}`}
+      role="tab"
+      aria-label={item.label}
+      aria-selected={selected}
+      onPointerDown={() => onPressStart(item)}
+      onClick={() => onPress(item)}
+    >
+      <Swift.Image
+        systemName={(selected && item.selectedSymbol ? item.selectedSymbol : item.symbol) as SFSymbolName}
+        style={VIEW_SYMBOL}
+        swiftStyle={{
+          imageScale: 'medium',
+          fontSize: 19,
+          foregroundStyle: selected ? systemColor.label : systemColor.tertiaryLabel,
+          frameWithWidthAndHeightAndAlignment: { width: 28, height: 28, alignment: 'center' },
+        }}
+      />
+    </div>
+  )
+}
+
+// the phone's tab bar is the dock sheet (DockSheet.native.tsx). at rest it is the dock; a tap on a
+// page's icon raises that page full height over Chats, a drag up raises the page under the finger,
+// and a tap on a raised page's icon lowers it again.
+export function HomeDockSheet({ current, raise }: { current: DockId; raise: { id: DockId } | undefined }) {
+  const router = useRouter()
+  const detent = useDockSheetDetent()
+  const setDetent = setDockSheetDetent
+  const [view, setView] = useState<DockId>(current)
+  const [mounted, setMounted] = useState<readonly DockId[]>([])
+  // each new raise request raises its pane; one already seen at mount does not
+  const [raiseSeen] = useState(raise)
+  useLayoutEffect(() => {
+    if (!raise || raise === raiseSeen) return
+    setView(raise.id)
+    setDetent('large')
+  }, [raise, raiseSeen, setDetent])
+  const raised = detent !== DOCK_MIN
+  const beside = useDockBesideChat()
+  // a page opened from a raised pane (a chat, a task, a machine) pushes under the sheet, so the sheet lowers for it
+  const focused = useIsFocused()
+  const wasFocused = useRef(focused)
+  useLayoutEffect(() => {
+    if (wasFocused.current && !focused) setDetent(DOCK_MIN)
+    wasFocused.current = focused
+  }, [focused, setDetent])
+  // a pane mounts once raised, or on the touch-down that may drag it up
+  if (raised && !mounted.includes(view)) setMounted([...mounted, view])
+  const onPressStart = useCallback((item: DockItem) => {
+    // at rest the touch-down picks the page a drag will raise; a tap navigates instead.
+    if (detent !== DOCK_MIN) return
+    setView(item.id)
+    setMounted((list) => (list.includes(item.id) ? list : [...list, item.id]))
+  }, [detent])
+  const openRoute = useCallback((route: string) => {
+    const item = DOCK_ITEMS.find((entry) => entry.href === route)
+    if (!item || item.id === 'home') return false
+    setView(item.id)
+    setMounted((list) => (list.includes(item.id) ? list : [...list, item.id]))
+    setDetent('large')
+    return true
+  }, [setDetent])
+  const onPress = useCallback((item: DockItem) => {
+    void One.Haptics.selection()
+    if (!raised) {
+      // Chats is the one root: every other page opens over it in the full sheet
+      if (item.id === current) reselectTab(RESELECT_TAB[item.id])
+      else if (item.id === 'home') router.navigate(item.href)
+      else openRoute(item.href as string)
+      return
+    }
+    if (item.id === view) setDetent(DOCK_MIN)
+    else setView(item.id)
+  }, [current, openRoute, raised, router, view, setDetent])
+  return (
+    <DockSheetContent name="home" initial={DOCK_MIN} openRoute={openRoute}>
+      <div {...sheetPage} data-testid="next-dock-sheet">
+        <div style={beside ? { marginBlock: 1.5 } : { marginTop: BAR_TOP, marginBottom: BAR_BOTTOM }}>
+          {/* at rest Chats is the page underneath, so no icon reads as selected */}
+          <DockRow selected={raised ? view : undefined} onPressStart={onPressStart} onPress={onPress} />
+        </div>
+        <div {...paneArea}>
+          {mounted.map((id) => (
+            <Activity key={id} mode={id === view ? 'visible' : 'hidden'}>
+              <DockPane id={id} active={raised && id === view} />
+            </Activity>
+          ))}
+        </div>
+      </div>
+    </DockSheetContent>
+  )
+}
+
+function DockPane({ id, active }: { id: DockId; active: boolean }) {
+  switch (id) {
+    case 'dashboard':
+      return <WidgetDashboard active={active} />
+    case 'tasks':
+      return <BoardTasks active={active} warm />
+    case 'code':
+      return <CodeView active={active} warm />
+    case 'fleet':
+      return <Fleet active={active} />
+    case 'automations':
+      return <SheetStack><WidgetPageList id="automations" active={active} inSheet top={8} /></SheetStack>
+    case 'home':
+      return <FeedList active={active} warm filter="all" />
+  }
+}
+
+const sheetPage = style(column, fill)
+const paneArea = style(column, fill)
+const PAGER = { height: VIEW_BAR_HEIGHT }
+const pager = style({ height: VIEW_BAR_HEIGHT, alignSelf: 'stretch' })
+const viewBar = style(row, {
+  flexShrink: 0,
+  height: VIEW_BAR_HEIGHT,
+  alignItems: 'center',
+  justifyContent: 'center',
+  gap: 10,
+  paddingInline: 8,
+  userSelect: 'none',
+})
+const viewButton = style(column, {
+  position: 'relative',
+  width: 56,
+  flexShrink: 1,
+  height: VIEW_BAR_HEIGHT,
+  borderRadius: 14,
+  alignItems: 'center',
+  justifyContent: 'center',
+  userSelect: 'none',
+  opacity: { default: 1, active: 0.5 },
+  '--one-hit-slop-top': 10,
+  '--one-hit-slop-bottom': 8,
+  '--one-hit-slop-left': 5,
+  '--one-hit-slop-right': 5,
+})
+const VIEW_SYMBOL = { width: 28, height: 28 }

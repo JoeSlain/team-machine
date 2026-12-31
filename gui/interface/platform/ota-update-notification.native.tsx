@@ -151,10 +151,6 @@ function subscribeWhatsNew(listener: () => void) {
   }
 }
 
-export function useOtaWhatsNewOpen(): boolean {
-  return useSyncExternalStore(subscribeWhatsNew, () => whatsNewView !== null)
-}
-
 function changelogBuildNotes() {
   const commit = runningCommit()
   const buildNotes = buildReleaseNotes
@@ -207,8 +203,11 @@ export async function presentOtaChangelog(): Promise<void> {
   }
 }
 
+const readWhatsNew = () => whatsNewView
+export const useWhatsNewOpen = () => useSyncExternalStore(subscribeWhatsNew, readWhatsNew) !== null
+
 export function useOtaUpdateNotification(): ReactNode {
-  const shown = useSyncExternalStore(subscribeWhatsNew, () => whatsNewView)
+  const shown = useSyncExternalStore(subscribeWhatsNew, readWhatsNew)
 
   useEffect(() => {
     if (FIXTURE_ONLY) return

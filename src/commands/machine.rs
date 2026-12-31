@@ -225,6 +225,10 @@ fn policy(machine: Option<&str>, all: bool, json: bool) -> Result<i32> {
         .iter()
         .map(|(id, label, policy)| {
             let mut value = serde_json::to_value(policy).expect("policy serializes");
+            let continuing = super::window::profiled_policy(policy.machine.clone(), None, true);
+            value["heavy_start_free_disk_gib"] = policy.machine.heavy_start_free_disk_gib().into();
+            value["continuing_heavy_start_free_disk_gib"] =
+                continuing.heavy_start_free_disk_gib().into();
             value["machine_id"] = id.clone().into();
             value["label"] = label.clone().into();
             value
@@ -241,8 +245,16 @@ fn policy(machine: Option<&str>, all: bool, json: bool) -> Result<i32> {
         return Ok(0);
     }
     println!(
-        "{:<12} {:<12} {:>8} {:>8} {:>9} {:>6} {:>5}  {:<14} worktrees",
-        "machine", "placement", "disk GiB", "home GiB", "sessions", "heavy", "sims", "heavy data"
+        "{:<12} {:<12} {:>8} {:>8} {:>8} {:>9} {:>6} {:>5}  {:<14} worktrees",
+        "machine",
+        "placement",
+        "disk GiB",
+        "home GiB",
+        "ext max%",
+        "sessions",
+        "heavy",
+        "sims",
+        "heavy data"
     );
     // serde_json values ignore width, so every cell becomes a string first.
     let cell = |value: &serde_json::Value| match value {
@@ -252,11 +264,12 @@ fn policy(machine: Option<&str>, all: bool, json: bool) -> Result<i32> {
     };
     for value in resolved {
         println!(
-            "{:<12} {:<12} {:>8} {:>8} {:>9} {:>6} {:>5}  {:<14} {}",
+            "{:<12} {:<12} {:>8} {:>8} {:>8} {:>9} {:>6} {:>5}  {:<14} {}",
             cell(&value["label"]),
             cell(&value["placement"]),
             cell(&value["minimum_free_disk_gib"]),
             cell(&value["minimum_home_free_disk_gib"]),
+            cell(&value["maximum_external_disk_used_percent"]),
             cell(&value["max_sessions"]),
             cell(&value["heavy_windows"]),
             cell(&value["simulators"]),
@@ -311,7 +324,7 @@ fn launch_state(scope: MachineLaunchScope) -> Result<i32> {
                 load,
                 machine.last_seen_ms,
                 policy,
-                false,
+                crate::placement::LaunchNeeds::default(),
                 snapshot.observed_at_ms,
             );
             let shells = decisions

@@ -3,6 +3,7 @@ import type { ChangedFile, DiffLine, DiffLineKind } from '~/features/tm/types'
 import { style } from 'one'
 import * as UI from 'one/ui'
 import { inferLanguageFromPath } from 'one/code'
+import { DIFF_THEME } from '~/interface/tm/diffTheme'
 import { column, fill, quietScroll, row, scrollX, scrollY, singleLine, textSize } from '~/interface/layout'
 import { useDisplayFilePatch } from './useDisplayPatch'
 import { useShadowScheme } from './style'
@@ -193,7 +194,7 @@ export const MobileFileDiffRows = memo(function MobileFileDiffRows({
             patch={chunk}
             language={language}
             layout="stacked"
-            theme={scheme}
+            theme={DIFF_THEME[scheme]}
             showLineNumbers={!compact}
             style={bg === null ? transparentDiffStyle : embeddedDiffStyle}
           />

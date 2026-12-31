@@ -3,11 +3,12 @@ import { IS_MACOS, IS_MOBILE, IS_WEB } from '~/features/tm/platform'
 
 // a phone chat's text column, from the screen edge
 export const CHAT_ROW_INSET = 18
-// the transcript's type: a phone's sizes on a phone, a desktop app's on web, Mac and Linux.
-// body is message text, label an event or notice line, detail the line under it.
+// the transcript's type: Apple's Body, Subheadline and Footnote on a phone; on web, Mac and
+// Linux the 16px reading size desktop chat apps settle on. body is prose and every activity
+// line, label a nested line or code, detail metadata. markdown.css repeats these values.
 export const CHAT_TEXT = IS_MOBILE
   ? { body: 17, bodyLineHeight: 22, label: 15, labelLineHeight: 20, detail: 13, detailLineHeight: 18 }
-  : { body: 15, bodyLineHeight: 22.5, label: 13.5, labelLineHeight: 19, detail: 12.5, detailLineHeight: 17 }
+  : { body: 16, bodyLineHeight: 25, label: 14, labelLineHeight: 20, detail: 13, detailLineHeight: 18 }
 
 // the composer and transcript share this reading width.
 export const CONVERSATION_MAX_WIDTH = 736
@@ -19,6 +20,7 @@ export const MAC_CHAT_CONTENT_INSET = 24
 export const MAC_CHAT_ACCESSORY_INSET = 10
 // the composer card's side inset, which the notices above it share
 export const macComposerInset = (accessory: boolean) => MAC_CHAT_CONTENT_INSET - (accessory ? MAC_CHAT_ACCESSORY_INSET : 0)
+export const NEW_CHAT_INSET = IS_MACOS ? MAC_CHAT_CONTENT_INSET : 'var(--c-space-4)'
 
 // the host tints the window material behind transparent chrome. Measure the tint in a visible window, where it composites against the desktop.
 export const APP_FROST: Record<'light' | 'dark', string> = {
@@ -114,18 +116,16 @@ export function useShadowScheme(): ShadowScheme {
 // ONE layer: this is a very wide element (~1100px), so a second wide-blur layer
 // would be paid on every transcript scroll frame for no visible gain at this weight.
 const COMPOSER_PILL: Record<ShadowScheme, string> = {
-  light: '0 0 0 0.5px rgba(128,128,128,0.3), 0 4px 10px -5px rgba(15,18,28,0.1)',
-  // No dark reference capture exists to measure. A near-black drop on the dark
-  // page would barely register, so this keeps the same geometry at the depth the
-  // other dark surfaces use.
-  dark: '0 0 0 0.5px rgba(128,128,128,0.3), 0 4px 10px -5px rgba(0,0,0,0.4)',
+  light: '0 0 0 0.5px rgba(128,128,128,0.18), 0 4px 10px -5px rgba(15,18,28,0.1)',
+  // in the dark its fill already sets it apart from the page
+  dark: '0 4px 10px -5px rgba(0,0,0,0.4)',
 }
 export function composerPillShadow(scheme: ShadowScheme) {
   return COMPOSER_PILL[scheme]
 }
 // frosted, so the transcript scrolling under a composer or its notices stays behind the text
 export function composerSurface(scheme: ShadowScheme) {
-  return scheme === 'dark' ? 'color-mix(in srgb, var(--color3) 80%, transparent)' : 'rgba(255, 255, 255, 0.8)'
+  return scheme === 'dark' ? 'color-mix(in srgb, var(--color4) 80%, transparent)' : 'rgba(255, 255, 255, 0.8)'
 }
 
 // the info chip's marks set in SF Rounded where the platform has it. the app engine's

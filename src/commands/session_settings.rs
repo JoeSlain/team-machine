@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::config_engine::{OptionValue, ResolvedRunnerSchema};
 use crate::harness::Harness;
 use crate::session::{self, SessionKind, SessionRecord};
+use crate::state::State;
 
 #[derive(Debug, Clone, Deserialize, Serialize, utoipa::ToSchema)]
 #[serde(untagged)]
@@ -109,6 +110,9 @@ pub struct SessionSettingsRequest {
     pub runner: String,
     #[serde(default)]
     pub options: BTreeMap<String, OptionValue>,
+    /// stop the running turn, change the settings, then have the agent continue.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interrupt: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, utoipa::ToSchema)]
@@ -117,6 +121,7 @@ pub struct SessionSettingsResponse {
     pub options: BTreeMap<String, OptionValue>,
     pub model: Option<String>,
     pub effort: Option<String>,
+    pub applies: crate::control::SettingsTiming,
 }
 
 pub fn update_live_session(
@@ -172,6 +177,16 @@ pub fn update_live_session(
     }
 
     let mut options = runner.value.defaults.clone();
+    // an app that predates the choice sends the rest of the recipe without it.
+    if let Some(current) = record.runner_options.get("approval")
+        && runner
+            .value
+            .options
+            .get("approval")
+            .is_some_and(|schema| crate::config_engine::option_accepts(schema, current))
+    {
+        options.insert("approval".to_string(), current.clone());
+    }
     for (id, value) in request.options {
         let schema = runner.value.options.get(&id).with_context(|| {
             format!(
@@ -194,6 +209,7 @@ pub fn update_live_session(
         }
         options.insert(id, value);
     }
+    crate::config_engine::drop_unavailable_options(&runner.value.options, &mut options);
     let compatibility =
         crate::config_engine::option_compatibility_errors(&runner.value.options, &options);
     if !compatibility.is_empty() {
@@ -255,12 +271,15 @@ pub fn update_live_session(
         .keys()
         .chain(record.runner_options.keys())
     {
-        if matches!(id.as_str(), "harness" | "model" | "effort" | "service-tier") {
+        if matches!(
+            id.as_str(),
+            "harness" | "model" | "effort" | "service-tier" | "approval"
+        ) {
             continue;
         }
         if options.get(id) != record.runner_options.get(id) {
             bail!(
-                "changing option `{id}` requires a new session; only model and effort can change live"
+                "changing option `{id}` requires a new session; only model, effort and approval can change live"
             );
         }
     }
@@ -297,13 +316,45 @@ pub fn update_live_session(
         .then(|| effort.clone())
         .flatten();
     let service_tier_update = service_tier_changed.then(|| service_tier.clone()).flatten();
-    if model_update.is_some() || effort_update.is_some() || service_tier_update.is_some() {
-        crate::control::update_settings(
+    let effective_approval = |chosen: &BTreeMap<String, OptionValue>| {
+        chosen
+            .get("approval")
+            .or_else(|| runner.value.defaults.get("approval"))
+            .and_then(|value| match value {
+                OptionValue::String(value) => Some(value.clone()),
+                _ => None,
+            })
+    };
+    let previous_approval = effective_approval(&record.runner_options);
+    let approval_update =
+        effective_approval(&options).filter(|next| previous_approval.as_ref() != Some(next));
+    if let Some(next) = &approval_update {
+        if actor.kind == crate::authorization::ActorKind::AgentSession {
+            bail!("an agent cannot change what a chat may do without asking");
+        }
+        reason.push_str(&format!(
+            "; approval {} -> {next}",
+            previous_approval.as_deref().unwrap_or("default")
+        ));
+    }
+    let mut applies = crate::control::SettingsTiming::Now;
+    if model_update.is_some()
+        || effort_update.is_some()
+        || service_tier_update.is_some()
+        || approval_update.is_some()
+    {
+        let stopped = request.interrupt && stop_running_turn(record)?;
+        let changed = crate::control::update_settings(
             &record.socket_path,
             model_update,
             effort_update,
             service_tier_update,
-        )?;
+            approval_update,
+        );
+        if stopped {
+            crate::commands::control_verbs::resume_single_receipt(&record.id, Some("Continue"))?;
+        }
+        applies = changed?;
     }
 
     record.runner = Some(runner.id.clone());
@@ -337,5 +388,30 @@ pub fn update_live_session(
         options,
         model,
         effort,
+        applies,
     })
+}
+
+/// true once a running turn was interrupted, so the agent is owed a continue even when its end was not seen in time; false when nothing was running.
+fn stop_running_turn(record: &SessionRecord) -> Result<bool> {
+    let running = || {
+        session::load_record(&record.id).map(|mut current| {
+            session::enrich_delivery_state_from_events(&mut current);
+            matches!(
+                current.state,
+                State::Running | State::Thinking | State::ToolCall
+            )
+        })
+    };
+    if !running()? {
+        return Ok(false);
+    }
+    crate::commands::control_verbs::interrupt(&crate::commands::control_verbs::Target::Session(
+        record.id.clone(),
+    ))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+    while running().unwrap_or(false) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    Ok(true)
 }

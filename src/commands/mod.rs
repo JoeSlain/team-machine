@@ -27,6 +27,7 @@ pub(crate) fn format_age(ms: u64) -> String {
     }
 }
 
+pub mod access;
 pub mod account;
 pub mod account_login_audit;
 pub mod alert;
@@ -74,6 +75,7 @@ pub mod mail;
 pub(crate) mod mcp;
 pub mod messenger;
 pub mod messenger_ingress;
+pub mod messenger_route;
 pub mod model_api;
 pub mod network;
 pub mod new;
@@ -82,6 +84,7 @@ pub mod output;
 pub mod pause;
 pub mod permissions;
 pub mod pin;
+pub mod plugin;
 pub mod prompts;
 pub mod recovery;
 pub mod release_update;

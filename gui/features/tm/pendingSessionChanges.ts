@@ -1,10 +1,11 @@
 import { useSyncExternalStore } from 'react'
 import type { ChatControls, SessionRow } from './zeroSchema'
 
-// a settings change this device asked of a session: pause, chat controls, or
-// the runner and its options. every session row reader sees it at once.
+// a change this device asked of a session: pause, chat controls, its parent (null
+// for none), or the runner and its options. every session row reader sees it at once.
 export type SessionChange = {
   paused?: boolean
+  parent_id?: string | null
   chat_controls?: Partial<ChatControls>
   runner?: string
   runner_options?: Record<string, string | boolean>
@@ -92,6 +93,7 @@ function mergeChanges(base: SessionChange | undefined, change: SessionChange): S
 function fields(row: SessionRow, change: SessionChange) {
   return JSON.stringify([
     change.paused !== undefined ? row.paused ?? false : null,
+    change.parent_id !== undefined ? row.parent_id || null : null,
     change.chat_controls ? row.chat_controls ?? null : null,
     change.runner !== undefined ? row.runner ?? null : null,
     change.runner_options ? row.runner_options ?? null : null,
@@ -100,6 +102,7 @@ function fields(row: SessionRow, change: SessionChange) {
 
 function carries(row: SessionRow, change: SessionChange) {
   if (change.paused !== undefined && (row.paused ?? false) !== change.paused) return false
+  if (change.parent_id !== undefined && (row.parent_id || null) !== change.parent_id) return false
   if (change.chat_controls) {
     const controls = row.chat_controls
     if (!controls) return false
@@ -137,9 +140,12 @@ function applyChange(row: SessionRow, change: SessionChange): SessionRow {
   return {
     ...row,
     ...(change.paused !== undefined ? { paused: change.paused } : {}),
+    ...(change.parent_id !== undefined ? { parent_id: change.parent_id ?? undefined } : {}),
     ...(change.chat_controls && row.chat_controls ? { chat_controls: { ...row.chat_controls, ...change.chat_controls } } : {}),
     ...(change.runner !== undefined ? { runner: change.runner } : {}),
     ...(change.runner_options ? { runner_options: change.runner_options } : {}),
+    ...(typeof change.runner_options?.model === 'string' ? { model: change.runner_options.model } : {}),
+    ...(typeof change.runner_options?.effort === 'string' ? { effort: change.runner_options.effort } : {}),
   }
 }
 

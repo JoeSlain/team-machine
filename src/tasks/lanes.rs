@@ -151,7 +151,8 @@ pub fn project_dir_for_create(cwd: &Path, parent_id: Option<&str>) -> Result<Pat
 
 /// the configured shared global lane's git dir, remote and cache dir; `None` while `tasks.global` is unset. the repository must already exist with a real remote: the lane never clones or invents either.
 pub(super) fn configured_global_lane() -> Result<Option<(PathBuf, GitTaskLane)>> {
-    let Some(settings) = crate::config_engine::runtime_global_engine()?.tasks.global else {
+    let engine = crate::config_engine::runtime_global_engine()?;
+    let Some(settings) = &engine.tasks.global else {
         return Ok(None);
     };
     let repo = PathBuf::from(paths::expand_home(&settings.repository));
@@ -171,7 +172,7 @@ pub(super) fn configured_global_lane() -> Result<Option<(PathBuf, GitTaskLane)>>
     let lane = GitTaskLane {
         scope: TaskLaneScope::Global,
         git_dir,
-        remote: Some(settings.remote),
+        remote: Some(settings.remote.clone()),
     };
     Ok(Some((lane_cache_dir(&lane), lane)))
 }
@@ -731,7 +732,7 @@ pub(super) fn git_common_dir_complete(repo: &Path) -> Result<PathBuf> {
     {
         return Ok(dir);
     }
-    let dir = git_common_dir_spawned(repo)?;
+    let dir = crate::git::common_dir(repo)?;
     if let Some(stamp) = stamp
         && let Ok(mut map) = resolved.lock()
     {
@@ -740,46 +741,52 @@ pub(super) fn git_common_dir_complete(repo: &Path) -> Result<PathBuf> {
     Ok(dir)
 }
 
-pub(super) fn git_common_dir_spawned(repo: &Path) -> Result<PathBuf> {
-    let output = git_worktree_output(
-        repo,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )
-    .with_context(|| format!("run git common-dir scan in {}", repo.display()))?;
-    if !output.status.success() {
-        bail!(
-            "git common-dir scan failed in {}: {}",
-            repo.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-    if path.as_os_str().is_empty() {
-        bail!(
-            "git common-dir scan returned an empty path in {}",
-            repo.display()
-        );
-    }
-    Ok(path)
-}
-
 pub(super) fn task_remote(repo: &Path) -> Option<String> {
-    let configured = git_stdout_worktree(repo, &["config", "--get", "team-machine.tasksRemote"]);
-    let remote = configured.clone().or_else(|| {
-        git_stdout_worktree(repo, &["remote", "get-url", "origin"]).map(|_| "origin".to_string())
-    })?;
+    // every task command resolves this for every project, so one git process reads all the settings.
+    let settings = git_stdout_worktree(
+        repo,
+        &[
+            "config",
+            "-z",
+            "--get-regexp",
+            r"^(team-machine\.tasksremote|notes\.rewriteref|remote\..*\.(url|fetch|push))$",
+        ],
+    )
+    .unwrap_or_default();
+    let values = |key: &str| {
+        settings
+            .split('\0')
+            .filter_map(|entry| entry.split_once('\n'))
+            .filter(|(name, _)| *name == key)
+            .map(|(_, value)| value)
+            .collect::<Vec<_>>()
+    };
+    let configured = values("team-machine.tasksremote").pop();
+    let remote = match configured {
+        Some(remote) => remote.to_string(),
+        None if values("remote.origin.url").is_empty() => return None,
+        None => "origin".to_string(),
+    };
     // the lane fetches and pushes its own refs with explicit refspecs. a task mapping in `remote.<name>.fetch` made every ordinary `git fetch` rewrite thousands of task refs and collide on ref locks, so a repository configured by an older `setup-git` drops it here.
-    let setup_installed = git_stdout_worktree(repo, &["config", "--get-all", "notes.rewriteRef"])
-        .is_some_and(|refs| {
-            refs.lines()
-                .any(|value| value.contains("refs/notes/team-machine"))
-        });
-    if setup_installed {
-        remove_task_fetch_refspecs(repo, &remote);
+    if values("notes.rewriteref")
+        .iter()
+        .any(|value| value.contains("refs/notes/team-machine"))
+    {
+        let fetches = values(&format!("remote.{remote}.fetch"));
+        if fetches.iter().any(|value| is_task_fetch_refspec(value)) {
+            remove_task_fetch_refspecs(repo, &remote);
+        }
         // an older setup force-fetched notes into the writable ref, so an ordinary fetch could drop an unpushed local note; the lane owns notes now, so repos that never re-run setup migrate here.
-        remove_notes_fetch_refspecs(repo, &remote);
-        remove_managed_notes_push(repo, &remote);
-        if configured.as_deref() != Some(remote.as_str()) {
+        if fetches.iter().any(|value| is_notes_fetch_refspec(value)) {
+            remove_notes_fetch_refspecs(repo, &remote);
+        }
+        if values(&format!("remote.{remote}.push"))
+            .iter()
+            .any(|value| is_notes_push_refspec(value))
+        {
+            remove_managed_notes_push(repo, &remote);
+        }
+        if configured != Some(remote.as_str()) {
             let _ = git_worktree_output(repo, &["config", "team-machine.tasksRemote", &remote]);
         }
     }

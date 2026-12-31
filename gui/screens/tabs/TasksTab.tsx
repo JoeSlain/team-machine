@@ -1,8 +1,8 @@
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
-import { useCommand, useIsFocused, useRouter, type VirtualListHandle } from 'one'
+import { useIsFocused, useRouter, type VirtualListHandle } from 'one'
 import { IS_MACOS } from '~/features/tm/platform'
 import { setTaskStatus, TIME_SENSITIVE_LABEL, timeSensitiveChange, updateTask } from '~/features/tasks/taskActions'
-import { useBoardTasks, useTask, useTasks, useTasksByStatus } from '~/features/tasks/useTasks'
+import { useBoardTasks, useTask, useTasks } from '~/features/tasks/useTasks'
 import { nowMs } from '~/features/tm/now'
 import { useTeamMachineSessions } from '~/features/tm/store'
 import { useTaskNotes } from '~/features/tasks/useTaskNotes'
@@ -10,6 +10,7 @@ import type { CompactTaskRow, SessionRow, TaskRow } from '~/features/tm/zeroSche
 import { AlertCircle, ArrowLeft, Check, CheckCircle2, RotateCcw, XCircle } from '~/interface/icons/lucide'
 import { useWorkspaceRoute } from '~/interface/tm/workspace/useWorkspaceRoute'
 import { useWorkspaceInsets } from '~/interface/tm/workspace/insets'
+import { WorkspaceTabCommand } from '~/interface/tm/workspace/WorkspaceTabCommand'
 import type { SectionProps } from '~/interface/tm/workspace/sections'
 import { navigateBack } from '~/interface/tm/mobile/navBack'
 import type { FlatTaskNode } from '~/interface/tm/mobile/groupTasks'
@@ -22,7 +23,7 @@ import {
   TASK_PRIORITIES,
   TASK_STATUSES,
   taskSessionLabel,
-  countActiveTasks, finishedOverview,
+  countActiveTasks,
   taskSubtitle,
   visibleTaskTree,
   chatTaskTree,
@@ -36,7 +37,7 @@ import {
   useDesktopSelectedTask,
   useDesktopTaskFilter,
 } from '~/interface/tm/controlRoomSelection'
-import { OverviewCard, OverviewHeadline, OverviewStat, OverviewStats } from '~/interface/tm/OverviewCard'
+import { WidgetSurfaceView } from '~/interface/tm/widgets/WidgetSurfaceView'
 import { setMacToolbarActions, type MacToolbarAction } from '~/interface/tm/macToolbarActions'
 import { ActionButton, Group, Section, Segmented, Switch } from '~/interface/tm/shellParts'
 import { MarkdownPreview } from '~/interface/tm/MarkdownPreview'
@@ -506,8 +507,10 @@ export function TasksNarrow(props: SectionProps) {
   return <TasksTab {...props} wide={false} taskId={props.selection?.id} />
 }
 
-export const TasksTab = memo(function TasksTab({ wide, taskId, sessionId, onOpenSession, selection }: SectionProps & {
+export const TasksTab = memo(function TasksTab({ wide, taskId, sessionId, titled = true, onOpenSession, selection }: SectionProps & {
   wide: boolean
+  // false where the pane around it already names it, which also leaves out the day's chart
+  titled?: boolean
   taskId?: string
   sessionId?: string
 }) {
@@ -563,6 +566,7 @@ export const TasksTab = memo(function TasksTab({ wide, taskId, sessionId, onOpen
       onChangeFilter={setFilter}
       shownId={shownId}
       split={split}
+      titled={titled}
       configureSlots={configureSlots}
       openTask={openTask}
     />
@@ -584,7 +588,7 @@ export const TasksTab = memo(function TasksTab({ wide, taskId, sessionId, onOpen
 
 function TasksList({
   tasks, sessionById, loaded, loadMore, activeCounts, listRows, sections, filter, filters, onChangeFilter,
-  shownId, split, workspaceSidebar = false, configureSlots, openTask,
+  shownId, split, titled = true, workspaceSidebar = false, configureSlots, openTask,
 }: ReturnType<typeof useTasksWorkspace> & ReturnType<typeof useTaskListRows> & {
   sections: FlatTaskNode[][]
   filter: TaskFilter | 'chat'
@@ -592,6 +596,7 @@ function TasksList({
   onChangeFilter(value: TaskFilter | 'chat'): void
   shownId?: string
   split: boolean
+  titled?: boolean
   workspaceSidebar?: boolean
   configureSlots(id: string, seatNumber?: number): void
   openTask(id: string): void
@@ -745,8 +750,8 @@ function TasksList({
       })
     }
   }, [openTask, shownId, taskEntries])
-  useCommand('chat.previous', () => stepTask(-1), { enabled: workspaceSidebar && sidebarActive && taskEntries.length > 1 })
-  useCommand('chat.next', () => stepTask(1), { enabled: workspaceSidebar && sidebarActive && taskEntries.length > 1 })
+  const prevTask = useCallback(() => stepTask(-1), [stepTask])
+  const nextTask = useCallback(() => stepTask(1), [stepTask])
   const handleSidebarKeyDown = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
     const target = event.target instanceof HTMLElement ? event.target : null
     if (target?.closest('[role="radiogroup"]')) return
@@ -768,6 +773,8 @@ function TasksList({
 
   const sidebarList = (
     <div {...taskList} ref={sidebarElRef} data-testid="tasks-sidebar" onKeyDown={handleSidebarKeyDown}>
+      <WorkspaceTabCommand tab="tasks" id="chat.previous" onRun={prevTask} enabled={workspaceSidebar && taskEntries.length > 1} />
+      <WorkspaceTabCommand tab="tasks" id="chat.next" onRun={nextTask} enabled={workspaceSidebar && taskEntries.length > 1} />
       <UI.VirtualList
         data-testid="tasks-list"
         data-one-id="tasks-list"
@@ -789,19 +796,23 @@ function TasksList({
 
   const list = (
     <div {...taskList}>
-      <div {...taskListHeader} style={topInset ? { paddingTop: topInset + 16 } : undefined}>
-        <span {...taskListTitle}>
-          Tasks
-        </span>
-        {loaded ? (
-          <span {...taskCountText}>
-            {count}
-          </span>
-        ) : null}
-      </div>
-      <div {...taskFilters}>
-        <TasksOverview tasks={tasks} />
-      </div>
+      {titled ? (
+        <>
+          <div {...taskListHeader} style={topInset ? { paddingTop: topInset + 16 } : undefined}>
+            <span {...taskListTitle}>
+              Tasks
+            </span>
+            {loaded ? (
+              <span {...taskCountText}>
+                {count}
+              </span>
+            ) : null}
+          </div>
+          <div {...taskFilters}>
+            <WidgetSurfaceView surface="tasks" frame="ground" active />
+          </div>
+        </>
+      ) : null}
       <div {...taskListGroups}>
         <Segmented options={filters} value={filter} onChange={changeFilter} />
       </div>
@@ -866,6 +877,30 @@ function SelectedTask({
   )
 }
 
+// a task opened from a chat, in the shared dialog's large size: related tasks
+// open in place, with Back returning through them
+export function TaskDialogDetail({ taskId, onOpenSession }: { taskId: string; onOpenSession(id: string): void }) {
+  const { tasks, loaded, sessionById } = useTasksWorkspace()
+  const [trail, setTrail] = useState([taskId])
+  const { task } = useTask(trail.at(-1))
+  return task ? (
+    <TaskDetail
+      key={task.id}
+      task={task}
+      tasks={tasks}
+      sessionById={sessionById}
+      onOpenTask={(id) => setTrail((current) => [...current, id])}
+      onOpenSession={onOpenSession}
+      onBack={trail.length > 1 ? () => setTrail((current) => current.slice(0, -1)) : undefined}
+      inDialog
+    />
+  ) : (
+    <div {...emptyTaskDetail}>
+      <span {...emptyTaskDetailText}>{loaded ? 'Task unavailable' : 'Loading task…'}</span>
+    </div>
+  )
+}
+
 const TaskTreeRow = memo(function TaskTreeRow({
   task,
   depth,
@@ -921,6 +956,7 @@ function TaskDetail({
   slots,
   onConfigureSlots,
   topInset = 0,
+  inDialog = false,
 }: {
   task: TaskRow
   tasks: readonly CompactTaskRow[]
@@ -931,7 +967,10 @@ function TaskDetail({
   slots?: LaneSlots
   onConfigureSlots?: (seatNumber?: number) => void
   topInset?: number
+  // a dialog has no window toolbar to carry Edit and Save, and draws its close top right
+  inDialog?: boolean
 }) {
+  const toolbar = IS_MACOS && !inDialog
   const parent = task.parent_id ? tasks.find((candidate) => candidate.id === task.parent_id) : undefined
   const children = useMemo(() => tasks.filter((candidate) => candidate.parent_id === task.id), [task.id, tasks])
   const { people, assignees, unclaimed, claims, report, summary } = taskDetailFacts(task)
@@ -957,7 +996,7 @@ function TaskDetail({
 
   // on macOS the edit actions sit in the window toolbar; status changes belong to the Status control below
   useEffect(() => {
-    if (!IS_MACOS || !focused) return
+    if (!toolbar || !focused) return
     const actions: MacToolbarAction[] = []
     if (draft) {
       actions.push(
@@ -973,7 +1012,7 @@ function TaskDetail({
       })
     }
     return setMacToolbarActions(actions)
-  }, [draft, focused, save, task.body, task.title])
+  }, [draft, focused, save, task.body, task.title, toolbar])
 
   const person = (id: string, caption: string, at?: number | null) => {
     const live = sessionById.has(id)
@@ -994,11 +1033,11 @@ function TaskDetail({
           {onBack ? (
             <UI.Button {...taskBackButton} aria-label="Back" onClick={onBack}>
               <ArrowLeft size={18} />
-              <span {...textSize[3]}>Tasks</span>
+              <span {...textSize[3]}>{inDialog ? 'Back' : 'Tasks'}</span>
             </UI.Button>
           ) : null}
 
-          <div {...taskDetailHeading}>
+          <div {...taskDetailHeading} style={inDialog ? { paddingRight: 32 } : undefined}>
             {draft ? (
               <Field value={draft.title} onChange={(title) => setDraft({ ...draft, title: title.replace(/\r?\n/g, ' ') })} large multiline />
             ) : (
@@ -1011,14 +1050,14 @@ function TaskDetail({
                 {summary}
               </span>
             ) : null}
-            {!IS_MACOS || draft ? (
+            {!toolbar || draft ? (
             <div {...taskActions}>
               {draft ? (
                 <>
                   <ActionButton label="Save" primary onPress={save} />
                   <ActionButton label="Discard" onPress={() => setDraft(undefined)} />
                 </>
-              ) : !IS_MACOS ? (
+              ) : !toolbar ? (
                 <ActionButton label="Edit" systemImage="pencil" onPress={() => setDraft({ title: task.title, body: task.body })} />
               ) : null}
             </div>
@@ -1274,20 +1313,3 @@ function Field({
   )
 }
 
-// finished work over the last day, then what is moving and what is stuck.
-function TasksOverview({ tasks }: { tasks: readonly CompactTaskRow[] }) {
-  const done = useTasksByStatus('done').rows
-  const overview = useMemo(() => finishedOverview(done, nowMs()), [done])
-  const counts = useMemo(() => countActiveTasks(tasks), [tasks])
-  if (tasks.length === 0) return null
-  return (
-    <OverviewCard>
-      <OverviewHeadline caption={overview.caption} count={overview.finishedLabel} unit={overview.unit} bins={overview.bins} />
-      <OverviewStats>
-        <OverviewStat value={String(counts.in_progress)} label="In progress" tone={counts.in_progress ? 'blue' : undefined} />
-        <OverviewStat value={String(counts.blocked)} label="Blocked" tone={counts.blocked ? 'orange' : undefined} />
-        <OverviewStat value={String(counts.open)} label="Waiting" />
-      </OverviewStats>
-    </OverviewCard>
-  )
-}

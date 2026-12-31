@@ -101,6 +101,7 @@ export default nativeHarness('opencode', binary, {
         return checkFileRestoreConflict(home, primaryFile ?? 'auth.json', contentBase64, force)
       case 'afterRestore':
       case 'cleanupKeychain':
+      case 'fromKey':
         return {}
     }
   },

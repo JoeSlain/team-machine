@@ -1,8 +1,7 @@
 import { nowMs } from '~/features/tm/now'
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactElement, type ReactNode } from 'react'
-import { One, Stack, style, useCommand, useRouter, type VirtualListHandle } from 'one'
+import { Stack, style, useRouter, type VirtualListHandle } from 'one'
 import * as UI from 'one/ui'
-import { Android } from 'one/android'
 import { macOS } from 'one/macos'
 import { downloadOrShareItem } from '~/features/share/shareDownload'
 import { useSharesByIds } from '~/features/share/useShare'
@@ -14,7 +13,7 @@ import { setFeedPinned } from '~/features/tm/feed/pins'
 import { sharedMarkdownIds } from '~/features/tm/feed/sharedMarkdown'
 import { clearFeedEntry, saveFeedEntry, useFeedState } from '~/features/tm/feed/useFeed'
 import { answerInboxItem } from '~/features/tm/inbox/inboxActions'
-import { IS_ANDROID, IS_LINUX, IS_MACOS, IS_MOBILE } from '~/features/tm/platform'
+import { IS_LINUX, IS_MACOS, IS_MOBILE } from '~/features/tm/platform'
 import { useTeamMachineConnectionValue } from '~/features/tm/store'
 import { getFixtureShareViewUrl } from '~/features/tm/storeConfig'
 import type { ShareItem } from '~/features/tm/types'
@@ -47,10 +46,9 @@ import {
   type FeedFilter,
   type FeedListRow,
 } from './feedPip'
-import { useFeedReply } from './feedReply'
+import { feedReplyMode, useFeedReply } from './feedReply'
 import { AssistantMarkdown } from './mobile/ChatMarkdown'
 import { useInboxAnswer } from './mobile/InboxThreadRow'
-import { savedPipEnabled, useSavedPipEnabled } from './savedPipState'
 import { buildAttachmentFeedGroups } from './sessionAttachments'
 import {
   buildFeedCardGridRows,
@@ -61,6 +59,7 @@ import {
 } from './shareCardContent'
 import { FEED_MINI_CARD_HEIGHT, FeedMiniCard } from './ShareCardPreview'
 import { ShareDecision } from './ShareDecision'
+import { SecretRequestForm, SecretReveal } from './secrets/SecretCards'
 import { ShareFileViewer, type ShareFileChrome, type ShareReplySubmitHandle } from './ShareFileViewer'
 import { ShareFolderBrowser } from './ShareFolderBrowser'
 import { shareIsImage, shareMimeType } from './shareMedia'
@@ -72,6 +71,7 @@ import { setShareFileViewer } from './shareStore'
 import { shareFileViewUrl, shareItemViewUrl } from './shareUrls'
 import { Segmented } from './shellParts'
 import { SidebarEmpty } from './sidebarParts'
+import { EmptyState } from './EmptyState'
 import { SiteView } from './SiteView'
 import { relativeTime, summarizeMarkupBlocks } from './textUtils'
 import { useMacListOverscan } from './useMacListOverscan'
@@ -81,6 +81,7 @@ import { useWorkspaceWindow } from './useWorkspaceWindow'
 import { HEADER_BACKGROUND } from './workspace/appearance'
 import { useFeedFocus, useWorkspaceFeedFilter, workspaceFeedFilter } from './workspace/feedState'
 import { useWorkspaceInsets } from './workspace/insets'
+import { WorkspaceTabCommand } from './workspace/WorkspaceTabCommand'
 import type { SectionProps } from './workspace/sections'
 import { cacheSplitShare, isSplitShareable, openShareInSideSplit } from './workspace/splitState'
 import { useWorkspaceRoute } from './workspace/useWorkspaceRoute'
@@ -214,7 +215,7 @@ export function FeedSidebar({ onOpenSession }: SectionProps) {
   const empty = <SidebarEmpty text={filter === 'all' ? 'Nothing yet' : `Nothing in ${activeFilterLabel}`} />
 
   const filterHeader = (
-    <div {...sidebarFilterWrap} style={top ? { paddingTop: top + 2 } : { paddingTop: 6 }}>
+    <div {...sidebarFilterWrap} style={top ? { paddingTop: top + (IS_MACOS ? 8 : 2) } : { paddingTop: 6 }}>
       <Segmented
         stretch
         accessibilityLabel="Filter Feed"
@@ -256,8 +257,8 @@ export function FeedSidebar({ onOpenSession }: SectionProps) {
     }
   }, [activeEntry, gridRows, setSelectedKey, shown])
 
-  useCommand('chat.previous', () => stepFeed(-1), { enabled: tabActive && shown.length > 1 })
-  useCommand('chat.next', () => stepFeed(1), { enabled: tabActive && shown.length > 1 })
+  const prevFeed = useCallback(() => stepFeed(-1), [stepFeed])
+  const nextFeed = useCallback(() => stepFeed(1), [stepFeed])
 
   const handleSidebarKeyDown = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
     const target = event.target instanceof HTMLElement ? event.target : null
@@ -287,6 +288,8 @@ export function FeedSidebar({ onOpenSession }: SectionProps) {
 
   return (
     <div {...sidebarRoot} ref={attachSidebar} data-testid="feed-sidebar" onKeyDown={handleSidebarKeyDown}>
+      <WorkspaceTabCommand tab="feed" id="chat.previous" onRun={prevFeed} enabled={shown.length > 1} />
+      <WorkspaceTabCommand tab="feed" id="chat.next" onRun={nextFeed} enabled={shown.length > 1} />
       <UI.VirtualList
         ref={listRef}
         items={gridRows}
@@ -544,6 +547,7 @@ const FeedMessageBody = memo(function FeedMessageBody({
             messageId={entry.messageId}
           />
         ) : null}
+        {entry.secret ? <SecretReveal item={entry.secret} /> : null}
         {groups.length > 0 ? (
           <AttachmentGallery items={images}>
             {groups.map((group) => <AttachmentGroupView key={group.id} group={group} />)}
@@ -613,13 +617,12 @@ const FeedDetailStage = memo(function FeedDetailStage({
     [activeItem, connection, sites],
   )
 
-  const canReply = Boolean(entry.sessionId || question)
+  const { canReply, hasChoices } = feedReplyMode(entry.sessionId, question)
   const needsReply = entry.needsReply && !done
-  const hasChoices = (question?.payload?.options?.length ?? 0) > 0
   const showReplyBar = canReply && (replyOpen || replyReady)
 
   const originLabel = shareOriginLabel(entry.title, entry.sessionId)
-  const title = chrome?.title || activeItem?.title || entry.question?.title || originLabel || 'Share'
+  const title = chrome?.title || activeItem?.title || entry.question?.title || entry.secret?.title || originLabel || 'Share'
   const age = relativeTime(entry.timestamp, now)
   const pathMeta = activeItem
     ? (activeItem.kind === 'url' ? activeItem.url : displayPath(activeItem.path).trim())
@@ -1032,10 +1035,6 @@ const feedHeader = style(row, {
   flexWrap: 'wrap',
 })
 const feedTitle = style(textSize[8], { fontWeight: '700', letterSpacing: -0.5 })
-const androidFeedHeader = style(column, { gap: 'var(--c-space-3)', paddingBottom: 'var(--c-space-3)' })
-const androidFeedTitleRow = style(row, { alignItems: 'center', justifyContent: 'space-between', paddingLeft: 16, paddingRight: 8 })
-const androidFeedTitle = style(feedTitle)
-const ANDROID_PIP_ACTION = { width: 40, height: 40 } as const
 const macFeedPane = style(column, fill, { minHeight: 0 })
 const macFeedHeader = style(row, { alignItems: 'center', justifyContent: 'flex-end', flexShrink: 0 })
 const emptyFeed = style(column, {
@@ -1067,15 +1066,11 @@ const questionOptionsColumn = style(column, {
 const questionOption = style(column, {
   padding: 'var(--c-space-2) var(--c-space-3)',
   borderRadius: 'var(--c-radius-4)',
-  borderWidth: 1,
-  borderStyle: 'solid',
-  borderColor: 'var(--color5)',
-  backgroundColor: { default: 'var(--color1)', hover: 'var(--color3)', active: 'var(--color4)' },
+  backgroundColor: { default: 'var(--color3)', hover: 'var(--color4)', active: 'var(--color5)' },
   userSelect: 'none',
 })
 const sentQuestionOption = style(questionOption, {
-  borderColor: 'var(--blue8)',
-  backgroundColor: { default: 'var(--blue3)', hover: 'var(--blue3)', active: 'var(--blue3)' },
+  backgroundColor: { default: 'var(--blue4)', hover: 'var(--blue4)', active: 'var(--blue4)' },
 })
 const questionOptionsText = style(textSize[3], { fontWeight: '500' })
 const cardBody = style(column, {
@@ -1088,7 +1083,7 @@ const cardBody = style(column, {
 })
 const interactiveCardBody = style(cardBody, { backgroundColor: { default: 'transparent', hover: 'var(--stageTileBg)' } })
 const cardColumn = style(column, {
-  borderRadius: IS_ANDROID ? 0 : 'var(--c-radius-5)',
+  borderRadius: 'var(--c-radius-5)',
   borderWidth: 0,
   borderBottomWidth: 1,
   borderStyle: 'solid',
@@ -1144,10 +1139,8 @@ const replyInput = style(fill, {
   fontFamily: 'var(--f-family)',
   fontSize: 15,
   color: 'var(--color12)',
-  backgroundColor: 'var(--color1)',
-  borderColor: 'var(--color6)',
-  borderWidth: 1,
-  borderStyle: 'solid',
+  backgroundColor: 'var(--color3)',
+  borderWidth: 0,
   borderRadius: 8,
   padding: '8px 10px',
 })
@@ -1160,30 +1153,6 @@ const cardReplyBox = style(row, {
   justifyContent: 'center',
   backgroundColor: { default: 'var(--blue10)', hover: 'var(--blue9)' },
 })
-const filterChipScroller = style(row, {
-  gap: 8,
-  paddingLeft: 16,
-  paddingRight: 16,
-  overflowX: 'auto',
-  scrollbarWidth: 'none',
-})
-const filterChip = style(row, {
-  height: 36,
-  paddingInline: 14,
-  borderRadius: 999,
-  alignItems: 'center',
-  justifyContent: 'center',
-  borderWidth: 1,
-  borderStyle: 'solid',
-  borderColor: 'var(--color5)',
-  backgroundColor: 'transparent',
-})
-const filterChipSelected = style(filterChip, {
-  borderColor: 'var(--color12)',
-  backgroundColor: 'var(--color12)',
-})
-const filterChipLabel = style(textSize[2], { color: 'var(--color11)' })
-const filterChipLabelSelected = style(textSize[2], { color: 'var(--color1)' })
 
 const FEED_ESTIMATED_ROW_HEIGHT = 220
 const FEED_INITIAL_ROWS = 10
@@ -1197,26 +1166,6 @@ const FEED_LIST_CONTENT_STYLE = {
   paddingBottom: clearingTabBar(24),
 } as const
 
-function FeedFilterChips({ value, onChange }: { value: FeedFilter; onChange: (value: FeedFilter) => void }) {
-  return (
-    <div {...filterChipScroller}>
-      {FILTERS.map((option) => {
-        const selected = option.value === value
-        return (
-          <UI.Button
-            key={option.value}
-            {...(selected ? filterChipSelected : filterChip)}
-            aria-pressed={selected}
-            onClick={() => onChange(option.value)}
-          >
-            <span {...(selected ? filterChipLabelSelected : filterChipLabel)}>{option.label}</span>
-          </UI.Button>
-        )
-      })}
-    </div>
-  )
-}
-
 export function FeedTab({ onOpenSession }: SectionProps) {
   const { top, wide, active: tabActive } = useWorkspaceInsets()
   const [focusKey] = useFeedFocus()
@@ -1226,9 +1175,7 @@ export function FeedTab({ onOpenSession }: SectionProps) {
   const cleared = useFeedCleared()
   const [localFilter, setLocalFilter] = useState<FeedFilter>('all')
   const sharedFilter = useWorkspaceFeedFilter()
-  const usesSharedFilter = wide || IS_ANDROID
-  const filter = usesSharedFilter ? sharedFilter : localFilter
-  const savedPipOn = useSavedPipEnabled()
+  const filter = wide ? sharedFilter : localFilter
   const [replyKey, setReplyKey] = useState<string>()
   const listRef = useRef<VirtualListHandle | null>(null)
   const overscan = useMacListOverscan(2)
@@ -1261,8 +1208,7 @@ export function FeedTab({ onOpenSession }: SectionProps) {
       return (
         <div {...stageEmptyWrap}>
           {IS_MACOS ? <Stack.Screen options={MAC_EMPTY_FEED_OPTIONS} /> : null}
-          <span {...stageEmptyTitle}>{filter === 'all' ? 'Nothing yet' : `Nothing in ${activeLabel}`}</span>
-          <span {...stageEmptyHint}>Shares and questions from agents appear here.</span>
+          <EmptyState art="feed" title={filter === 'all' ? 'Nothing yet' : `Nothing in ${activeLabel}`} message="Shares and questions from agents appear here." />
         </div>
       )
     }
@@ -1280,31 +1226,10 @@ export function FeedTab({ onOpenSession }: SectionProps) {
     setReplyKey((current) => (current === key ? undefined : key))
   }
   const changeFilter = (value: FeedFilter) => {
-    if (usesSharedFilter) workspaceFeedFilter.set(value)
+    if (wide) workspaceFeedFilter.set(value)
     else setLocalFilter(value)
   }
-  const header = showMacHeader ? undefined : IS_ANDROID ? (
-    <div {...androidFeedHeader}>
-      <div {...androidFeedTitleRow}>
-        <span {...androidFeedTitle}>{filter === 'saved' ? 'Saved' : 'Feed'}</span>
-        {filter === 'saved' ? (
-          <Android.FilledIconToggleButton
-            testID="saved-pip-toggle"
-            accessibilityLabel={savedPipOn ? 'Hide Floating PiP' : 'Show Floating PiP'}
-            style={ANDROID_PIP_ACTION}
-            checked={savedPipOn}
-            onCheckedChange={(next) => {
-              void One.Haptics.selection()
-              savedPipEnabled.set(next)
-            }}
-          >
-            <Android.Icon name="picture_in_picture_alt" size={20} />
-          </Android.FilledIconToggleButton>
-        ) : null}
-      </div>
-      <FeedFilterChips value={filter} onChange={changeFilter} />
-    </div>
-  ) : (
+  const header = showMacHeader ? undefined : (
     <div {...feedHeader}>
       <span {...feedTitle}>Feed</span>
       <Segmented options={FILTERS} value={filter} onChange={(value) => changeFilter(value as FeedFilter)} />
@@ -1389,8 +1314,8 @@ function ShareCard({ entry, done, replying, onToggleReply, onOpenSession }: {
   const { wide } = useWorkspaceInsets()
   const { share: item, sessionId } = entry
   const { markRead, question, reply, approvalMessage } = useFeedReply(entry)
-  const canReply = !!sessionId || !!question
-  const hasChoices = (question?.payload?.options?.length ?? 0) > 0
+  const { canReply, hasChoices } = feedReplyMode(sessionId, question)
+  const secretAsk = !!question?.payload?.secret_request
   const openChat = sessionId ? () => {
     markRead()
     onOpenSession(sessionId)
@@ -1441,11 +1366,13 @@ function ShareCard({ entry, done, replying, onToggleReply, onOpenSession }: {
           done={done}
           saved={entry.saved}
         />
-        {entry.question ? <span {...shareCardText}>{entry.question.title}</span> : null}
+        {entry.question || entry.secret ? <span {...shareCardText}>{(entry.question ?? entry.secret)?.title}</span> : null}
         {entry.question?.body ? <AssistantMarkdown text={summarizeMarkupBlocks(entry.question.body)} /> : null}
         {entry.body && entry.body !== item?.subtitle ? (
           <AssistantMarkdown text={entry.body} allowBlocks sessionId={sessionId} messageId={entry.messageId} />
         ) : null}
+        {secretAsk && question ? <SecretRequestForm item={question} /> : null}
+        {entry.secret ? <SecretReveal item={entry.secret} /> : null}
       </CardBody>
       {item && inspect ? <div {...sharePreview}><SharePreviewCard item={item} onOpen={inspect} wide /></div> : null}
       <CardFooter question={question} approve={question && !hasChoices ? approve : undefined}>

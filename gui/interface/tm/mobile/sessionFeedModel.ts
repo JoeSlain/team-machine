@@ -1,11 +1,12 @@
 import { IS_MACOS, IS_MOBILE, IS_WEB } from '~/features/tm/platform'
-import type { ActivityGroupSummaryCounts, ActivityItem, DiffLine } from '~/features/tm/types'
+import type { ActivityGroupSummaryCounts, ActivityItem, DiffLine, PlanStep } from '~/features/tm/types'
 import {
   activityGroupLabels,
   activityGroupSummaryCounts,
   combineActivityGroupSummaryCounts,
   toolChip,
 } from '~/features/tm/activityGroup'
+import { hideKeyPaths } from '../composerModel'
 import { attachmentGroupItems, buildAttachmentFeedGroups, isUserAttachmentGroup, type AttachmentGroup } from '../sessionAttachments'
 import { isImagePath } from '../shareMedia'
 import { normalizeConversation, type ConversationQuestionState } from '../conversationNormalization'
@@ -20,13 +21,16 @@ const MOBILE_CHAT_EVENT_BODY_MAX = 2000
 const TRUNCATED_TEXT_SUFFIX = '...'
 const MIN_VISIBLE_TIMESTAMP_MS = Date.UTC(2000, 0, 1)
 
-export type ChatEventKind = 'activity' | 'tool' | 'file' | 'state' | 'control' | 'notice'
+export type ChatEventKind = 'activity' | 'tool' | 'file' | 'state' | 'control' | 'notice' | 'note'
 
 export type ChatEventItem = {
   id: string
+  callId?: string
   kind: ChatEventKind
   title: string
   body?: string
+  // what the agent says this call does
+  description?: string
   status?: string
   statusDetail?: string
   tsMs?: number
@@ -50,6 +54,8 @@ export type ShareReplyRef = {
 
 type ChatRowBody =
   | { type: 'assistant'; id: string; tsMs: number; seq?: number; text: string }
+  // what the agent says about its work between steps, quieter than a reply
+  | { type: 'note'; id: string; tsMs: number; seq?: number; text: string }
   | { type: 'user'; id: string; tsMs: number; seq?: number; text: string; rawText?: string; sender?: ActivityItem['sender']; question?: string; replyTo?: ShareReplyRef; status?: string; statusDetail?: string; task?: LaunchTask }
   | {
       type: 'question'
@@ -87,17 +93,16 @@ type ChatRowBody =
   // consecutive fleet commands (tm send, tm run, tm share...) as one row of chips
   | { type: 'fleet'; id: string; tsMs: number; seq?: number; chips: FleetChip[] }
   // a session-level event printed in the timeline as a centered line, like the session ending
-  | { type: 'notice'; id: string; tsMs: number; seq?: number; text: string; detail?: string }
+  // or the agent's check of its goal, whose detail says why it is or isn't met
+  | { type: 'notice'; sharing?: boolean; goal?: 'met' | 'open'; id: string; tsMs: number; seq?: number; text: string; detail?: string }
   // a finished turn's calls and the sentences between them, folded to one line
   | { type: 'work'; id: string; tsMs: number; seq?: number; label: string; summary: string }
-  // the agent's checklist for this turn, kept current in place by its later updates
+  // the agent's to-do list for this turn, kept current by its later updates
   | { type: 'plan'; id: string; tsMs: number; seq?: number; steps: PlanStep[] }
   // a respawn's seam in the agent's one chat: the run above handed off to the run below
   | { type: 'handoff'; id: string; tsMs: number; seq?: number; from: HandoffParty; to: HandoffParty }
 
 export type HandoffParty = { label?: string; harness?: string }
-
-export type PlanStep = { title: string; status: 'done' | 'active' | 'pending' }
 
 export function rowAnimatesOwnHeight(row: ChatRow, hardwareSkin: boolean): boolean {
   return IS_MOBILE && !hardwareSkin && row.type === 'user'
@@ -117,9 +122,11 @@ export type FleetCommandVerb =
   | 'task'
   | 'wait'
   | 'git'
+  | 'helper'
 
 export type ActiveToolItem = {
   id: string
+  callId?: string
   label: string
   command: string
   status?: string
@@ -149,7 +156,7 @@ export function extractActiveTools(rows: readonly ChatRow[], working: boolean): 
   if (!working || rows.length === 0) return EMPTY_ACTIVE_TOOLS
   for (let i = rows.length - 1; i >= 0; i--) {
     const row = rows[i]!
-    if (row.type === 'user' || row.type === 'assistant' || row.type === 'notice' || row.type === 'work') break
+    if (row.type === 'user' || row.type === 'assistant' || row.type === 'note' || row.type === 'notice' || row.type === 'work') break
     if (row.type === 'eventGroup') {
       if (!row.anyRunning) break
       const active: ActiveToolItem[] = []
@@ -159,6 +166,7 @@ export function extractActiveTools(rows: readonly ChatRow[], working: boolean): 
         const command = formatCommandText(item) ?? editExcerpt(item) ?? [item.title, item.body].filter(Boolean).join(' ')
         active.push({
           id: item.id,
+          callId: item.callId,
           label: eventLineText(item),
           command,
           status: item.status,
@@ -393,21 +401,6 @@ function noticeEvent(item: ActivityItem, title: 'wait' | 'notice', text: string)
   }
 }
 
-function phoneWaitEvent(item: ActivityItem, text: string): ActivityItem | undefined {
-  if (!item.id.startsWith('wait-wake:')) return undefined
-  const [result = text, ...rest] = text.replace(TM_WAIT_RE, '').split('\n')
-  return {
-    id: item.id,
-    kind: 'tool',
-    title: 'wait',
-    body: result.trim(),
-    statusDetail: rest.join('\n').trim() || undefined,
-    status: /\b(?:failed|timed out|exited \d*[1-9])/i.test(result) ? 'failed' : 'done',
-    tsMs: item.tsMs,
-    seq: item.seq,
-  }
-}
-
 export function harnessEvent(text: string): { body: string; status: 'done' | 'failed'; detail?: string } | undefined {
   const notification = TASK_NOTIFICATION_RE.exec(text)
   if (notification) {
@@ -508,7 +501,7 @@ function userMessageRow(item: ActivityItem, text: string): UserRow {
       display = shareReply.body
     }
   }
-  display = stripLaunchWrapper(display)
+  display = hideKeyPaths(stripLaunchWrapper(display))
   const launched = sender ? launchTask(display) : undefined
   if (launched) display = launched.body
   const row: UserRow = {
@@ -617,7 +610,10 @@ export function buildSessionChatSegments(
   sessionLive = true,
   // folds each finished turn's work under one row; the running turn stays open
   fold?: { lastTurnRunning: boolean },
-  options?: { omitLeadingDaySeparator?: boolean },
+  options?: {
+    omitLeadingDaySeparator?: boolean
+    sharing?: { person: string; name?: string; position: number; since: number }[]
+  },
 ): { timelineRows: ChatRow[]; pendingRows: UserRow[] } {
   const rows: ChatRow[] = []
   const pendingRows: UserRow[] = []
@@ -650,6 +646,17 @@ export function buildSessionChatSegments(
       }
       rows.push(row)
     }
+  }
+
+  // split bursts before grouping so earlier events cannot follow the divider.
+  for (const grant of options?.sharing ?? []) {
+    if (!grant.name) continue
+    const index = rows.findIndex(row => row.seq != null ? row.seq > grant.position : row.tsMs > grant.since)
+    if (options?.omitLeadingDaySeparator && index === 0) continue
+    rows.splice(index < 0 ? rows.length : index, 0, {
+      type: 'notice', sharing: true, id: 'sharing-' + grant.person, tsMs: grant.since,
+      text: 'Shared with ' + grant.name + ' from here',
+    })
   }
 
   for (const item of conversation.pendingUsers) {
@@ -707,7 +714,7 @@ function uncachedActivityChatRows(item: ActivityItem, live: boolean): ChatRow[] 
       }
       const batch = IS_WEB || IS_MACOS ? batchedMailRows(item, text) : undefined
       if (batch) return batch
-      const harness = IS_MOBILE ? phoneWaitEvent(item, text) : harnessEventItem(item, text)
+      const harness = harnessEventItem(item, text)
       if (harness) return [eventRow(harness)]
       // wakes and Team Machine notices are part of the turn's activity, not messages
       if (id.startsWith('wake:')) return [eventRow(noticeEvent(item, 'wait', text))]
@@ -720,16 +727,28 @@ function uncachedActivityChatRows(item: ActivityItem, live: boolean): ChatRow[] 
       const text = item.body?.trim() || item.title
       return text ? [{ type: 'assistant', id, tsMs, seq, text }] : []
     }
+    case 'note':
+      return item.body ? [{ type: 'note', id, tsMs, seq, text: item.body }] : []
     case 'tool':
     case 'file':
     case 'state':
     case 'control':
     case 'notice':
-      return [eventRow(item, live)]
+      return [goalRow(item) ?? eventRow(item, live)]
+    case 'plan':
+      return item.steps ? [{ type: 'plan', id, tsMs, seq, steps: item.steps }] : []
     case 'summary':
     case 'question':
       return []
   }
+}
+
+function goalRow(item: ActivityItem): ChatRow | undefined {
+  const call = item.groupItems?.length === 1 ? item.groupItems[0]! : item
+  if (call.kind !== 'tool' || call.title !== 'Goal' || !call.body) return
+  const { checks, met, reason } = JSON.parse(call.body) as { checks?: number | null; met: boolean; reason: string }
+  const text = !met ? 'Goal not met yet' : checks && checks > 1 ? `Goal met after ${checks} checks` : 'Goal met'
+  return { type: 'notice', goal: met ? 'met' : 'open', id: `goal:${item.id}`, tsMs: item.tsMs ?? 0, seq: item.seq, text, detail: reason }
 }
 
 export function trailingToolGroup(rows: readonly ChatRow[]) {
@@ -857,6 +876,7 @@ function eventRow(item: ActivityItem, sessionLive = true): ChatRow {
       kind,
       title: eventTitle(kind, item.title),
       body: eventBody(kind, item.body),
+      description: item.description,
       status,
       statusDetail: item.statusDetail,
       tsMs: item.tsMs,
@@ -886,7 +906,7 @@ function eventRow(item: ActivityItem, sessionLive = true): ChatRow {
 
 function eventBody(kind: ChatEventKind, body: string | undefined) {
   if (!body) return undefined
-  return kind === 'tool' || kind === 'control'
+  return kind === 'tool' || kind === 'control' || kind === 'note'
     ? body
     : compactText(body, MOBILE_CHAT_EVENT_BODY_MAX)
 }
@@ -1449,6 +1469,8 @@ function eventTitle(kind: ChatEventKind, title: string | undefined): string {
       return 'notice'
     case 'activity':
       return 'activity'
+    case 'note':
+      return 'note'
   }
 }
 
@@ -1483,7 +1505,8 @@ function buildChatTurns(rows: ChatRow[], fold?: { lastTurnRunning: boolean }): C
         previous.input.length === turn.length && previous.input.every((row, i) => row === turn[i])) {
       output.push(...previous.output)
     } else {
-      const grouped = groupEventRows(turn, prompt?.id, nextPromptId)
+      // without folding, an earlier turn's notes move in with its steps
+      const grouped = groupEventRows(turn, prompt?.id, nextPromptId, !fold && nextPromptId !== undefined)
       const finished = folded ? [] : grouped
       if (folded) foldTurn(grouped, prompt?.tsMs, finished)
       const result = fuseAdjacentAttachmentRows(finished)
@@ -1498,13 +1521,6 @@ function buildChatTurns(rows: ChatRow[], fold?: { lastTurnRunning: boolean }): C
       output.push(row)
       prompt = row
       continue
-    }
-    const plan = row.type === 'eventGroup' ? readPlanRow(row) : null
-    if (plan) {
-      const shown = turn.findIndex((earlier) => earlier.type === 'plan')
-      if (shown === -1) turn.push(plan)
-      else turn[shown] = { ...(turn[shown] as PlanRow), steps: plan.steps }
-      if (row.type === 'eventGroup' && row.totalCount === 1) continue
     }
     const fleet = row.type === 'eventGroup' && row.totalCount === 1 ? readFleetRow(row) : null
     if (fleet?.shareTarget !== undefined) {
@@ -1575,17 +1591,28 @@ function deduplicateRowIds(rows: ChatRow[]): ChatRow[] {
 // an agent repeating the same action back to back (a retried task create, a
 // resent message) is one action to the reader.
 function sameFleetAction(a: FleetChip | undefined, b: FleetChip | undefined) {
-  if (!a || !b || a.label !== b.label || a.target !== b.target) return false
+  if (!a || !b || a.verb === 'helper' || a.label !== b.label || a.target !== b.target) return false
   return a.verb === 'task' || a.message === b.message
 }
 
-function groupEventRows(rows: ChatRow[], previousRowId?: string, nextPromptId?: string): ChatRow[] {
+// a note reads among the steps it sits between and is not counted as one
+function noteEventRow({ id, tsMs, seq, text }: Extract<ChatRow, { type: 'note' }>) {
+  const row = eventRow({ id, tsMs, seq, kind: 'note', title: 'note', body: text }) as Extract<ChatRow, { type: 'eventGroup' }>
+  return { ...row, summaryCounts: activityGroupSummaryCounts([]) }
+}
+
+function groupEventRows(rows: ChatRow[], previousRowId: string | undefined, nextPromptId: string | undefined, tuckNotes: boolean): ChatRow[] {
   const grouped: ChatRow[] = []
   let run: Extract<ChatRow, { type: 'eventGroup' }>[] = []
 
   const flush = (nextRowId?: string) => {
     if (!run.length) return
     const heldItems = run.flatMap((row) => row.allItems)
+    if (heldItems.every((item) => item.kind === 'note')) {
+      grouped.push(...heldItems.map((item): ChatRow => ({ type: 'note', id: item.id, tsMs: item.tsMs ?? 0, seq: item.seq, text: item.body ?? '' })))
+      run = []
+      return
+    }
     const meaningfulItems = heldItems.filter((item) => item.kind !== 'state')
     const totalCount = run.reduce((count, row) => count + row.totalCount, 0)
     const allItems = meaningfulItems.length ? meaningfulItems : heldItems
@@ -1621,9 +1648,9 @@ function groupEventRows(rows: ChatRow[], previousRowId?: string, nextPromptId?: 
 
   let fleet: FleetRow | undefined
   for (const row of rows) {
-    if (row.type === 'eventGroup') {
+    if (row.type === 'eventGroup' || (tuckNotes && row.type === 'note')) {
       fleet = undefined
-      run.push(row)
+      run.push(row.type === 'note' ? noteEventRow(row) : row)
       continue
     }
     if (row.type === 'fleet') {
@@ -1699,7 +1726,7 @@ function fuseAdjacentAttachmentRows(rows: ChatRow[]): ChatRow[] {
 
 type WorkRow = Extract<ChatRow, { type: 'work' }>
 
-// keep the reply that closed the turn visible, along with shares, questions and notices.
+// keep the reply that closed the turn visible, along with shares, questions, notices and the goal once met.
 function foldTurn(turn: ChatRow[], startMs: number | undefined, out: ChatRow[]) {
   let reply = turn.length
   for (let index = turn.length - 1; index >= 0; index--) {
@@ -1709,10 +1736,10 @@ function foldTurn(turn: ChatRow[], startMs: number | undefined, out: ChatRow[]) 
     }
   }
   const folds = (row: ChatRow, index: number) =>
-    index !== reply && (row.type === 'eventGroup' || row.type === 'fleet' || row.type === 'plan' || row.type === 'assistant')
+    index !== reply && (row.type === 'eventGroup' || row.type === 'fleet' || row.type === 'plan' || row.type === 'assistant' || row.type === 'note' || (row.type === 'notice' && row.goal === 'open'))
   const members = turn.filter(folds)
   const first = members[0]
-  if (!first || members.every((row) => row.type === 'assistant')) {
+  if (!first || members.every((row) => row.type === 'assistant' || row.type === 'note')) {
     out.push(...turn)
     return
   }
@@ -1747,49 +1774,6 @@ const SHARE_CHIP_PAIRING_MS = 5 * 60_000
 
 type FleetCall = { row: FleetRow; shareTarget?: string }
 const fleetRows = new WeakMap<ChatRow, FleetCall | null>()
-const planRows = new WeakMap<ChatRow, PlanRow | null>()
-type PlanRow = Extract<ChatRow, { type: 'plan' }>
-
-function readPlanRow(row: Extract<ChatRow, { type: 'eventGroup' }>): PlanRow | null {
-  const cached = planRows.get(row)
-  if (cached !== undefined) return cached
-  // a group's newest checklist call is its current plan
-  let steps: PlanStep[] | null = null
-  for (let index = row.allItems.length - 1; index >= 0 && !steps; index--) {
-    steps = planSteps(row.allItems[index]!.title, row.allItems[index]!.body)
-  }
-  const result: PlanRow | null = steps ? { type: 'plan', id: `plan:${row.id}`, tsMs: row.tsMs, seq: row.seq, steps } : null
-  planRows.set(row, result)
-  return result
-}
-
-// agy's update_steps {steps:[{title,status}]}, codex's update_plan {plan:[{step,status}]}
-// and claude's TodoWrite {todos:[{content,status}]} as one checklist.
-export function planSteps(tool: string, body: string | undefined): PlanStep[] | null {
-  const name = tool.toLowerCase()
-  if (!/update_steps|update_plan|todowrite/.test(name) || !body) return null
-  let args: unknown
-  try {
-    args = JSON.parse(body)
-  } catch {
-    return null
-  }
-  if (!args || typeof args !== 'object') return null
-  const { steps, plan, todos } = args as Record<string, unknown>
-  const list = [steps, plan, todos].find(Array.isArray) as unknown[] | undefined
-  if (!list?.length) return null
-  const parsed = list.flatMap((entry): PlanStep[] => {
-    if (!entry || typeof entry !== 'object') return []
-    const { title, step, content, status } = entry as Record<string, unknown>
-    const text = [title, step, content].find((value) => typeof value === 'string' && value.trim()) as string | undefined
-    if (!text) return []
-    return [{
-      title: text.trim(),
-      status: status === 'done' || status === 'completed' ? 'done' : status === 'in_progress' ? 'active' : 'pending',
-    }]
-  })
-  return parsed.length ? parsed : null
-}
 
 function readFleetRow(row: Extract<ChatRow, { type: 'eventGroup' }>): FleetCall | null {
   const cached = fleetRows.get(row)
@@ -1803,7 +1787,8 @@ function fleetRow(row: Extract<ChatRow, { type: 'eventGroup' }>): FleetCall | nu
   const item = row.items[0]
   if (!item) return null
   const command = formatCommandText(item) ?? item.body?.trim() ?? ''
-  const parsed = parseFleetCommand(command)
+  const helper = item.title === 'Agent' ? parseHelper(item.body) : undefined
+  const parsed = helper ?? parseFleetCommand(command)
   if (!parsed) return null
   const shareStatusLabel = parsed.verb === 'share'
     ? row.anyError ? 'Share failed' : row.anyRunning ? 'Sharing' : undefined
@@ -1819,7 +1804,7 @@ function fleetRow(row: Extract<ChatRow, { type: 'eventGroup' }>): FleetCall | nu
     taskId: parsed.taskId,
     modelHint: parsed.modelHint,
     message: parsed.message,
-    command,
+    command: helper ? helper.prompt ?? '' : command,
     item,
     running: row.anyRunning,
     error: row.anyError,
@@ -1840,12 +1825,22 @@ const FLEET_VALUE_FLAGS = new Set([
   '--question', '--option', '--thread', '--session', '--reason', '--attach',
   '--group', '--who', '--model', '--execution-target', '--tier-authority', '--account-authority',
   '--handoff', '--task', '--brief', '--pool', '--window', '--cores', '--max', '--prepare', '--param',
-  '--permissions', '--compact-at', '--avoid', '--role', '--label', '--note', '--priority', '--status', '--source',
+  '--permissions', '--compact-at', '--avoid', '--need', '--role', '--label', '--note', '--priority', '--status', '--source',
   '--board', '--build', '--digest', '--owner-status', '--commit', '--limit', '--blocked-by',
   '--exec', '--reply', '--pid', '--process-exit', '--cancel', '--transfer', '--open', '--done', '--wall-timeout',
 ])
 
 const RUN_SHELL_FLAGS = new Set(['--window', '--pool', '--wait', '--wait-timeout', '--cores', '--max', '--prepare', '--kind'])
+
+// a helper the agent started inside its own harness. a long prompt is cut short
+// in storage, so each field is read without parsing the whole of them.
+function parseHelper(args: string | undefined): ParsedFleetCommand & { prompt?: string } {
+  const field = (key: string) => {
+    const text = new RegExp(`"${key}":"((?:[^"\\\\]|\\\\(?:["\\\\/bfnrt]|u[0-9a-f]{4}))*)`).exec(args ?? '')?.[1]
+    return (text && (JSON.parse(`"${text}"`) as string).trim()) || undefined
+  }
+  return { label: 'Helper', verb: 'helper', target: field('description'), prompt: field('prompt') }
+}
 
 type ParsedFleetCommand = {
   label: string

@@ -46,8 +46,14 @@ pub(crate) fn refuse_finished_relaunch(
     record: &crate::session::SessionRecord,
     human: bool,
 ) -> Result<()> {
+    if record.finished_at_ms.is_none() || human {
+        return Ok(());
+    }
+    let refuse = crate::config::Config::load_for_cwd(crate::session::config_resolution_cwd(record))
+        .map(|cfg| cfg.resume.refuse_finished_relaunch)
+        .unwrap_or(false);
     anyhow::ensure!(
-        record.finished_at_ms.is_none() || human,
+        !refuse,
         "session `{}` is finished; automatic relaunch is refused; a person can resume it with `tm session resume {}`",
         record.id,
         record.id
@@ -362,7 +368,7 @@ impl SessionAuthorization {
                     snapshot,
                     group,
                     &base.value,
-                    binding.agent.map(|agent| agent.scope),
+                    binding.agent.map(|agent| agent.authority_scope()),
                 )
                 .context("model permission floor could not be confirmed")
             })
@@ -411,6 +417,7 @@ pub enum Action {
     CloudRead,
     CloudAdmin,
     MachineAdmin,
+    MachineRemoteAccess,
     ComputerUse,
     ComputerForeground,
     NetworkAdmin,
@@ -439,13 +446,14 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Self; 31] = [
+    pub const ALL: [Self; 32] = [
         Self::FleetObserve,
         Self::AccountRead,
         Self::AccountWrite,
         Self::CloudRead,
         Self::CloudAdmin,
         Self::MachineAdmin,
+        Self::MachineRemoteAccess,
         Self::ComputerUse,
         Self::ComputerForeground,
         Self::NetworkAdmin,
@@ -481,6 +489,7 @@ impl Action {
             Self::CloudRead => "cloud.read",
             Self::CloudAdmin => "cloud.admin",
             Self::MachineAdmin => "machine.admin",
+            Self::MachineRemoteAccess => "machine.remote_access",
             Self::ComputerUse => "computer.use",
             Self::ComputerForeground => "computer.foreground",
             Self::NetworkAdmin => "network.admin",
@@ -1006,7 +1015,7 @@ pub(crate) fn verify_send_process_identity(unverified: bool) -> Result<()> {
     let mut pid = std::process::id();
     for _ in 0..256 {
         if let Some(session_id) = crate::process_env::process_claimed_session(pid)
-            && crate::process_env::process_is_owned_by_session(pid, &session_id)
+            && crate::process_env::process_names_session(pid, &session_id)
             && let Ok(record) = crate::session::load_record(&session_id)
             && (record.agent.is_some() || record.harness != crate::harness::Harness::Shell)
             && record.state != crate::state::State::Exited
@@ -1224,7 +1233,7 @@ pub(crate) fn resolve_record_permissions<'a>(
     let mut agent_scope = None;
     let base = if let Some(agent_id) = record.agent.as_deref() {
         let agent = snapshot.resolve_agent(agent_id)?;
-        agent_scope = Some(agent.scope);
+        agent_scope = Some(agent.authority_scope());
         let agent_permissions =
             snapshot.resolve_permission_set(&agent.value.definition.permissions, agent.scope)?;
         if let Some(permission_override) = record.permission_override.as_deref() {
@@ -1462,6 +1471,7 @@ mod tests {
             provider_limit_wedge: None,
             awaiting_since_ms: None,
             latest_summary: None,
+            last_error: None,
             activity_status: None,
             last_action: None,
             last_action_ts_ms: None,

@@ -54,9 +54,7 @@ fn build_response(request: &ContextRequest) -> Result<ContextResponse> {
         crate::commands::federated::ensure_machine(&local_view, request.machine.as_deref())?;
     }
     let live = session::is_record_live(&record);
-    session::enrich_pending_question_from_events(&mut record);
-    session::enrich_latest_summary(&mut record);
-    session::enrich_derived_from_events(&mut record);
+    session::enrich_session_detail_from_log(&mut record);
     session::enrich_pty_retention(&mut record);
 
     let since_seq = match request.consumer.as_deref() {

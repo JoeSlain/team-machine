@@ -227,6 +227,16 @@ pub(crate) fn process_row(state: &mut GrokNativeState, value: &Json) -> Vec<Grok
             state.flush_pending_into(&mut out);
             emit_tool_update(state, update, &mut out);
         }
+        "plan" => {
+            if let Some(steps) = super::plan_steps(update) {
+                state.flush_pending_into(&mut out);
+                let turn_id = state.ensure_turn(&mut out);
+                out.push(GrokEmit::Activity {
+                    activity: Activity::Plan { steps },
+                    turn_id: Some(turn_id),
+                });
+            }
+        }
         "turn_completed" => {
             state.flush_pending_into(&mut out);
             let turn_id = state.tracker.current_or_last();
@@ -266,6 +276,14 @@ pub(crate) fn process_row(state: &mut GrokNativeState, value: &Json) -> Vec<Grok
 }
 
 fn emit_tool_update(state: &mut GrokNativeState, update: &Json, out: &mut Vec<GrokEmit>) {
+    // the `plan` row that follows restates the whole list.
+    if update
+        .pointer("/_meta/x.ai~1tool/kind")
+        .and_then(Json::as_str)
+        == Some("plan")
+    {
+        return;
+    }
     let id = update
         .get("toolCallId")
         .and_then(Json::as_str)
@@ -315,6 +333,7 @@ fn emit_tool_update(state: &mut GrokNativeState, update: &Json, out: &mut Vec<Gr
             } else {
                 ToolResult::Ok { exit_code: None }
             }),
+            description: super::call_description_in(&raw_input),
         },
         turn_id: Some(turn_id.clone()),
     });
@@ -344,23 +363,15 @@ fn emit_tool_update(state: &mut GrokNativeState, update: &Json, out: &mut Vec<Gr
         });
     }
     if let Some(content) = update.get("content").and_then(Json::as_array) {
-        for item in content {
-            if item.get("type").and_then(Json::as_str) != Some("diff") {
-                continue;
-            }
-            let Some(path) = item.get("path").and_then(Json::as_str) else {
-                continue;
-            };
+        for activity in content.iter().filter_map(|item| {
+            super::acp_file_change(
+                item,
+                (!id.is_empty()).then(|| id.to_string()),
+                state.native_session_id.clone(),
+            )
+        }) {
             out.push(GrokEmit::Activity {
-                activity: Activity::FileChange {
-                    path: path.to_string(),
-                    change: FileChangeKind::Modified,
-                    diff: item.get("diff").and_then(Json::as_str).map(str::to_string),
-                    additions: None,
-                    deletions: None,
-                    tool_call_id: (!id.is_empty()).then(|| id.to_string()),
-                    session_id: state.native_session_id.clone(),
-                },
+                activity,
                 turn_id: Some(turn_id.clone()),
             });
         }

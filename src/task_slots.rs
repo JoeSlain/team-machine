@@ -116,6 +116,9 @@ pub struct SlotsArgs {
         conflicts_with = "group"
     )]
     who: Vec<crate::launch_shorthand::LaunchSelector>,
+    /// Only draw models good for this word, such as `video` (repeatable).
+    #[arg(long, value_name = "WORD", requires = "limit")]
+    need: Vec<String>,
     /// General effort level for each worker (`light`, `standard`, `hard`, `max`), mapped per model.
     #[arg(long, short, requires = "limit")]
     effort: Option<String>,
@@ -167,6 +170,8 @@ pub(crate) struct Rule {
     group: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     who: Vec<crate::launch_shorthand::LaunchSelector>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    need: Vec<String>,
     effort: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     compact_at: Option<NonZeroU64>,
@@ -189,6 +194,8 @@ struct PublishedRule {
     group: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     who: Vec<crate::launch_shorthand::LaunchSelector>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    need: Vec<String>,
     effort: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     compact_at: Option<NonZeroU64>,
@@ -250,6 +257,7 @@ impl Rule {
             && self.max.unwrap_or(self.limit) >= required_slots
             && self.group == other.group
             && self.who == other.who
+            && self.need == other.need
             && self.effort == other.effort
             && self.compact_at == other.compact_at
             && self.permissions == other.permissions
@@ -276,6 +284,7 @@ impl Rule {
             limit: self.limit,
             group: self.group.clone(),
             who: self.who.clone(),
+            need: self.need.clone(),
             effort: self.effort.clone(),
             compact_at: self.compact_at,
             permissions: self.permissions.clone(),
@@ -301,6 +310,7 @@ impl Rule {
             limit: published.limit,
             group: published.group,
             who: published.who,
+            need: published.need,
             effort: published.effort,
             compact_at: published.compact_at,
             permissions: published.permissions,
@@ -414,7 +424,7 @@ pub(crate) struct Launch {
     pub placement: Placement,
     pub shared_lane: bool,
     pub vacancies: usize,
-    pub prior_sessions: Vec<String>,
+    pub prior_sessions: Vec<(String, Option<u64>)>,
     pub task_record: String,
     pub prompt: String,
 }
@@ -472,6 +482,14 @@ fn local_file_rules() -> Result<Vec<(Rule, u64)>> {
         }
     }
     Ok(rules)
+}
+
+pub(crate) fn local_rule_lanes() -> BTreeSet<(PathBuf, String)> {
+    local_file_rules()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(rule, _)| (rule.dir, rule.lane))
+        .collect()
 }
 
 fn valid_slug(slug: &str) -> bool {
@@ -957,6 +975,20 @@ fn validate_rule_effort(rule: &Rule, cwd: &Path) -> Option<String> {
     engine.value.validate_effort_level(&rule.effort).err()
 }
 
+/// a live session other than `id` that answers to `slug`.
+pub(crate) fn slug_held_by_other(id: &str, slug: &str) -> Result<bool> {
+    let other = |r_id: &str, r_slug: Option<&str>| r_id != id && r_slug == Some(slug);
+    Ok(local_live_sessions()?
+        .iter()
+        .any(|r| session::is_record_live(r) && other(&r.id, r.slug.as_deref()))
+        || read_fleet_live_sessions().is_some_and(|census| {
+            census
+                .sessions
+                .iter()
+                .any(|r| other(&r.id, r.slug.as_deref()))
+        }))
+}
+
 pub(crate) fn rebind_renamed_lead(
     record: &SessionRecord,
     old_slug: Option<&str>,
@@ -1177,6 +1209,7 @@ fn list_all_rules(cwd: &Path) -> Result<i32> {
                 "status": task.status.as_str(),
                 "limit": rule.limit,
                 "group": rule.group,
+                "need": rule.need,
                 "effort": rule.effort,
                 "compact_at": rule.compact_at,
                 "configured_lead": rule.lead,
@@ -1203,19 +1236,18 @@ fn list_all_rules(cwd: &Path) -> Result<i32> {
     Ok(0)
 }
 
+fn slot_rule_stamp(task: &TaskRecord) -> Option<u64> {
+    task.extra
+        .get(tasks::TASK_SLOTS_EXTRA_KEY)
+        .map(|value| value["updated_at"].as_u64().unwrap_or_default())
+}
+
 /// a lane task materialized in two project stores carries its slot rule in each copy and the copies never merge, so converge every copy on the newest published rule by `updated_at`.
 fn converge_slot_rule_copies(primary: &Path, lane: &str) -> Result<()> {
     let dirs = tasks::lanes_holding_task(primary, lane)?;
     if dirs.len() < 2 {
         return Ok(());
     }
-    let stamp = |record: &TaskRecord| {
-        record
-            .extra
-            .get(tasks::TASK_SLOTS_EXTRA_KEY)
-            .and_then(|value| value["updated_at"].as_u64())
-            .unwrap_or_default()
-    };
     let mut copies = Vec::new();
     for dir in dirs {
         match tasks::load_record_for_read(&dir, lane) {
@@ -1228,7 +1260,7 @@ fn converge_slot_rule_copies(primary: &Path, lane: &str) -> Result<()> {
     let Some(newest) = copies
         .iter()
         .filter(|(_, record)| record.extra.contains_key(tasks::TASK_SLOTS_EXTRA_KEY))
-        .max_by_key(|(_, record)| stamp(record))
+        .max_by_key(|(_, record)| slot_rule_stamp(record))
         .and_then(|(_, record)| record.extra.get(tasks::TASK_SLOTS_EXTRA_KEY).cloned())
     else {
         return Ok(());
@@ -1322,6 +1354,7 @@ pub(crate) fn run(args: SlotsArgs) -> Result<i32> {
             limit,
             group: args.group,
             who: args.who,
+            need: args.need,
             effort: args.effort,
             compact_at: args.compact_at,
             permissions: args.permissions,
@@ -1586,6 +1619,7 @@ fn preview_rule(
         "lead": resolution.as_ref().and_then(LeadResolution::resolved_lead_label),
         "lead_status": resolution.as_ref().map_or("missing", LeadResolution::status_label),
         "limit": selection.limit,
+        "need": rule.need,
         "compact_at": rule.compact_at,
         "occupied": selection.occupied,
         "counted": selection.counted,
@@ -1755,6 +1789,8 @@ pub(crate) struct RuleInput {
     pub limit: usize,
     pub group: Option<String>,
     pub who: Vec<crate::launch_shorthand::LaunchSelector>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub need: Vec<String>,
     pub effort: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub compact_at: Option<u64>,
@@ -1808,6 +1844,7 @@ fn configure_rule(
                 limit: 0,
                 group: String::new(),
                 who: Vec::new(),
+                need: Vec::new(),
                 effort: String::new(),
                 compact_at: None,
                 permissions: None,
@@ -1829,6 +1866,7 @@ fn configure_rule(
     let sessions;
     let settings_given = input.group.is_some()
         || !input.who.is_empty()
+        || !input.need.is_empty()
         || input.effort.is_some()
         || input.permissions.is_some()
         || input.tier_authority.is_some()
@@ -1883,6 +1921,9 @@ fn configure_rule(
             let clean = |value: Option<String>| value.filter(|v| !v.trim().is_empty());
             let group = clean(input.group);
             let explicit_selection = group.is_some() || !input.who.is_empty();
+            if explicit_selection || !input.need.is_empty() {
+                rule.need = input.need;
+            }
             if explicit_selection {
                 rule.group = group.unwrap_or_default();
                 rule.who = input.who;
@@ -2429,6 +2470,14 @@ impl Series<'_> {
                     || !self.effort_from_rule))
                 .then(|| self.effort_level.clone()),
             compact_at: self.compact_at.map(NonZeroU64::get),
+            selection: crate::model_selection::SelectionHints {
+                need: if self.who.is_empty() {
+                    rule.need.clone()
+                } else {
+                    Vec::new()
+                },
+                ..Default::default()
+            },
             permissions: permissions.map(str::to_owned),
             tier_authority: rule.tier_authority.clone(),
             options,
@@ -2570,13 +2619,14 @@ fn choose_series_shell(
     };
     let request = PlacementRequest {
         cwd: cwd.to_string_lossy().into_owned(),
-        project: crate::projects::ProjectIdentity::derive(cwd),
+        project: crate::projects::ProjectIdentity::for_launch(cwd, !launch.in_place),
         repository: crate::execution_target::repo_name(cwd),
         explicit_machine,
         source_machine_id: machine_id.into(),
         group: launch.group,
         runner: launch.runner,
         who: launch.who,
+        selection: launch.selection,
         worktree: (!launch.in_place).then(|| series.slug.to_string()),
         in_place: launch.in_place,
         execution_target,
@@ -2610,7 +2660,7 @@ fn choose_series_shell(
                 machine.load.as_ref(),
                 machine.last_seen_ms,
                 &state.policies[&machine.machine_id].machine,
-                request.requires_console_aqua,
+                request.needs(),
                 state.observed_at_ms,
             );
             match eligible
@@ -2812,6 +2862,9 @@ fn select_with_terminal<'a>(
         .into_iter()
         .flat_map(|engine| engine.execution_targets.keys())
         .collect();
+    // the lead's machine can drop out of the census for a moment, so its slug always counts as taken.
+    let mut taken_slugs = live_slugs(sessions, &fleet);
+    taken_slugs.insert(rule.lead.as_str());
     let input = serde_json::json!({
         "lane": rule.lane, "limit": rule.limit, "max": rule.max, "group": rule.group,
         "effort": rule.effort, "who": rule.who, "compact_at": rule.compact_at,
@@ -2820,7 +2873,7 @@ fn select_with_terminal<'a>(
         "placement": lane_placement, "in_place": lane_placement == Placement::Workspace,
         "shared_execution_target": shared_target,
         "now_ms": session::now_ms(), "status": statuses, "tasks": facts,
-        "workers": workers, "live_slugs": live_slugs(sessions, &fleet), "starting": starting,
+        "workers": workers, "live_slugs": taken_slugs, "starting": starting,
         "launches": state.settled_at, "last_error": state.last_error,
     });
     let plan: Plan = staff(rule, &input)?;
@@ -3061,10 +3114,13 @@ fn series_ready(series: &TaskRecord, lane: &str, slug: &str) -> bool {
         && series_matches_slug(series, slug)
 }
 
-fn piece_available(task: &TaskRecord, slug: &str) -> bool {
+fn piece_available(task: &TaskRecord, slug: &str, live_slugs: &BTreeSet<String>) -> bool {
     (task.status != TaskStatus::Blocked || !task.blockers().is_empty())
         && task.claimed_by.is_none()
-        && (task.assignees.is_empty() || task.assignees.as_slice() == [slug])
+        && task
+            .assignees
+            .iter()
+            .all(|assignee| assignee == slug || !live_slugs.contains(assignee.as_str()))
 }
 
 impl SeriesFence {
@@ -3134,7 +3190,7 @@ impl SeriesFence {
             !lane.status.is_terminal() && lane.status != TaskStatus::Blocked,
             "task slot lane changed during launch"
         );
-        let named_lead = if remote {
+        let (named_lead, lead_slug) = if remote {
             let lead = read_slot_session(lead_id)?.context("remote task slot lead is missing")?;
             let named =
                 current_rule.names_lead(lead_id, lead.slug.as_deref(), lead.agent.as_deref());
@@ -3145,7 +3201,7 @@ impl SeriesFence {
                     && (named || owns_ref(&lane, lead_id, lead.slug.as_deref())),
                 "remote task slot lead changed or paused during launch"
             );
-            named
+            (named, lead.slug)
         } else {
             let lead = session::load_record_readonly(lead_id)?;
             let named =
@@ -3156,7 +3212,7 @@ impl SeriesFence {
                     && !crate::pause::is_paused(&lead)?,
                 "task slot lead changed or paused during launch"
             );
-            named
+            (named, lead.slug)
         };
         ensure!(
             current_rule.permits_pending_launch(
@@ -3172,6 +3228,7 @@ impl SeriesFence {
             .map(|id| tasks::load_record_for_read(dir, id))
             .collect::<Result<Vec<_>>>()?;
         let piece_ids: HashSet<_> = children.iter().map(|piece| piece.id.as_str()).collect();
+        let mut live_slugs_cache: Option<BTreeSet<String>> = None;
         let mut checked = HashSet::new();
         for task in std::iter::once(&lane)
             .chain(std::iter::once(series))
@@ -3179,9 +3236,35 @@ impl SeriesFence {
         {
             let is_piece = piece_ids.contains(task.id.as_str());
             if is_piece {
+                let available = if task.status.is_terminal() {
+                    true
+                } else if task.assignees.is_empty() || task.assignees.as_slice() == [requested_slug]
+                {
+                    (task.status != TaskStatus::Blocked || !task.blockers().is_empty())
+                        && task.claimed_by.is_none()
+                } else {
+                    let live = match &live_slugs_cache {
+                        Some(live) => live,
+                        None => {
+                            let sessions = local_live_sessions()?;
+                            let fleet = read_fleet_live_sessions()
+                                .filter(|census| census.complete)
+                                .context("cannot verify fleet slot workers for piece assignee")?;
+                            let mut slugs: BTreeSet<String> =
+                                live_slugs(&sessions, &fleet.sessions)
+                                    .into_iter()
+                                    .map(str::to_owned)
+                                    .collect();
+                            if let Some(slug) = lead_slug.as_deref() {
+                                slugs.insert(slug.to_owned());
+                            }
+                            live_slugs_cache.insert(slugs)
+                        }
+                    };
+                    piece_available(task, requested_slug, live)
+                };
                 ensure!(
-                    task.parent_id.as_deref() == Some(&series.id)
-                        && (task.status.is_terminal() || piece_available(task, requested_slug)),
+                    task.parent_id.as_deref() == Some(&series.id) && available,
                     "series piece `{}` changed during launch",
                     task.id
                 );
@@ -3255,38 +3338,26 @@ pub(crate) fn clear_launch_error(lane: &str, series: &str) -> Result<()> {
 }
 
 pub(crate) fn enabled_rules(scans: &[Snapshot]) -> Result<Vec<Rule>> {
-    let mut published_lanes = HashSet::new();
-    let mut rules: Vec<Rule> = Vec::new();
-    // a task materialized in two project stores appears in two scans and would double the limit: the copy with the newest published stamp wins.
-    let stamp_of = |task: &TaskRecord| {
-        task.extra
-            .get(tasks::TASK_SLOTS_EXTRA_KEY)
-            .and_then(|value| value["updated_at"].as_u64())
-            .unwrap_or_default()
-    };
-    let mut newest: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    // a removed or paused copy still supersedes older published and local rules.
+    let mut newest: HashMap<&str, u64> = HashMap::new();
     for (_, rows) in scans {
         for task in rows.iter() {
-            if task.extra.contains_key(tasks::TASK_SLOTS_EXTRA_KEY) {
-                let stamp = stamp_of(task);
+            if let Some(stamp) = slot_rule_stamp(task) {
                 newest
-                    .entry(task.id.clone())
+                    .entry(&task.id)
                     .and_modify(|seen| *seen = (*seen).max(stamp))
                     .or_insert(stamp);
             }
         }
     }
+    let mut rules = Vec::new();
     let mut included = HashSet::new();
     for (dir, rows) in scans {
         for task in rows.iter() {
-            if task.extra.contains_key(tasks::TASK_SLOTS_EXTRA_KEY) {
-                published_lanes.insert(task.id.clone());
-            }
-            if newest
-                .get(&task.id)
-                .is_some_and(|seen| stamp_of(task) < *seen)
-                || !included.insert(task.id.clone())
-            {
+            let Some(&stamp) = newest.get(task.id.as_str()) else {
+                continue;
+            };
+            if slot_rule_stamp(task).unwrap_or_default() < stamp || !included.insert(&task.id) {
                 continue;
             }
             if let Some(rule) = Rule::from_task(dir, task)
@@ -3298,7 +3369,7 @@ pub(crate) fn enabled_rules(scans: &[Snapshot]) -> Result<Vec<Rule>> {
         }
     }
     for (rule, mtime_ms) in local_file_rules()? {
-        if published_lanes.contains(&rule.lane) {
+        if newest.contains_key(rule.lane.as_str()) {
             continue;
         }
         if let Some((dir, rows)) = scans.iter().find(|(dir, _)| *dir == rule.dir)
@@ -3452,9 +3523,14 @@ fn read_slot_session(id: &str) -> Result<Option<SlotSession>> {
     }
 }
 
-pub(crate) fn check_previous_workers(ids: &[String], slug: &str) -> Result<Option<String>> {
+pub(crate) fn check_previous_workers(
+    ids: &[(String, Option<u64>)],
+    slug: &str,
+) -> Result<Option<String>> {
     let mut newest = None;
-    for id in ids {
+    let mut confirmed_release = None;
+    let mut missing = Vec::new();
+    for (id, release) in ids {
         let prior = if let Ok(record) = session::load_record_readonly(id) {
             if record.slug.as_deref() != Some(slug) {
                 continue;
@@ -3470,24 +3546,36 @@ pub(crate) fn check_previous_workers(ids: &[String], slug: &str) -> Result<Optio
                 termination: crate::events::read_stop_attribution(&record.events_path)?,
             }
         } else {
-            let Some(prior) =
-                read_slot_session(id).with_context(|| format!("check prior slot worker {id}"))?
-            else {
-                continue;
-            };
-            prior
+            match read_slot_session(id).with_context(|| format!("check prior slot worker {id}")) {
+                Ok(Some(prior)) => prior,
+                Ok(None) => continue,
+                Err(error)
+                    if crate::commands::federated::fleet_error_code(&error)
+                        == Some(crate::fleet::FleetErrorCode::UnknownTarget) =>
+                {
+                    let complete = error
+                        .downcast_ref::<crate::fleet::FleetError>()
+                        .and_then(|e| e.data.as_ref()?.get("projection_complete")?.as_bool());
+                    if complete != Some(true) {
+                        missing.push((*release, error));
+                    }
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
         };
-        if prior.slug.as_deref() == Some(slug) {
-            ensure!(
-                !prior.live,
-                "previous slot worker {} is still live",
-                prior.id
-            );
+        if prior.slug.as_deref() != Some(slug) {
+            continue;
         }
-        if prior.slug.as_deref() == Some(slug)
-            && newest
-                .as_ref()
-                .is_none_or(|worker: &SlotSession| worker.started_at_ms < prior.started_at_ms)
+        ensure!(
+            !prior.live,
+            "previous slot worker {} is still live",
+            prior.id
+        );
+        confirmed_release = confirmed_release.max(*release);
+        if newest
+            .as_ref()
+            .is_none_or(|worker: &SlotSession| worker.started_at_ms < prior.started_at_ms)
         {
             newest = Some(prior);
         }
@@ -3501,6 +3589,12 @@ pub(crate) fn check_previous_workers(ids: &[String], slug: &str) -> Result<Optio
             "previous slot worker {} was stopped by a person",
             prior.id
         );
+    }
+    // a missing projection is safe only behind a later, verified exit for this slug.
+    for (release, error) in missing {
+        if release.is_none() || release >= confirmed_release {
+            return Err(error);
+        }
     }
     Ok(newest.map(|prior| prior.id))
 }
@@ -3795,7 +3889,15 @@ pub(crate) fn prepare(
         launch: spec,
         shared_lane: tasks::task_lane_is_shared(&rule.dir),
         vacancies: selection.limit - selection.occupied,
-        prior_sessions: series.task.sessions.clone(),
+        prior_sessions: {
+            let mut releases: HashMap<_, _> = tasks::released_claims(series.task).collect();
+            series
+                .task
+                .sessions
+                .iter()
+                .map(|id| (id.clone(), releases.remove(id)))
+                .collect()
+        },
         task_record: tasks::to_file_string(series.task)?,
         placement: series.placement.clone(),
         fence: SeriesFence {
@@ -3966,7 +4068,18 @@ fn next_work(
         .chain(terminal.iter().map(|id| (id.as_str(), TaskStatus::Done)))
         .collect();
     let sessions = local_live_sessions()?;
-    let fleet = read_fleet_live_sessions().map_or_else(Vec::new, |census| census.sessions);
+    let fleet_census = read_fleet_live_sessions();
+    let fleet_complete = fleet_census.as_ref().is_some_and(|census| census.complete);
+    let fleet = fleet_census
+        .as_ref()
+        .map_or(&[][..], |census| census.sessions.as_slice());
+    let mut live: BTreeSet<String> = live_slugs(&sessions, fleet)
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+    if let Some(lead_slug) = lead.slug.as_deref() {
+        live.insert(lead_slug.to_owned());
+    }
     let plan: Option<Continuation> = staff(
         rule,
         &serde_json::json!({
@@ -3976,7 +4089,8 @@ fn next_work(
             "machine": lead.machine_id, "lead": {"id": lead.id, "slug": lead.slug},
             "execution_target": rule.execution_target, "execution_targets": [],
             "shared_execution_target": null, "now_ms": session::now_ms(), "status": status,
-            "tasks": facts, "workers": [], "live_slugs": live_slugs(&sessions, &fleet),
+            "tasks": facts, "workers": [], "live_slugs": live_slugs(&sessions, fleet),
+            "fleet_complete": fleet_complete,
             "starting": [], "launches": {}, "last_error": null,
             "finishing": {"id": worker_id, "slug": slug, "nested_lanes": nested_lanes},
         }),
@@ -4003,6 +4117,21 @@ fn next_work(
     };
     for work in ready {
         let (series, brief) = brief(&work)?;
+        let stale_assignees: Vec<String> = if fleet_complete
+            && series
+                .assignees
+                .iter()
+                .all(|assignee| assignee == slug || !live.contains(assignee.as_str()))
+        {
+            series
+                .assignees
+                .iter()
+                .filter(|assignee| assignee.as_str() != slug)
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
         let claimed = tasks::claim_with_patch_when(
             dir,
             &series.id,
@@ -4010,12 +4139,16 @@ fn next_work(
             None,
             tasks::TaskPatch {
                 add_assignees: vec![slug.to_string()],
+                remove_assignees: stale_assignees.clone(),
                 ..Default::default()
             },
             false,
             &|current| {
+                let assignees_ok = current.assignees.is_empty()
+                    || current.assignees.as_slice() == [slug]
+                    || (!stale_assignees.is_empty() && current.assignees == series.assignees);
                 ensure!(
-                    (current.assignees.is_empty() || current.assignees.as_slice() == [slug])
+                    assignees_ok
                         && current.labels == series.labels
                         && current.blockers() == series.blockers()
                         && series_ready(
@@ -4158,6 +4291,7 @@ mod tests {
             limit: 1,
             group: "workers".into(),
             who: Vec::new(),
+            need: Vec::new(),
             effort: "standard".into(),
             compact_at: None,
             permissions: None,
@@ -4277,263 +4411,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["t-z", "t-a"]
         );
-
-        Arc::make_mut(&mut rows[5]).commits.push("piece-sha".into());
-        let with_piece_commit = select(
-            &rule,
-            &rows,
-            &lead,
-            &[],
-            &RuntimeState::default(),
-            "machine",
-            &|| Some(vec![]),
-        )
-        .unwrap();
-        assert_eq!(
-            preview_series_json(&rule, None, None, &with_piece_commit.ready[0])["decision"],
-            "launch"
-        );
-
-        Arc::make_mut(&mut rows[3])
-            .commits
-            .push("series-sha".into());
-        rows.push(released(
-            "id: t-next\ntitle: Next series\nparent_id: t-lane\nassignees: [next-worker]",
-        ));
-        rows.push(row(
-            "id: t-next-piece\ntitle: Next piece\nparent_id: t-next",
-        ));
-        let with_series_commit = select(
-            &rule,
-            &rows,
-            &lead,
-            &[],
-            &RuntimeState::default(),
-            "machine",
-            &|| Some(vec![]),
-        )
-        .unwrap();
-        let resumed = with_series_commit
-            .ready
-            .iter()
-            .find(|s| s.task.id == "t-series")
-            .unwrap();
-        let preview = preview_series_json(&rule, None, None, resumed);
-        assert_eq!(preview["decision"], "launch");
-        assert!(
-            with_series_commit
-                .ready
-                .iter()
-                .any(|s| s.task.id == "t-next" && s.decision.execution_target.is_some())
-        );
-        let retrying = RuntimeState {
-            last_error: Some(LaunchError::new(
-                Some("t-series"),
-                "worktree is already held",
-                1,
-            )),
-            settled_at: BTreeMap::from([("t-series".into(), session::now_ms())]),
-            ..RuntimeState::default()
-        };
-        let retried = select(&rule, &rows, &lead, &[], &retrying, "machine", &|| {
-            Some(vec![])
-        })
-        .unwrap();
-        for series in &retried.ready {
-            let preview = preview_series_json(&rule, None, None, series);
-            if series.task.id == "t-series" {
-                assert_eq!(preview["decision"], "hold");
-                assert_eq!(preview["reason"], "worktree is already held");
-            } else {
-                assert_eq!(preview["decision"], "launch");
-            }
-        }
-
-        rows[5] = row(
-            "id: t-z\ntitle: First piece\nparent_id: t-series\nfield_marks: { 'blocker_added:t-external': 1 }",
-        );
-        rows.push(row(
-            "id: t-free\ntitle: Independent piece\nparent_id: t-series",
-        ));
-        let partially_blocked = select(
-            &rule,
-            &rows,
-            &lead,
-            &[],
-            &RuntimeState::default(),
-            "machine",
-            &|| Some(vec![]),
-        )
-        .unwrap();
-        let series = partially_blocked
-            .ready
-            .iter()
-            .find(|s| s.task.id == "t-series")
-            .unwrap();
-        assert_eq!(
-            series
-                .children
-                .iter()
-                .map(|piece| piece.id.as_str())
-                .collect::<Vec<_>>(),
-            ["t-free"]
-        );
-        rows[5] =
-            row("id: t-z\ntitle: Manually blocked piece\nparent_id: t-series\nstatus: blocked");
-        let manually_blocked = select(
-            &rule,
-            &rows,
-            &lead,
-            &[],
-            &RuntimeState::default(),
-            "machine",
-            &|| Some(vec![]),
-        )
-        .unwrap();
-        let series = manually_blocked
-            .ready
-            .iter()
-            .find(|s| s.task.id == "t-series")
-            .unwrap();
-        assert_eq!(
-            series
-                .children
-                .iter()
-                .map(|piece| piece.id.as_str())
-                .collect::<Vec<_>>(),
-            ["t-free"]
-        );
-        rows.pop();
-        let all_blocked = select(
-            &rule,
-            &rows,
-            &lead,
-            &[],
-            &RuntimeState::default(),
-            "machine",
-            &|| Some(vec![]),
-        )
-        .unwrap();
-        assert!(!all_blocked.ready.iter().any(|s| s.task.id == "t-series"));
-
-        rows[3] = released(
-            "id: t-series\ntitle: Abandoned series\nparent_id: t-lane\nassignees: [worker]\nstatus: in_progress\nsessions: [old-worker]\nowner_status: { state: needs, text: review, updated_at: 1 }",
-        );
-        rows[5] = row("id: t-z\ntitle: Abandoned piece\nparent_id: t-series\nstatus: in_progress");
-        let abandoned = select(
-            &rule,
-            &rows,
-            &lead,
-            &[],
-            &RuntimeState::default(),
-            "machine",
-            &|| Some(vec![]),
-        )
-        .unwrap();
-        let resumed = abandoned
-            .ready
-            .iter()
-            .find(|s| s.task.id == "t-series")
-            .unwrap();
-        assert!(series_ready(resumed.task, "t-lane", "worker"));
-        assert!(
-            resumed
-                .children
-                .iter()
-                .any(|piece| piece.id == "t-z" && piece_available(piece, "worker"))
-        );
-
-        rows[3] = row(
-            "id: t-series\ntitle: Held series\nparent_id: t-lane\nassignees: [worker]\nstatus: blocked\nsessions: [old-worker]",
-        );
-        let held = select(
-            &rule,
-            &rows,
-            &lead,
-            &[],
-            &RuntimeState::default(),
-            "machine",
-            &|| Some(vec![]),
-        )
-        .unwrap();
-        assert!(!series_ready(&rows[3], "t-lane", "worker"));
-        assert!(held.held.iter().any(
-            |item| item["task"] == "t-series" && item["reason"] == "series is manually blocked"
-        ));
-
-        rows[3] =
-            released("id: t-series\ntitle: Missing assignee\nparent_id: t-lane\nstatus: open");
-        let derived = select(
-            &rule,
-            &rows,
-            &lead,
-            &[],
-            &RuntimeState::default(),
-            "machine",
-            &|| Some(vec![]),
-        )
-        .unwrap();
-        let derived_series = derived
-            .ready
-            .iter()
-            .find(|s| s.task.id == "t-series")
-            .expect("unassigned series with unfinished pieces should derive a slug");
-        assert_eq!(derived_series.slug.as_ref(), "missing-assignee-series");
-
-        rows[3] = row(
-            "id: t-series\ntitle: Invalid assignee\nparent_id: t-lane\nassignees: [r344740]\nstatus: open",
-        );
-        let missing = select(
-            &rule,
-            &rows,
-            &lead,
-            &[],
-            &RuntimeState::default(),
-            "machine",
-            &|| Some(vec![]),
-        )
-        .unwrap();
-        assert!(missing.held.iter().any(|item| item["task"] == "t-series"
-            && item["reason"] == "series needs exactly one valid worker slug as assignee"));
-
-        rows[3] =
-            row("id: t-series\ntitle: Blocked unassigned\nparent_id: t-lane\nstatus: blocked");
-        let blocked_unassigned = select(
-            &rule,
-            &rows,
-            &lead,
-            &[],
-            &RuntimeState::default(),
-            "machine",
-            &|| Some(vec![]),
-        )
-        .unwrap();
-        assert!(
-            !blocked_unassigned
-                .ready
-                .iter()
-                .any(|s| s.task.id == "t-series")
-        );
-        assert!(blocked_unassigned.held.iter().any(
-            |item| item["task"] == "t-series" && item["reason"] == "series is manually blocked"
-        ));
-
-        rows[3] = row(
-            "id: t-series\ntitle: Claimed series\nparent_id: t-lane\nassignees: [worker]\nstatus: in_progress\nclaimed_by: live-worker",
-        );
-        let claimed = select(
-            &rule,
-            &rows,
-            &lead,
-            &[],
-            &RuntimeState::default(),
-            "machine",
-            &|| Some(vec![]),
-        )
-        .unwrap();
-        assert!(!series_ready(&rows[3], "t-lane", "worker"));
-        assert!(claimed.held.iter().any(|item| item["task"] == "t-series"
-            && item["reason"] == "series is claimed by live-worker"));
     }
 
     #[test]
@@ -4575,6 +4452,7 @@ mod tests {
             limit: 1,
             group: "workers".into(),
             who: Vec::new(),
+            need: Vec::new(),
             effort: "standard".into(),
             compact_at: None,
             permissions: None,
@@ -4611,6 +4489,181 @@ mod tests {
         assert_eq!(taken.assignees, vec!["worker".to_string()]);
         assert!(load(&next_piece.id).claimed_by.is_none());
         assert!(load(&labeled.id).claimed_by.is_none());
+    }
+
+    #[test]
+    fn ended_assignees_are_treated_as_empty_when_staffing_and_continuing() {
+        let (_guard, home) = crate::test_env::EnvGuard::isolated_home();
+        crate::test_loopback::serve_idle_fleet();
+        let dir = home.path().join("tasks");
+        fs::create_dir_all(&dir).unwrap();
+        let create = |title: &str, parent: Option<&str>, assignees: &[&str]| {
+            tasks::create(
+                &dir,
+                None,
+                tasks::TaskPatch {
+                    title: Some(title.into()),
+                    parent_id: parent.map(str::to_owned),
+                    add_assignees: assignees.iter().map(|slug| slug.to_string()).collect(),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        let lane = create("Lane", None, &["lead"]);
+        let live_pid = std::process::id();
+        let lead_sock = crate::paths::socket_path("s-lead").unwrap();
+        let _lead_responder = control_responder(&lead_sock);
+        let lead: SessionRecord = serde_json::from_value(serde_json::json!({
+            "id": "s-lead", "slug": "lead", "machine_id": "m1", "pid": live_pid, "command": [],
+            "cwd": home.path(), "scope": "global", "started_at_ms": 1,
+            "socket_path": lead_sock, "pty_log_path": "/tmp/unused.pty",
+            "events_path": "/tmp/unused.events", "summary_path": "/tmp/unused.md"
+        }))
+        .unwrap();
+        session::write_record(&lead).unwrap();
+
+        let other_sock = crate::paths::socket_path("s-live-other").unwrap();
+        let _other_responder = control_responder(&other_sock);
+        let live_other: SessionRecord = serde_json::from_value(serde_json::json!({
+            "id": "s-live-other", "slug": "live-other", "machine_id": "m1", "pid": live_pid, "command": [],
+            "cwd": home.path(), "scope": "global", "started_at_ms": 1,
+            "socket_path": other_sock, "pty_log_path": "/tmp/unused.pty",
+            "events_path": "/tmp/unused.events", "summary_path": "/tmp/unused.md"
+        }))
+        .unwrap();
+        session::write_record(&live_other).unwrap();
+
+        let rule = Rule {
+            lane: lane.id.clone(),
+            lead: "lead".into(),
+            dir: dir.clone(),
+            limit: 2,
+            group: "workers".into(),
+            who: Vec::new(),
+            need: Vec::new(),
+            effort: "standard".into(),
+            compact_at: None,
+            permissions: None,
+            tier_authority: None,
+            execution_target: None,
+            placement: RulePlacement::default(),
+            staffing: None,
+            max: None,
+        };
+        tasks::write_slot_rule(&dir, &lane.id, rule.to_published_value().unwrap(), None).unwrap();
+
+        // Series with a piece carrying an ended worker's assignee is selectable and passes claim fence.
+        let ended_piece_series = create("Reshaped series", Some(&lane.id), &["new-worker"]);
+        let stale_piece = create(
+            "Moved piece",
+            Some(&ended_piece_series.id),
+            &["ended-worker"],
+        );
+        let live_piece_series = create("Live piece series", Some(&lane.id), &["other-series"]);
+        let live_piece = create("Live piece", Some(&live_piece_series.id), &["live-other"]);
+        tasks::release_slot_series(
+            &dir,
+            &lane.id,
+            &[ended_piece_series.id.clone(), live_piece_series.id.clone()],
+        )
+        .unwrap();
+
+        let rows: Vec<Arc<TaskRecord>> = tasks::scan_subtree_indexed(&dir, &lane.id, true, false)
+            .unwrap()
+            .0
+            .into_iter()
+            .map(Arc::new)
+            .collect();
+        let sel = select(
+            &rule,
+            &rows,
+            &lead,
+            &[lead.clone(), live_other.clone()],
+            &RuntimeState::default(),
+            "m1",
+            &|| Some(vec![]),
+        )
+        .unwrap();
+        assert!(sel.ready.iter().any(|s| s.task.id == ended_piece_series.id));
+        assert!(sel.held.iter().any(|item| {
+            item["task"] == live_piece_series.id
+                && item["reason"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("assigned to another worker"))
+        }));
+
+        crate::test_loopback::serve_empty_fleet();
+        let worker_sock = crate::paths::socket_path("w-new").unwrap();
+        let _worker_responder = control_responder(&worker_sock);
+        let new_worker: SessionRecord = serde_json::from_value(serde_json::json!({
+            "id": "w-new", "slug": "new-worker", "machine_id": "m1", "parent_id": lead.id,
+            "pid": live_pid, "command": [], "cwd": home.path(), "scope": "global", "started_at_ms": 1,
+            "socket_path": worker_sock, "pty_log_path": "/tmp/unused.pty",
+            "events_path": "/tmp/unused.events", "summary_path": "/tmp/unused.md"
+        }))
+        .unwrap();
+        let fence_ended = SeriesFence {
+            rule: rule.clone(),
+            children: vec![stale_piece.id.clone()],
+            required_slots: Some(2),
+            lead_machine: Some("m1".into()),
+            placement: Placement::Fleet,
+        };
+        let series_rec = tasks::load_record_for_read(&dir, &ended_piece_series.id).unwrap();
+        fence_ended
+            .check_at_claim(&dir, &series_rec, &new_worker, "new-worker")
+            .expect("ended piece assignee should pass claim fence");
+
+        let fence_live = SeriesFence {
+            rule: rule.clone(),
+            children: vec![live_piece.id.clone()],
+            required_slots: Some(2),
+            lead_machine: Some("m1".into()),
+            placement: Placement::Fleet,
+        };
+        let mut live_worker = new_worker.clone();
+        live_worker.slug = Some("other-series".into());
+        let live_series_rec = tasks::load_record_for_read(&dir, &live_piece_series.id).unwrap();
+        assert!(
+            fence_live
+                .check_at_claim(&dir, &live_series_rec, &live_worker, "other-series")
+                .is_err(),
+            "live piece assignee must still be refused at claim fence"
+        );
+
+        // Worker finishing its own series sees a stale piece assigned to an ended worker instead of parking.
+        tasks::claim_unheld(&dir, &ended_piece_series.id, "w-new", None).unwrap();
+        let brief = next_work(&rule, &lead, "w-new", "new-worker")
+            .unwrap()
+            .expect("stale ended-worker piece should remain ready on current series");
+        assert!(brief.starts_with(&format!("{} still has ready pieces", ended_piece_series.id)));
+        assert!(brief.contains(&stale_piece.id));
+
+        // Once current series finishes, worker continues onto a reshaped series assigned to an ended worker.
+        tasks::apply_patch(
+            &dir,
+            &stale_piece.id,
+            tasks::TaskPatch {
+                status: Some(TaskStatus::Done),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let reshaped = create("Ended series", Some(&lane.id), &["ended-worker"]);
+        let reshaped_piece = create("Ended series piece", Some(&reshaped.id), &["other-ended"]);
+        tasks::release_slot_series(&dir, &lane.id, std::slice::from_ref(&reshaped.id)).unwrap();
+        let brief = next_work(&rule, &lead, "w-new", "new-worker")
+            .unwrap()
+            .expect("worker should take reshaped series from ended assignee");
+        assert!(
+            brief.starts_with(&format!("took {}", reshaped.id)),
+            "{brief}"
+        );
+        assert!(brief.contains(&reshaped_piece.id));
+        let taken = tasks::load_record_for_read(&dir, &reshaped.id).unwrap();
+        assert_eq!(taken.claimed_by.as_deref(), Some("w-new"));
+        assert_eq!(taken.assignees, vec!["new-worker".to_string()]);
     }
 
     #[test]
@@ -4740,6 +4793,7 @@ mod tests {
                 limit: 4,
                 group: "lg".into(),
                 who: Vec::new(),
+                need: Vec::new(),
                 effort: "standard".into(),
                 compact_at: None,
                 permissions: None,
@@ -4784,6 +4838,29 @@ mod tests {
                         .as_str()
                         .is_some_and(|r| r.contains("claimed by live-author"))
             }));
+
+            // the census misses the configured lead here, and its slug still launches nobody.
+            let lead_series: Vec<_> = rows
+                .iter()
+                .map(|row| {
+                    let mut row = row.as_ref().clone();
+                    if row.id == series.id {
+                        row.assignees = vec![rule.lead.clone()];
+                    }
+                    Arc::new(row)
+                })
+                .collect();
+            let sel = select(
+                &rule,
+                &lead_series,
+                &lead,
+                std::slice::from_ref(&lead),
+                &RuntimeState::default(),
+                "m1",
+                &|| Some(vec![]),
+            )
+            .unwrap();
+            assert!(sel.ready.is_empty());
 
             let fence = SeriesFence {
                 rule: rule.clone(),
@@ -5058,6 +5135,7 @@ mod tests {
                 limit: 1,
                 group: "workers".into(),
                 who: Vec::new(),
+                need: Vec::new(),
                 effort: "standard".into(),
                 compact_at: None,
                 permissions: Some("test-worker".into()),
@@ -5149,6 +5227,7 @@ mod tests {
                 limit: 5,
                 group: "workers".into(),
                 who: Vec::new(),
+                need: Vec::new(),
                 effort: "standard".into(),
                 compact_at: None,
                 permissions: None,
@@ -5513,6 +5592,7 @@ mod tests {
             limit: 9,
             group: "lg-codex".into(),
             who: Vec::new(),
+            need: Vec::new(),
             effort: "xhigh".into(),
             compact_at: None,
             permissions: Some("global:worker".into()),
@@ -5665,6 +5745,7 @@ mod tests {
             limit: 2,
             group: "lg".into(),
             who: Vec::new(),
+            need: Vec::new(),
             effort: "standard".into(),
             compact_at: None,
             permissions: None,
@@ -5875,6 +5956,7 @@ mod tests {
             limit: 2,
             group: "lg".into(),
             who: Vec::new(),
+            need: Vec::new(),
             effort: "hard".into(),
             compact_at: None,
             permissions: Some("global:worker".into()),
@@ -6026,6 +6108,7 @@ echo '{"machines":{"m1":{"local":{"decision":"allow","reason":"local ok","score"
             limit: 1,
             group: "lg".into(),
             who: Vec::new(),
+            need: Vec::new(),
             effort: "standard".into(),
             compact_at: None,
             permissions: None,

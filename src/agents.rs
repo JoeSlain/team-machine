@@ -60,8 +60,22 @@ pub enum AgentRequest {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct CatalogDecisionModel {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// rules/decision-model.ts answers in the model's place
+    pub custom: bool,
+    /// the channels it sorts messages for: each route's name and what it handles
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub channels: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct AgentCatalog {
+    /// the machine's decision model, absent when none is set up
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_model: Option<CatalogDecisionModel>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_local_label: Option<String>,
     #[serde(default)]
@@ -101,6 +115,8 @@ pub struct AgentCatalogContext {
     pub project_id: Option<String>,
     pub catalog: AgentCatalog,
     pub workflow_catalog: crate::config_engine::WorkflowCatalog,
+    #[serde(default)]
+    pub plugin_catalog: Vec<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -117,6 +133,11 @@ pub struct AgentCatalogEntry {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_runner: Option<String>,
     pub option_defaults: std::collections::BTreeMap<String, crate::config_engine::OptionValue>,
+    /// what the definition itself names to run on, in order
+    #[serde(default)]
+    pub who: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort_level: Option<String>,
     pub lifecycle: AgentLifecycleCatalog,
     pub presentation: AgentPresentationCatalog,
     pub runtime: AgentRuntimeStatus,
@@ -212,14 +233,22 @@ pub(crate) fn network_lane_host(name: &str) -> Result<Option<(String, String)>> 
         .map(|host| (agent.qualified_id.clone(), host)))
 }
 
-/// a joined participant addresses the network host named by its signed membership through its local daemon. with no named host or acknowledgement it records nothing: the host would keep launching the agent.
-fn stop_on_owner(qualified_id: &str, cwd: &Path) -> Result<Vec<String>> {
+/// the network host when it, not this machine, keeps the agent's desired state.
+pub(crate) fn remote_owner(qualified_id: &str, cwd: &Path) -> Result<Option<String>> {
     if !is_network_identity(qualified_id, cwd)? || crate::federation::Network::load()?.is_none() {
-        return stop_agent(qualified_id);
+        return Ok(None);
     }
     let host = crate::cloud_fleet::network_host_machine_id()?.with_context(|| {
         format!("`{qualified_id}` runs on the network host and no signed fleet membership names it; nothing was recorded")
     })?;
+    Ok(Some(host))
+}
+
+/// a joined participant addresses the network host named by its signed membership through its local daemon. with no named host or acknowledgement it records nothing: the host would keep launching the agent.
+fn stop_on_owner(qualified_id: &str, cwd: &Path) -> Result<Vec<String>> {
+    let Some(host) = remote_owner(qualified_id, cwd)? else {
+        return stop_agent(qualified_id);
+    };
     let response: serde_json::Value = crate::commands::federated::DaemonClient::load()?
         .post_json(
             &format!("/api/machines/{host}/agent-stop"),
@@ -503,15 +532,18 @@ pub(crate) fn resolve_control_target(cwd: &Path, name: &str) -> Result<String> {
     Ok(agent.qualified_id.clone())
 }
 
-pub(crate) fn live_agent_sessions(
-    qualified_id: &str,
-) -> Result<Vec<crate::session::SessionRecord>> {
-    let live = crate::session::list_records(crate::session::ScopeFilter {
+pub(crate) fn live_sessions() -> Result<Vec<crate::session::SessionRecord>> {
+    crate::session::list_records(crate::session::ScopeFilter {
         scope: None,
         all_scopes: true,
         include_exited: false,
-    })?;
-    Ok(live
+    })
+}
+
+pub(crate) fn live_agent_sessions(
+    qualified_id: &str,
+) -> Result<Vec<crate::session::SessionRecord>> {
+    Ok(live_sessions()?
         .into_iter()
         .filter(|record| record.agent.as_deref() == Some(qualified_id))
         .collect())
@@ -856,77 +888,14 @@ fn print_status(cwd: &Path, name: &str, json: bool) -> Result<()> {
 }
 
 pub fn catalog(cwd: &Path) -> Result<AgentCatalog> {
-    let live = crate::session::list_records(crate::session::ScopeFilter {
-        scope: None,
-        all_scopes: true,
-        include_exited: false,
-    })?;
-    catalog_with_live(cwd, &live)
-}
-
-fn catalog_with_live(cwd: &Path, live: &[crate::session::SessionRecord]) -> Result<AgentCatalog> {
+    let live = live_sessions()?;
     let snapshot = crate::config_engine::runtime_snapshot(cwd)?;
-    let identities = resolve_live_identities(live);
-    catalog_from_snapshot(cwd, &identities, &snapshot)
-}
-
-#[derive(Debug, Clone)]
-struct LiveCatalogIdentity {
-    id: String,
-    agent: Option<String>,
-    bundle: Option<PathBuf>,
-}
-
-fn resolve_live_identities(live: &[crate::session::SessionRecord]) -> Vec<LiveCatalogIdentity> {
-    live.iter()
-        .map(|record| {
-            let bundle = crate::config_engine::project_config_bundle(
-                crate::session::config_resolution_cwd(record),
-            )
-            .ok()
-            .flatten()
-            .map(|actual| std::fs::canonicalize(&actual).unwrap_or(actual));
-            LiveCatalogIdentity {
-                id: record.id.clone(),
-                agent: record.agent.clone(),
-                bundle,
-            }
-        })
-        .collect()
-}
-
-fn agent_session_ids(
-    qualified_id: &str,
-    is_global: bool,
-    project_context: Option<&PathBuf>,
-    live: &[LiveCatalogIdentity],
-) -> Vec<String> {
-    let mut session_ids: Vec<String> = live
-        .iter()
-        .filter(|record| {
-            if record.agent.as_deref() != Some(qualified_id) {
-                return false;
-            }
-            is_global
-                || project_context.is_some_and(|expected| record.bundle.as_ref() == Some(expected))
-        })
-        .map(|record| record.id.clone())
-        .collect();
-    session_ids.sort();
-    session_ids
-}
-
-fn catalog_from_snapshot(
-    cwd: &Path,
-    live: &[LiveCatalogIdentity],
-    snapshot: &crate::config_engine::EffectiveConfigSnapshot,
-) -> Result<AgentCatalog> {
-    let (mut catalog, project_context) = catalog_static_from_snapshot(cwd, snapshot)?;
+    let (mut catalog, project_context) = catalog_static_from_snapshot(cwd, &snapshot)?;
     let stopped = crate::agent_desired_state::agents_in_state(
         &crate::agent_desired_state::this_machine_id()?,
         crate::agent_desired_state::DesiredRuntimeState::Stopped,
     )?;
-    overlay_catalog_runtime(&mut catalog, project_context.as_ref(), live, &stopped);
+    overlay_catalog_runtime(&mut catalog, project_context.as_ref(), &live, &stopped);
     Ok(catalog)
 }
 
@@ -943,7 +912,6 @@ fn catalog_static_build(
     snapshot: &crate::config_engine::EffectiveConfigSnapshot,
 ) -> Result<(AgentCatalog, Option<PathBuf>)> {
     let project_context = catalog_project_context(snapshot);
-    let no_live: &[LiveCatalogIdentity] = &[];
     let mut agents = snapshot
         .effective_agent_records()
         .filter_map(|agent| {
@@ -960,15 +928,15 @@ fn catalog_static_build(
                 let runners = snapshot
                     .runner_ids_for_agent(definition)
                     .map_err(anyhow::Error::msg)?;
-                let (tiers, keep) = snapshot
-                    .tiers_for_agent(definition)
+                let (preferred, ordered) = snapshot
+                    .preferred_runners_for_agent(definition)
                     .map_err(anyhow::Error::msg)?;
                 let default_runner = crate::launch_plan::select_runner_with_fallback(
                     snapshot,
-                    crate::launch_plan::RunnerTiers {
+                    crate::launch_plan::RunnerSet {
                         name: crate::launch_plan::agent_group_name(definition),
-                        tiers: &tiers,
-                        keep,
+                        runners: &preferred,
+                        ordered,
                     },
                     (definition.runner.is_some() || !definition.runners.is_empty())
                         .then_some(definition.group.as_deref())
@@ -1018,12 +986,6 @@ fn catalog_static_build(
                     })
                     .unwrap_or_default();
                 option_defaults.extend(definition.runner_options());
-                let session_ids = agent_session_ids(
-                    agent.qualified_id.as_str(),
-                    agent.scope == crate::config_engine::ConfigScope::Global,
-                    project_context.as_ref(),
-                    no_live,
-                );
                 let pinned = definition.lifecycle.activation
                     == crate::config_engine::AgentActivation::Always
                     || definition.presentation.pinned.unwrap_or_else(|| {
@@ -1041,6 +1003,25 @@ fn catalog_static_build(
                     runners,
                     default_runner,
                     option_defaults,
+                    who: definition
+                        .who
+                        .iter()
+                        .map(ToString::to_string)
+                        .chain(
+                            definition
+                                .runner
+                                .iter()
+                                .chain(&definition.runners)
+                                .map(|runner| format!("model:{runner}")),
+                        )
+                        .chain(
+                            definition
+                                .group
+                                .iter()
+                                .map(|group| format!("group:{group}")),
+                        )
+                        .collect(),
+                    effort_level: definition.effort_level.clone(),
                     lifecycle: AgentLifecycleCatalog {
                         activation: definition.lifecycle.activation.as_str().to_string(),
                         placement: definition.lifecycle.placement.as_str().to_string(),
@@ -1057,8 +1038,8 @@ fn catalog_static_build(
                         parked: pinned || definition.presentation.parked,
                     },
                     runtime: AgentRuntimeStatus {
-                        running: !session_ids.is_empty(),
-                        session_ids,
+                        running: false,
+                        session_ids: Vec::new(),
                         stopped: false,
                     },
                 })
@@ -1193,6 +1174,11 @@ fn catalog_static_build(
     }
     Ok((
         AgentCatalog {
+            decision_model: crate::decision_model::configured().map(|model| CatalogDecisionModel {
+                model: model.settings.model,
+                custom: model.rule.is_some(),
+                channels: crate::commands::messenger::routed_channels(),
+            }),
             execution_local_label: snapshot
                 .engine
                 .as_ref()
@@ -1244,17 +1230,30 @@ fn catalog_project_context(
 fn overlay_catalog_runtime(
     catalog: &mut AgentCatalog,
     project_context: Option<&PathBuf>,
-    live: &[LiveCatalogIdentity],
+    live: &[crate::session::SessionRecord],
     stopped: &std::collections::HashSet<String>,
 ) {
     let global = crate::config_engine::ConfigScope::Global.qualifier();
     for entry in &mut catalog.agents {
-        let session_ids = agent_session_ids(
-            entry.id.as_str(),
-            entry.source.as_str() == global,
-            project_context,
-            live,
-        );
+        let mut session_ids: Vec<_> = live
+            .iter()
+            .filter(|record| record.agent.as_deref() == Some(entry.id.as_str()))
+            .filter(|record| {
+                entry.source == global
+                    || project_context.is_some_and(|expected| {
+                        crate::config_engine::project_config_bundle(
+                            crate::session::config_resolution_cwd(record),
+                        )
+                        .ok()
+                        .flatten()
+                        .is_some_and(|path| {
+                            std::fs::canonicalize(&path).unwrap_or(path) == *expected
+                        })
+                    })
+            })
+            .map(|record| record.id.clone())
+            .collect();
+        session_ids.sort();
         entry.runtime = AgentRuntimeStatus {
             running: !session_ids.is_empty(),
             session_ids,
@@ -1294,10 +1293,10 @@ fn catalog_runner_refusal(
     options: &std::collections::BTreeMap<String, crate::config_engine::OptionValue>,
     person: bool,
 ) -> Option<String> {
-    let candidates = vec![runner.to_string()];
+    let candidate = runner.to_string();
     let selection = crate::launch_plan::select_available_runner(
         snapshot,
-        crate::launch_plan::RunnerTiers::one_tier(&candidates),
+        crate::launch_plan::RunnerSet::one(&candidate),
         None,
         crate::launch_plan::LaunchOverrides {
             explicit_machine: true,
@@ -1368,23 +1367,30 @@ fn catalog_cache() -> &'static Mutex<CatalogCache> {
 pub fn catalogs_for_projects(
     projects: &[crate::projects::ProjectRecord],
 ) -> Result<Vec<AgentCatalogContext>> {
-    let live = crate::session::list_records(crate::session::ScopeFilter {
-        scope: None,
-        all_scopes: true,
-        include_exited: false,
-    })?;
-    let identities = resolve_live_identities(&live);
+    catalogs_for_projects_with_live(projects, &live_sessions()?)
+}
+
+pub(crate) fn catalogs_for_projects_with_live(
+    projects: &[crate::projects::ProjectRecord],
+    live: &[crate::session::SessionRecord],
+) -> Result<Vec<AgentCatalogContext>> {
     let stopped = crate::agent_desired_state::agents_in_state(
         &crate::agent_desired_state::this_machine_id()?,
         crate::agent_desired_state::DesiredRuntimeState::Stopped,
     )?;
     let now = Instant::now();
     let global_root = crate::paths::state_dir()?;
-    let mut statics = vec![static_catalog(None, &global_root, now)?];
+    let mut statics = vec![static_catalog(None, None, &global_root, now)?];
     for project in projects {
         let cwd = project.git_root.as_deref().unwrap_or(&project.cwd);
         // one unreadable checkout (a stalled external volume) must not blind the machine's whole catalog: that project falls back to the global catalog and the target still validates at launch. the next call retries.
-        match static_catalog(Some(&project.project_id), Path::new(cwd), now) {
+        let plugin_scope = crate::projects::fleet_project_id(project);
+        match static_catalog(
+            Some(&project.project_id),
+            Some(&plugin_scope),
+            Path::new(cwd),
+            now,
+        ) {
             Ok(catalog) => statics.push(catalog),
             Err(error) => tracing::warn!(
                 "agent catalog skipped unreadable project {}: {error:#}",
@@ -1392,23 +1398,33 @@ pub fn catalogs_for_projects(
             ),
         }
     }
-    Ok(statics
+    let mut contexts: Vec<_> = statics
         .into_iter()
         .map(|static_catalog| {
             let mut context = static_catalog.context;
             overlay_catalog_runtime(
                 &mut context.catalog,
                 static_catalog.project_context.as_ref(),
-                &identities,
+                live,
                 &stopped,
             );
             context
         })
-        .collect())
+        .collect();
+    // the apps read widgets only from a machine's own row, so its projects' widgets go there too
+    if let Some((own, projects)) = contexts.split_first_mut() {
+        for definition in projects.iter_mut().flat_map(|p| p.plugin_catalog.drain(..)) {
+            if !own.plugin_catalog.contains(&definition) {
+                own.plugin_catalog.push(definition);
+            }
+        }
+    }
+    Ok(contexts)
 }
 
 fn static_catalog(
     project_id: Option<&str>,
+    plugin_scope: Option<&str>,
     cwd: &Path,
     now: Instant,
 ) -> Result<StaticAgentCatalog> {
@@ -1434,6 +1450,21 @@ fn static_catalog(
             project_id: key.clone(),
             catalog,
             workflow_catalog: snapshot.workflow_catalog(),
+            plugin_catalog: snapshot
+                .plugins
+                .get(&if project_id.is_some() {
+                    crate::config_engine::ConfigScope::Project
+                } else {
+                    crate::config_engine::ConfigScope::Global
+                })
+                .into_iter()
+                .flatten()
+                .map(|plugin| {
+                    let mut definition = plugin.definition.clone();
+                    definition["scope"] = plugin_scope.unwrap_or("global").into();
+                    definition
+                })
+                .collect(),
         },
         project_context,
     };
@@ -1801,6 +1832,44 @@ mod tests {
                 std::fs::read_to_string(&agents).unwrap(),
                 "owned by the user\n"
             );
+        });
+    }
+
+    #[test]
+    fn a_projects_widgets_reach_the_row_every_app_reads() {
+        with_temp_home(|home| {
+            write_global_operator_fixture(home);
+            let project = tempfile::tempdir().expect("project");
+            let checkout = project.path().to_path_buf();
+            let plugin = checkout.join(".team-machine/plugins/pace");
+            std::fs::create_dir_all(&plugin).unwrap();
+            for (name, body) in [
+                (
+                    "plugin.ts",
+                    "import { definePlugin } from 'team-machine'\nexport default definePlugin({ title: 'Pace', symbol: 'clock' })\n",
+                ),
+                (
+                    "medium.md",
+                    r#"<Widget size="medium" title="Pace" symbol="clock"><MetricGrid data="pace.now" /></Widget>"#,
+                ),
+                ("preview.json", r#"{"pace.now":[]}"#),
+            ] {
+                std::fs::write(plugin.join(name), body).unwrap();
+            }
+            crate::config_engine::trust_repository_for_tests(&checkout);
+            let project = crate::projects::ProjectRecord::derive(&checkout, None);
+            let catalogs = super::catalogs_for_projects(std::slice::from_ref(&project)).unwrap();
+            assert_eq!(catalogs[0].project_id, None);
+            let widget = catalogs[0]
+                .plugin_catalog
+                .iter()
+                .find(|widget| widget["id"] == "pace")
+                .expect("the project's widget");
+            assert_eq!(
+                widget["scope"],
+                crate::projects::fleet_project_id(&project).as_str()
+            );
+            assert!(catalogs[1].plugin_catalog.is_empty());
         });
     }
 

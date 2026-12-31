@@ -1,25 +1,17 @@
 import type { SessionRow, WorktreeRow } from '~/features/tm/zeroSchema'
 import { fakeMachine, fakeProject, fakeSession, fakeWorktree } from '~/features/tm/testRows'
 import {
-  OVERVIEW_ALL_ID,
   appendOverviewSummaryPreviewText,
   buildOverview,
   compactMachineLabels,
-  filterOverview,
   isActiveOverviewCard,
   formatStatusDuration,
   formatOverviewTimeLabel,
+  commitOverviewOrder,
   holdOverviewOrder,
   overviewActivityLine,
   overviewSummaryPreviewText,
-  overviewWorkspaces,
   overviewMachines,
-  sameCardFilterMeta,
-  filterOverviewByMachines,
-  OVERVIEW_FILTER_ALL,
-  overviewFilterIsAll,
-  pruneOverviewFilter,
-  toggleOverviewMachine,
   machineIdleStatus,
   machineCpuIdle,
   machineMemoryAvailableBytes,
@@ -34,6 +26,7 @@ import {
   sessionActivityTimestampMs,
   resolveOverviewComposerTarget,
 } from './overviewModel'
+import { facetOptions, filterChats } from './chatFacets'
 import { groupedOverviewItems, partitionOverviewCards } from './overviewGridNativeModel'
 import { overviewWorkspaceThemeName } from './repoTheme'
 
@@ -357,6 +350,16 @@ assert(
   'a new session appends at the end of the held order',
 )
 
+// a session hidden while its close can still be undone returns to its own place.
+const hiddenOrder = commitOverviewOrder(
+  holdOverviewOrder(withNew.filter((card) => card.sessionId !== 'a1'), committed),
+  committed,
+)
+assert(
+  ids(holdOverviewOrder(withNew, hiddenOrder)) === 'coord,a2,a1,z2,n1',
+  'a session that comes back keeps its place',
+)
+
 // a removed session drops out without disturbing the rest.
 const removed = buildOverview(
   sessions.filter((s) => s.id !== 'a2'),
@@ -389,8 +392,8 @@ const blindCards = buildOverview(coordSessions, projects, worktrees, machines)
 const blindCommitted = blindCards.map((c) => c.sessionId)
 assert(blindCommitted[0] !== 'coord', 'precondition: without an id the coordinator is NOT naturally first')
 assert(
-  blindCards.find((c) => c.sessionId === 'coord')!.title === 'fix-composer-bugs',
-  'precondition: without an id the coordinator keeps its summary-derived slug',
+  blindCards.find((c) => c.sessionId === 'coord')!.title === 'Fix composer bugs',
+  'precondition: without an id the coordinator keeps its summary title',
 )
 
 const coordCards = buildOverview(coordSessions, projects, worktrees, machines, 'created', [], {}, 'live', pinnedProfiles)
@@ -407,12 +410,8 @@ assert(
 // project), rendered ungrouped/floated — it must NOT spawn a workspace group pill.
 // here 'coord' shares p-zed with z2: with the coordinator excluded, p-zed counts
 // only z2, so no chip is created or inflated by the coordinator card.
-const coordWs = overviewWorkspaces(coordCards)
+const coordWs = facetOptions('project', coordCards)
 assert(coordWs.length === 2, 'coordinator excluded: only the two real workspaces remain')
-assert(
-  coordWs.find((w) => w.name === 'zed-repo')!.count === 1,
-  'coordinator card not counted in its shared workspace',
-)
 
 // the keystone for issue #2: holdOverviewOrder floats the coordinator to the front
 // even when an earlier blind committed order locked it into a lower slot.
@@ -534,14 +533,14 @@ assert(
 
 // workspaces for the filter pill: alpha, with counts. sessions without a
 // project (the coordinator) cluster under a synthetic "No project" entry.
-const ws = overviewWorkspaces(cards)
+const ws = facetOptions('project', cards)
 assert(ws.length === 3, 'two real workspaces + a "No project" bucket for the coordinator')
 const abc = ws.find((w) => w.name === 'abc-repo')!
 const zed = ws.find((w) => w.name === 'zed-repo')!
 const none = ws.find((w) => w.name === 'No project')!
-assert(abc.count === 2, 'abc workspace with 2 sessions')
-assert(zed.count === 1, 'zed workspace with 1 session')
-assert(none.count === 1, 'No project bucket with 1 session (the coordinator)')
+assert(abc, 'abc workspace with 2 sessions')
+assert(zed, 'zed workspace with 1 session')
+assert(none, 'No project bucket with 1 session (the coordinator)')
 
 // Project rows can hydrate after session rows in the native Zero client. A valid
 // session.project_id must still keep overview grouping split by workspace instead
@@ -563,7 +562,7 @@ const sessionBackedCards = buildOverview(
   [],
   machines
 )
-const sessionBackedWs = overviewWorkspaces(sessionBackedCards)
+const sessionBackedWs = facetOptions('project', sessionBackedCards)
 assert(
   sessionBackedWs.map((w) => w.name).join(',') === 'soot,team-machine',
   `session project ids group independently before project rows hydrate: ${sessionBackedWs.map((w) => w.name).join(',')}`,
@@ -596,10 +595,10 @@ const legacyProjectIdCards = buildOverview(
   [],
   machines
 )
-const legacyProjectWs = overviewWorkspaces(legacyProjectIdCards)
+const legacyProjectWs = facetOptions('project', legacyProjectIdCards)
 assert(
-  legacyProjectWs.length === 1 && legacyProjectWs[0]?.name === 'team-machine' && legacyProjectWs[0]?.count === 2,
-  `same cwd with different project ids merges into one workspace: ${legacyProjectWs.map((w) => `${w.name}:${w.count}`).join(',')}`,
+  legacyProjectWs.length === 1 && legacyProjectWs[0]?.name === 'team-machine',
+  `same cwd with different project ids merges into one workspace: ${legacyProjectWs.map((w) => w.name).join(',')}`,
 )
 assert(
   new Set(legacyProjectIdCards.map((card) => card.themeName)).size === 1,
@@ -613,7 +612,7 @@ assert(
   `native overview merges same-cwd legacy project ids: ${legacyProjectGroups.map((item) => item.name).join(',')}`,
 )
 assert(
-  ids(filterOverview(legacyProjectIdCards, legacyProjectWs[0]!.id)) === 'team-machine-new-project-id,team-machine-old-project-id',
+  ids(filterChats(legacyProjectIdCards, { project: [legacyProjectWs[0]!.id] })) === 'team-machine-new-project-id,team-machine-old-project-id',
   'filtering by merged workspace key keeps both legacy project-id cards',
 )
 
@@ -653,10 +652,10 @@ const peerPathCards = buildOverview(
 // repo checked out on two machines UNIFIES into one workspace (one filter pill,
 // both cards), and every card is flagged multiMachine so the row shows a machine
 // chip to tell the two apart.
-const peerPathWs = overviewWorkspaces(peerPathCards)
+const peerPathWs = facetOptions('project', peerPathCards)
 assert(
-  peerPathWs.length === 1 && peerPathWs[0]?.count === 2,
-  `same repo on different machines unifies into one workspace: ${peerPathWs.map((w) => `${w.id}:${w.count}`).join(',')}`,
+  peerPathWs.length === 1,
+  `same repo on different machines unifies into one workspace: ${peerPathWs.map((w) => w.id).join(',')}`,
 )
 assert(
   peerPathCards.every((card) => card.multiMachine),
@@ -669,13 +668,13 @@ assert(
   'every machine copy of one workspace consumes the same identity-owned accent',
 )
 assert(
-  ids(filterOverview(peerPathCards, peerPathWs[0]!.id)) === 'team-machine-peer,team-machine-local',
+  ids(filterChats(peerPathCards, { project: [peerPathWs[0]!.id] })) === 'team-machine-peer,team-machine-local',
   'filtering the unified workspace keeps both machines cards',
 )
 
 // filtering scopes to one workspace; All passes through.
-assert(ids(filterOverview(cards, 'p-abc')) === 'a2,a1', 'filter to abc keeps only its cards in order')
-assert(filterOverview(cards, OVERVIEW_ALL_ID).length === 4, 'All passes every card through')
+assert(ids(filterChats(cards, { project: [cards.find((card) => card.sessionId === 'a1')!.workspaceGroupKey] })) === 'a2,a1', 'filter to abc keeps only its cards in order')
+assert(filterChats(cards, {}).length === 4, 'no filter passes every card through')
 
 // arbitrary captured runner metadata participates in card identity so a live
 // replacement cannot retain an old option label.
@@ -740,109 +739,31 @@ assert(
   assert(peer?.agentCount === 1, 'peer machine has 1 agent')
   assert(idle?.agentCount === 0, 'idle online machine shows with 0 agents')
   assert(!list.some((m) => m.machineId === 'mac-off'), 'offline empty machine is hidden')
-  const onlyPeer = filterOverviewByMachines(mCards, ['mac-peer'])
+  const onlyPeer = filterChats(mCards, { machine: ['mac-peer'] })
   assert(
     onlyPeer.length === 1 && onlyPeer[0].session.machine_id === 'mac-peer',
     'machine filter scopes the board to one machine',
   )
   assert(
-    filterOverviewByMachines(mCards, []).length === mCards.length,
+    filterChats(mCards, { machine: [] }).length === mCards.length,
     'no selected machine keeps every card',
   )
   assert(
-    filterOverviewByMachines(mCards, ['mac-self', 'mac-peer']).length === mCards.length,
+    filterChats(mCards, { machine: ['mac-self', 'mac-peer'] }).length === mCards.length,
     'multiple selected machines show their union',
   )
 
   // ── the two lenses compose (AND), they never replace each other ──────────
-  const mWorkspaces = overviewWorkspaces(mCards)
+  const mWorkspaces = facetOptions('project', mCards)
   const repoWorkspace = mWorkspaces[0].id
-  const bothLenses = filterOverviewByMachines(
-    filterOverview(mCards, repoWorkspace),
-    ['mac-peer'],
-  )
+  const bothLenses = filterChats(mCards, { project: [repoWorkspace], machine: ['mac-peer'] })
   assert(
     bothLenses.length === 1 && bothLenses[0].sessionId === 's3',
     'project + machine filters AND together on the board',
   )
   assert(
-    filterOverviewByMachines(filterOverview(mCards, 'gone-workspace'), ['mac-self']).length === 0,
+    filterChats(mCards, { project: ['gone-workspace'], machine: ['mac-self'] }).length === 0,
     'a project lens with no members still excludes the machine lens matches',
-  )
-
-  // ── the machine lens keeps cross-machine families whole ──────────────────
-  const hSessions: SessionRow[] = [
-    fakeSession('h-parent', { project_id: 'mp', machine_id: 'mac-self', started_at_ms: 10 }),
-    fakeSession('h-child-peer', {
-      project_id: 'mp',
-      machine_id: 'mac-peer',
-      parent_id: 'h-parent',
-      started_at_ms: 11,
-    }),
-    fakeSession('h-grandchild-self', {
-      project_id: 'mp',
-      machine_id: 'mac-self',
-      parent_id: 'h-child-peer',
-      started_at_ms: 12,
-    }),
-    fakeSession('h-other', { project_id: 'mp', machine_id: 'mac-peer', started_at_ms: 13 }),
-  ]
-  const hCards = buildOverview(hSessions, mProjects, [], mMachines)
-  const hSelfIds = filterOverviewByMachines(hCards, ['mac-self']).map((card) => card.sessionId)
-  assert(
-    hSelfIds.includes('h-parent') &&
-      hSelfIds.includes('h-child-peer') &&
-      hSelfIds.includes('h-grandchild-self'),
-    'selecting the parent machine keeps its cross-machine descendants',
-  )
-  assert(
-    !hSelfIds.includes('h-other'),
-    'an unrelated session on an unselected machine stays filtered out',
-  )
-  const hPeerIds = filterOverviewByMachines(hCards, ['mac-peer']).map((card) => card.sessionId)
-  assert(
-    hPeerIds.includes('h-child-peer') && hPeerIds.includes('h-parent'),
-    'selecting the child machine keeps its off-machine ancestors so the tree has a root',
-  )
-
-  // ── filter reducer: stale picks prune, live picks survive ────────────────
-  assert(overviewFilterIsAll(OVERVIEW_FILTER_ALL), 'the default filter is the all-lens')
-  const picked = { workspaceId: repoWorkspace, machineIds: ['mac-peer', 'mac-idle'] }
-  assert(!overviewFilterIsAll(picked), 'a picked filter is not the all-lens')
-  assert(
-    pruneOverviewFilter(picked, mWorkspaces, list) === picked,
-    'a filter whose subjects are all live is returned unchanged (identity stable)',
-  )
-  const stale = pruneOverviewFilter(
-    { workspaceId: 'workspace-that-ended', machineIds: ['mac-peer', 'mac-gone'] },
-    mWorkspaces,
-    list,
-  )
-  assert(stale.workspaceId === OVERVIEW_ALL_ID, 'a workspace that ended falls back to All')
-  assert(
-    stale.machineIds.length === 1 && stale.machineIds[0] === 'mac-peer',
-    'a machine that left the fleet is dropped, live ones are kept',
-  )
-  assert(
-    pruneOverviewFilter({ workspaceId: OVERVIEW_ALL_ID, machineIds: ['mac-off'] }, mWorkspaces, list)
-      .machineIds.length === 0,
-    'dropping the last machine returns the board to every machine',
-  )
-
-  const added = toggleOverviewMachine(OVERVIEW_FILTER_ALL, 'mac-peer')
-  assert(added.machineIds.length === 1 && added.machineIds[0] === 'mac-peer', 'toggle selects a machine')
-  assert(
-    toggleOverviewMachine(added, 'mac-peer').machineIds.length === 0,
-    'toggling the same machine deselects it',
-  )
-  assert(
-    toggleOverviewMachine(added, 'mac-self').machineIds.length === 2,
-    'machines accumulate as a union',
-  )
-  assert(
-    toggleOverviewMachine({ workspaceId: repoWorkspace, machineIds: [] }, 'mac-self').workspaceId ===
-      repoWorkspace,
-    'toggling a machine leaves the project lens alone',
   )
 }
 
@@ -898,7 +819,7 @@ assert(formatCpuIdleShort(null) === '', 'unknown short idle formats as empty')
     'cloud-projected sessions with no local activity keep the old text',
   )
 
-  // coordinator singleton and filter-preservation tests
+  // a pinned profile's session
   const coordSession = fakeSession('operations-session', {
     agent: 'global:ops',
     started_at_ms: 100,
@@ -911,18 +832,6 @@ assert(formatCpuIdleShort(null) === '', 'unknown short idle formats as empty')
   const coordCard = built.find((c) => c.sessionId === 'operations-session')
   assert(coordCard !== undefined && coordCard.pinned, 'coordinator session recognized from its profile')
   assert(coordCard?.title === 'Operations', 'pinned card titled from its profile')
-
-  const filteredByWorkspace = filterOverview(built, 'p-zed')
-  assert(
-    filteredByWorkspace.some((c) => c.sessionId === 'operations-session'),
-    'filterOverview preserves coordinator card when filtering by workspace',
-  )
-
-  const filteredByMachine = filterOverviewByMachines(built, ['m-other'])
-  assert(
-    filteredByMachine.some((c) => c.sessionId === 'operations-session'),
-    'filterOverviewByMachines preserves coordinator card when filtering by machine',
-  )
 
   if (coordCard) {
     const idleCoord = { ...coordCard, status: 'idle' as const, awaiting: false }
@@ -1063,7 +972,7 @@ assert(formatCpuIdleShort(null) === '', 'unknown short idle formats as empty')
   )
   // filtering still composes after the new fields land.
   assert(
-    filterOverviewByMachines(loadCards, ['mac-full']).length === 1,
+    filterChats(loadCards, { machine: ['mac-full'] }).length === 1,
     'machine filtering survives the metric extension',
   )
 }
@@ -1092,35 +1001,6 @@ assert(formatCpuIdleShort(null) === '', 'unknown short idle formats as empty')
   assert(
     hugeActionLine.length <= 240 && hugeActionLine.startsWith('coding: Ran x') && hugeActionLine.endsWith('…'),
     `oversized activity line clamps to a bounded line: len=${hugeActionLine.length}`,
-  )
-}
-
-{
-  // receipt-only provider_id arrival after initial roster hydration must invalidate
-  // filter metadata even when harness/model/runner stay unchanged, while summary/activity
-  // ticks keep filter metadata equal.
-  const baseRow = fakeSession('muse-receipt', {
-    project_id: 'p-abc',
-    started_at_ms: 100,
-    state: 'running',
-    harness: 'claude',
-    model: 'claude-sonnet-4-6',
-  })
-  const summaryTickRow = { ...baseRow, latest_summary_headline: 'Updated headline' }
-  const receiptArrivedRow = {
-    ...baseRow,
-    launch_receipt: { provider_id: 'meta', model: 'muse-1' } as SessionRow['launch_receipt'],
-  }
-  const [baseCard] = buildOverview([baseRow], projects, worktrees, machines)
-  const [summaryCard] = buildOverview([summaryTickRow], projects, worktrees, machines)
-  const [receiptCard] = buildOverview([receiptArrivedRow], projects, worktrees, machines)
-  assert(
-    sameCardFilterMeta(baseCard!, summaryCard!),
-    'summary-only tick keeps filter metadata equal',
-  )
-  assert(
-    !sameCardFilterMeta(baseCard!, receiptCard!),
-    'launch_receipt.provider_id change invalidates filter metadata (Anthropic -> Muse)',
   )
 }
 

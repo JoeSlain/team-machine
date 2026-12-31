@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'bun:test'
 
-import { parseMessengerConfig, slackChannelAgent, type SlackAccountConfig } from './config'
+import { parseMessengerConfig, slackBindings, type SlackAccountConfig } from './config'
 
 const config = {
   version: 1 as const,
@@ -38,15 +38,22 @@ describe('messenger config', () => {
     const slack = {
       id: 'partners', platform: 'slack', session: 'global:triage',
       botToken: 'xoxb-test', appToken: 'xapp-test', teamId: 'TWORKSPACE',
-      allowChannelPosts: false, channelAgents: { CSUNSAMA: 'global:triage-sunsama' },
+      allowChannelPosts: false, channelAgents: {
+        CSUNSAMA: [{ session: 'global:triage-sunsama' }, { session: 'r100', postFrom: 'mc-test', allowChannelPosts: true }],
+        COTHER: [{ session: 'r101', postFrom: 'mc-test', allowChannelPosts: true }],
+        CROUTER: [{ session: 'r102', postFrom: 'mc-test', allowChannelPosts: true }],
+      },
+      ignoreInboundChannels: ['CROUTER'],
     }
     const [account] = parseMessengerConfig({ version: 1, accounts: [slack] }).accounts as SlackAccountConfig[]
-    expect(slackChannelAgent(account!, 'CSUNSAMA')).toBe('global:triage-sunsama')
-    expect(slackChannelAgent(account!, 'COTHER')).toBe('global:triage')
-    expect(slackChannelAgent(account!, undefined)).toBe('global:triage')
-    for (const channelAgents of [{ DDIRECT: 'global:triage-sunsama' }, { CSUNSAMA: 'm18401' }, ['global:x']]) {
+    expect(slackBindings(account!, 'CSUNSAMA').map(b => b.session)).toEqual(['global:triage-sunsama'])
+    expect(slackBindings(account!, 'COTHER')[0]?.session).toBe('global:triage')
+    expect(slackBindings(account!, 'CROUTER')).toEqual([])
+    expect(slackBindings(account!, undefined)[0]?.session).toBe('global:triage')
+    for (const channelAgents of [{ DDIRECT: 'global:triage-sunsama' }, { CSUNSAMA: 'unpinned-slug' }, ['global:x']]) {
       expect(() => parseMessengerConfig({ version: 1, accounts: [{ ...slack, channelAgents }] })).toThrow()
     }
+    expect(() => parseMessengerConfig({ version: 1, accounts: [{ ...slack, ignoreInboundChannels: ['DDIRECT'] }] })).toThrow()
   })
 
   test('normalizes a private Telegram account', () => {

@@ -287,7 +287,6 @@ pub(super) async fn reap_stale_sessions(
         match finish_sweep_step(
             state,
             &record,
-            &cfg.session,
             &finish_settings,
             now,
             &live_ids,
@@ -544,7 +543,6 @@ pub(super) enum FinishSweep {
 async fn finish_sweep_step(
     state: &AppState,
     record: &SessionRecord,
-    cfg: &crate::config::SessionConfig,
     finish_settings: &crate::config_engine::SessionSettings,
     now_ms: u64,
     live_ids: &HashSet<String>,
@@ -563,21 +561,6 @@ async fn finish_sweep_step(
     }
     if finish_settings.finish_grace_ms.is_none() {
         return FinishSweep::FallThrough;
-    }
-    // an ignored delivered nudge finishes through the same backstop; fleet and process probes run only once the cheap predicate is due.
-    if let Some(finish) =
-        ignored_nudge_ready(state, record, cfg, now_ms, has_live_worker_child).await
-    {
-        backstop_finish_session(
-            record,
-            now_ms,
-            "ignored its idle nudge and stayed idle, with no wait, question, mail, or child",
-            BackstopKind::IgnoredNudge {
-                handoff: finish.handoff,
-            },
-        )
-        .await;
-        return FinishSweep::Retain;
     }
     if crate::idle_sessions::eligible(record) {
         return FinishSweep::FallThrough;
@@ -667,55 +650,8 @@ async fn finish_sweep_step(
     } else {
         "backstop: idle child with no children, question, attach, or service"
     };
-    backstop_finish_session(record, now_ms, reason, BackstopKind::Consented).await;
+    backstop_finish_session(record, now_ms, reason).await;
     FinishSweep::Retain
-}
-
-/// the ignored-nudge predicate plus guards touching the fleet or this machine's processes; `None` keeps the worker on its current path.
-async fn ignored_nudge_ready(
-    state: &AppState,
-    record: &SessionRecord,
-    cfg: &crate::config::SessionConfig,
-    now_ms: u64,
-    has_live_worker_child: &HashSet<String>,
-) -> Option<crate::idle_sessions::IgnoredNudgeFinish> {
-    let has_child = has_live_worker_child.contains(&record.id);
-    if !crate::idle_sessions::ignored_nudge_candidate(record, cfg, has_child) {
-        return None;
-    }
-    let probe = record.clone();
-    let cfg = cfg.clone();
-    let due = tokio::task::spawn_blocking(move || {
-        let rows = crate::events::read_all(&probe.events_path).ok()?;
-        // waits, owner questions and mail only veto a finish and the wait scan reads every job on disk, so ask only once the nudge is due.
-        let due = crate::idle_sessions::ignored_nudge_finish(
-            &probe, &cfg, now_ms, &rows, false, false, has_child,
-        )?;
-        let items = crate::inbox::snapshot();
-        let continuing = crate::commands::wait::has_open_wait(&probe.id, now_ms)
-            || crate::idle_sessions::waiting_on_owner(&probe, &items);
-        let unread = match crate::mailbox::read_unread(&probe.scope, &probe.id) {
-            Ok(mail) => !mail.is_empty(),
-            Err(_) => return None,
-        };
-        (!continuing && !unread).then_some(due)
-    })
-    .await
-    .ok()
-    .flatten()?;
-    if finish_has_daemon_presence(state, &record.id).await {
-        return None;
-    }
-    if session_has_fleet_open_wait(state, &record.id).await {
-        return None;
-    }
-    let window = due.quiet_window_ms;
-    let probe = record.clone();
-    let quiet =
-        tokio::task::spawn_blocking(move || finish_backstop_probes_quiet(&probe, now_ms, window))
-            .await
-            .unwrap_or(false);
-    quiet.then_some(due)
 }
 
 /// the transcript ends with the agent speaking and no tool call running. an open call is a harness-backgrounded command (agy replies while it runs), so only the ordinary window may take it. blocking IO.
@@ -867,48 +803,24 @@ fn finish_backstop_activity_quiet(record: &SessionRecord, now_ms: u64, backstop_
     !crate::session_resources::session_owns_listening_service(&record.id, &exclude)
 }
 
-#[derive(Debug, Clone)]
-pub(super) enum BackstopKind {
-    Consented,
-    IgnoredNudge { handoff: Option<String> },
-}
-
 /// the durable mark and its Finish action. the grace closer confirms on a later tick (`confirm_backstop_finish`) or activity inside the grace withdraws it with nothing destroyed.
-pub(super) async fn backstop_finish_session(
-    record: &SessionRecord,
-    now_ms: u64,
-    reason: &str,
-    kind: BackstopKind,
-) {
+pub(super) async fn backstop_finish_session(record: &SessionRecord, now_ms: u64, reason: &str) {
     let id = record.id.clone();
     let candidate_state = record.state;
     let candidate_change = record.last_state_change_ms;
-    let kind_for_mark = kind.clone();
     // the durable mark keys the parent notice and the retry sweep reads it from a fresh record: when it already exists this tick's snapshot was stale, so bow out and let their notify path own the notice (never a second mark or notice).
     let marked = tokio::task::spawn_blocking(move || {
         session::mutate_record(&id, |current| {
-            let allowed = match &kind_for_mark {
-                BackstopKind::Consented => finish_backstop_consented(current),
-                BackstopKind::IgnoredNudge { .. } => {
-                    crate::idle_sessions::nudge_finish_guards_hold(current)
-                }
-            };
             let marked = current.finished_at_ms.is_none()
                 && current.state == candidate_state
                 && current.last_state_change_ms == candidate_change
                 && !current.awaiting_answer
                 && current.pending_question.is_none()
-                && allowed;
+                && finish_backstop_consented(current);
             if marked {
                 current.finished_at_ms = Some(now_ms);
                 current.finish_grace_ms = None;
                 current.finish_backstop = true;
-                if let BackstopKind::IgnoredNudge {
-                    handoff: Some(handoff),
-                } = &kind_for_mark
-                {
-                    current.finish_result = Some(handoff.clone());
-                }
             }
             marked
         })
@@ -920,19 +832,6 @@ pub(super) async fn backstop_finish_session(
     if !marked {
         return;
     }
-    let detail = match &kind {
-        BackstopKind::Consented => serde_json::json!({ "auto": true }),
-        BackstopKind::IgnoredNudge { handoff } => {
-            let mut detail = serde_json::json!({
-                "auto": true,
-                "idle_nudge_finish": true,
-            });
-            if let Some(handoff) = handoff {
-                detail["message"] = serde_json::Value::String(handoff.clone());
-            }
-            detail
-        }
-    };
     // only the mark and its action here: a mark on a turn that was waiting on a background command is withdrawn on resume, and a parent acting on an early notice would already have removed the child's worktree.
     let _ = crate::events::record_action(
         &record.id,
@@ -943,7 +842,7 @@ pub(super) async fn backstop_finish_session(
         crate::events::ActionCause::Direct {
             reason: Some(reason.to_string()),
         },
-        Some(detail),
+        Some(serde_json::json!({ "auto": true })),
     );
     tracing::info!(
         session_id = record.id,
@@ -1017,53 +916,13 @@ async fn finish_descendant_evidence(
     .flatten()
 }
 
-/// `true` when this tick must keep the finish mark or has just withdrawn it. an ignored-nudge mark skips ordinary consent and withdraws when the worker starts another turn or the nudge may no longer finish it.
-async fn idle_nudge_grace_blocks(record: &SessionRecord, finished_at: u64) -> bool {
-    if !record.finish_backstop {
+/// withdraws an automatic finish whose session no longer consents to one.
+async fn withdrew_unconsented_finish(record: &SessionRecord, finished_at: u64) -> bool {
+    if !record.finish_backstop || finish_backstop_consented(record) {
         return false;
     }
-    let probe = record.clone();
-    let grace = tokio::task::spawn_blocking(move || {
-        let resumed = crate::idle_sessions::idle_nudge_finish_resumed(&probe)?;
-        if resumed {
-            return Some(crate::idle_sessions::IdleNudgeGrace::Resumed);
-        }
-        crate::idle_sessions::idle_nudge_grace(&probe)
-    })
-    .await
-    .ok()
-    .flatten();
-    match grace {
-        Some(crate::idle_sessions::IdleNudgeGrace::Resumed) => {
-            unfinish_session(
-                &record.id,
-                finished_at,
-                "turn resumed after the idle nudge finish",
-            )
-            .await;
-            true
-        }
-        Some(crate::idle_sessions::IdleNudgeGrace::Abandoned) => {
-            unfinish_session(
-                &record.id,
-                finished_at,
-                "idle nudge finish no longer applies",
-            )
-            .await;
-            true
-        }
-        Some(crate::idle_sessions::IdleNudgeGrace::Hold) => false,
-        Some(crate::idle_sessions::IdleNudgeGrace::Ordinary) => {
-            if finish_backstop_consented(record) {
-                false
-            } else {
-                unfinish_session(&record.id, finished_at, "unattended cleanup consent absent")
-                    .await;
-                true
-            }
-        }
-        None => true,
-    }
+    unfinish_session(&record.id, finished_at, "unattended cleanup consent absent").await;
+    true
 }
 
 pub(super) async fn finish_grace_step(
@@ -1074,7 +933,7 @@ pub(super) async fn finish_grace_step(
     live_ids: &HashSet<String>,
     finish_settings: &crate::config_engine::SessionSettings,
 ) -> FinishSweep {
-    if idle_nudge_grace_blocks(record, finished_at).await {
+    if withdrew_unconsented_finish(record, finished_at).await {
         return FinishSweep::Retain;
     }
     if record.finish_backstop {
@@ -1461,11 +1320,11 @@ const FINISH_MARK_SKEW_MS: u64 = 5_000;
 
 /// preserve WIP, revalidate the mark (a concurrent un-finish wins), then hang up the leader like an idle reap; the session stays resumable.
 /// closing hangs up every descendant, so a finished session with a live worker child stays open until the child ends; a lead finishing early never kills its workers. a human `tm stop` still cascades.
-async fn finish_close_blocked_by_worker_child(id: &str) -> bool {
-    let id = id.to_string();
-    tokio::task::spawn_blocking(move || crate::commands::finish::has_live_worker_child(&id))
+async fn finish_close_blocked_by_worker_child(record: &SessionRecord, cleanup: bool) -> bool {
+    let record = record.clone();
+    tokio::task::spawn_blocking(move || crate::commands::finish::close_blocked(&record, cleanup))
         .await
-        .unwrap_or(true)
+        .map_or(true, |result| result.unwrap_or(true))
 }
 
 pub(super) async fn finish_close_session(
@@ -1473,7 +1332,7 @@ pub(super) async fn finish_close_session(
     record: &SessionRecord,
     finished_at: u64,
 ) -> FinishSweep {
-    if finish_close_blocked_by_worker_child(&record.id).await {
+    if finish_close_blocked_by_worker_child(record, false).await {
         return FinishSweep::Retain;
     }
     let preserve_record = record.clone();
@@ -1506,7 +1365,7 @@ pub(super) async fn finish_close_session(
     if current.finished_at_ms != Some(finished_at) {
         return FinishSweep::Retain;
     }
-    if idle_nudge_grace_blocks(&current, finished_at).await {
+    if withdrew_unconsented_finish(&current, finished_at).await {
         return FinishSweep::Retain;
     }
     if current.finish_backstop {
@@ -1544,7 +1403,7 @@ pub(super) async fn finish_close_session(
         .await;
         return FinishSweep::Retain;
     }
-    if finish_close_blocked_by_worker_child(&current.id).await {
+    if finish_close_blocked_by_worker_child(&current, true).await {
         return FinishSweep::Retain;
     }
     tracing::info!(
@@ -1683,7 +1542,7 @@ fn process_has_children(pid: u32) -> bool {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 fn process_has_children(pid: u32) -> bool {
-    let Ok(out) = std::process::Command::new("ps")
+    let Ok(out) = tm_machine::program::command("ps")
         .args(["-axo", "ppid="])
         .output()
     else {
@@ -1711,26 +1570,26 @@ const LOG_ROTATION_INTERVAL_SECS: u64 = 300;
 pub(super) async fn log_rotation_loop() {
     let mut interval = time::interval(Duration::from_secs(LOG_ROTATION_INTERVAL_SECS));
     interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
-    let mut orphan_lock_scan = None;
+    let mut receipt_scan = None;
     loop {
         interval.tick().await;
         if let Err(err) = tokio::task::spawn_blocking(crate::log_rotation::sweep).await {
             tracing::warn!("log rotation task failed: {err}");
         }
         match tokio::task::spawn_blocking(move || {
-            crate::launch_receipt::prune_orphan_locks(&mut orphan_lock_scan);
-            (orphan_lock_scan, crate::execution_receipt::prune())
+            crate::launch_receipt::prune(&mut receipt_scan);
+            (receipt_scan, crate::execution_receipt::prune())
         })
         .await
         {
             Ok((scan, result)) => {
-                orphan_lock_scan = scan;
+                receipt_scan = scan;
                 if let Err(error) = result {
                     tracing::warn!(%error, "execution output retention failed");
                 }
             }
             Err(error) => {
-                orphan_lock_scan = None;
+                receipt_scan = None;
                 tracing::warn!(%error, "execution output retention task failed");
             }
         }

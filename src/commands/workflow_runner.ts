@@ -1,3 +1,4 @@
+import { realpathSync, statSync } from 'node:fs';
 import * as readline from 'node:readline';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -11,7 +12,8 @@ let start: (message: any) => void;
 const ready = new Promise<any>((resolve) => { start = resolve; });
 const lines = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
 const standing = process.argv.includes('--standing');
-if (!standing) lines.on('line', (line: string) => {
+const moduleWorker = process.argv.includes('--module-worker');
+if (!standing && !moduleWorker) lines.on('line', (line: string) => {
   const message = JSON.parse(line);
   if (message.start) return start(message);
   const resolve = pending.get(message.id);
@@ -24,23 +26,39 @@ const call = (method: string, params: unknown[]) => new Promise<any>((resolve) =
 });
 console.log = console.info = console.debug = (...values: unknown[]) => console.error(...values);
 const KIND = Symbol.for('team-machine.kind');
+// bun keeps every loaded module, and a failed import, for the life of the process
+let importFailed = false;
+const load = (path: string) => import(pathToFileURL(realpathSync(path)).href).catch((error) => {
+  importFailed = true;
+  throw error;
+});
+// asks the decision model from inside a script, through the same entry the daemon uses.
+const withDecide = (ctx: any) => ({ ...ctx, decide: async (request: any) => {
+  const { decisionModel, ...rest } = ctx;
+  if (!decisionModel) throw new Error('no decision model is set up; set decision_model in fleet.ts or add rules/decision-model.ts');
+  const { module, ...setup } = decisionModel;
+  return (await load(module)).default({ ctx: rest, ...setup, request: { use: 'script', ...request } });
+} });
 // a tree file's default export is a define* object; anything else is a plain function of its input.
 const invokeModule = async (spec: any) => {
   if (spec.cwd) process.chdir(spec.cwd);
-  const mod = await import(pathToFileURL(spec.path).href);
+  const mod = await load(spec.path);
   const value = spec.exportName ? (mod[spec.exportName] ?? mod.default?.[spec.exportName]) : (mod.default ?? mod.run);
   const input = spec.input ?? {};
   const kind = value?.[KIND];
   let result;
   if (kind) {
     const base = input.ctx ?? {};
-    const ctx = { ...base, ctx: base, args: input.args ?? [], event: input.event, tm: input.tm, state: input.state, events: input.events };
+    const ctx = { ...withDecide(base), ctx: base, args: input.args ?? [], event: input.event, tm: input.tm, state: input.state, events: input.events };
     if (kind === 'rule') {
       if (typeof value.decide !== 'function') throw new Error(`rule ${spec.path} has no decide`);
       result = 'request' in input ? await value.decide(ctx, input.request) : await value.decide(ctx, input.event);
     } else if (kind === 'schedule' || kind === 'event') {
       result = await value.run(ctx, input.event);
       if (typeof result === 'string') result = { output: result };
+    } else if (kind === 'channel') {
+      result = await value.route(ctx, input.request);
+      if (result === undefined) throw new Error('it returned nothing; return null when nobody should hear a message');
     } else {
       throw new Error(`${spec.path} is a ${kind}, which the engine does not run`);
     }
@@ -108,10 +126,61 @@ async function runStanding() {
   await invokeModule({ path: spec.path, input: { tm, state, events: events(), ctx: spec.ctx } });
 }
 
+// exit after 30s idle so short-lived CLI callers (like `tm run --wait`) do not
+// keep an idle Bun process alive for hours while the busy daemon stays warm.
+const MODULE_WORKER_IDLE_MS = 30_000;
+
+const loaded = new Map<string, number>();
+const changedAt = (file: string) => statSync(file, { throwIfNoEntry: false })?.ctimeMs ?? 0;
+const stampLoaded = (since: number) => {
+  for (const file of Object.keys(require.cache)) {
+    if (loaded.has(file)) continue;
+    const at = changedAt(file);
+    // edited while it loaded: either version may be in memory
+    loaded.set(file, at < since ? at : -1);
+  }
+};
+
+async function runModuleWorker() {
+  let idleTimer: ReturnType<typeof setTimeout> | undefined;
+  const armIdle = () => {
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => process.exit(0), MODULE_WORKER_IDLE_MS);
+  };
+  armIdle();
+  for await (const line of lines) {
+    if (!line.trim()) continue;
+    if (idleTimer) {
+      clearTimeout(idleTimer);
+      idleTimer = undefined;
+    }
+    // exiting unanswered makes the engine run this call in a fresh process
+    for (const [file, at] of loaded) if (changedAt(file) !== at) process.exit(0);
+    let id = 0;
+    const startedAt = Date.now();
+    try {
+      const message = JSON.parse(line);
+      id = message.id ?? 0;
+      const result = await invokeModule(message.module);
+      await new Promise((resolve) => writeProtocol(JSON.stringify({ id, done: true, result }) + '\n', resolve));
+    } catch (error) {
+      await new Promise((resolve) => writeProtocol(JSON.stringify({ id, done: true, error: String(error && (error as any).stack || error) }) + '\n', resolve));
+    }
+    if (importFailed) process.exit(0);
+    stampLoaded(startedAt);
+    armIdle();
+  }
+  if (idleTimer) clearTimeout(idleTimer);
+}
+
 let failed = false;
 (async () => {
   if (standing) {
     await runStanding();
+    return;
+  }
+  if (moduleWorker) {
+    await runModuleWorker();
     return;
   }
   const { command, invocation, ctx, module: moduleSpec, batch: batchSpec } = await ready;
@@ -148,7 +217,7 @@ let failed = false;
   };
   const mod = await import(pathToFileURL(command).href);
   if (mod.default?.[KIND] !== 'script') throw new Error(`${command} does not export defineScript(...)`);
-  const result = await mod.default.run(ctx, run);
+  const result = await mod.default.run(withDecide(ctx ?? {}), run);
   await new Promise((resolve) => writeProtocol(JSON.stringify({ done: true, result: result === undefined ? null : result }) + '\n', resolve));
 })().catch(async (error) => {
   failed = true;

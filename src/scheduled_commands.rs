@@ -1,11 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use tm_policy::hooks::{Hook, HookEvent, HookOptions};
+use tm_policy::hooks::{Hook, HookEvent, HookOperation, HookOptions, ScheduleMessenger};
 
 use crate::hooks::{HookEnvelope, events, runner};
 use crate::scripts::standing;
@@ -15,11 +15,71 @@ const TAIL_LINES: usize = 40;
 const FAILURE_SIGNATURE_LINES: usize = 3;
 const MAIL_FROM: &str = "scheduled-command";
 pub(crate) const COMMAND_ID_ENV: &str = "TM_SCHEDULED_COMMAND_ID";
+pub(crate) const MESSENGER_GRANT_ENV: &str = "TM_SCHEDULE_MESSENGER_GRANT";
+pub(crate) const MESSENGER_GRANT_HEADER: &str = "x-team-machine-schedule-messenger";
+
+#[derive(Clone)]
+pub(crate) struct MessengerGrant {
+    pub schedule: String,
+    machine: String,
+    target: ScheduleMessenger,
+}
+
+impl MessengerGrant {
+    pub(crate) fn permits(&self, machine: &str, account: &str, channel: &str) -> bool {
+        self.machine == machine
+            && self.target.account == account
+            && self
+                .target
+                .channels
+                .iter()
+                .any(|allowed| allowed == channel)
+    }
+}
+
+static MESSENGER_GRANTS: LazyLock<Mutex<HashMap<String, MessengerGrant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+pub(crate) struct ActiveMessengerGrant(String);
+
+impl ActiveMessengerGrant {
+    pub(crate) fn token(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for ActiveMessengerGrant {
+    fn drop(&mut self) {
+        MESSENGER_GRANTS.lock().unwrap().remove(&self.0);
+    }
+}
+
+pub(crate) fn messenger_execution_grant(
+    schedule: &str,
+    machine: &str,
+    target: ScheduleMessenger,
+) -> ActiveMessengerGrant {
+    let token = crate::federation::random_hex(32);
+    MESSENGER_GRANTS.lock().unwrap().insert(
+        token.clone(),
+        MessengerGrant {
+            schedule: schedule.to_owned(),
+            machine: machine.to_owned(),
+            target,
+        },
+    );
+    ActiveMessengerGrant(token)
+}
+
+pub(crate) fn messenger_grant(token: &str) -> Option<MessengerGrant> {
+    MESSENGER_GRANTS.lock().unwrap().get(token).cloned()
+}
 
 pub(crate) struct ScheduleEntry {
     pub hook: Hook,
     pub base: PathBuf,
     pub(crate) key: String,
+    global: bool,
 }
 
 impl ScheduleEntry {
@@ -34,7 +94,7 @@ pub(crate) fn load_schedule(home: &Path) -> Result<Vec<ScheduleEntry>> {
 
 fn load_entries(home: &Path, standing: bool) -> Result<Vec<ScheduleEntry>> {
     let snapshot = crate::config_engine::runtime_global_snapshot()?;
-    let entries: Vec<_> = snapshot
+    let mut entries: Vec<_> = snapshot
         .hooks
         .iter()
         .filter(|entry| {
@@ -45,8 +105,34 @@ fn load_entries(home: &Path, standing: bool) -> Result<Vec<ScheduleEntry>> {
             hook: entry.value.clone(),
             key: entry.id.clone(),
             base: home.to_path_buf(),
+            global: true,
         })
         .collect();
+    for project in crate::commands::plugin::plugin_projects()? {
+        let base = PathBuf::from(project.git_root.unwrap_or(project.cwd));
+        let snapshot = match crate::config_engine::runtime_snapshot(&base) {
+            Ok(snapshot) => snapshot,
+            Err(error) => {
+                tracing::warn!("skip project schedules at {}: {error:#}", base.display());
+                continue;
+            }
+        };
+        entries.extend(
+            snapshot
+                .hooks
+                .iter()
+                .filter(|entry| {
+                    entry.scope == crate::config_engine::ConfigScope::Project
+                        && entry.value.event == HookEvent::Schedule
+                })
+                .map(|entry| ScheduleEntry {
+                    hook: entry.value.clone(),
+                    key: format!("{}:{}", project.project_id, entry.id),
+                    base: base.clone(),
+                    global: false,
+                }),
+        );
+    }
     Ok(entries)
 }
 
@@ -64,14 +150,86 @@ pub struct ScheduleDefinition {
 pub(crate) struct ScheduleStatus {
     #[serde(flatten)]
     definition: ScheduleDefinition,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    description: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model_runs: Option<String>,
     last_run_ms: Option<u64>,
     next_fire_ms: Option<u64>,
+    /// this machine's latest runs, newest first
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    runs: Vec<ScheduleRun>,
+}
+
+const KEPT_RUNS: usize = 10;
+const RUN_LINE_CHARS: usize = 200;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct ScheduleRun {
+    started_ms: u64,
+    took_ms: u64,
+    ok: bool,
+    /// the last line it printed
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    line: Option<String>,
+}
+
+fn runs_path(last_run: &Path, key: &str) -> PathBuf {
+    last_run
+        .with_file_name("runs")
+        .join(crate::federation::sha256_hex(key.as_bytes()))
+        .with_extension("json")
+}
+
+/// history only informs, so a file that cannot be read is an empty one.
+fn read_runs(path: &Path) -> Vec<ScheduleRun> {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default()
+}
+
+/// the caller holds the schedule's fire lock, so one run writes at a time.
+fn record_run(path: &Path, started_ms: u64, result: &runner::Run) -> Result<()> {
+    let ok = result.receipt.error.is_none();
+    let last_line = |text: &str| {
+        text.lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .map(|line| {
+                crate::mailbox::strip_terminal_controls(line)
+                    .chars()
+                    .take(RUN_LINE_CHARS)
+                    .collect::<String>()
+            })
+    };
+    let line = if ok {
+        last_line(&result.stdout)
+    } else {
+        last_line(&result.stderr).or_else(|| last_line(&result.stdout))
+    };
+    let mut runs = read_runs(path);
+    runs.insert(
+        0,
+        ScheduleRun {
+            started_ms,
+            took_ms: crate::events::now_ms().saturating_sub(started_ms),
+            ok,
+            line,
+        },
+    );
+    runs.truncate(KEPT_RUNS);
+    crate::paths::atomic_write_private(path, &serde_json::to_vec(&runs)?)
+        .context("write schedule runs")
 }
 
 fn schedule_definition(entry: &ScheduleEntry, label: &str, machine_id: &str) -> ScheduleDefinition {
     let options = entry.options();
     ScheduleDefinition {
-        id: entry.hook.id.clone(),
+        id: entry.key.clone(),
         every_secs: options.every.map_or(0, |every| every.0.as_secs()),
         cron: options.cron.as_ref().map(|cron| cron.pattern.to_string()),
         in_scope: runner::machine_matches(options, machine_id, label),
@@ -101,7 +259,8 @@ pub(crate) fn schedule_status_for_entries(
     label: &str,
     machine_id: &str,
 ) -> Result<Vec<ScheduleStatus>> {
-    let store = LastRunStore::open(&last_run_path()?);
+    let last_run = last_run_path()?;
+    let store = LastRunStore::open(&last_run);
     let now = crate::events::now_ms();
     Ok(schedule
         .into_iter()
@@ -109,6 +268,10 @@ pub(crate) fn schedule_status_for_entries(
             let last = store.last(&entry.key);
             ScheduleStatus {
                 definition: schedule_definition(&entry, label, machine_id),
+                title: entry.options().title.clone(),
+                description: entry.options().description.clone(),
+                model_runs: entry.options().model_runs.clone(),
+                runs: read_runs(&runs_path(&last_run, &entry.key)),
                 last_run_ms: last,
                 next_fire_ms: next_fire_ms(&entry, last, now),
             }
@@ -143,6 +306,15 @@ fn failure_signature(result: &runner::Run, reason: &str) -> Result<String> {
     );
     if first_lines.is_empty() {
         first_lines.extend(lines().take(FAILURE_SIGNATURE_LINES));
+    }
+    // ids, times and counts change on every run of the same failure
+    for line in &mut first_lines {
+        *line = line
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|word| !word.bytes().any(|byte| byte.is_ascii_digit()))
+            .collect::<Vec<_>>()
+            .join(" ")
+            .into();
     }
     Ok(crate::federation::sha256_hex(&serde_json::to_vec(&(
         reason,
@@ -258,15 +430,53 @@ pub(crate) struct FireReport {
     pub detail: String,
 }
 
+pub(crate) fn run_messenger_schedule(id: &str, machine_id: &str, label: &str) -> Result<String> {
+    let home = crate::paths::login_home_dir()?;
+    let entries = load_schedule(&home)?;
+    let entry = entries
+        .iter()
+        .find(|entry| entry.global && entry.key == id && entry.options().messenger.is_some())
+        .context("no global schedule with a messenger grant by that id")?;
+    let mut store = LastRunStore::open(&last_run_path()?);
+    Ok(fire_entry(entry, label, machine_id, &mut store, None)?.detail)
+}
+
 pub(crate) fn fire_entry(
     entry: &ScheduleEntry,
     machine_label: &str,
     machine_id: &str,
     store: &mut LastRunStore,
-    force: bool,
+    tick_ms: Option<u64>,
 ) -> Result<FireReport> {
     let id = &entry.hook.id;
     let options = entry.options();
+    let mut hook = entry.hook.clone();
+    if let HookOperation::Run { options, .. } | HookOperation::Module { options, .. } =
+        &mut hook.operation
+        && crate::windows::configured_local_policy()?.measures_only()
+    {
+        options.background = true;
+    }
+    let grant = if let Some(target) = &options.messenger {
+        ensure!(
+            entry.global && runner::machine_matches(options, machine_id, machine_label),
+            "messenger grants require a global schedule in scope on this machine"
+        );
+        crate::commands::messenger::validate_account_id(&target.account)?;
+        for channel in &target.channels {
+            crate::commands::messenger::validate_slack_channel(channel, "schedule channel")?;
+        }
+        let HookOperation::Run { options, .. } = &mut hook.operation else {
+            anyhow::bail!("messenger grants require a scheduled command");
+        };
+        let grant = messenger_execution_grant(&entry.key, machine_id, target.clone());
+        options
+            .env
+            .insert(MESSENGER_GRANT_ENV.into(), grant.token().to_owned());
+        Some(grant)
+    } else {
+        None
+    };
     let failure_path = store
         .path
         .with_file_name("failures")
@@ -279,15 +489,17 @@ pub(crate) fn fire_entry(
             detail: format!("`{}` is already running", id),
         });
     };
-    let now = crate::events::now_ms();
     *store = LastRunStore::open(&store.path);
-    if !force && !due(entry, store.last(&entry.key), now) {
+    if let Some(tick) = tick_ms
+        && !due(entry, store.last(&entry.key), tick)
+    {
         return Ok(FireReport {
             mailed: false,
             detail: format!("`{id}` is not due"),
         });
     }
-    let Some(window) = crate::windows::BackgroundWindow::try_acquire_launch("scheduled command")?
+    let Some(window) =
+        crate::windows::BackgroundWindow::try_acquire_scheduled("scheduled command")?
     else {
         return Ok(FireReport {
             mailed: false,
@@ -303,8 +515,19 @@ pub(crate) fn fire_entry(
             machine: machine_id.into(),
         },
     )?;
-    store.record(&entry.key, started_ms)?;
-    let result = runner::execute(&entry.hook, event, &entry.base, Some(window), false);
+    // worker startup can put a one-minute interval just beyond the next minute's tick.
+    let stamp = tick_ms
+        .filter(|_| options.every.is_some())
+        .unwrap_or(started_ms);
+    store.record(&entry.key, stamp)?;
+    let result = runner::execute(&hook, event, &entry.base, Some(window), false);
+    drop(grant);
+    // exit 75 yielded to other work, so it is not a run anyone would look for
+    if result.receipt.exit != Some(75)
+        && let Err(error) = record_run(&runs_path(&store.path, &entry.key), started_ms, &result)
+    {
+        eprintln!("`{id}`: {error:#}");
+    }
     let observed_path = failure_path.with_extension("observed");
     let mailed_path = failure_path.with_extension("mailed");
     let reason = if result.receipt.exit == Some(75) {
@@ -508,7 +731,7 @@ pub(crate) async fn scheduled_commands_loop(
             let fire_running = running.clone();
             tokio::task::spawn_blocking(move || {
                 let mut store = LastRunStore::open(&fire_stamps);
-                match fire_entry(&entry, &fire_label, &fire_id, &mut store, false) {
+                match fire_entry(&entry, &fire_label, &fire_id, &mut store, Some(now_ms)) {
                     Ok(report) => tracing::info!(
                         entry = %entry.key,
                         mailed = report.mailed,
@@ -545,6 +768,7 @@ mod tests {
                 },
             },
             key: "fire-a".into(),
+            global: true,
             base: PathBuf::from("/"),
         }
     }

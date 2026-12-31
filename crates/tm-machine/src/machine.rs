@@ -1,6 +1,6 @@
 //! stable per-machine identity persisted at `~/.team-machine/machine.json` (mode 0600).
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
@@ -235,6 +235,10 @@ pub struct MachineLoad {
     pub agent_screen_recording: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_disk_is_home: Option<bool>,
+    /// total bytes of the job volume when it is a different filesystem from
+    /// HOME; with `disk_free_bytes` it gives that volume's used share.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_disk_total_bytes: Option<u64>,
     /// mounted local user storage, independent of job-volume admission policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_volumes: Option<Vec<crate::storage::StorageVolume>>,
@@ -245,6 +249,9 @@ pub struct MachineLoad {
     /// Processes in uninterruptible wait (`U` on macOS, `D` on Linux) indicating stalled storage I/O.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub io_stalled_processes: Option<u32>,
+    /// percent of the last minute in which every task waited on storage. linux only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub io_full_avg60: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_sessions: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -359,19 +366,34 @@ pub struct HeavyAdmissionCounts {
     pub held_jobs: u32,
 }
 
+/// a policy hold evaluated on the host that owns the grants.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
+pub struct HeavyWindowHold {
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pass_priority: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pass_cores: Option<u32>,
+}
+
 /// Machine resource windows for placement (`None` fields indicate an older binary).
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct WindowSummary {
     /// jobs whose governor pause intent has not yet been recovered.
     #[serde(default)]
     pub governor_paused_jobs: u32,
     pub heavy_held: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heavy_hold: Option<HeavyWindowHold>,
     /// cores promised to held windows, also seen by fleet placement.
     #[serde(default)]
     pub heavy_reserved_cores: u32,
+    /// full-size requests waiting on capacity. the raw queue also includes scope conflicts.
     pub heavy_waiting: u32,
-    /// cores the queued heavy requests ask for. a new request waits behind
-    /// them, so placement charges them like held cores.
+    /// Last observed admission blockers for the same capacity queue, grouped on the owning host.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub heavy_wait_reasons: BTreeMap<String, u32>,
+    /// cores requested by those waiters.
     #[serde(default)]
     pub heavy_waiting_cores: u32,
     /// the highest aged priority among queued heavy requests: a new request
@@ -379,11 +401,24 @@ pub struct WindowSummary {
     /// older binary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heavy_waiting_priority: Option<i64>,
+    /// command-free input for the window rule when placement has to compare queue order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schema(ignore)]
+    pub heavy_queue: Option<serde_json::Value>,
     /// a quiet window is running: the machine yields placement.
     pub quiet: bool,
     /// a quiet window is waiting to start.
     #[serde(default)]
     pub quiet_waiting: bool,
+    /// how many quiet requests wait; zero beside `quiet_waiting` from older binaries.
+    #[serde(default)]
+    pub quiet_queued: u32,
+    /// arrival time of the oldest pending window on this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_waiting_since_ms: Option<u64>,
+    /// arrival time of the oldest work window whose command has started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_active_since_ms: Option<u64>,
     /// whether the first live quiet waiter blocks a new ordinary heavy request.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quiet_blocks_heavy: Option<bool>,
@@ -397,6 +432,10 @@ pub struct WindowSummary {
     /// held grants reserve memory an unsized heavy request needs all of.
     #[serde(default)]
     pub heavy_memory_full: bool,
+    /// memory left of the heavy budget after held and queued requests. `None`
+    /// without a budget or from older binaries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub heavy_free_memory_mib: Option<u64>,
     /// when the running quiet window was actually granted, distinct from the
     /// request's arrival time; `None` when no quiet window runs or when the
     /// record predates grant timestamps (legacy: age unknown, never invented).
@@ -404,6 +443,9 @@ pub struct WindowSummary {
     pub quiet_granted_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quiet_lease_ms: Option<u64>,
+    /// expiry of a temporary loan for quiet measurements on this host.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet_loan_until_ms: Option<u64>,
     /// maximum heavy lease currently available while the quiet queue is idle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quiet_lend_max_ms: Option<u64>,
@@ -505,9 +547,27 @@ pub enum MemoryPressureLevel {
 /// Current load snapshot. Returns `None` only when the platform cannot provide
 /// all three `getloadavg` samples.
 pub fn current_load() -> Option<MachineLoad> {
-    let mut load = current_admission_load()?;
+    let mut load = current_admission_load(None)?;
+    load.os_version = current_os_version();
+    load.battery_percent = current_battery_percent();
+    load.storage_volumes = crate::storage::current_storage_volumes();
     load.io_stalled_processes = current_io_stalled_processes();
+    load.io_full_avg60 = current_io_full_avg60();
     Some(load)
+}
+
+pub fn current_io_full_avg60() -> Option<f64> {
+    io_full_avg60(&std::fs::read_to_string("/proc/pressure/io").ok()?)
+}
+
+fn io_full_avg60(psi: &str) -> Option<f64> {
+    psi.lines()
+        .find_map(|line| line.strip_prefix("full "))?
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix("avg60="))?
+        .parse::<f64>()
+        .ok()
+        .filter(|value| value.is_finite())
 }
 
 /// uses `sysconf` instead of `available_parallelism` so cgroup scopes do not mask host cores
@@ -571,18 +631,19 @@ pub fn current_os_version() -> Option<String> {
         .clone()
 }
 
-pub fn current_admission_load() -> Option<MachineLoad> {
+pub fn current_admission_load(confirmation: Option<&mut CpuIdleWindow>) -> Option<MachineLoad> {
     let [load_1m, load_5m, load_15m] = current_loadavg()?;
     let home_disk_free_bytes = current_disk_free_bytes();
-    let (cpu_idle_percent, cpu_idle_5m_percent) = sampled_cpu_idle().unwrap_or_default();
+    let (cpu_idle_percent, cpu_idle_5m_percent) =
+        sampled_cpu_idle(confirmation).unwrap_or_default();
     Some(MachineLoad {
         operating_system: Some(std::env::consts::OS.into()),
-        os_version: current_os_version(),
+        os_version: None,
         load_1m,
         load_5m,
         load_15m,
         cores: host_cores(),
-        battery_percent: current_battery_percent(),
+        battery_percent: None,
         memory_pressure: current_memory_pressure(),
         cpu_idle_percent,
         cpu_idle_5m_percent,
@@ -593,9 +654,11 @@ pub fn current_admission_load() -> Option<MachineLoad> {
         console_aqua: console_aqua_session(),
         agent_screen_recording: None,
         work_disk_is_home: Some(true),
-        storage_volumes: crate::storage::current_storage_volumes(),
+        external_disk_total_bytes: None,
+        storage_volumes: None,
         stalled_volumes: Vec::new(),
         io_stalled_processes: None,
+        io_full_avg60: None,
         live_sessions: None,
         live_remote_sessions: None,
         simulator_claims: None,
@@ -650,7 +713,7 @@ const IO_STALL_REUSE: Duration = Duration::from_secs(10);
 const IO_STALL_PAIR_MAX_AGE: Duration = Duration::from_secs(30);
 
 fn read_io_stalled_pids() -> Option<Vec<u32>> {
-    let output = std::process::Command::new("ps")
+    let output = crate::program::command("ps")
         .args(["-Ao", "pid=,stat="])
         .output()
         .ok()
@@ -842,7 +905,7 @@ impl CpuIdleState {
 }
 
 /// per-state kernel ticks; diffs per state in native width (`bits`) to handle u32 wraparound on macOS
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct CpuTicks {
     states: [u64; 8],
     idle: usize,
@@ -859,6 +922,63 @@ impl CpuTicks {
     fn idle_percent_since(self, before: CpuTicks) -> Option<f64> {
         let (total, idle) = self.since(before);
         (total > 0 && idle <= total).then(|| idle as f64 * 100.0 / total as f64)
+    }
+}
+
+/// tick readings every process on this host shares, a seed window apart, so a new process measures
+/// from an earlier one instead of sleeping through its own seed window.
+#[derive(Default, Serialize, Deserialize)]
+struct SharedCpuReadings(Vec<(u64, CpuTicks)>);
+
+impl SharedCpuReadings {
+    fn path() -> Option<std::path::PathBuf> {
+        Some(paths::state_dir().ok()?.join("cpu-ticks.json"))
+    }
+
+    fn load() -> Self {
+        Self::path()
+            .and_then(|path| fs::read(path).ok())
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    /// the newest reading a full seed window old and not yet stale, with its age.
+    fn before(&self, now_ms: u64) -> Option<(Duration, CpuTicks)> {
+        self.0.iter().rev().find_map(|&(at_ms, ticks)| {
+            let age = Duration::from_millis(now_ms.checked_sub(at_ms)?);
+            (CPU_SEED_MIN_WINDOW..=CPU_SAMPLE_MAX_AGE)
+                .contains(&age)
+                .then_some((age, ticks))
+        })
+    }
+
+    /// keeps readings a seed window apart; false when `at_ms` is too close to the last one.
+    fn add(&mut self, at_ms: u64, ticks: CpuTicks) -> bool {
+        let age = |seen: u64| at_ms.checked_sub(seen).map(Duration::from_millis);
+        self.0
+            .retain(|&(seen, _)| age(seen).is_some_and(|age| age <= CPU_SAMPLE_MAX_AGE));
+        let spaced = self
+            .0
+            .last()
+            .is_none_or(|&(seen, _)| age(seen).is_some_and(|age| age >= CPU_SEED_MIN_WINDOW));
+        if spaced {
+            self.0.push((at_ms, ticks));
+        }
+        spaced
+    }
+
+    fn publish(at_ms: u64, ticks: CpuTicks) {
+        let mut readings = Self::load();
+        if readings.add(at_ms, ticks)
+            && let Some(path) = Self::path()
+            && let Ok(bytes) = serde_json::to_vec(&readings)
+        {
+            // a lost or torn update only costs the next process its own seed window.
+            let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+            if fs::write(&temp, bytes).is_ok() {
+                let _ = fs::rename(&temp, &path);
+            }
+        }
     }
 }
 
@@ -893,12 +1013,14 @@ fn await_advancing_ticks<T: Copy + PartialEq>(
     None
 }
 
-/// idle cpu percentage since the previous sample (or seeded over ~1-2s on cold start)
+/// idle cpu percentage since the previous sample, this process's or one another process shared (seeded over ~1-2s when the host has none)
 pub fn sampled_cpu_idle_percent() -> Option<f64> {
-    sampled_cpu_idle()?.0
+    sampled_cpu_idle(None)?.0
 }
 
-fn sampled_cpu_idle() -> Option<(Option<f64>, Option<f64>)> {
+fn sampled_cpu_idle(
+    confirmation: Option<&mut CpuIdleWindow>,
+) -> Option<(Option<f64>, Option<f64>)> {
     static STATE: OnceLock<Mutex<CpuIdleState>> = OnceLock::new();
     let mut state = STATE.get_or_init(Mutex::default).lock().ok()?;
     if state
@@ -908,37 +1030,62 @@ fn sampled_cpu_idle() -> Option<(Option<f64>, Option<f64>)> {
         return Some(state.idle());
     }
     let current = read_cpu_ticks()?;
-    // defer publishing initial pair until the full seed window completes
-    let (latest, before) = match state
+    let warm = state
         .latest
         .filter(|(at, _)| at.elapsed() <= CPU_SAMPLE_MAX_AGE)
-    {
-        Some((_, before)) => (current, before),
-        None => {
-            let started = Instant::now();
-            let latest = await_advancing_ticks(
-                current,
-                CPU_SEED_READS,
-                CPU_SEED_MIN_WINDOW,
-                read_cpu_ticks,
-                || {
-                    std::thread::sleep(CPU_SEED_INTERVAL);
-                },
-                || started.elapsed(),
-            )?;
-            (latest, current)
+        .map(|(_, before)| before);
+    let shared = || {
+        let (age, before) = SharedCpuReadings::load().before(now_ms())?;
+        current.idle_percent_since(before)?;
+        Some((Instant::now().checked_sub(age)?, before))
+    };
+    let (latest, before) = if let Some(before) = warm {
+        (current, before)
+    } else if let Some((started, before)) = shared() {
+        if let Some(window) = confirmation {
+            window.0 = Some((started, before));
         }
+        (current, before)
+    } else {
+        // defer publishing initial pair until the full seed window completes
+        let started = Instant::now();
+        SharedCpuReadings::publish(now_ms(), current);
+        let latest = await_advancing_ticks(
+            current,
+            CPU_SEED_READS,
+            CPU_SEED_MIN_WINDOW,
+            read_cpu_ticks,
+            || {
+                std::thread::sleep(CPU_SEED_INTERVAL);
+            },
+            || started.elapsed(),
+        )?;
+        if let Some(window) = confirmation {
+            window.0 = Some((started, current));
+        }
+        (latest, current)
     };
     state.record(Instant::now(), latest, before);
+    SharedCpuReadings::publish(now_ms(), latest);
     Some(state.idle())
 }
 
-/// confirms cpu idle across `window` rather than a single burst sample
-pub fn cpu_idle_percent_over(window: Duration) -> Option<f64> {
-    let before = read_cpu_ticks()?;
-    std::thread::sleep(window);
-    let after = read_cpu_ticks()?;
-    after.idle_percent_since(before)
+#[derive(Default)]
+pub struct CpuIdleWindow(Option<(Instant, CpuTicks)>);
+
+impl CpuIdleWindow {
+    pub fn confirm(self, window: Duration) -> Option<f64> {
+        // extend only this request's cold sample. a slow gate or a shorter
+        // confirmation interval needs a fresh pair of readings.
+        let (before, remaining) = match self.0 {
+            Some((started, ticks)) if started.elapsed() < window => {
+                (ticks, window.saturating_sub(started.elapsed()))
+            }
+            _ => (read_cpu_ticks()?, window),
+        };
+        std::thread::sleep(remaining);
+        read_cpu_ticks()?.idle_percent_since(before)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -1069,41 +1216,62 @@ pub fn console_aqua_session() -> Option<bool> {
 
 #[cfg(target_os = "macos")]
 fn macos_console_aqua() -> Option<bool> {
-    use core_foundation::base::TCFType;
-    use core_foundation::string::CFString;
+    use core_foundation::array::CFArray;
+    use core_foundation::base::{CFType, TCFType};
+    use core_foundation::boolean::CFBoolean;
+    use core_foundation::dictionary::CFDictionary;
+    use core_foundation::number::CFNumber;
+    use core_foundation::string::{CFString, CFStringRef};
 
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::stat(c"/dev/console".as_ptr(), &mut st) } != 0 {
         return None;
     }
-    let window_server = unsafe {
-        let pw = libc::getpwnam(c"_windowserver".as_ptr());
-        (!pw.is_null()).then_some((*pw).pw_uid)
-    };
-    if window_server == Some(st.st_uid) {
-        return Some(false);
-    }
 
     #[link(name = "SystemConfiguration", kind = "framework")]
     unsafe extern "C" {
-        fn SCDynamicStoreCopyConsoleUser(
+        fn SCDynamicStoreCopyValue(
             store: *const libc::c_void,
-            uid: *mut libc::uid_t,
-            gid: *mut libc::gid_t,
-        ) -> core_foundation::string::CFStringRef;
+            key: CFStringRef,
+        ) -> core_foundation::base::CFTypeRef;
     }
 
-    let mut uid: libc::uid_t = 0;
-    let name =
-        unsafe { SCDynamicStoreCopyConsoleUser(std::ptr::null(), &mut uid, std::ptr::null_mut()) };
-    if name.is_null() {
+    fn field(dictionary: &CFDictionary, name: &'static str) -> Option<CFType> {
+        let key = CFString::from_static_string(name);
+        let value = dictionary.find(key.as_CFTypeRef())?;
+        Some(unsafe { CFType::wrap_under_get_rule(*value) })
+    }
+
+    let key = CFString::from_static_string("State:/Users/ConsoleUser");
+    let value = unsafe { SCDynamicStoreCopyValue(std::ptr::null(), key.as_concrete_TypeRef()) };
+    if value.is_null() {
         return Some(false);
     }
-    let name = unsafe { CFString::wrap_under_create_rule(name) };
-    if name.to_string().is_empty() || uid != st.st_uid {
-        return Some(false);
-    }
-    Some(true)
+    let value = unsafe { CFType::wrap_under_create_rule(value) };
+    // the summary user at the top can be a switched-away login, even a deleted one, so read the sessions.
+    let sessions = value
+        .downcast_into::<CFDictionary>()
+        .and_then(|user| field(&user, "SessionInfo"))
+        .and_then(|sessions| sessions.downcast_into::<CFArray>());
+    Some(sessions.is_some_and(|sessions| {
+        sessions.iter().any(|session| {
+            let session = unsafe { CFType::wrap_under_get_rule(*session) };
+            let Some(session) = session.downcast_into::<CFDictionary>() else {
+                return false;
+            };
+            let flag = |name| {
+                field(&session, name)
+                    .and_then(|value| value.downcast_into::<CFBoolean>())
+                    .is_some_and(bool::from)
+            };
+            flag("kCGSSessionOnConsoleKey")
+                && flag("kCGSessionLoginDoneKey")
+                && field(&session, "kCGSSessionUserIDKey")
+                    .and_then(|value| value.downcast_into::<CFNumber>())
+                    .and_then(|value| value.to_i64())
+                    == Some(st.st_uid.into())
+        })
+    }))
 }
 
 #[cfg(target_os = "macos")]
@@ -2484,6 +2652,20 @@ mod tests {
 
             state.record(start + Duration::from_secs(360), ticks(180, 980), busy);
             assert_eq!(state.idle(), (Some(0.0), None));
+
+            let mut shared = SharedCpuReadings(vec![(1_000, ticks(0, 0)), (9_500, ticks(10, 90))]);
+            assert!(!shared.add(10_400, ticks(20, 180)));
+            assert_eq!(
+                shared.before(10_600),
+                Some((Duration::from_millis(1_100), ticks(10, 90)))
+            );
+            assert_eq!(
+                shared.before(10_400),
+                Some((Duration::from_millis(9_400), ticks(0, 0)))
+            );
+            assert!(shared.add(19_600, ticks(30, 270)));
+            assert_eq!(shared.0.len(), 1);
+            assert_eq!(shared.before(29_601), None);
         }
 
         {
@@ -2596,16 +2778,5 @@ mod tests {
             );
             assert_eq!(stale, Err("placement cache is stale"));
         }
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn disk_mount_at_names_the_volume_statfs_sampled() {
-        let home = std::env::var_os("HOME").expect("HOME");
-        let home = Path::new(&home);
-        let (bytes, mount) = crate::storage::free_space_at(home).expect("home volume");
-        assert!(bytes > 0, "home has free space");
-        assert_eq!(disk_mount_at(home).as_ref(), Some(&mount));
-        assert!(disk_free_bytes_at(home).is_some_and(|n| n > 0));
     }
 }

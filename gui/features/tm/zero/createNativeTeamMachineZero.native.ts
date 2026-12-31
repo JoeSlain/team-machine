@@ -12,8 +12,10 @@ import type { CloudZeroConnection } from '../cloud/cloudZeroTarget'
 import { isNativeReplicaResetResponse } from '../zeroClientHelpers'
 import { teamMachineZeroSchema } from '../zeroSchema'
 import { forgetLiveWake, gateLiveWake } from './scrollUpdates'
+import { isAppInUse } from '../appInUse'
 import { rewriteDirectDaemonPullBody } from './daemonQueryTransform'
 import { manageNativeZeroConnection } from './nativeZeroConnection'
+import { markPullRead, markSyncRequest } from '../perfProbe'
 import './core'
 
 // limesync's fallback pull interval is 5 minutes and orez-wake does not enforce
@@ -43,8 +45,9 @@ export async function createNativeTeamMachineZero(options: {
     authData: null,
     environment: 'client',
   })
-  const orez = createOrezTransport({
-    server: options.server,
+  // the route can move (LAN, tunnel) under one store; requests follow it in place.
+  const route = (server: string) => createOrezTransport({
+    server,
     appID: 'zero',
     schemaVersion: '1',
     wake: cloud ? { getToken: cloud.getWakeToken } : { auth: () => auth },
@@ -63,19 +66,19 @@ export async function createNativeTeamMachineZero(options: {
     headers: (): Record<string, string> =>
       auth ? { authorization: `Bearer ${auth}` } : {},
     async fetch(input, init) {
+      const path = new URL(String(input)).pathname
+      const pull = path.endsWith('/pull')
       const directPullBody =
-        !cloud &&
-        typeof init?.body === 'string' &&
-        new URL(String(input)).pathname.endsWith('/pull')
-          ? init.body
-          : undefined
+        !cloud && pull && typeof init?.body === 'string' ? init.body : undefined
       const nextInit = directPullBody === undefined
         ? init
         : { ...init, body: rewriteDirectDaemonPullBody(directPullBody) }
+      const answered = pull ? markSyncRequest('pull') : path.endsWith('/push') ? markSyncRequest('push') : undefined
       const response = await fetch(input, {
         ...nextInit,
         credentials: cloud?.credentials ?? nextInit?.credentials,
       })
+      answered?.(response)
       if (response.status === 401 || response.status === 403) {
         throw new NativeZeroAuthError(
           String(input).includes('/push?') ? 'mutate' : 'query',
@@ -95,8 +98,15 @@ export async function createNativeTeamMachineZero(options: {
       return response
     },
   })
+  let server = options.server
+  let orez = route(server)
   const transport: typeof orez = {
-    ...orez,
+    async pull(...args) {
+      const answer = await orez.pull(...args)
+      markPullRead()
+      return answer
+    },
+    push: (...args) => orez.push(...args),
     subscribeWake(identity, request) {
       const gated = gateLiveWake(request)
       let silenceTimer: ReturnType<typeof setTimeout> | undefined
@@ -142,16 +152,15 @@ export async function createNativeTeamMachineZero(options: {
   })
   const recovery = manageNativeZeroConnection(adapter)
   let syncEnabled = !options.deferSync
-  const setForeground = (state: ReturnType<typeof One.AppState.current>) => {
-    if (!syncEnabled) return
-    recovery.setForeground(state === 'active' || (One.platform === 'macos' && state === 'inactive'))
+  const setForeground = (state?: ReturnType<typeof One.AppState.current>) => {
+    if (syncEnabled) recovery.setForeground(isAppInUse(state))
   }
   const unsubscribe = One.AppState.subscribe(setForeground)
-  setForeground(One.AppState.current())
+  setForeground()
   const enableSync = () => {
     if (syncEnabled) return
     syncEnabled = true
-    setForeground(One.AppState.current())
+    setForeground()
   }
   const dispose = () => {
     unsubscribe()
@@ -167,5 +176,16 @@ export async function createNativeTeamMachineZero(options: {
     dispose()
     return remove()
   }
-  return Object.assign(adapter, { reconnect: recovery.reconnect, enableSync })
+  const setServer = (next: string, nextAuth: string | undefined) => {
+    if (next === server && nextAuth === auth) return
+    server = next
+    orez = route(next)
+    // change credentials before the pending journal or wake socket can use the new route.
+    void recovery.reconnect(nextAuth ?? '').catch(() => {})
+  }
+  const reconnect = (next?: string) => {
+    setForeground()
+    return recovery.reconnect(next)
+  }
+  return Object.assign(adapter, { reconnect, enableSync, setServer })
 }

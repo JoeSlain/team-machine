@@ -38,7 +38,7 @@ impl<'a> LaunchRole<'a> {
         }
     }
 
-    fn rule(self, machine: &MachinePolicy) -> Option<&LaunchAdmissionRule> {
+    pub(crate) fn rule(self, machine: &MachinePolicy) -> Option<&LaunchAdmissionRule> {
         let rules = &machine.admission_by_role;
         let matched = match self {
             Self::Human => rules.get("human").or_else(|| rules.get("owner")),
@@ -168,6 +168,11 @@ pub(crate) struct PlacementRequest {
     pub who: Vec<crate::launch_shorthand::LaunchSelector>,
     #[serde(default)]
     pub options: std::collections::BTreeMap<String, OptionValue>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::model_selection::SelectionHints::is_empty"
+    )]
+    pub selection: crate::model_selection::SelectionHints,
     #[serde(default)]
     pub worktree: Option<String>,
     #[serde(default)]
@@ -202,9 +207,26 @@ pub(crate) struct PlacementRequest {
     /// console is at the login window cannot take it.
     #[serde(default)]
     pub requires_console_aqua: bool,
+    /// the launch's project runs iOS simulators (`launch.requires_simulators`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub requires_simulators: bool,
+}
+
+/// what a launch needs from the machine itself, beyond capacity.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct LaunchNeeds {
+    pub console_aqua: bool,
+    pub simulators: bool,
 }
 
 impl PlacementRequest {
+    pub(crate) fn needs(&self) -> LaunchNeeds {
+        LaunchNeeds {
+            console_aqua: self.requires_console_aqua,
+            simulators: self.requires_simulators,
+        }
+    }
+
     fn named_account(&self) -> Option<&str> {
         self.account
             .as_deref()
@@ -257,10 +279,10 @@ pub(crate) struct RankedCandidate {
     pub target_cwd: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_target: Option<String>,
-    /// for a group launch, the earliest tier with a member launchable on this
-    /// candidate; a host holding an earlier tier outranks a less loaded one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub group_tier: Option<usize>,
+    /// the preferred runner cannot launch here and its fallback group can; a
+    /// host that runs the preferred one outranks a less loaded one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fallback_only: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load_per_core: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -357,7 +379,7 @@ pub(crate) fn rank_for_person(
                 candidate.load.as_ref(),
                 candidate.last_seen_ms,
                 &machine,
-                request.requires_console_aqua,
+                request.needs(),
                 now_ms,
                 false,
                 LaunchRole::Human,
@@ -424,9 +446,8 @@ fn rank_candidates(
             } else {
                 reason
             };
-            let group_tier = eligible
-                .then(|| earliest_group_tier(candidate.catalog.as_ref(), request))
-                .flatten();
+            let fallback_only =
+                eligible && only_fallback_launchable(candidate.catalog.as_ref(), request);
             let load_per_core = candidate
                 .load
                 .as_ref()
@@ -442,7 +463,7 @@ fn rank_candidates(
                     reason,
                     target_cwd,
                     execution_target,
-                    group_tier,
+                    fallback_only,
                     load_per_core,
                     operating_system: candidate.load.and_then(|load| load.operating_system),
                 },
@@ -454,7 +475,7 @@ fn rank_candidates(
             .eligible
             .cmp(&left.eligible)
             .then_with(|| left_last_resort.cmp(right_last_resort))
-            .then_with(|| left.group_tier.cmp(&right.group_tier))
+            .then_with(|| left.fallback_only.cmp(&right.fallback_only))
             .then_with(|| {
                 right
                     .score
@@ -509,7 +530,7 @@ pub(crate) fn rank_decided(
                     candidate.load.as_ref(),
                     candidate.last_seen_ms,
                     &machine,
-                    request.requires_console_aqua,
+                    request.needs(),
                     state.observed_at_ms,
                     shell == "local",
                     role,
@@ -575,7 +596,7 @@ fn check_checkout_and_runner(
     if let Some(identity) = request.project.as_ref() {
         let mapped = candidate.mapped_cwd.as_deref().ok_or_else(|| {
             format!(
-                "no checkout of the project (root {}) on {}",
+                "no checkout of the project (root {}) on {} (if history changed, update projects.trusted in fleet/30-runtime.yaml)",
                 short_root(&identity.root_commit),
                 candidate.label
             )
@@ -598,7 +619,10 @@ fn check_checkout_and_runner(
         };
         let on_project = candidate.project_paths.iter().any(matches_checkout);
         let on_worktree = candidate.worktree_paths.iter().any(matches_checkout);
-        if !on_project && !on_worktree {
+        // a named machine checks the directory itself at launch; only a new worktree needs a checkout.
+        let target_decides =
+            request.explicit_machine.is_some() && (request.worktree.is_none() || request.in_place);
+        if !on_project && !on_worktree && !target_decides {
             return Err(format!("no checkout at {}", request.cwd));
         }
         if request.worktree.is_some()
@@ -625,7 +649,9 @@ pub(crate) fn machine_floors(
         idle_percent: 0.0,
         free_disk_gib: machine.minimum_free_disk_gib,
         home_free_disk_gib: machine.minimum_home_free_disk_gib,
+        max_external_disk_used_percent: machine.maximum_external_disk_used_percent,
         available_memory_mib: machine.minimum_available_memory_mib,
+        whole_host_idle_percent: machine.whole_host_idle_percent,
     }
 }
 
@@ -650,7 +676,7 @@ fn placement_refusal(
 fn quiet_refusal(load: &MachineLoad, now_ms: u64) -> Option<String> {
     // no report is unknown. legacy holds without grant timestamps keep the
     // generic reason; only a proven overlong hold reports a defect.
-    let windows = load.windows.filter(|windows| windows.quiet)?;
+    let windows = load.windows.as_ref().filter(|windows| windows.quiet)?;
     if let Some(defect) = windows.quiet_defect_at(now_ms) {
         return Some(defect);
     }
@@ -662,7 +688,7 @@ pub(crate) fn verify_launch_safety(
     load: Option<&MachineLoad>,
     last_seen_ms: u64,
     policy: &crate::config_engine::MachinePolicy,
-    requires_console_aqua: bool,
+    needs: LaunchNeeds,
     now_ms: u64,
 ) -> Result<(), String> {
     verify_launch_safety_for(
@@ -670,7 +696,7 @@ pub(crate) fn verify_launch_safety(
         load,
         last_seen_ms,
         policy,
-        requires_console_aqua,
+        needs,
         now_ms,
         true,
         LaunchRole::Default,
@@ -689,7 +715,7 @@ pub(crate) fn verify_launch_safety_for(
     load: Option<&MachineLoad>,
     last_seen_ms: u64,
     policy: &crate::config_engine::MachinePolicy,
-    requires_console_aqua: bool,
+    needs: LaunchNeeds,
     now_ms: u64,
     local_execution: bool,
     role: LaunchRole<'_>,
@@ -721,7 +747,11 @@ pub(crate) fn verify_launch_safety_for(
     if let Some(reason) = local_execution
         .then(|| quiet_refusal(load, now_ms))
         .flatten()
-        .or_else(|| console_aqua_refusal(requires_console_aqua, load.console_aqua))
+        .or_else(|| console_aqua_refusal(needs.console_aqua, load.console_aqua))
+        .or_else(|| {
+            (needs.simulators && policy.simulators == Some(0))
+                .then(|| "the project needs iOS simulators and this machine runs none".into())
+        })
     {
         return Err(reason);
     }
@@ -750,6 +780,11 @@ pub(crate) fn verify_launch_safety_for(
             } else {
                 0.0
             }),
+        max_external_disk_used_percent: if mode == Deny {
+            base.max_external_disk_used_percent
+        } else {
+            0.0
+        },
         available_memory_mib: if mode == Deny {
             base.available_memory_mib
         } else {
@@ -793,7 +828,7 @@ pub(crate) fn capacity_score_with_pools(
     now_ms: u64,
     source_machine_id: &str,
     explicit_machine: Option<&str>,
-    requires_console_aqua: bool,
+    needs: LaunchNeeds,
 ) -> Result<(f64, String), String> {
     capacity_score_with_pools_for(
         candidate,
@@ -803,7 +838,7 @@ pub(crate) fn capacity_score_with_pools(
         now_ms,
         source_machine_id,
         explicit_machine,
-        requires_console_aqua,
+        needs,
         true,
         LaunchRole::Default,
     )
@@ -818,7 +853,7 @@ fn capacity_score_with_pools_for(
     now_ms: u64,
     source_machine_id: &str,
     explicit_machine: Option<&str>,
-    requires_console_aqua: bool,
+    needs: LaunchNeeds,
     local_execution: bool,
     role: LaunchRole<'_>,
 ) -> Result<(f64, String), String> {
@@ -843,7 +878,7 @@ fn capacity_score_with_pools_for(
         candidate.load.as_ref(),
         candidate.last_seen_ms,
         &machine,
-        requires_console_aqua,
+        needs,
         now_ms,
         local_execution,
         role,
@@ -1022,7 +1057,7 @@ fn eligible_group(
         .ok_or_else(|| format!("runner group `{group_id}` is missing from the engine configuration (engine.yaml and engine.d/*.yaml)"))?;
     path.push(group_id.to_string());
     let mut refusals = Vec::new();
-    for member in group.runners() {
+    for member in &group.runners {
         let result = member
             .parse::<crate::launch_shorthand::LaunchSelector>()
             .map_err(|error| error.to_string())
@@ -1042,29 +1077,15 @@ fn eligible_group(
     ))
 }
 
-fn earliest_group_tier(
-    catalog: Option<&AgentCatalog>,
-    request: &PlacementRequest,
-) -> Option<usize> {
-    if request.agent.is_some() {
-        return None;
-    }
-    let catalog = catalog?;
-    let group_id = request.group.as_deref()?;
-    if let Some(runner) = request.runner.as_deref()
-        && eligible_catalog_runner(catalog, runner, request).is_ok()
-    {
-        return Some(0);
-    }
-    let group = catalog.groups.iter().find(|group| group.id == group_id)?;
-    group
-        .tiers
-        .iter()
-        .position(|tier| {
-            tier.iter()
-                .any(|runner| eligible_catalog_runner(catalog, runner, request).is_ok())
-        })
-        .map(|tier| tier + usize::from(request.runner.is_some()))
+/// a preferred runner with a fallback group, where only the group can launch.
+fn only_fallback_launchable(catalog: Option<&AgentCatalog>, request: &PlacementRequest) -> bool {
+    request.agent.is_none()
+        && request.group.is_some()
+        && catalog
+            .zip(request.runner.as_deref())
+            .is_some_and(|(catalog, runner)| {
+                eligible_catalog_runner(catalog, runner, request).is_err()
+            })
 }
 
 fn eligible_catalog_runner(
@@ -1112,6 +1133,18 @@ fn eligible_catalog_runner(
     let model = options
         .get("model")
         .or_else(|| runner.defaults.get("model"));
+    if (request.group.is_some() || !request.who.is_empty())
+        && let Some(reason) = request
+            .selection
+            .model_refusal(runner.options.get("model").and_then(|schema| {
+                schema
+                    .values
+                    .iter()
+                    .find(|choice| Some(&choice.value) == model)
+            }))
+    {
+        return Err(format!("runner `{requested}` is {reason}"));
+    }
     let model_availability = match model {
         Some(OptionValue::String(model)) => catalog
             .runner_model_availability

@@ -21,7 +21,7 @@ pub(super) async fn chunks_handler(
     Extension(actor): Extension<crate::authorization::Actor>,
     Path(id): Path<String>,
     Query(q): Query<ChunksQuery>,
-) -> Result<axum::Json<ChunksResponse>, ApiError> {
+) -> Result<RedactedJsonResponse, ApiError> {
     let id = resolve_session_ref(&state, &id).await?;
     require_actor(
         &actor,
@@ -43,10 +43,10 @@ pub(super) async fn chunks_handler(
             crate::fleet::MAX_FETCH_BODY_BYTES,
         )
         .await?;
-        return Ok(axum::Json(redact_response(ChunksResponse {
+        return redact_json_response(&ChunksResponse {
             chunks: resp.chunks,
             next_seq: resp.next_seq,
-        })?));
+        });
     }
     let body = tokio::task::spawn_blocking(move || -> Result<ChunksResponse, anyhow::Error> {
         let record = session::load_record(&id)?;
@@ -59,7 +59,7 @@ pub(super) async fn chunks_handler(
     .await
     .map_err(|e| ApiError::internal(format!("blocking task join: {e}")))?
     .map_err(|e| ApiError::not_found(format!("{e:#}")))?;
-    Ok(axum::Json(redact_response(body)?))
+    redact_json_response(&body)
 }
 
 #[utoipa::path(post, path = "/api/sessions/{id}/chunks", tag = "sessions",
@@ -124,7 +124,7 @@ fn condensed_next_seq(
     Ok(covered)
 }
 
-/// Query for the summary-segment expansion endpoint (`remote.md` §6).
+/// Query for the summary-segment expansion endpoint.
 #[derive(Deserialize, utoipa::IntoParams)]
 pub(super) struct SourceQuery {
     /// `transcript` or `activity`.
@@ -163,7 +163,7 @@ pub(super) enum SourceResponse {
 /// Resolve a tapped summary segment back to its source — the rendered
 /// transcript lines it was drawn from, or the `activity.*` events in a
 /// seq range. Degrades gracefully: an out-of-range request clamps rather
-/// than errors (`remote.md` §6).
+/// than errors.
 #[utoipa::path(get, path = "/api/sessions/{id}/source", tag = "sessions",
     params(("id" = String, Path, description = "session id"), SourceQuery),
     responses((status = 200, body = SourceResponse)))]
@@ -310,7 +310,7 @@ pub(super) struct ContextQuery {
     pub(super) tail_lines: usize,
     #[serde(default)]
     pub(super) since_seq: Option<u64>,
-    consumer: Option<String>,
+    pub(super) consumer: Option<String>,
     #[serde(default)]
     pub(super) advance: bool,
     /// Cap the response to the most-recent N summary chunks. The GUI summary
@@ -420,79 +420,57 @@ pub(super) async fn context_handler(
         return Ok(axum::Json(redact_response(body)?));
     }
     let machine_id = state.machine_id.to_string();
-    let body = tokio::task::spawn_blocking(move || -> Result<ContextResponse, anyhow::Error> {
-        let mut record = session::load_record(&id)?;
-        record.machine_id = Some(machine_id);
-        let live = session::is_record_live(&record);
-        let events = events::read_all(&record.events_path).unwrap_or_default();
-        session::enrich_session_detail(&mut record, &events);
-        drop(events);
-        let since_seq = match q.consumer.as_deref() {
-            Some(consumer) => crate::cursors::get(&record.scope, consumer, &record.id)?,
-            None => q.since_seq.unwrap_or(0),
-        };
-        let chunks_path = chunks::chunks_path(&record.scope, &record.id)?;
-        let log = ChunkLog::open(chunks_path)?;
-        let chunks = log.read_since_event_seq(since_seq)?;
-        let next_seq = condensed_next_seq(&record, &chunks, since_seq)?;
-        // never bound a consumer cursor: it must see every chunk since its position.
-        let chunks = if q.consumer.is_none() {
-            keep_last_n(chunks, q.chunk_limit)
-        } else {
-            chunks
-        };
-        let advanced = q.advance && q.consumer.is_some();
-        if advanced && let Some(consumer) = q.consumer.as_deref() {
-            crate::cursors::set(&record.scope, consumer, &record.id, next_seq)?;
-        }
-
-        let tail_text = context_tail_text(q.tail_lines, record.harness, || {
-            crate::transcript::read_retained(&record.pty_log_path)
-                .map(|range| range.bytes)
-                .map_err(std::io::Error::other)
-        });
-        Ok(ContextResponse {
-            summary_disabled_reason: summary_disabled_reason(&record, &chunks, since_seq),
-            session: session_view(record, live, true, None),
-            since_seq,
-            chunks,
-            next_seq,
-            tail_text,
-            live,
-            consumer: q.consumer,
-            advanced,
-        })
-    })
-    .await
-    .map_err(|e| ApiError::internal(format!("blocking task join: {e}")))?
-    .map_err(|e| ApiError::not_found(format!("{e:#}")))?;
+    let body =
+        tokio::task::spawn_blocking(move || build_context_response(&id, Some(machine_id), q))
+            .await
+            .map_err(|e| ApiError::internal(format!("blocking task join: {e}")))?
+            .map_err(|e| ApiError::not_found(format!("{e:#}")))?;
     Ok(axum::Json(redact_response(body)?))
 }
 
 pub(super) fn build_context_response(
     id: &str,
-    tail_lines: usize,
-    since_seq: u64,
-    chunk_limit: Option<usize>,
+    machine_id: Option<String>,
+    ContextQuery {
+        tail_lines,
+        since_seq,
+        consumer,
+        advance,
+        chunk_limit,
+    }: ContextQuery,
 ) -> Result<ContextResponse, anyhow::Error> {
     let total_started = Instant::now();
     let stage_started = Instant::now();
     let mut record = session::load_record(id)?;
+    let federated = machine_id.is_none();
+    record.machine_id = machine_id.or(record.machine_id);
     let load_record_us = stage_started.elapsed().as_micros();
     let stage_started = Instant::now();
     let live = session::is_record_live(&record);
     let liveness_us = stage_started.elapsed().as_micros();
     let stage_started = Instant::now();
-    let events = crate::events::read_all(&record.events_path).unwrap_or_default();
+    let events = events::read_all_shared(&record.events_path).unwrap_or_default();
     session::enrich_session_detail(&mut record, &events);
     drop(events);
     let enrich_us = stage_started.elapsed().as_micros();
     let stage_started = Instant::now();
+    let since_seq = match consumer.as_deref() {
+        Some(name) => crate::cursors::get(&record.scope, name, &record.id)?,
+        None => since_seq.unwrap_or(0),
+    };
     let chunks_path = chunks::chunks_path(&record.scope, &record.id)?;
     let log = ChunkLog::open(chunks_path)?;
     let chunks = log.read_since_event_seq(since_seq)?;
     let next_seq = condensed_next_seq(&record, &chunks, since_seq)?;
-    let chunks = keep_last_n(chunks, chunk_limit);
+    // a consumer must receive every chunk up to the cursor it advances.
+    let chunks = if let Some(name) = consumer.as_deref() {
+        if advance {
+            crate::cursors::set(&record.scope, name, &record.id, next_seq)?;
+        }
+        chunks
+    } else {
+        keep_last_n(chunks, chunk_limit)
+    };
     let chunks_us = stage_started.elapsed().as_micros();
     let stage_started = Instant::now();
     let tail_text = context_tail_text(tail_lines, record.harness, || {
@@ -505,18 +483,20 @@ pub(super) fn build_context_response(
     let summary_disabled_reason = summary_disabled_reason(&record, &chunks, since_seq);
     let session = session_view(record, live, true, None);
     let session_view_us = stage_started.elapsed().as_micros();
-    tracing::info!(
-        session_id = id,
-        tail_lines,
-        load_record_us,
-        liveness_us,
-        enrich_us,
-        chunks_us,
-        tail_us,
-        session_view_us,
-        total_us = total_started.elapsed().as_micros(),
-        "federation data trace: owner context projection built"
-    );
+    if federated {
+        tracing::info!(
+            session_id = id,
+            tail_lines,
+            load_record_us,
+            liveness_us,
+            enrich_us,
+            chunks_us,
+            tail_us,
+            session_view_us,
+            total_us = total_started.elapsed().as_micros(),
+            "federation data trace: owner context projection built"
+        );
+    }
     Ok(ContextResponse {
         session,
         since_seq,
@@ -524,8 +504,8 @@ pub(super) fn build_context_response(
         next_seq,
         tail_text,
         live,
-        consumer: None,
-        advanced: false,
+        advanced: advance && consumer.is_some(),
+        consumer,
         summary_disabled_reason,
     })
 }
@@ -905,7 +885,17 @@ pub(super) struct TranscriptResponse {
     pub(super) tail: Option<crate::transcript::TailProvenance>,
 }
 
-/// Rendered (denoised, harness-aware) transcript lens (`remote.md` §1, §3).
+fn redact_transcript_response(body: TranscriptResponse) -> Result<RedactedJsonResponse, ApiError> {
+    if body.raw.is_none() {
+        return redact_json_response(&body);
+    }
+    let redacted = redact_response(body)?;
+    serde_json::to_vec(&redacted)
+        .map(RedactedJsonResponse)
+        .map_err(ApiError::from_serde)
+}
+
+/// Rendered (denoised, harness-aware) transcript lens.
 /// `since` is a line cursor so a polling client resumes where it left off,
 /// mirroring the cursor-as-resume model the WS surface uses.
 #[utoipa::path(get, path = "/api/sessions/{id}/transcript", tag = "sessions",
@@ -916,7 +906,7 @@ pub(super) async fn transcript_handler(
     Extension(actor): Extension<crate::authorization::Actor>,
     Path(id): Path<String>,
     Query(q): Query<TranscriptQuery>,
-) -> Result<axum::Json<TranscriptResponse>, ApiError> {
+) -> Result<RedactedJsonResponse, ApiError> {
     q.validate()
         .map_err(|e| ApiError::bad_request(e.to_string()))?;
     let id = resolve_session_ref(&state, &id).await?;
@@ -926,7 +916,7 @@ pub(super) async fn transcript_handler(
         &session_authorization_resource(&state, &id).await,
     )?;
     if is_remote_session(&state, &id).await {
-        let body = read_remote_session(
+        let body: TranscriptResponse = read_remote_session(
             &state,
             &actor,
             &id,
@@ -936,13 +926,13 @@ pub(super) async fn transcript_handler(
             crate::fleet::MAX_FETCH_BODY_BYTES,
         )
         .await?;
-        return Ok(axum::Json(redact_response(body)?));
+        return redact_transcript_response(body);
     }
     let body = tokio::task::spawn_blocking(move || build_transcript_response(&id, q))
         .await
         .map_err(|e| ApiError::internal(format!("blocking task join: {e}")))?
         .map_err(|e| ApiError::not_found(format!("{e:#}")))?;
-    Ok(axum::Json(redact_response(body)?))
+    redact_transcript_response(body)
 }
 
 #[cfg(test)]
@@ -989,6 +979,56 @@ mod transcript_federation_skew_tests {
     }
 }
 
+type CleanedTranscriptKey = (
+    usize,
+    [u8; 32],
+    std::mem::Discriminant<crate::harness::Harness>,
+);
+
+struct CleanedTranscriptCache {
+    order: std::collections::VecDeque<CleanedTranscriptKey>,
+    entries: std::collections::HashMap<CleanedTranscriptKey, Arc<Vec<String>>>,
+}
+
+const CLEANED_TRANSCRIPT_CACHE_MAX: usize = 16;
+
+fn clean_transcript_cached(bytes: &[u8], harness: crate::harness::Harness) -> Arc<Vec<String>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<CleanedTranscriptCache>> =
+        std::sync::OnceLock::new();
+    let digest: [u8; 32] = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes)
+        .as_ref()
+        .try_into()
+        .expect("SHA256 digest is 32 bytes");
+    let key = (bytes.len(), digest, std::mem::discriminant(&harness));
+    let cache = CACHE.get_or_init(|| {
+        std::sync::Mutex::new(CleanedTranscriptCache {
+            order: std::collections::VecDeque::new(),
+            entries: std::collections::HashMap::new(),
+        })
+    });
+    if let Some(hit) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entries
+        .get(&key)
+        .cloned()
+    {
+        return hit;
+    }
+    let cleaned = Arc::new(chunks::clean_transcript(bytes, harness));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if !guard.entries.contains_key(&key) {
+        if guard.order.len() >= CLEANED_TRANSCRIPT_CACHE_MAX
+            && let Some(oldest) = guard.order.pop_front()
+        {
+            guard.entries.remove(&oldest);
+        }
+        guard.order.push_back(key);
+        guard.entries.insert(key, Arc::clone(&cleaned));
+    }
+    cleaned
+}
+
 pub(super) fn build_transcript_response(
     id: &str,
     query: TranscriptQuery,
@@ -1027,7 +1067,7 @@ pub(super) fn build_transcript_response(
     } else {
         crate::transcript::read_retained(&record.pty_log_path)?
     };
-    let lines = chunks::clean_transcript(&range.bytes, record.harness);
+    let lines = clean_transcript_cached(&range.bytes, record.harness);
     let total = lines.len() as u64;
     let start = if let Some(count) = tail {
         lines.len().saturating_sub(count)
@@ -1255,7 +1295,7 @@ pub(super) async fn turns_handler(
     Extension(actor): Extension<crate::authorization::Actor>,
     Path(id): Path<String>,
     Query(query): Query<crate::turns::TurnsWindow>,
-) -> Result<axum::Json<Vec<crate::turns::Turn>>, ApiError> {
+) -> Result<RedactedJsonResponse, ApiError> {
     let id = resolve_session_ref(&state, &id).await?;
     require_actor(
         &actor,
@@ -1274,7 +1314,7 @@ pub(super) async fn turns_handler(
         if query.limit.is_none() {
             crate::turns::keep_last(&mut body, query.last);
         }
-        return Ok(axum::Json(redact_response(body)?));
+        return redact_json_response(&body);
     }
     let body =
         tokio::task::spawn_blocking(move || -> Result<Vec<crate::turns::Turn>, anyhow::Error> {
@@ -1287,17 +1327,46 @@ pub(super) async fn turns_handler(
         .await
         .map_err(|e| ApiError::internal(format!("blocking task join: {e}")))?
         .map_err(|e| ApiError::not_found(format!("{e:#}")))?;
-    Ok(axum::Json(redact_response(body)?))
+    redact_json_response(&body)
+}
+
+/// with a `call_id`, what that tool call printed; without one, the session's final reply.
+#[derive(Default, Deserialize, Serialize, utoipa::IntoParams)]
+pub(super) struct OutputQuery {
+    pub(super) call_id: Option<String>,
+    /// version already shown (`none` for nothing yet). holds a running call's read until it prints more.
+    pub(super) seen: Option<String>,
+}
+
+/// under the ten seconds a peer waits for a read.
+const TOOL_OUTPUT_WAIT: std::time::Duration = std::time::Duration::from_secs(8);
+
+pub(super) fn read_tool_output(
+    session_id: &str,
+    call_id: &str,
+    seen: Option<&str>,
+) -> anyhow::Result<Option<crate::activity::tool_output::ToolOutputRead>> {
+    let record = session::load_record(session_id)?;
+    let mut read =
+        crate::activity::tool_output::read(&record.events_path, call_id, seen, TOOL_OUTPUT_WAIT)?;
+    // a session that died mid-call never marks it finished.
+    if record.state == crate::state::State::Exited
+        && let Some(read) = &mut read
+    {
+        read.output.running = false;
+    }
+    Ok(read)
 }
 
 #[utoipa::path(get, path = "/api/sessions/{id}/output", tag = "sessions",
-    params(("id" = String, Path, description = "session id")),
+    params(("id" = String, Path, description = "session id"), OutputQuery),
     responses((status = 200, body = Option<crate::turns::FinalOutput>)))]
 pub(super) async fn output_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<crate::authorization::Actor>,
     Path(id): Path<String>,
-) -> Result<axum::Json<Option<crate::turns::FinalOutput>>, ApiError> {
+    Query(query): Query<OutputQuery>,
+) -> Result<RedactedJsonResponse, ApiError> {
     let id = resolve_session_ref(&state, &id).await?;
     require_actor(
         &actor,
@@ -1305,13 +1374,28 @@ pub(super) async fn output_handler(
         &session_authorization_resource(&state, &id).await,
     )?;
     if is_remote_session(&state, &id).await {
+        let params = serde_json::to_value(&query).map_err(ApiError::from_serde)?;
         let payload =
-            route_remote_data_request(&state, &actor, &id, DataRequestKind::Output, Json::Null)
+            route_remote_data_request(&state, &actor, &id, DataRequestKind::Output, params)
                 .await
                 .map_err(|err| err.api(StatusCode::BAD_GATEWAY, "remote output read failed"))?;
+        if query.call_id.is_some() {
+            let read: Option<crate::activity::tool_output::ToolOutputRead> =
+                serde_json::from_value(payload).map_err(ApiError::from_serde)?;
+            return redact_json_response(&read);
+        }
         let output: Option<crate::turns::FinalOutput> =
             serde_json::from_value(payload).map_err(ApiError::from_serde)?;
-        return Ok(axum::Json(redact_response(output)?));
+        return redact_json_response(&output);
+    }
+    if let Some(call_id) = query.call_id {
+        let read = tokio::task::spawn_blocking(move || {
+            read_tool_output(&id, &call_id, query.seen.as_deref())
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("blocking task join: {e}")))?
+        .map_err(|e| ApiError::internal(format!("{e:#}")))?;
+        return redact_json_response(&read);
     }
     let body = tokio::task::spawn_blocking(
         move || -> Result<Option<crate::turns::FinalOutput>, anyhow::Error> {
@@ -1324,7 +1408,7 @@ pub(super) async fn output_handler(
     .await
     .map_err(|e| ApiError::internal(format!("blocking task join: {e}")))?
     .map_err(|e| ApiError::not_found(format!("{e:#}")))?;
-    Ok(axum::Json(redact_response(body)?))
+    redact_json_response(&body)
 }
 
 #[derive(Deserialize, utoipa::IntoParams)]
@@ -1355,7 +1439,7 @@ pub(super) async fn timeline_handler(
     Extension(actor): Extension<crate::authorization::Actor>,
     Path(id): Path<String>,
     Query(q): Query<TimelineQuery>,
-) -> Result<axum::Json<crate::turns::Timeline>, ApiError> {
+) -> Result<RedactedJsonResponse, ApiError> {
     let id = resolve_session_ref(&state, &id).await?;
     require_actor(
         &actor,
@@ -1363,7 +1447,7 @@ pub(super) async fn timeline_handler(
         &session_authorization_resource(&state, &id).await,
     )?;
     if is_remote_session(&state, &id).await {
-        let body = read_remote_session(
+        let body: crate::turns::Timeline = read_remote_session(
             &state,
             &actor,
             &id,
@@ -1373,7 +1457,7 @@ pub(super) async fn timeline_handler(
             crate::fleet::MAX_FETCH_BODY_BYTES,
         )
         .await?;
-        return Ok(axum::Json(redact_response(body)?));
+        return redact_json_response(&body);
     }
     let event_cursor = state.fanouts.read().await.get(&id).map(|fanout| {
         *fanout
@@ -1393,7 +1477,7 @@ pub(super) async fn timeline_handler(
     .await
     .map_err(|e| ApiError::internal(format!("blocking task join: {e}")))?
     .map_err(|e| ApiError::not_found(format!("{e:#}")))?;
-    Ok(axum::Json(redact_response(body)?))
+    redact_json_response(&body)
 }
 
 pub(super) fn build_timeline_response(
@@ -1522,7 +1606,7 @@ pub(super) async fn changes_handler(
     State(state): State<AppState>,
     Extension(actor): Extension<crate::authorization::Actor>,
     Path(id): Path<String>,
-) -> Result<axum::Json<Vec<crate::turns::Change>>, ApiError> {
+) -> Result<RedactedJsonResponse, ApiError> {
     let id = resolve_session_ref(&state, &id).await?;
     require_actor(
         &actor,
@@ -1535,8 +1619,9 @@ pub(super) async fn changes_handler(
             route_remote_data_request(&state, &actor, &id, DataRequestKind::Changes, Json::Null)
                 .await
                 .map_err(|err| err.api(StatusCode::BAD_GATEWAY, "remote changes read failed"))?;
-        let body = serde_json::from_value(payload).map_err(ApiError::from_serde)?;
-        return Ok(axum::Json(redact_response(body)?));
+        let body: Vec<crate::turns::Change> =
+            serde_json::from_value(payload).map_err(ApiError::from_serde)?;
+        return redact_json_response(&body);
     }
     let body = tokio::task::spawn_blocking(
         move || -> Result<Vec<crate::turns::Change>, anyhow::Error> {
@@ -1548,7 +1633,61 @@ pub(super) async fn changes_handler(
     .await
     .map_err(|e| ApiError::internal(format!("blocking task join: {e}")))?
     .map_err(|e| ApiError::not_found(format!("{e:#}")))?;
-    Ok(axum::Json(redact_response(body)?))
+    redact_json_response(&body)
+}
+
+#[derive(Serialize, utoipa::ToSchema)]
+pub(super) struct ShownSecretResponse {
+    pub(super) value: String,
+}
+
+/// a value `tm app secret --show` keeps on its machine. never redacted: the owner asked to see exactly this. `no-store` keeps it out of every cache.
+#[utoipa::path(get, path = "/api/sessions/{id}/secrets/{secret_id}", tag = "sessions",
+    params(("id" = String, Path, description = "session id"),
+        ("secret_id" = String, Path, description = "the inbox item that showed the secret")),
+    responses((status = 200, body = ShownSecretResponse), (status = 404, description = "expired or never shown")))]
+pub(super) async fn shown_secret_handler(
+    State(state): State<AppState>,
+    Extension(actor): Extension<crate::authorization::Actor>,
+    Path((id, secret_id)): Path<(String, String)>,
+) -> Result<axum::response::Response, ApiError> {
+    let id = resolve_session_ref(&state, &id).await?;
+    require_actor(
+        &actor,
+        crate::authorization::Action::SessionContentRead,
+        &session_authorization_resource(&state, &id).await,
+    )?;
+    let payload = if is_remote_session(&state, &id).await {
+        route_remote_data_request(
+            &state,
+            &actor,
+            &id,
+            DataRequestKind::Secret,
+            serde_json::json!({ "id": secret_id }),
+        )
+        .await
+        .map_err(|err| err.api(StatusCode::BAD_GATEWAY, "remote secret read failed"))?
+    } else {
+        let session_id = id.clone();
+        tokio::task::spawn_blocking(move || {
+            crate::commands::secret::shown_payload(&session_id, &secret_id)
+        })
+        .await
+        .map_err(|e| ApiError::internal(format!("blocking task join: {e}")))?
+        .map_err(|e| ApiError::bad_request(format!("{e:#}")))?
+    };
+    let Some(value) = payload.get("value").and_then(Json::as_str) else {
+        return Err(ApiError::not_found("this secret expired".to_string()));
+    };
+    let mut response = axum::Json(ShownSecretResponse {
+        value: value.to_string(),
+    })
+    .into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    Ok(response)
 }
 
 #[derive(Deserialize, utoipa::ToSchema)]
@@ -1683,7 +1822,7 @@ pub(super) async fn diff_handler(
     Extension(actor): Extension<crate::authorization::Actor>,
     Path(id): Path<String>,
     Query(q): Query<DiffQuery>,
-) -> Result<axum::Json<crate::turns::ChangeSet>, ApiError> {
+) -> Result<RedactedJsonResponse, ApiError> {
     let id = resolve_session_ref(&state, &id).await?;
     require_actor(
         &actor,
@@ -1691,7 +1830,7 @@ pub(super) async fn diff_handler(
         &session_authorization_resource(&state, &id).await,
     )?;
     if is_remote_session(&state, &id).await {
-        let body = read_remote_session(
+        let body: crate::turns::ChangeSet = read_remote_session(
             &state,
             &actor,
             &id,
@@ -1701,7 +1840,7 @@ pub(super) async fn diff_handler(
             crate::fleet::MAX_FETCH_BODY_BYTES,
         )
         .await?;
-        return Ok(axum::Json(redact_response(body)?));
+        return redact_json_response(&body);
     }
     let cache_key = format!("sess:{id}:{q:?}");
     let body = state
@@ -1713,7 +1852,7 @@ pub(super) async fn diff_handler(
                 .map_err(|e| ApiError::not_found(format!("{e:#}")))
         })
         .await?;
-    Ok(axum::Json(redact_response((*body).clone())?))
+    redact_json_response(body.as_ref())
 }
 
 pub(super) fn build_session_diff_response(
@@ -1773,7 +1912,7 @@ pub(super) async fn session_git_handler(
     Extension(actor): Extension<crate::authorization::Actor>,
     Path(id): Path<String>,
     Query(q): Query<CommitsQuery>,
-) -> Result<axum::Json<crate::attribution::SessionGitActivity>, ApiError> {
+) -> Result<RedactedJsonResponse, ApiError> {
     let id = resolve_session_ref(&state, &id).await?;
     let limit = q.bounded_limit();
     let self_only = q.self_only == Some(true);
@@ -1820,7 +1959,7 @@ pub(super) async fn session_git_handler(
             .map_err(|error| ApiError::not_found(format!("{error:#}")))
         })
         .await?;
-    Ok(axum::Json(redact_response((*body).clone())?))
+    redact_json_response(body.as_ref())
 }
 
 /// Commits attributed to the session.

@@ -1,8 +1,10 @@
 import { execFileSync, spawnSync } from 'node:child_process'
-import { existsSync, mkdtempSync, realpathSync, renameSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, renameSync, rmSync } from 'node:fs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { ensureGuiNativeInstall } from './ensure-gui-native-install'
+import { enterHeavyWindow } from './heavy-window'
+import { oneFramework } from './ios-v3-build'
 import { installPreparedDevice, iosDirectBundleId } from './ios-v3-device'
 import { prepareGuiIOSPackages } from './ios-v3-swift-packages'
 import { buildReleaseNotesEnvironment } from './ota-release-notes'
@@ -38,9 +40,8 @@ const direct = target === 'ios' && Boolean(installDevice)
 if (values['prepare-device'] && !direct)
   throw new Error('--prepare-device requires an iPhone UDID in --install-device')
 const gui = resolve(import.meta.dirname, '..')
-const frameworkRoot = process.env.ONE_V3_ROOT
-if (!frameworkRoot) throw new Error('Set ONE_V3_ROOT to the One v3 checkout')
-const framework = realpathSync(resolve(frameworkRoot))
+if (!(target === 'ios' && values['device-app'])) enterHeavyWindow()
+const framework = await oneFramework(Boolean(values.dev))
 ensureGuiNativeInstall(gui)
 if (target === 'ios' && ((direct && !values['prepare-device']) || values.upload)) {
   if (values['device-app']) throw new Error('Build from the selected source checkouts to pass the phone chat guard')
@@ -55,7 +56,7 @@ const git = (args: string[]) => execFileSync('git', args, { cwd: gui, encoding: 
 const hasGit = spawnSync('git', ['rev-parse', '--is-inside-work-tree'], { cwd: gui }).status === 0
 const environment = {
   ...process.env,
-  ...(hasGit ? buildReleaseNotesEnvironment(git, git(['rev-parse', 'HEAD'])) : null),
+  ...(hasGit && buildReleaseNotesEnvironment(git, git(['rev-parse', 'HEAD']), direct || values.dev ? undefined : readFileSync(join(gui, 'whats-new.txt'), 'utf8'))),
   ONE_V3_ROOT: framework,
   PEACH_CLOSURE_OUT: output,
   PEACH_HOST_PROJECT_ROOT: gui,

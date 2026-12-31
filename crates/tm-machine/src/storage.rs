@@ -81,15 +81,7 @@ pub fn free_bytes_at(path: &Path) -> Option<u64> {
     capacity_at(path).map(|(_, free)| free)
 }
 
-/// the mount is the kernel's `f_mntonname` (macOS) or the longest matching local mount (linux), so a refusal names the filesystem that supplied the reading.
-pub fn free_space_at(path: &Path) -> Option<(u64, std::path::PathBuf)> {
-    let free = free_bytes_at(path)?;
-    Some((
-        free,
-        volume_mount_at(path).unwrap_or_else(|| path.to_path_buf()),
-    ))
-}
-
+/// the kernel's `f_mntonname` (macOS) or the longest matching local mount (linux), so a refusal names the filesystem that supplied the reading.
 pub fn volume_mount_at(path: &Path) -> Option<std::path::PathBuf> {
     volume_mount(path)
 }
@@ -97,15 +89,7 @@ pub fn volume_mount_at(path: &Path) -> Option<std::path::PathBuf> {
 pub fn current_storage_volumes() -> Option<Vec<StorageVolume>> {
     let mut volumes = BTreeMap::<String, StorageVolume>::new();
     for (mount_path, filesystem_id) in mounted_filesystems()? {
-        let path = Path::new(&mount_path);
-        if filesystem_identity(path)? != filesystem_id {
-            return None;
-        }
-        let (total_bytes, free_bytes) = capacity_at(path)?;
-        // unmounting exposes the underlying directory; never label its capacity as the earlier mount's device.
-        if filesystem_identity(path)? != filesystem_id {
-            return None;
-        }
+        let (total_bytes, free_bytes) = mounted_capacity(Path::new(&mount_path), &filesystem_id)?;
         let volume = StorageVolume {
             mount_path,
             filesystem_id: filesystem_id.clone(),
@@ -132,9 +116,33 @@ fn u64_from(value: impl Into<u64>) -> u64 {
     value.into()
 }
 
+#[cfg(not(target_os = "macos"))]
+fn mounted_capacity(path: &Path, expected: &str) -> Option<(u64, u64)> {
+    // statvfs doesn't include the device number. an unmount can expose the underlying directory.
+    if filesystem_identity(path)? != expected {
+        return None;
+    }
+    let capacity = capacity_at(path)?;
+    (filesystem_identity(path)? == expected).then_some(capacity)
+}
+
 #[cfg(target_os = "macos")]
-fn capacity_at(path: &Path) -> Option<(u64, u64)> {
+fn mounted_capacity(path: &Path, expected: &str) -> Option<(u64, u64)> {
     let stat = statfs_at(path)?;
+    if macos_identity(macos_device(&stat)?) != expected {
+        return None;
+    }
+    macos_capacity(&stat)
+}
+
+/// total and available bytes of the filesystem holding `path`, read now.
+#[cfg(target_os = "macos")]
+pub fn capacity_at(path: &Path) -> Option<(u64, u64)> {
+    macos_capacity(&statfs_at(path)?)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_capacity(stat: &libc::statfs) -> Option<(u64, u64)> {
     let block_size = u64::from(stat.f_bsize);
     if block_size == 0 || stat.f_blocks == 0 {
         return None;
@@ -146,20 +154,40 @@ fn capacity_at(path: &Path) -> Option<(u64, u64)> {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn capacity_at(path: &Path) -> Option<(u64, u64)> {
-    let path = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
+pub fn capacity_at(path: &Path) -> Option<(u64, u64)> {
+    let name = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).ok()?;
     let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-    if unsafe { libc::statvfs(path.as_ptr(), &mut stat) } != 0 {
+    if unsafe { libc::statvfs(name.as_ptr(), &mut stat) } != 0 {
         return None;
     }
     let block_size = u64_from(stat.f_frsize);
     if block_size == 0 || stat.f_blocks == 0 {
         return None;
     }
-    Some((
-        u64_from(stat.f_blocks).checked_mul(block_size)?,
-        u64_from(stat.f_bavail).checked_mul(block_size)?,
+    let total = u64_from(stat.f_blocks).checked_mul(block_size)?;
+    let free = u64_from(stat.f_bavail).checked_mul(block_size)?;
+    // a loop device's writes land in its backing file, so a sparse image can
+    // promise more free space than the filesystem holding that file has.
+    #[cfg(target_os = "linux")]
+    if let Some(backing) = loop_backing_file(path) {
+        let (_, backing_free) = capacity_at(backing.parent()?)?;
+        return Some((total, free.min(backing_free)));
+    }
+    Some((total, free))
+}
+
+#[cfg(target_os = "linux")]
+fn loop_backing_file(path: &Path) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let device = std::fs::metadata(path).ok()?.dev();
+    let file = std::fs::read_to_string(format!(
+        "/sys/dev/block/{}:{}/loop/backing_file",
+        libc::major(device),
+        libc::minor(device)
     ))
+    .ok()?;
+    let file = file.trim_end_matches('\n');
+    Some(file.strip_suffix(" (deleted)").unwrap_or(file).into())
 }
 
 #[cfg(target_os = "macos")]
@@ -183,25 +211,22 @@ fn volume_mount(path: &Path) -> Option<std::path::PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-fn mount_text(value: &[libc::c_char]) -> Option<String> {
-    let bytes: Vec<_> = value
-        .iter()
-        .take_while(|&&byte| byte != 0)
-        .map(|&byte| byte as u8)
-        .collect();
-    String::from_utf8(bytes).ok()
+fn mount_text(value: &[libc::c_char]) -> Option<&str> {
+    // c_char and u8 have identical size and alignment. keep the read bounded by the field.
+    let bytes = unsafe { std::slice::from_raw_parts(value.as_ptr().cast::<u8>(), value.len()) };
+    std::str::from_utf8(bytes.split(|&b| b == 0).next()?).ok()
 }
 
 #[cfg(target_os = "macos")]
-fn macos_identity(stat: &libc::statfs) -> Option<String> {
+fn macos_device(stat: &libc::statfs) -> Option<([i32; 2], &str)> {
     // darwin fsid_t is exactly two int32 values; libc deliberately hides them.
     let words: [i32; 2] = unsafe { std::mem::transmute(stat.f_fsid) };
-    Some(format!(
-        "macos:{:08x}:{:08x}:{}",
-        words[0],
-        words[1],
-        mount_text(&stat.f_mntfromname)?
-    ))
+    Some((words, mount_text(&stat.f_mntfromname)?))
+}
+
+#[cfg(target_os = "macos")]
+fn macos_identity((words, source): ([i32; 2], &str)) -> String {
+    format!("macos:{:08x}:{:08x}:{source}", words[0], words[1])
 }
 
 #[cfg(target_os = "macos")]
@@ -213,7 +238,8 @@ fn statfs_at(path: &Path) -> Option<libc::statfs> {
 
 #[cfg(target_os = "macos")]
 fn filesystem_identity(path: &Path) -> Option<String> {
-    macos_identity(&statfs_at(path)?)
+    let stat = statfs_at(path)?;
+    Some(macos_identity(macos_device(&stat)?))
 }
 
 #[cfg(target_os = "macos")]
@@ -233,26 +259,28 @@ fn mounted_filesystems() -> Option<Vec<(String, String)>> {
         return None;
     }
     let home = std::env::var_os("HOME")?;
-    let home_identity = filesystem_identity(Path::new(&home))?;
+    let home_stat = statfs_at(Path::new(&home))?;
+    let home_device = macos_device(&home_stat)?;
     let mut result = Vec::new();
     for stat in &mounts[..sampled as usize] {
         if stat.f_flags & libc::MNT_LOCAL as u32 == 0 {
             continue;
         }
-        let source = mount_text(&stat.f_mntfromname)?;
-        if !source.starts_with("/dev/") {
+        let device = macos_device(stat)?;
+        if !device.1.starts_with("/dev/") {
             continue;
         }
-        let path = mount_text(&stat.f_mntonname)?;
-        let identity = macos_identity(stat)?;
         // hidden support volumes and read-only system/image mounts are not user
         // storage. home remains visible even when marked with special flags.
         if stat.f_flags & (libc::MNT_DONTBROWSE | libc::MNT_RDONLY) as u32 != 0
-            && identity != home_identity
+            && device != home_device
         {
             continue;
         }
-        result.push((path, identity));
+        result.push((
+            mount_text(&stat.f_mntonname)?.to_owned(),
+            macos_identity(device),
+        ));
     }
     Some(result)
 }
@@ -327,6 +355,6 @@ fn filesystem_identity(_path: &Path) -> Option<String> {
 }
 
 #[cfg(not(unix))]
-fn capacity_at(_path: &Path) -> Option<(u64, u64)> {
+pub fn capacity_at(_path: &Path) -> Option<(u64, u64)> {
     None
 }

@@ -372,6 +372,7 @@ fn decode_tool_call(value: &Json, status: ToolStatus) -> Option<Activity> {
         args_preview: tool_args_preview(&tool, args),
         status,
         result: tool_result_for_capture(value, status),
+        description: super::call_description(args),
     })
 }
 
@@ -661,6 +662,7 @@ mod tests {
                     args_preview: "/repo/src/lib.rs".into(),
                     status: ToolStatus::Done,
                     result: Some(ToolResult::Ok { exit_code: None }),
+                    description: None,
                 }
             );
             assert_eq!(

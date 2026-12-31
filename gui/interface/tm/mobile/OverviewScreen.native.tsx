@@ -1,20 +1,25 @@
+import { useVoiceMode } from '~/features/voice/voiceMode'
+import { BAR_FLOATS } from '~/interface/platform/pageBar'
 import {
   handleMobileVoiceAgentTap,
   revertMobileVoiceAgentDoubleTap,
 } from '../mobileVoiceActivity'
 import { openMultipleQuickDictation, openQuickDictation, QuickDictationHost } from './QuickDictationBar.native'
+import { EVERYONE, openPeopleSheet } from '../access/PeopleSheet'
 import { getComposerDraft, stashComposerDraft } from '../composerDrafts'
 import { showToast } from '~/interface/platform/toast'
 import {
   beginReparentSession,
   cancelReparentSession,
+  choiceSettling,
   getMultipleSessions,
   getPendingReparent,
   removeMultipleSession,
   setMultipleSelectionEnabled,
+  showMovedUnder,
   takeMultipleMention,
 } from './multiSelection'
-import { One, Stack, systemColor, useIsFocused, useRouter, useSystemScheme, style, type StackScreenOptions } from 'one'
+import { One, Stack, systemColor, useIsFocused, useNavigation, useRouter, useSystemScheme, style, type StackScreenOptions } from 'one'
 import * as UI from 'one/ui'
 import { iOS } from 'one/ios'
 import { Skinned } from 'one/skin'
@@ -24,21 +29,27 @@ import { useAppSkinGround, useAppSkinId } from '~/interface/skins/skinPref'
 import { RETRO_HEADER_OPTIONS, RETRO_NAV_CONTROL_SIZE, RetroBarTitle } from '../RetroTimelineChrome'
 import { HeaderKey, headerKeyItem, headerKeyItems } from '../HeaderKey.native'
 import { memo, startTransition, useDeferredValue, useCallback, useContext, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode, type RefObject } from 'react'
+import { useFeedLayoutReady } from '~/features/tm/feed/useFeed'
 import { hideLaunchSplash } from '~/features/tm/launchSplash'
 import { connectionConfig } from '~/features/tm/connectionConfig'
+import { connectionScopeWarning } from '~/features/tm/connectionProfile'
 import { platformDefaultTeamMachineUrl } from '~/features/tm/connectionDefaultUrl'
 import { resetLocalState } from '~/features/tm/zero/resetLocalState'
 import { reloadApp } from '~/interface/platform/reloadApp'
-import type { ShellMenu } from './next/shellMenu'
+import { shellHeaderMenu, type ShellMenu } from './next/shellMenu'
 import type { ShellSelectionActions } from './next/shellSelectionActions'
 import { Alert } from '~/interface/platform/alert'
 import { ChatsTabActive } from './next/shellListMargin'
+import { useSidePane } from './next/sidePane'
+import { changeChatColumns, setChatBeside } from './next/chatBeside'
+import { DockSheetColumn, setDockColumnHidden } from './next/dockSheetColumn'
 import {
   useTeamMachineBoardState,
   useTeamMachineBoardRowReader,
   useTeamMachineCommands,
   useTeamMachineConnected,
   useTeamMachineConnection,
+  useTeamMachineOnboardingSyncLoaded,
 } from '~/features/tm/store'
 import { spawnIntentForSession } from '~/features/tm/spawnModel'
 import {
@@ -50,6 +61,7 @@ import {
   cancelScrollUpdate,
   coalesceBackgroundRosterWakes,
   deferWhileScrolling,
+  useZeroSlideReturn,
 } from '~/features/tm/zero/scrollUpdates'
 import { useTaskAssignments } from '~/features/tasks/useTasks'
 import {
@@ -62,10 +74,7 @@ import { overlayAbsoluteFill } from '~/interface/platform/overlayAbsoluteFill'
 import logo from '../../../assets/ios.xcassets/TeamMachineLogo.imageset/logo-tm.png?url'
 import { emptyBoardProjects, spawnTargetsForRows, useSpawnMenuItemsForRows } from './useSpawnMenuItems'
 import {
-  OVERVIEW_ALL_ID,
   buildOverview,
-  isActiveOverviewCard,
-  filterOverview,
   resolveOverviewComposerTarget,
   type OverviewCard,
   type OverviewCardMarks,
@@ -75,39 +84,39 @@ import {
   seedSessionViewCursors,
   useSessionViewCursors,
 } from './sessionViewCursor'
-import { OverviewWorkspaceFilterButton } from './OverviewFilterBar'
+import { ChatViewButton } from '../ChatViewButton'
+import type { MenuAction } from '../menuActions'
+import { filterChats, readChatFacets, type ChatFilters } from '../chatFacets'
+import { chatViewHeaderItem, useChatFilters, useChatGrouping, useChatView } from '../chatView'
 import { SavedSheet } from './SavedSheet.native'
 import {
-  FocusedChatDetail,
-  focusedChatBarStyle,
-  focusedChatToolbar,
   useFocusedChatController,
 } from './next/FocusedChatColumn.native'
-import { useNowTick } from '../useNowTick'
+import { ClockScope, useClockScope, useNowTick } from '../useNowTick'
 import { OverviewGrid } from '../OverviewGrid'
+import { usePipOverlayModal } from '../SharedMobileComposer'
 import { useStaffedLanes } from '../useStaffedLanes'
-import { SlotsSheet } from './next/SlotsSheet.native'
+import { FEED_CARD_ROW_HEIGHT, FeedCardRow } from './next/FeedList.native'
 import { FleetSheet } from './overview/FleetSheet.native'
 import { FLEET_PANELS, type FleetPanel } from './overview/fleetMenu'
 import { OverviewSidebarRowsContext } from '../OverviewAdminRow'
 import { ConnectSheet, type ConnectSheetMode } from './ConnectSheet'
-import { OnboardingView, type OnboardingStep } from './OnboardingView'
+import { OnboardingFlow, type OnboardingStage } from '~/screens/onboarding/OnboardingFlow.native'
+import { completeOnboarding, isOnboardingReady, useOnboarding } from '~/features/onboarding/onboardingModel'
+import { useSharedLinks } from '~/features/tm/access/links'
 import { slotRule } from '~/features/tasks/taskSlots'
 import { isFinishedTask } from '~/features/tasks/taskView'
 import { dismissMobileKeyboard } from '~/interface/tm/mobile/keyboardControl'
 import { hasTerminal, isLive, isStopping, isTerminalOnly, isWorker, SESSION_STOPPING } from '~/features/tm/sessionView'
 import type { SessionRow } from '~/features/tm/zeroSchema'
 import { pullHttpPullTransports, useQuery } from '~/features/tm/zeroClient'
-import { mobileParkedSessionRoster } from '~/features/tm/data/session/queries'
+import { useParkedRows } from '../useParkedRows'
 import { sessionDisplaySlug } from '../workspaceModel'
-import { descendantSessionIds, machineMoveTargets, organizeCandidateTargets } from './sessionPlacementTargets'
+import { descendantSessionIds, invalidParentIds, machineMoveTargets } from './sessionPlacementTargets'
 import { openMobileIssueReporter } from './mobileDiagnostics'
-import {
-  sessionMenuActions,
-  stopSessionWithFeedback,
-  confirmCloseSession,
-  type CloseDecision,
-} from '../sessionMenuActions'
+import { closeSessions, useClosingSessionIds } from '../closeSessions'
+import { useConfigureBot } from '~/interface/tm/useConfigureBot'
+import { sessionMenuActions } from '../sessionMenuActions'
 import { useBoardCards } from './useBoardCards'
 import { sameOverviewRosterStructure, sameOverviewTaskAssignments } from './overviewRosterStructure'
 import { overviewFollowTarget, useOverviewFollow } from './overviewFollow'
@@ -127,23 +136,22 @@ import {
   type MobileChatOpenRequest,
 } from './mobileChatOpenIntent'
 import { openMobileChat } from './openMobileChat'
+import { useCoverDisplay, useFoldable } from './coverDisplay'
+import { showFeedPanel } from './next/feedPanelState'
 import { isFocusedShellWide, openFocusedChat, selectFocusedChat, setListOverChat, useFocusedChat } from './next/openFocusedChat'
 import { clearMobileNewChatRequest, useMobileNewChatRequest, type MobileNewChatRequest } from './mobileNewChatRequest'
 import { requestComposerFocus } from '../composerFocus'
-import { overviewRowTitleToggleLabel, toggleOverviewRowTitle, useOverviewRowTitle } from '../overviewTitlePref'
 import { presentOtaChangelog, triggerOtaCheck, useOtaUpdateState } from '~/interface/platform/ota-update-notification'
 import { otaOutcomeMessage } from '~/interface/platform/ota-update-orchestrator'
 import { OverviewMoreMenu } from './overview/OverviewMoreMenu'
-import { useOverviewBoardFilters, useOverviewFilterSelection } from './overview/useOverviewBoardFilters'
 import { useHeldValue, useStableBySignature, useStableMenuActions, useStableValue } from './useStableMenuActions'
 import { registerMachineChatFilter } from './machineChatFilter'
 import { useFloatingPip } from '../FloatingPip'
 import { useOverviewAgentPresentations } from './overview/useOverviewAgentPresentations'
 import { useOverviewTerminalSurface } from './overview/useOverviewTerminalSurface'
 import { hideMiniToast, showMiniToast } from './MiniToast'
-import { sessionCloseReasonAction } from './sessionCloseReason'
 import { AgentPauseProvider } from '../agentPause'
-import { closeFailedPendingSessionLaunch, startPendingSessionLaunch, usePendingHandoff, usePendingSessionLaunch, usePendingSessionLaunches, type PendingCheckout, type RunPendingLaunch } from '~/features/tm/pendingSessionLaunch'
+import { signInRequired, closeFailedPendingSessionLaunch, startPendingSessionLaunch, usePendingHandoff, usePendingSessionLaunch, usePendingSessionLaunches, type PendingCheckout, type RunPendingLaunch } from '~/features/tm/pendingSessionLaunch'
 import {
   OVERVIEW_PANE_GROUND,
   CONNECT_MODES,
@@ -156,7 +164,9 @@ import { BarInsets } from './overview/BarInsets.native'
 import { setStoredDemoLaunch, storedDemoLaunch } from '~/features/tm/demoLaunchFlag'
 import { AwayFromHomeSheet, awayFromHomeOffered, markAwayFromHomeOffered } from './overview/AwayFromHomeSheet.native'
 import { classifyEndpoint } from '../endpointDisplay'
+import { SnoozeSheet } from '../SnoozeSheet'
 import { useNeedsAttention } from '../useNeedsAttention'
+import { IS_ANDROID } from '~/features/tm/platform'
 const boardBars = style(column, fill)
 
 const cloudStatusPill = style(row, {
@@ -239,6 +249,7 @@ const demoMode = storedDemoLaunch()
 const NO_CARDS: OverviewCard[] = []
 const CHATS_LIST_EDGES = { bottom: 'hidden' } as const
 const NO_SESSION_ROWS: SessionRow[] = []
+const NO_MENU_ACTIONS: never[] = []
 
 function useHeldOverviewBuild(
   active: boolean,
@@ -263,10 +274,13 @@ type OverviewLiveData = NonNullable<ReturnType<typeof useTeamMachineBoardState>>
   tasks: ReturnType<typeof useTaskAssignments>
 }
 
+const LOGO_ROW_HEIGHT = IS_ANDROID ? 0 : 58
+
 export const OVERVIEW_HEADER_OPTIONS = {
+  // android's bar carries the app's name where iphone's list scrolls its logo
   headerTitle: '',
   headerLargeTitleEnabled: false,
-  headerTransparent: true,
+  headerTransparent: BAR_FLOATS,
   headerShadowVisible: false,
 } satisfies StackScreenOptions
 
@@ -276,28 +290,35 @@ type OverviewScreenProps = {
   // the shell's split view shows a detail column.
   detailShown: boolean
   windowTopInset: number
+  // the dock sheet and its bar cover this much above the safe area
+  dockInset: number
   // the shell's tab bar holds new chat on a phone; the list hands it the action.
   newChatAction: RefObject<(() => void) | null>
   // the shell's bar over the tabs draws the list's more menu on a phone.
   onShellMenu: (menu: ShellMenu) => void
   onSelectionActions: (actions: ShellSelectionActions) => void
   onOnboardingChange: (visible: boolean) => void
+  // the feed row's last card opens the whole feed, where the window has a place for it
+  onOpenFeed: (() => void) | undefined
 }
 
 export const OverviewScreen = memo(function OverviewScreen(props: OverviewScreenProps) {
   const conformanceScenario = useConformanceScenario()
   const routeFocused = useIsFocused()
+  useZeroSlideReturn(useNavigation(), routeFocused)
   const chatsTabActive = useContext(ChatsTabActive)
-  const isFocused = routeFocused && chatsTabActive
+  const isFocused = (routeFocused || props.detailShown) && chatsTabActive
+  const pipCovering = usePipOverlayModal(isFocused && !props.wide && !props.detailShown)
+  const boardFocused = isFocused && !pipCovering
   useEffect(() => {
     if (!chatsTabActive) return
     setMultipleSelectionEnabled(true)
     return () => setMultipleSelectionEnabled(false)
   }, [chatsTabActive])
   const [boardSeeded, setBoardSeeded] = useState(false)
-  const [focusActive, setFocusActive] = useState(isFocused)
+  const [focusActive, setFocusActive] = useState(boardFocused)
   useEffect(() => {
-    if (!isFocused) {
+    if (!boardFocused) {
       setFocusActive(false)
       return
     }
@@ -320,13 +341,13 @@ export const OverviewScreen = memo(function OverviewScreen(props: OverviewScreen
       cancelAnimationFrame(frame)
       cancelScrollUpdate(activate)
     }
-  }, [isFocused])
-  // drop active immediately on push so covered chats do not rebuild the overview
-  // during navigation, while deferring focus return until any immediate scroll settles.
-  const boardActive = (isFocused && focusActive) || props.detailShown || !boardSeeded
+  }, [boardFocused])
+  const boardVisible = (boardFocused && focusActive) || props.detailShown
+  const clocks = useClockScope(boardVisible)
+  const boardActive = boardVisible || !boardSeeded
   const liveActive = boardActive || !!conformanceScenario?.drive
   useLayoutEffect(() => {
-    if (One.platform === 'ios' && isFocused && !props.detailShown && boardSeeded) {
+    if (isFocused && !props.detailShown && boardSeeded) {
       return coalesceBackgroundRosterWakes()
     }
   }, [boardSeeded, isFocused, props.detailShown])
@@ -334,15 +355,17 @@ export const OverviewScreen = memo(function OverviewScreen(props: OverviewScreen
     setBoardSeeded(true)
   }, [])
   return (
-    <OverviewScreenBody
-      {...props}
-      conformanceScenario={conformanceScenario}
-      isFocused={isFocused}
-      boardActive={boardActive}
-      boardSeeded={boardSeeded}
-      onBoardSeeded={markBoardSeeded}
-      liveActive={liveActive}
-    />
+    <ClockScope value={clocks}>
+      <OverviewScreenBody
+        {...props}
+        conformanceScenario={conformanceScenario}
+        isFocused={isFocused}
+        boardActive={boardActive}
+        boardSeeded={boardSeeded}
+        onBoardSeeded={markBoardSeeded}
+        liveActive={liveActive}
+      />
+    </ClockScope>
   )
 })
 
@@ -360,11 +383,11 @@ const OverviewScreenBody = memo(function OverviewScreenBody({
 }: OverviewScreenBodyProps & { liveActive: boolean }) {
   const [searchText, setSearchText] = useState('')
   const deferredSearchText = useDeferredValue(searchText)
-  const [activeOnly, setActiveOnly] = useState(false)
+  const [filters, setFilters] = useChatFilters()
+  const byStatus = useChatGrouping() === 'status' || !!filters.status?.length
   const [following, setFollowing] = useState(false)
   const sortMode = useOverviewSort()
-  const keepQueries = One.platform === 'ios' || liveActive
-  const tasks = useTaskAssignments(keepQueries, sameOverviewTaskAssignments)
+  const tasks = useTaskAssignments(true, sameOverviewTaskAssignments)
   const slotLeadSlugs = useMemo(() => {
     const slugs = new Set<string>()
     for (const task of tasks.rows) {
@@ -373,13 +396,13 @@ const OverviewScreenBody = memo(function OverviewScreenBody({
     }
     return slugs
   }, [tasks.rows])
-  const machineConfigCatalogs = useMachineConfigCatalogGlobals(keepQueries)
+  const machineConfigCatalogs = useMachineConfigCatalogGlobals(true)
   const search = !!deferredSearchText.trim()
   const sameStructure = useMemo(() => {
-    const options = { activeOnly, following, search, slotLeadSlugs }
+    const options = { byStatus, following, search, slotLeadSlugs }
     return (previous: Parameters<typeof sameOverviewRosterStructure>[0], next: typeof previous) =>
       sameOverviewRosterStructure(previous, next, options)
-  }, [activeOnly, following, search, slotLeadSlugs])
+  }, [byStatus, following, search, slotLeadSlugs])
   const board = useTeamMachineBoardState(liveActive, sameStructure, sortMode)
   const liveData = useHeldValue<OverviewLiveData | null>(
     (previous) => {
@@ -409,8 +432,8 @@ const OverviewScreenBody = memo(function OverviewScreenBody({
       searchText={searchText}
       setSearchText={setSearchText}
       deferredSearchText={deferredSearchText}
-      activeOnly={activeOnly}
-      setActiveOnly={setActiveOnly}
+      filters={filters}
+      setFilters={setFilters}
       following={following}
       setFollowing={setFollowing}
       sortMode={sortMode}
@@ -423,10 +446,12 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
   wide,
   detailShown,
   windowTopInset,
+  dockInset,
   newChatAction,
   onShellMenu,
   onSelectionActions,
   onOnboardingChange,
+  onOpenFeed,
   conformanceScenario,
   isFocused,
   boardActive,
@@ -436,8 +461,8 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
   searchText,
   setSearchText,
   deferredSearchText,
-  activeOnly,
-  setActiveOnly,
+  filters,
+  setFilters,
   following,
   setFollowing,
   sortMode,
@@ -447,8 +472,8 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
   searchText: string
   setSearchText: (text: string) => void
   deferredSearchText: string
-  activeOnly: boolean
-  setActiveOnly: React.Dispatch<React.SetStateAction<boolean>>
+  filters: ChatFilters
+  setFilters: (next: ChatFilters) => void
   following: boolean
   setFollowing: (enabled: boolean) => void
   sortMode: ReturnType<typeof useOverviewSort>
@@ -477,15 +502,15 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
   } = liveData
   const commands = useTeamMachineCommands()
   const connected = useTeamMachineConnected()
+  const onboardingSyncLoaded = useTeamMachineOnboardingSyncLoaded()
   const readBoardRows = useTeamMachineBoardRowReader()
-  const { openCloseReason, openTask } = useFloatingPip()
+  const { openCloseReason } = useFloatingPip()
   const connectionState = useTeamMachineConnection()
   const cloudTransport = useCloudTransportStatus()
   const connection = connectionState.connection
   const router = useRouter()
   // the chat the wide shell shows beside the list.
   const wideChat = useFocusedChat()
-  const [onboardingStep, setOnboardingStep] = useState<OnboardingStep>('welcome')
 
   const needsOverviewTick =
     boardActive &&
@@ -557,36 +582,13 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
     void One.Haptics.selection()
     setSavedOpen(true)
   }, [])
-  const [filter, setFilter] = useState<string>(OVERVIEW_ALL_ID)
-  const filterSelection = useOverviewFilterSelection()
-  const {
-    selectedMachineIds,
-    setSelectedMachineIds,
-    selectedCompany,
-    setSelectedCompany,
-    selectedModel,
-    setSelectedModel,
-    selectedAccount,
-    setSelectedAccount,
-  } = filterSelection
   useEffect(() => {
     const state = conformanceScenario?.drive?.scenarioState
     if (!state?.startsWith('overview-')) return
-    setSelectedMachineIds([])
-    setSelectedCompany('all')
-    setSelectedModel('all')
-    setSelectedAccount('all')
-    if (state === 'overview-o02-workspace-empty') {
-      setFilter('conformance-empty-workspace')
-      setActiveOnly(false)
-    } else if (state === 'overview-o02-idle-filtered-empty') {
-      setFilter(OVERVIEW_ALL_ID)
-      setActiveOnly(true)
-    } else {
-      setFilter(OVERVIEW_ALL_ID)
-      setActiveOnly(false)
-    }
-  }, [conformanceScenario?.drive?.scenarioState])
+    setFilters(state === 'overview-o02-workspace-empty' ? { project: ['conformance-empty-workspace'] }
+      : state === 'overview-o02-idle-filtered-empty' ? { status: ['needs-you', 'working'] }
+      : {})
+  }, [conformanceScenario?.drive?.scenarioState, setFilters])
   // the composer's target: undefined = the default chat (default), or a session id
   // selected by tapping a card header.
   const selectedId = useMobileOverviewSelectedSessionId()
@@ -597,14 +599,12 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
     token: number
   }>()
   const centerSessionInBoard = useCallback((sessionId: string) => {
-    setFilter(OVERVIEW_ALL_ID)
-    setActiveOnly(false)
-    setSelectedMachineIds([])
+    setFilters({})
     setCenterSessionRequest((current) => ({
       sessionId,
       token: (current?.token ?? 0) + 1,
     }))
-  }, [setActiveOnly, setSelectedMachineIds])
+  }, [setFilters])
   const mobileChatOpenRequest = useMobileChatOpenRequest()
   // The board intentionally omits exited sessions, but notifications, tasks,
   // inbox items, and shares must still open their historical chat. While a
@@ -661,8 +661,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
     },
     [boardActive, nowTick, sessions.recentExitedRows],
   )
-  const [pendingCloseIds, setPendingCloseIds] = useState<ReadonlySet<string>>(new Set())
-  const cancelClose = useRef(new Map<string, () => boolean>())
+  const pendingCloseIds = useClosingSessionIds()
   const activeLiveRows = useHeldValue<{
     live: readonly SessionRow[]
     pending: ReadonlySet<string>
@@ -697,45 +696,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
     setOwnerStatusOpen(true)
   }, [])
   const agentPresentations = useOverviewAgentPresentations(machineConfigCatalogs.rows)
-  // parked agents keep their latest ended session on the board: ids from the
-  // published catalogs, rows from the windowless parked roster query. an
-  // agent with a live session shows that row, never its parked history.
-  const parkedAgentIds = useMemo(() => {
-    const ids = new Set<string>()
-    for (const row of machineConfigCatalogs.rows) {
-      for (const agent of row.agent_catalog.agents) {
-        if (agent.presentation.parked) ids.add(agent.id)
-      }
-    }
-    return [...ids]
-  }, [machineConfigCatalogs.rows])
-  const [parkedRoster] = useQuery(mobileParkedSessionRoster, { agents: parkedAgentIds }, { enabled: boardActive && parkedAgentIds.length > 0 })
-  const parkedRows = useHeldValue<readonly SessionRow[]>(
-    (previous) => {
-      if (previous && !boardActive) return previous
-      if (!parkedRoster?.length) return NO_SESSION_ROWS
-      const liveAgents = new Set<string>()
-      for (const session of sessions.liveRows) {
-        const agent = session.agent?.trim()
-        if (agent) liveAgents.add(agent)
-      }
-      const seen = new Set<string>()
-      const rows: SessionRow[] = []
-      for (const row of parkedRoster) {
-        const session: SessionRow = row.metadata
-        const agent = session.agent?.trim()
-        if (!agent || seen.has(agent) || liveAgents.has(agent)) continue
-        seen.add(agent)
-        rows.push(session)
-      }
-      if (!rows.length) return NO_SESSION_ROWS
-      if (previous && previous.length === rows.length && rows.every((row, i) => row === previous[i])) {
-        return previous
-      }
-      return rows
-    },
-    [boardActive, parkedRoster, sessions.liveRows],
-  )
+  const { parkedRows, parkedAsking } = useParkedRows(machineConfigCatalogs.rows, sessions.liveRows, boardActive)
   const parkedRowIds = useMemo(() => new Set(parkedRows.map((row) => row.id)), [parkedRows])
   const builtCards = useHeldOverviewBuild(
     boardActive,
@@ -874,9 +835,14 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
           ),
   )
   const cards = useBoardCards(builtCards)
+  // a covered board pauses once seeded, so every part of it has answered first; a share
+  // open at launch would otherwise close onto the half that loaded before it.
+  const feedReady = useFeedLayoutReady()
+  const boardAnswered = feedReady && !parkedAsking && [sessions.result, tasks.result, machineConfigCatalogs.result]
+    .every((result) => result && result.type !== 'unknown')
   useEffect(() => {
-    if (isFocused && !boardSeeded && (cards.length > 0 || sessions.result?.type === 'complete')) onBoardSeeded()
-  }, [boardSeeded, cards.length, isFocused, onBoardSeeded, sessions.result?.type])
+    if (isFocused && !boardSeeded && boardAnswered) onBoardSeeded()
+  }, [boardAnswered, boardSeeded, isFocused, onBoardSeeded])
   const recentlyClosedCards = useBoardCards(builtRecentlyClosedCards)
   const stuckCards = useBoardCards(builtStuckCards)
   const parkedCards = useBoardCards(builtParkedCards)
@@ -884,43 +850,12 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
     if (!sessionViewCursor.hydrated) return
     seedSessionViewCursors(cards)
   }, [cards, sessionViewCursor.hydrated])
-  // what the board shows: all cards, or only active ones when "Active only" is on.
-  // selection/composer-target logic below stays on the full `cards` set so the
-  // active-only VIEW filter never drops the composer's current target.
+  // selection/composer-target logic below stays on the full `cards` set so a filter
+  // never drops the composer's current target.
   const displayCards = useMemo(
-    () =>
-      activeOnly
-        ? [...cards.filter(isActiveOverviewCard), ...parkedCards]
-        : parkedCards.length === 0
-          ? cards
-          : [...cards, ...parkedCards],
-    [cards, parkedCards, activeOnly]
+    () => (parkedCards.length === 0 ? cards : [...cards, ...parkedCards]),
+    [cards, parkedCards]
   )
-  const { modelCompanies, sessionModels, sessionAccounts, workspaces, machineList, boardCards, toggleMachine } =
-    useOverviewBoardFilters(displayCards, machineRows, filterSelection)
-  // follow tours the visible chats; filters narrow the tour.
-  const followCards = useMemo(
-    () => (following ? filterOverview(boardCards, filter).filter((card) => card.session.harness !== 'shell') : NO_CARDS),
-    [boardCards, filter, following],
-  )
-  const stopFollowing = useCallback(() => setFollowing(false), [setFollowing])
-  const tourSelect = useOverviewFollow({
-    enabled: following,
-    cards: followCards,
-    selectedId,
-    select: setMobileOverviewSelectedSessionId,
-    onInterrupt: stopFollowing,
-  })
-  // stable so the filter button does not re-render on each card tick.
-  const toggleFollow = useStableCallback(() => {
-    if (!following) {
-      // turning it on jumps right away; the settle and dwell pace later moves.
-      const nextFollowCards = filterOverview(boardCards, filter).filter((card) => card.session.harness !== 'shell')
-      const target = overviewFollowTarget(nextFollowCards, selectedIdRef.current)
-      if (target) tourSelect(target)
-    }
-    setFollowing(!following)
-  })
 
   const status = connection.status
   const unpairedDefault = status === 'error' &&
@@ -932,7 +867,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
     (status as string) === 'unconfigured' ||
     (status === 'error' && (unpairedDefault || connection.error === 'no daemon configured')) ||
     (status === 'disconnected' && !hasConfiguredConnection)
-  const showOnboarding =
+  const unpaired =
     !conformanceScenario &&
     !demoMode &&
     status !== 'fixture' &&
@@ -940,6 +875,30 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
     sessions.rows.length === 0 &&
     !hasConfiguredConnection &&
     isUnconfiguredStatus
+  const onboardingReady = isOnboardingReady({
+    connectionStatus: status,
+    syncConnected: connected,
+    scopeWarning: connection.scopeWarning,
+    loaded: onboardingSyncLoaded,
+    hasParticipantScope: () => Boolean(connectionScopeWarning(connection.url)),
+    isEmpty: sessionRows.length === 0 && projectRows.length === 0,
+  })
+  const settingUp = useOnboarding({
+    ...onboardingReady,
+    sessions: sessionRows,
+    workspaces: projectRows.length,
+  }) && !conformanceScenario && !demoMode
+  // connect holds through pairing until the machine reports in
+  const [onboardingStage, setOnboardingStage] = useState<OnboardingStage>()
+  const pairingSettled = status === 'error' || (status === 'live' && sessionsRead !== 'loading')
+  // someone who only opened an invitation has chats to see without a Mac of their own
+  const sharedOnly = useSharedLinks().length > 0
+  const nextOnboardingStage = unpaired && !sharedOnly ? 'connect'
+    : settingUp ? 'setup'
+    : onboardingStage === 'connect' && !pairingSettled ? 'connect'
+    : undefined
+  if (nextOnboardingStage !== onboardingStage) setOnboardingStage(nextOnboardingStage)
+  const showOnboarding = !!nextOnboardingStage
 
   useLayoutEffect(() => {
     onOnboardingChange(showOnboarding)
@@ -951,7 +910,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
   const onboardingSeenRef = useRef(false)
   useEffect(() => {
     if (showOnboarding) onboardingSeenRef.current = true
-    if (!onboardingSeenRef.current || status !== 'live' || awayFromHomeOffered()) return
+    if (!onboardingSeenRef.current || status !== 'live' || showOnboarding || awayFromHomeOffered()) return
     const host = connection.url.trim()
     if (classifyEndpoint(host) !== 'lan' && !/^https?:\/\/[^/:]+\.local(?::|\/|$)/i.test(host)) return
     markAwayFromHomeOffered()
@@ -973,7 +932,6 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
 
   const cloudPresentation = cloudSyncPresentation(cloudTransport)
   const reconnectMenuTitle = status === 'live' ? 'Refresh' : 'Reconnect'
-  const rowTitle = useOverviewRowTitle()
   const reconnectMenuSubtitle = status === 'live' ? 'Reload sessions' : 'Try connecting again'
   const splashFrame = useRef(0)
   // leave the launch splash when the local list or its empty state has painted.
@@ -1135,6 +1093,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
       const retry = launchRetries.current.get(launch.placeholderId)
       if (!launch.error || !retry) continue
       launchRetries.current.delete(launch.placeholderId)
+      if (launch.session.launch_account && signInRequired(launch.error)) continue
       const text = getComposerDraft(launch.placeholderId).draft
       stashComposerDraft(launch.placeholderId, { draft: '', attachments: [] })
       void closeFailedPendingSessionLaunch(launch.placeholderId)
@@ -1145,23 +1104,13 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
 
   const openPendingChat = useStableCallback(async (session: SessionRow, launch: RunPendingLaunch, retry: LaunchSheetRequest, checkout?: PendingCheckout) => {
     const placeholderId = await startPendingSessionLaunch(session, launch, checkout)
+    completeOnboarding()
     launchRetries.current.set(placeholderId, retry)
     showChatSurface()
     setMobileOverviewSelectedSessionId(placeholderId)
     selectFocusedChat(placeholderId)
     requestAnimationFrame(() => requestComposerFocus(placeholderId))
   })
-
-  const setStoreSelectedSessionId = commands.setSelectedSessionId
-  // a pushed full-screen chat owns the store's selection while it covers the
-  // overview; on phones no chat pane is visible on the Chats list, so clear
-  // selection as an interruptible transition instead of synchronously loading
-  // the default chat's timeline/WS before a rapid tap opens the next chat.
-  useEffect(() => {
-    if (isFocused && !detailShown) {
-      startTransition(() => setStoreSelectedSessionId(undefined))
-    }
-  }, [detailShown, isFocused, setStoreSelectedSessionId])
 
   // A selected chat is not required to remain on the live overview board:
   // historical task/inbox/share links deliberately target exited sessions.
@@ -1250,12 +1199,8 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
 
   // every configured project the create sheet offers, for the board's
   // empty-project headers. the board model drops the ones a session already
-  // represents; a machine filter narrows to that machine's projects.
-  const emptyProjects = useStableValue(useMemo(
-    () => emptyBoardProjects(spawnTargets.filter((target) => selectedMachineIds.length === 0
-      || projectRows.some((project) => project.project_id === target.projectId && selectedMachineIds.includes(project.machine_id ?? '')))),
-    [projectRows, selectedMachineIds, spawnTargets]
-  ))
+  // represents.
+  const emptyProjects = useStableValue(useMemo(() => emptyBoardProjects(spawnTargets), [spawnTargets]))
   const { launchableKeySet, launchableKeySignature } = useMemo(() => {
     const keys: string[] = []
     for (const t of spawnTargets) {
@@ -1369,17 +1314,9 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
     openSiblingSheet('child', '', id)
   })
 
-  const { tasks: slotTasks, lanes: slotLanes } = useStaffedLanes(sessionRows, boardActive)
   const [fleetPanel, setFleetPanel] = useState<FleetPanel>()
   const closeFleetPanel = useCallback(() => setFleetPanel(undefined), [])
-  const [slotsEditor, setSlotsEditor] = useState<{ laneId: string; seatNumber?: number; open: boolean; visit: number }>()
-  const slotLane = slotsEditor && slotTasks.find((task) => task.id === slotsEditor.laneId)
-  const openSlotsEditor = useCallback((laneId: string, seatNumber?: number) => {
-    setSlotsEditor((previous) => ({ laneId, seatNumber, open: true, visit: (previous?.visit ?? 0) + 1 }))
-  }, [])
-  const closeSlotsEditor = useCallback(() => {
-    setSlotsEditor((current) => current && { ...current, open: false })
-  }, [])
+  const staffedLanes = useStaffedLanes(sessionRows, boardActive && fleetPanel === 'fleet-slots')
 
   // The one boundary that reveals a chat from the overview. Every caller routes
   // through the consumed root intent, so opening a chat never adds a stack card
@@ -1400,61 +1337,8 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
   // rows read current reparent targets when their menu opens.
   const readMenuSessionRows = useStableCallback(() => readBoardRows().sessionRows)
   const readMenuMachines = useStableCallback(() => machineRows)
-  // a swipe-close hides the row at once and stops the session after a short
-  // grace period matching the toast's 2.5s auto-dismiss window.
-  const closeSelectedSessions = useStableCallback(async (ids: readonly string[]) => {
-    const sessionRows = readMenuSessionRows()
-    const selectedRows = sessionRows.filter((row) => ids.includes(row.id))
-    const closeRows = selectedRows.filter((row) =>
-      !selectedRows.some((parent) => parent.id !== row.id && parent.machine_id === row.machine_id && descendantSessionIds(parent.id, sessionRows).has(row.id))
-    )
-    const decisions = new Map<string, CloseDecision>()
-    for (const row of closeRows) {
-      const decision = await confirmCloseSession(row.id, sessionRows)
-      if (!decision) return false
-      decisions.set(row.id, decision)
-    }
-    const freshRows = closeRows.filter((row) => !cancelClose.current.has(row.id))
-    if (!freshRows.length) return false
-    const closeIds = freshRows.map((row) => row.id)
-    void One.Haptics.impact('soft')
-    const closes = freshRows.map((row) => ({ row, closed: new Promise<boolean>((resolve) => {
-      const { id } = row
-      const timer = setTimeout(async () => {
-        cancelClose.current.set(id, () => false)
-        try {
-          decisions.get(id)?.settleTasks()
-          await commands.stopSession(id)
-          resolve(true)
-        } catch (error) {
-          resolve(false)
-          Alert.alert('Could not close session', error instanceof Error ? error.message : String(error))
-        }
-        cancelClose.current.delete(id)
-        setPendingCloseIds((current) => withoutId(current, id))
-      }, CLOSE_GRACE_MS)
-      cancelClose.current.set(id, () => {
-        clearTimeout(timer)
-        resolve(false)
-        return true
-      })
-    }) }))
-    setPendingCloseIds((current) => new Set([...current, ...closeIds]))
-    showMiniToast(closeIds.length === 1 ? 'Ended session' : 'Ended sessions', {
-      durationMs: CLOSE_GRACE_MS,
-      action: {
-        label: 'Undo',
-        onPress: () => {
-          void One.Haptics.impact('soft')
-          const undone = closeIds.filter((id) => cancelClose.current.get(id)?.())
-          for (const id of undone) cancelClose.current.delete(id)
-          setPendingCloseIds((current) => new Set([...current].filter((id) => !undone.includes(id))))
-        },
-      },
-      secondaryAction: sessionCloseReasonAction(closes, sessionRows, openCloseReason, commands.sendMessageToSession, true),
-    })
-    return true
-  })
+  const closeSelectedSessions = useStableCallback((ids: readonly string[]) =>
+    closeSessions(commands, ids, readMenuSessionRows(), openCloseReason))
   const onCloseSession = useStableCallback(async (id: string) => {
     await closeSelectedSessions([id])
   })
@@ -1463,13 +1347,9 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
   // pressed.
   const effectiveTargetIdRef = useLatestRef(effectiveTargetId)
   const toggleMainSurfaceFromMenu = useStableCallback(() => toggleMainSurface())
-  // dedicated single-session reparenting: tap a parent directly without opening multi-select.
-  const startReparentSession = useStableCallback((id: string) => {
-    const rows = readMenuSessionRows()
-    const source = rows.find((row) => row.id === id)
-    const invalidTargets = new Set<string>([id, ...descendantSessionIds(id, rows)])
-    if (source?.parent_id?.trim()) invalidTargets.add(source.parent_id.trim())
-    const cancel = beginReparentSession(id, invalidTargets)
+  // tap a chat to move these under it
+  const startReparentSession = useStableCallback((ids: readonly string[]) => {
+    const cancel = beginReparentSession(ids, invalidParentIds(ids, readMenuSessionRows()))
     void One.Haptics.impact('soft')
     showMiniToast('Choose a parent chat', {
       durationMs: 86400000,
@@ -1477,6 +1357,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
       onDismiss: cancel,
     })
   })
+  const configureBot = useConfigureBot()
   const buildSessionMenuActions = useCallback(
     (session: SessionRow, chatTarget: boolean, getSessions: () => readonly SessionRow[], getMachines: typeof readMenuMachines) => {
       const id = session.id
@@ -1489,7 +1370,8 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
         relaunchAvailable: !!spawnIntentForSession(session),
         getSessions,
         getMachines,
-        onOrganize: () => startReparentSession(session.id),
+        getProjects: readBoardRows,
+        onOrganize: () => startReparentSession([session.id]),
         // The selected wide overview chat owns the terminal surface. A shell has
         // no chat to swap to, and regular rows already open on tap.
         topAction:
@@ -1504,11 +1386,13 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
           onReplacement: () => openSiblingSheet('handoff', '', id, 'replace'),
           onAdditional: () => openSiblingSheet('handoff', '', id, 'additional'),
         },
+        configureBot: configureBot(session),
         addChildAction: {
           id: 'add-child-session',
           title: 'New Child Session',
           onSelect: () => onAddSession(id),
         },
+        onAsked: chatTarget ? undefined : () => void openMobileChat(id),
         onAfterRestart: (newSessionId) => {
           void openMobileChat(newSessionId, { waitForSession: true })
         },
@@ -1519,7 +1403,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
         },
       })
     },
-    [commands, effectiveTargetIdRef, mainSurface, onAddSession, openCloseReason, openSiblingSheet, startReparentSession, toggleMainSurfaceFromMenu]
+    [commands, configureBot, effectiveTargetIdRef, mainSurface, onAddSession, openCloseReason, openSiblingSheet, readBoardRows, startReparentSession, toggleMainSurfaceFromMenu]
   )
   const getSessionMenuActions = useCallback(
     (session: SessionRow, chatTarget: boolean) => buildSessionMenuActions(session, chatTarget, readMenuSessionRows, readMenuMachines),
@@ -1557,7 +1441,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
 
   const openSelectedChat = useStableCallback((id: string) => {
     if (One.platform === 'ios') void One.Haptics.selection()
-    if (isFocusedShellWide()) setStoreSelectedSessionId(id)
+    if (isFocusedShellWide()) commands.setSelectedSessionId(id)
     selectFocusedChat(id)
   })
   const organizeSelectedSessions = useStableCallback(async (ids: readonly string[], target: string) => {
@@ -1572,29 +1456,33 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
     }
     return true
   })
-  const selectionParentTargets = useStableCallback((ids: readonly string[]) => {
-    const rows = readMenuSessionRows()
-    const chosen = ids.map((id) => rows.find((row) => row.id === id))
-    if (chosen.some((session) => !session)) return []
-    const lists = chosen.map((session) => organizeCandidateTargets(session!, rows))
-    return (lists[0] ?? []).filter((target) => lists.every((list) => list.some((item) => item.id === target.id)))
-  })
   // in select mode a row's tap files every selected chat under it.
   const reparentSelection = useStableCallback((ids: readonly string[], target: string) => {
-    if (!selectionParentTargets(ids).some((item) => item.id === target)) {
+    const rows = readMenuSessionRows()
+    if (invalidParentIds(ids, rows).has(target)) {
       void One.Haptics.notification('error')
       showMiniToast("Can't move under this chat")
       return
     }
+    const previous = ids.map((id) => ({ id, parent: rows.find((row) => row.id === id)?.parent_id?.trim() }))
     void One.Haptics.impact('soft')
+    showMovedUnder(target)
     void organizeSelectedSessions(ids, target).then((done) => {
-      if (done) showMiniToast(ids.length === 1 ? 'Chat moved' : 'Chats moved')
+      if (!done) return
+      showMiniToast(ids.length === 1 ? 'Chat moved' : `${ids.length} chats moved`, {
+        durationMs: 5000,
+        action: {
+          label: 'Undo',
+          onPress: () => void Promise.all(previous.map(({ id, parent }) => parent ? commands.organizeSession(id, parent) : commands.detachSession(id)))
+            .catch((error: unknown) => Alert.alert('Could not undo the move', error instanceof Error ? error.message : String(error))),
+        },
+      })
     })
   })
   const onSelectSession = useCallback((id: string) => {
     const reparent = getPendingReparent()
     if (reparent) {
-      if (id === reparent.sourceId) {
+      if (reparent.sourceIds.includes(id)) {
         cancelReparentSession()
         hideMiniToast()
         return
@@ -1605,7 +1493,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
       }
       cancelReparentSession()
       hideMiniToast()
-      reparentSelection([reparent.sourceId], id)
+      reparentSelection(reparent.sourceIds, id)
       return
     }
     const mention = takeMultipleMention()
@@ -1622,11 +1510,11 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
       else reparentSelection(selected, id)
       return
     }
-    if (handleMobileVoiceAgentTap(id)) return
+    if (choiceSettling() || handleMobileVoiceAgentTap(id)) return
     openSelectedChat(id)
   }, [reparentSelection, openSelectedChat])
   const onDoubleTapSession = useCallback((id: string) => {
-    if (getPendingReparent() || getMultipleSessions().length) {
+    if (getPendingReparent() || getMultipleSessions().length || choiceSettling()) {
       onSelectSession(id)
       return
     }
@@ -1643,28 +1531,11 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
     ),
     true
   )
-  const toggleActiveOnly = useCallback(() => startTransition(() => setActiveOnly((value) => !value)), [setActiveOnly])
-  const clearMachineFilter = useCallback(() => startTransition(() => setSelectedMachineIds([])), [setSelectedMachineIds])
-  const selectWorkspaceFilter = useCallback((next: string) => startTransition(() => setFilter(next)), [])
-  const selectCompanyFilter = useCallback((next: string) => startTransition(() => setSelectedCompany(next)), [setSelectedCompany])
-  const selectModelFilter = useCallback((next: string) => startTransition(() => setSelectedModel(next)), [setSelectedModel])
-  const selectAccountFilter = useCallback((next: string) => startTransition(() => setSelectedAccount(next)), [setSelectedAccount])
-  const clearAllFilters = useCallback(() => {
-    startTransition(() => {
-      setFilter(OVERVIEW_ALL_ID)
-      setSelectedMachineIds([])
-      setSelectedCompany('all')
-      setSelectedModel('all')
-      setSelectedAccount('all')
-      setActiveOnly(false)
-    })
-  }, [setActiveOnly, setSelectedAccount, setSelectedCompany, setSelectedMachineIds, setSelectedModel])
   useEffect(() => registerMachineChatFilter((machineId) => {
-    clearAllFilters()
     setSearchText('')
     headerSearch.current?.clearText()
-    setSelectedMachineIds([machineId])
-  }), [clearAllFilters])
+    setFilters({ machine: [machineId] })
+  }), [setFilters])
 
   // both panes paint the same ground; see OVERVIEW_PANE_GROUND.
   const dark = useSystemScheme() === 'dark'
@@ -1710,13 +1581,12 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
   useEffect(() => {
     onSelectionActions({
       close: closeSelectedSessions,
-      organize: organizeSelectedSessions,
+      reparent: startReparentSession,
       moveToMachine: moveSelectedSessionsToMachine,
       voice: voiceSelectedSessions,
-      parentTargets: selectionParentTargets,
       machineTargets: selectionMachineTargets,
     })
-  }, [closeSelectedSessions, moveSelectedSessionsToMachine, onSelectionActions, organizeSelectedSessions, selectionMachineTargets, selectionParentTargets, voiceSelectedSessions])
+  }, [closeSelectedSessions, moveSelectedSessionsToMachine, onSelectionActions, selectionMachineTargets, startReparentSession, voiceSelectedSessions])
 
   // the board is inset by whatever sits over its edges:
   // the split's header and composer, or the shell's translucent bars.
@@ -1727,12 +1597,17 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
     () => (cards.find((card) => !card.pinned && !isTerminalOnly(card.session)) ?? cards[0])?.sessionId,
     [cards],
   )
+  // the first chat stays put as others move ahead of it, until it leaves the list.
+  const [unpickedChat, setUnpickedChat] = useState(firstChat)
+  if (unpickedChat !== firstChat && !cards.some((card) => card.sessionId === unpickedChat)) setUnpickedChat(firstChat)
   const wideChatController = useFocusedChatController(
-    detailShown ? (wideChat.sessionId ?? (skipWideAutoSelect ? undefined : firstChat)) : undefined,
+    detailShown ? (wideChat.sessionId ?? (skipWideAutoSelect ? undefined : unpickedChat)) : undefined,
     wideChat.history.length > 0,
     cards,
     selectedSession,
   )
+  const voiceMode = useVoiceMode()
+  const chatVoice = voiceMode && voiceMode.sessionId === wideChatController?.session.id ? voiceMode : undefined
   // the board, the list's menu and the list's bar read only parts of the
   // controller, which moves on every tick of the focused chat's own session
   const wideChatSessionId = wideChatController?.session.id
@@ -1741,20 +1616,97 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
   // closes the list over the chat, and the overlay closing returns to automatic.
   const restingVisibility: SplitVisibility = wide ? 'all' : 'automatic'
   const [columnVisibility, setColumnVisibility] = useState<SplitVisibility>(restingVisibility)
-  const handleColumnVisibility = useStableCallback((next: SplitVisibility) =>
-    setColumnVisibility(next === 'detailOnly' && !wide ? 'automatic' : next),
-  )
-  useLayoutEffect(() => setColumnVisibility(restingVisibility), [restingVisibility, wideChatSessionId])
+  // the chat and what is beside it take the whole window.
+  const { open: paneOpen, controls: paneControls } = useSidePane()
+  const paneShown = paneOpen ? paneControls : undefined
+  const handleColumnVisibility = useStableCallback((next: SplitVisibility) => {
+    // folded, the split shows one column and reports the other as hidden. with the app away
+    // the system lays it out at other sizes and reports the list hidden at those
+    if (!detailShown || One.AppState.current() !== 'active') return
+    if (paneOpen) {
+      // on the Duo a swipe from the edge slides the list over both and back. an iPad's button
+      // tiles the list, and there is no room for all three.
+      if (foldable) setColumnVisibility(next)
+      else if (next !== 'detailOnly') paneShown?.showAsCard()
+      return
+    }
+    if (next === 'detailOnly') listHiddenAt.current = Date.now()
+    setColumnVisibility(next === 'detailOnly' && !wide ? 'automatic' : next)
+  })
+  // folding the Duo hides the list too. leaving as the Duo closes, that report reads
+  // as a tap on the toggle, so coming back undoes it.
+  const listHiddenAt = useRef(0)
+  const showList = useStableCallback(() => setColumnVisibility('all'))
+  // the list steps aside for what is beside the chat, and is then as it was before
+  const listBeforePane = useRef<SplitVisibility>(undefined)
+  const setAside = useStableCallback(() => {
+    listBeforePane.current = columnVisibility
+    setColumnVisibility('detailOnly')
+  })
+  useLayoutEffect(() => {
+    if (!paneOpen) return
+    setAside()
+    return () => {
+      setColumnVisibility(listBeforePane.current!)
+      listBeforePane.current = undefined
+    }
+  }, [paneOpen, setAside])
+  const restoreList = useStableCallback(() => {
+    if (listBeforePane.current) listBeforePane.current = restingVisibility
+    setColumnVisibility(listBeforePane.current ? 'detailOnly' : restingVisibility)
+  })
+  useEffect(() => {
+    let leftAt = Infinity
+    return One.AppState.subscribe((state) => {
+      if (state !== 'active') leftAt = Math.min(leftAt, Date.now())
+      else {
+        if (listHiddenAt.current > leftAt - FOLD_LEAVE_MS) restoreList()
+        leftAt = Infinity
+      }
+    })
+  }, [restoreList])
+  useLayoutEffect(() => restoreList(), [detailShown, restingVisibility, restoreList, wideChatSessionId])
   // upright, anything but automatic is the list open over the chat.
-  const listOverChat = !wide && detailShown && columnVisibility !== 'automatic'
+  const listOverChat = !wide && detailShown && columnVisibility !== 'automatic' && columnVisibility !== 'detailOnly'
+  const listShown = wide ? columnVisibility !== 'detailOnly' : listOverChat
+  useLayoutEffect(() => setDockColumnHidden(detailShown && !listShown), [detailShown, listShown])
   useLayoutEffect(() => {
     setListOverChat(listOverChat)
     return () => setListOverChat(false)
   }, [listOverChat])
-  const wideChatMenuActions = wideChatController?.menuActions
+  const besideChat = !!wideChatController
   const boardSelectedId = detailShown ? (wideChatSessionId ?? selectedId) : undefined
-  const attention = useNeedsAttention(boardCards, boardSelectedId, false)
+  const attention = useNeedsAttention(displayCards, boardSelectedId, false)
   const attentionMenuActions = attention.getMenuActions
+  const clearFilters = useCallback(() => setFilters({}), [setFilters])
+  const readFacet = useMemo(() => readChatFacets(displayCards, attention.entries), [attention.entries, displayCards])
+  // follow tours the visible chats; filters narrow the tour.
+  const tourCards = useCallback(
+    () => filterChats(displayCards, filters, readFacet).filter((card) => card.session.harness !== 'shell'),
+    [displayCards, filters, readFacet],
+  )
+  const followCards = useMemo(
+    () => (following ? tourCards() : NO_CARDS),
+    [following, tourCards],
+  )
+  const stopFollowing = useCallback(() => setFollowing(false), [setFollowing])
+  const tourSelect = useOverviewFollow({
+    enabled: following,
+    cards: followCards,
+    selectedId,
+    select: setMobileOverviewSelectedSessionId,
+    onInterrupt: stopFollowing,
+  })
+  // stable so the filter button does not re-render on each card tick.
+  const toggleFollow = useStableCallback(() => {
+    if (!following) {
+      // turning it on jumps right away; the settle and dwell pace later moves.
+      const target = overviewFollowTarget(tourCards(), selectedIdRef.current)
+      if (target) tourSelect(target)
+    }
+    setFollowing(!following)
+  })
+
   // a row that needs the person leads its menu with Done and Snooze
   const getBoardMenuActions = useCallback((session: SessionRow, chatTarget: boolean) => {
     const actions = getSessionMenuActions(session, chatTarget)
@@ -1774,10 +1726,10 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
         // match the chat ground while the board covers the stage.
         groundColor={ground}
         onContentLayout={onBoardContentLayout}
-        cards={boardCards}
+        cards={displayCards}
         liveSessions={boardActive && !demoMode}
-        recentlyClosedCards={activeOnly ? NO_CARDS : recentlyClosedCards}
-        stuckCards={activeOnly ? NO_CARDS : stuckCards}
+        recentlyClosedCards={recentlyClosedCards}
+        stuckCards={stuckCards}
         // the wide shell marks the chat its detail column shows and the split
         // layout the chat under the list. a phone list pushes each chat, so it
         // marks none, as a navigation list does; a mark there stuck on whichever
@@ -1785,6 +1737,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
         selectedSessionId={boardSelectedId}
         attention={attention.entries}
         chatTargetSessionId={detailShown ? effectiveTargetId : undefined}
+        chatBesideList={detailShown}
         centerSessionRequest={centerSessionRequest}
         onSelectSession={onSelectSession}
         onDoubleTapSession={onDoubleTapSession}
@@ -1801,23 +1754,20 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
         headerActive={!!header && headerHeight > 0}
         bottomInset={bottomInset}
         edgeEffects={CHATS_LIST_EDGES}
-        filter={filter}
+        filters={filters}
+        onClearFilters={clearFilters}
         searchQuery={deferredSearchText}
-        hideFilterRow
         // seed the list while covered, then defer focus return so a rapid
         // back-and-tap stays interruptible on phones.
         active={boardActive}
         orderResetKey={sortMode}
         onRefresh={handleRefresh}
         refreshing={refreshing}
-        selectedMachineIds={selectedMachineIds}
         emptyProjects={emptyProjects}
-        slotLanes={slotLanes}
-        onConfigureSlots={openSlotsEditor}
         publishMainOrder
       />
     ),
-    [activeOnly, attention.entries, boardActive, boardCards, boardSelectedId, centerSessionRequest, detailShown, effectiveTargetId, emptyProjects, filter, getBoardMenuActions, handleNewChatInWorkspace, handleRefresh, launchableWorkspaceKeys, onAddSession, onBoardContentLayout, onCloseSession, onDoubleTapSession, onOpenSession, onSelectSession, onStartVoice, openSlotsEditor, paneBg, recentlyClosedCards, deferredSearchText, refreshing, selectedId, selectedMachineIds, slotLanes, sortMode, stuckCards, wideChatSessionId]
+    [attention.entries, boardActive, displayCards, boardSelectedId, centerSessionRequest, clearFilters, detailShown, effectiveTargetId, emptyProjects, filters, getBoardMenuActions, handleNewChatInWorkspace, handleRefresh, launchableWorkspaceKeys, onAddSession, onBoardContentLayout, onCloseSession, onDoubleTapSession, onOpenSession, onSelectSession, onStartVoice, paneBg, recentlyClosedCards, deferredSearchText, refreshing, selectedId, sortMode, stuckCards, wideChatSessionId]
   )
 
   // the non-daemon transport's status, over the board's top trailing corner.
@@ -1858,6 +1808,9 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
   }, [])
   // the one place the app says it is offline: everything else keeps reading the saved data.
   const offline = !connected && !demoMode
+  const reportIssue = useStableCallback(() =>
+    openMobileIssueReporter({ sessionById, defaultChat, sessionsRead }, connectionState.readDiagnostics(), undefined),
+  )
   // the logo menu: on iPhone it sits inline at the top-left of the list on the
   // surface (no floating glass) and scrolls with content; on split layouts the
   // toolbar owns the glass slot.
@@ -1911,12 +1864,11 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
               <UI.Menu.Item onClick={openSaved}>Saved</UI.Menu.Item>
               {!offline ? <UI.Menu.Item onClick={() => void handleRefresh()}>Refresh</UI.Menu.Item> : null}
             </> : null}
-            {One.platform === 'ios' ? (
-              <UI.Menu.Item data-testid="shell-logo-changelog" onClick={() => void presentOtaChangelog()}>
-                Changelog
-              </UI.Menu.Item>
-            ) : null}
+            <UI.Menu.Item data-testid="shell-logo-changelog" onClick={() => void presentOtaChangelog()}>
+              Changelog
+            </UI.Menu.Item>
             <UI.Menu.Item onClick={() => openSettings()}>Settings</UI.Menu.Item>
+            <UI.Menu.Item data-testid="shell-logo-report-issue" onClick={reportIssue}>Report Issue</UI.Menu.Item>
             {typeof (globalThis as { __oneDevMenuOpen?: () => boolean }).__oneDevMenuOpen === 'function' ? (
               <UI.Menu.Item
                 onClick={() => (globalThis as { __oneDevMenuOpen?: () => boolean }).__oneDevMenuOpen?.()}
@@ -1934,7 +1886,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
         </UI.Menu.Popup>
       </UI.Menu.Root>
     ),
-    [confirmClearRestart, exitDemoMode, handleRefresh, offline, openConnect, openOwnerStatus, openSaved, openSettings, otaUpdate, updateAndReload]
+    [confirmClearRestart, exitDemoMode, handleRefresh, offline, openConnect, openOwnerStatus, openSaved, openSettings, otaUpdate, reportIssue, updateAndReload]
   )
   const logoMenu = useMemo(() => buildLogoMenu(false), [buildLogoMenu])
   const inlineLogoHeader = useMemo(
@@ -1947,6 +1899,19 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
       </div>
     ),
     [buildLogoMenu, headerSearchActive]
+  )
+  // the feed folds into Home as a row of cards under the title, and its last
+  // card opens the whole feed
+  const foldable = useFoldable()
+  const feedCards = useMemo(() => <FeedCardRow active={boardActive} onAll={onOpenFeed} />, [boardActive, onOpenFeed])
+  const homeHeader = useMemo(
+    () => (
+      <div style={{ display: 'flex', flexDirection: 'column' }}>
+        {LOGO_ROW_HEIGHT ? <div style={{ height: LOGO_ROW_HEIGHT, display: 'flex', flexDirection: 'column' }}>{inlineLogoHeader}</div> : null}
+        {feedCards}
+      </div>
+    ),
+    [feedCards, inlineLogoHeader]
   )
   // a phone's list hands its more menu to the shell's bar over the tabs; the
   // selected chat's actions stay in that chat's own menu.
@@ -1968,9 +1933,8 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
                 }]
               : []),
             { type: 'action', id: 'settings', title: 'Settings', systemImage: 'gearshape' },
-            ...(One.platform === 'ios'
-              ? [{ type: 'action' as const, id: 'changelog', title: 'Changelog', systemImage: 'doc.text' as const }]
-              : []),
+            { type: 'action', id: 'changelog', title: 'Changelog', systemImage: 'doc.text' },
+            { type: 'action', id: 'people', title: 'People', systemImage: 'person.2' },
             { type: 'action', id: 'help', title: 'Help', systemImage: 'questionmark.circle' },
             {
               type: 'submenu',
@@ -1992,21 +1956,12 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
             },
           ],
         },
-        {
-          // bottom-bar SwiftUI menu opens upward, rendering the last section at the top.
-          type: 'section',
-          id: 'display-section',
-          title: 'Team Machine',
-          children: [
-            { type: 'action', id: 'row-title', title: overviewRowTitleToggleLabel(rowTitle), systemImage: 'number' },
-          ],
-        },
       ],
       onAction: (id) => {
-        if (id === 'row-title') toggleOverviewRowTitle()
-        else if (id === 'ota-update') void updateAndReload()
+        if (id === 'ota-update') void updateAndReload()
         else if (id === 'changelog') void presentOtaChangelog()
         else if (id === 'settings') openSettings()
+        else if (id === 'people') openPeopleSheet(EVERYONE)
         else if (id === 'help') openHelp()
         else if (id === 'exit-demo') exitDemoMode()
         else if (id === 'refresh') void handleRefresh()
@@ -2021,17 +1976,54 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
         }
       },
     }),
-    [exitDemoMode, handleRefresh, openConnect, openHelp, openSettings, otaUpdate, reconnectMenuSubtitle, reconnectMenuTitle, rowTitle, updateAndReload],
+    [exitDemoMode, handleRefresh, openConnect, openHelp, openSettings, otaUpdate, reconnectMenuSubtitle, reconnectMenuTitle, updateAndReload],
   )
   useEffect(() => onShellMenu(shellMenu), [onShellMenu, shellMenu])
+  const compactHeader = !detailShown && !showOnboarding
+  const retroHeader = isRetro && compactHeader
+  // the hardware console's header buttons are its keycaps rather than glass
+  const keyedHeader = retroHeader || (skinId === 'hardware' && compactHeader)
+  const retroLogoMenu = useMemo(() => retroHeader ? buildLogoMenu(true, true) : undefined, [buildLogoMenu, retroHeader])
+  const listActions = useMemo<MenuAction[]>(() => [
+    {
+      kind: 'submenu',
+      id: 'sort',
+      title: 'Sort By',
+      icon: 'arrow.up.arrow.down',
+      subtitle: sortMode === 'updated' ? 'Recent Activity' : 'Workspace Order',
+      items: [
+        { id: 'updated', title: 'Recent Activity', checked: sortMode === 'updated', onSelect: () => setOverviewSort('updated') },
+        { id: 'created', title: 'Workspace Order', checked: sortMode === 'created', onSelect: () => setOverviewSort('created') },
+      ],
+    },
+    { kind: 'section', id: 'tour', items: [{ id: 'tour-chats', title: 'Tour Chats', icon: 'eye', checked: following, onSelect: toggleFollow }] },
+  ], [following, sortMode, toggleFollow])
+  const view = useChatView(displayCards, filters, setFilters, listActions)
+  const workspaceFilter = useMemo(
+    () => (
+      <ChatViewButton actions={view.actions} filtered={!!view.summary} size={TOOLBAR_SLOT_SIZE} iconSize={20}>
+        {retroHeader ? <RetroBarTitle disclosure>Timeline</RetroBarTitle> : undefined}
+      </ChatViewButton>
+    ),
+    [retroHeader, view.actions, view.summary],
+  )
+  const statusLabel = standingStatusCount > 0 ? `Status notes, ${standingStatusCount}` : 'Status notes'
+  const statusSymbol = standingStatusCount > 0 ? 'megaphone.fill' : 'megaphone'
+  const showNativeHeader = compactHeader && !isChrome
+  // the cover display's side rail holds the native header items, so new chat and more
+  // stand there and leave the bottom bar to the recent chats
+  const coverRail = useCoverDisplay()
   // held so a tick that changes no menu input does not rebuild the toolbar's
   // more-menu node and re-walk its native menu.
   const listMoreMenu = useMemo(
     () => (
-      <Swift.Slot width={42} height={30}>
-        <OverviewMoreMenu
-          // beside a wide chat, the list's menu carries that chat's actions.
-          sessionActions={wideChatMenuActions ?? selectedSessionMenuActions}
+      <OverviewMoreMenu
+          // a chat beside the list has its own menu in its composer.
+          sessionActions={besideChat ? NO_MENU_ACTIONS : selectedSessionMenuActions}
+          appActions={[
+            { id: 'owner-status', title: statusLabel, onSelect: openOwnerStatus },
+            { id: 'saved', title: 'Saved', onSelect: openSaved },
+          ]}
           onOpenConnect={openConnect}
           onOpenSettings={openSettings}
           onOpenHelp={openHelp}
@@ -2039,56 +2031,27 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
           onRefresh={handleRefresh}
           reconnectMenuSubtitle={reconnectMenuSubtitle}
           reconnectMenuTitle={reconnectMenuTitle}
-        />
-      </Swift.Slot>
-    ),
-    [handleRefresh, openConnect, openHelp, openSettings, reconnectMenuSubtitle, reconnectMenuTitle, selectedSessionMenuActions, wideChatMenuActions]
-  )
-  const compactHeader = !detailShown && !showOnboarding
-  const retroHeader = isRetro && compactHeader
-  // the hardware console's header buttons are its keycaps rather than glass
-  const keyedHeader = retroHeader || (skinId === 'hardware' && compactHeader)
-  const retroLogoMenu = useMemo(() => retroHeader ? buildLogoMenu(true, true) : undefined, [buildLogoMenu, retroHeader])
-  const workspaceFilter = useMemo(
-    () => (
-      <OverviewWorkspaceFilterButton
-        bare
-        size={TOOLBAR_SLOT_SIZE}
-        trigger={retroHeader ? <RetroBarTitle disclosure>Timeline</RetroBarTitle> : undefined}
-        workspaces={workspaces}
-        workspaceActive={filter}
-        onWorkspaceSelect={selectWorkspaceFilter}
-        workspaceTotal={displayCards.length}
-        machines={machineList}
-        selectedMachineIds={selectedMachineIds}
-        onMachineSelect={toggleMachine}
-        onClearMachines={clearMachineFilter}
-        companies={modelCompanies}
-        selectedCompany={selectedCompany}
-        onCompanySelect={selectCompanyFilter}
-        models={sessionModels}
-        selectedModel={selectedModel}
-        onModelSelect={selectModelFilter}
-        accounts={sessionAccounts}
-        selectedAccount={selectedAccount}
-        onAccountSelect={selectAccountFilter}
-        sortMode={sortMode}
-        onSortChange={setOverviewSort}
-        activeOnly={activeOnly}
-        onToggleActiveOnly={toggleActiveOnly}
-        onClearAll={clearAllFilters}
-        following={following}
-        onToggleFollow={toggleFollow}
       />
     ),
-    [activeOnly, clearAllFilters, clearMachineFilter, displayCards.length, filter, following, machineList, modelCompanies, retroHeader, selectedAccount, selectedCompany, selectedMachineIds, selectedModel, selectAccountFilter, selectCompanyFilter, selectModelFilter, selectWorkspaceFilter, sessionAccounts, sessionModels, sortMode, toggleActiveOnly, toggleFollow, toggleMachine, workspaces],
+    [handleRefresh, openConnect, openHelp, openSettings, reconnectMenuSubtitle, reconnectMenuTitle, besideChat, selectedSessionMenuActions, openOwnerStatus, openSaved, statusLabel]
   )
-  const statusLabel = standingStatusCount > 0 ? `Status notes, ${standingStatusCount}` : 'Status notes'
-  const statusSymbol = standingStatusCount > 0 ? 'megaphone.fill' : 'megaphone'
-  const showNativeHeader = compactHeader && !isChrome
+  const besideHeader = useMemo<StackScreenOptions>(() => ({
+    unstable_headerLeftItems: () => [
+      ...(wide ? [] : [{ type: 'custom' as const, element: logoMenu, hidesSharedBackground: true }]),
+      { type: 'button' as const, identifier: 'shell-new-chat', label: 'New Chat', icon: { type: 'sfSymbol' as const, name: 'square.and.pencil' as const }, onClick: handleCreateSessionShortcut },
+    ],
+    // the column fits these two beside Search and the split's own hide button
+    unstable_headerRightItems: () => [
+      { type: 'custom', element: workspaceFilter },
+      { type: 'custom', element: listMoreMenu },
+    ],
+  }), [handleCreateSessionShortcut, listMoreMenu, logoMenu, wide, workspaceFilter])
   const headerOptions = useMemo<StackScreenOptions>(() => ({
     ...OVERVIEW_HEADER_OPTIONS,
-    headerShown: showNativeHeader,
+    headerShown: showNativeHeader || detailShown,
+    // the options merge, so a fold has to clear what the wide bar set
+    unstable_headerLeftItems: () => [],
+    ...(IS_ANDROID && { headerTitle: view.summary || 'Team Machine', headerStyle: { backgroundColor: paneBg } }),
     ...(retroHeader && {
       ...RETRO_HEADER_OPTIONS,
       headerTitle: () => workspaceFilter,
@@ -2098,20 +2061,49 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
       headerKeyItem(<HeaderKey skin="retro" symbol="magnifyingglass" label="Search" onPress={() => setKeyedSearchOpen(true)} />),
       headerKeyItem(<HeaderKey skin="retro" symbol="square.and.pencil" label="New chat" prominent onPress={handleCreateSessionShortcut} />),
     ] : showNativeHeader ? () => [
-      {
-        type: 'button',
+      ...(coverRail ? [
+        {
+          type: 'button' as const,
+          identifier: 'shell-new-chat',
+          label: 'New Chat',
+          icon: { type: 'sfSymbol' as const, name: 'plus' as const },
+          tintColor: systemColor.systemBlue,
+          onClick: handleCreateSessionShortcut,
+        },
+        {
+          type: 'menu' as const,
+          identifier: 'shell-more',
+          label: 'More',
+          icon: { type: 'sfSymbol' as const, name: 'ellipsis' as const },
+          // status notes sit in here to keep the rail at four buttons beside the feed's
+          menu: {
+            items: [
+              { type: 'action' as const, label: statusLabel, icon: { type: 'sfSymbol' as const, name: statusSymbol }, onClick: openOwnerStatus },
+              ...shellHeaderMenu(shellMenu).items,
+            ],
+          },
+        },
+        {
+          type: 'button' as const,
+          identifier: 'shell-feed',
+          label: 'Feed',
+          icon: { type: 'sfSymbol' as const, name: 'newspaper' as const },
+          onClick: showFeedPanel,
+        },
+      ] : [{
+        type: 'button' as const,
         identifier: 'overview-owner-status-button',
         label: statusLabel,
-        icon: { type: 'sfSymbol', name: statusSymbol },
+        icon: { type: 'sfSymbol' as const, name: statusSymbol },
         onClick: openOwnerStatus,
-      },
+      }]),
       {
         type: 'button',
         label: 'Saved',
         icon: { type: 'sfSymbol', name: 'bookmark' },
         onClick: openSaved,
       },
-      { type: 'custom', element: workspaceFilter },
+      IS_ANDROID ? chatViewHeaderItem(view.actions) : { type: 'custom', element: workspaceFilter },
     ] : undefined,
     ...(keyedHeader && !retroHeader && showNativeHeader && {
       unstable_headerRightItems: headerKeyItems('hardware', () => [
@@ -2121,8 +2113,9 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
         { type: 'button', label: 'Search', icon: { type: 'sfSymbol', name: 'magnifyingglass' }, onClick: () => setKeyedSearchOpen(true) },
       ]),
     }),
+    ...(detailShown && besideHeader),
     // the system's search button morphs its glass capsule into the field
-    headerSearchBarOptions: showNativeHeader && (!keyedHeader || keyedSearchOpen) ? {
+    headerSearchBarOptions: detailShown || (showNativeHeader && (!keyedHeader || keyedSearchOpen)) ? {
       ref: headerSearch,
       placeholder: 'Search',
       placement: keyedHeader ? 'stacked' : 'integratedButton',
@@ -2136,33 +2129,8 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
       onBlur: handleHeaderSearchEnd,
       onClose: closeHeaderSearch,
     } : undefined,
-  }), [closeHeaderSearch, handleCreateSessionShortcut, handleHeaderSearchEnd, handleHeaderSearchFocus, keyedHeader, keyedSearchOpen, openOwnerStatus, openSaved, retroHeader, retroLogoMenu, setSearchText, showNativeHeader, statusLabel, statusSymbol, workspaceFilter])
+  }), [besideHeader, closeHeaderSearch, coverRail, detailShown, view.actions, view.summary, handleCreateSessionShortcut, handleHeaderSearchEnd, handleHeaderSearchFocus, keyedHeader, keyedSearchOpen, openOwnerStatus, openSaved, paneBg, retroHeader, retroLogoMenu, setSearchText, shellMenu, showNativeHeader, statusLabel, statusSymbol, workspaceFilter])
 
-  const listToolbar = useMemo(
-    () => detailShown ? (
-      <Swift.Toolbar>
-        <Swift.Toolbar.Content>
-          <Swift.ToolbarItemGroup placement="topBarLeading">
-            {wide ? null : <Swift.Slot width={LOGO_SLOT_WIDTH} height={TOOLBAR_SLOT_SIZE}>{logoMenu}</Swift.Slot>}
-            <Swift.Button label="New Chat" systemImage="square.and.pencil" onPress={handleCreateSessionShortcut} />
-          </Swift.ToolbarItemGroup>
-          <Swift.ToolbarItemGroup placement="topBarTrailing">
-            <Swift.Button
-              testID="overview-owner-status-button"
-              label={statusLabel}
-              systemImage={statusSymbol}
-              onPress={openOwnerStatus}
-            />
-            <Swift.Button label="Saved" systemImage="bookmark" onPress={openSaved} />
-            <Swift.Button testID="overview-settings-button" label="Settings" systemImage="gearshape" onPress={openSettings} />
-            <Swift.Slot width={TOOLBAR_SLOT_SIZE} height={TOOLBAR_SLOT_SIZE}>{workspaceFilter}</Swift.Slot>
-            {listMoreMenu}
-          </Swift.ToolbarItemGroup>
-        </Swift.Toolbar.Content>
-      </Swift.Toolbar>
-    ) : null,
-    [detailShown, handleCreateSessionShortcut, listMoreMenu, logoMenu, openOwnerStatus, openSaved, openSettings, statusLabel, statusSymbol, wide, workspaceFilter],
-  )
   // held on the board's inputs: the bars drive the insets, and the board and
   // pill only rebuild when their own props move, not on each tick.
   const demoBanner = useCallback((top: number) =>
@@ -2172,7 +2140,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
           <span {...demoModeLabel}>Demo Workspace</span>
           <Swift.Button
             testID="demo-banner-pair"
-            label="Connect Mac"
+            label="Connect"
             swiftStyle={DEMO_PAIR_BUTTON}
             onPress={() => openConnect('scan')}
           />
@@ -2282,12 +2250,12 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
                       : compactHeader
                       ? (chromeTopHeader
                           ? bars.safeTop + (demoMode ? DEMO_BANNER_INSET : 0)
-                          : (wide ? Math.max(0, bars.top - 54) : windowTopInset) + (demoMode ? DEMO_BANNER_INSET : 0))
+                          : Math.max(0, bars.top - NAV_BAR_HEIGHT) + (demoMode ? DEMO_BANNER_INSET : 0))
                       : bars.top + (demoMode ? DEMO_BANNER_INSET : 0),
-                    bars.bottom + (isChrome ? 74 : 0),
+                    bars.bottom + dockInset + (isChrome ? 74 : 0),
                     hardwareSkin ? 'transparent' : (dark ? '#000000' : '#ffffff'),
-                    compactHeader && !retroHeader ? inlineLogoHeader : undefined,
-                    compactHeader && !retroHeader ? 58 : 0,
+                    detailShown ? feedCards : compactHeader && !retroHeader ? homeHeader : undefined,
+                    detailShown ? FEED_CARD_ROW_HEIGHT : compactHeader && !retroHeader ? LOGO_ROW_HEIGHT + FEED_CARD_ROW_HEIGHT : 0,
                   )}
                 </OverviewSidebarRowsContext>
               </div>
@@ -2298,67 +2266,39 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
         </BarInsets>
       </UI.SafeArea.Provider>
     ),
-    [barFocused, chromeTopHeader, cloudPill, compactHeader, dark, demoBanner, hardwareSkin, inlineLogoHeader, isChrome, openOwnerStatus, openSaved, openSettings, renderBoard, retroHeader, statusLabel, statusSymbol, wide, windowTopInset, workspaceFilter]
+    [barFocused, chromeTopHeader, cloudPill, compactHeader, dark, demoBanner, detailShown, feedCards, hardwareSkin, homeHeader, isChrome, openOwnerStatus, openSaved, openSettings, renderBoard, retroHeader, statusLabel, statusSymbol, wide, dockInset, workspaceFilter]
   )
   const detailActive = isFocused && wideChatController !== undefined
-  // held: the split view wrapper re-renders its native view on each new element,
-  // so a tick must not hand it one unless its own props moved.
-  const shellSplit = useMemo(
-    () => detailShown ? (
-      <Swift.NavigationSplitView
-        style={SHELL_SPLIT}
-        columnVisibility={columnVisibility}
-        onColumnVisibilityChange={handleColumnVisibility}
-        preferredCompactColumn="sidebar"
-      >
-        <Swift.NavigationSplitView.Sidebar
-          swiftStyle={{
-            // no title: the tab names the page, and the bar's six controls fill it.
-            navigationBarTitleDisplayMode: 'inline',
-            // the column hosts the board inside the safe area unless told not to.
-            ignoresSafeAreaWithSafeAreaRegions: 'container',
-            // the field's focus stays native: echoing it through react raced the
-            // system's own focus changes (a menu taking first responder) and
-            // opened and closed the field over and over.
-            searchable: { value: searchText, onChange: setSearchText },
-            // the bar and the search field were two rows. the
-            // system's minimized search is one button in the bar that opens the
-            // field in place.
-            searchToolbarBehavior: 'minimize',
-          }}
-        >
-          {listToolbar}
-          {/* the column runs the board under its translucent bars. its own provider
-              reads the bars' insets off the hosting view, so the rows start below
-              them and scroll beneath, and stay clear of the Duo's side column.
-              it fills the column absolutely: flex 1 under the column's absolute
-              slot grew to the content height, leaving the list nothing to scroll. */}
-          {boardColumn}
-        </Swift.NavigationSplitView.Sidebar>
-        <Swift.NavigationSplitView.Detail swiftStyle={focusedChatBarStyle(wideChatController)}>
-          {focusedChatToolbar(wideChatController)}
-          <FocusedChatDetail chat={wideChatController} active={detailActive} />
-        </Swift.NavigationSplitView.Detail>
-      </Swift.NavigationSplitView>
-    ) : null,
-    [boardColumn, columnVisibility, detailActive, detailShown, handleColumnVisibility, listToolbar, searchText, setSearchText, wideChatController]
-  )
+  useLayoutEffect(() => {
+    setChatBeside({
+      chat: wideChatController,
+      voice: chatVoice,
+      active: detailActive,
+      columns: detailShown && (columnVisibility !== 'automatic' || wide) ? columnVisibility : 'detailOnly',
+      onColumns: handleColumnVisibility,
+      onShowList: detailShown && !wide ? showList : undefined,
+    })
+  }, [chatVoice, columnVisibility, detailActive, detailShown, handleColumnVisibility, showList, wide, wideChatController])
 
   return (
     <AgentPauseProvider cards={cards}>
       <Stack.Screen options={headerOptions} />
       <div {...overviewScreen} data-testid="mobile-overview-screen" style={{ backgroundColor: paneBg }}>
-        {showOnboarding ? (
-          <OnboardingView
-            initialStep={onboardingStep}
+        {nextOnboardingStage ? (
+          <OnboardingFlow
+            stage={nextOnboardingStage}
             onScanQr={() => openConnect('scan')}
             onManualConnect={() => openConnect('manual')}
             onExploreDemo={enterDemoMode}
+            onStart={({ folder, agent }) => openLaunchSheet({ mode: 'new', checkout: true, folder, agent })}
             onReady={hideOnboardingSplash}
           />
         ) : (
           <>
-            {detailShown ? shellSplit : boardColumn}
+            {boardColumn}
+            <UI.SafeArea.Provider style={columnMeasure}>
+              <DockSheetColumn shown={listShown} />
+            </UI.SafeArea.Provider>
 
             {/* the dictation bar hangs over the composer, so it lives on the screen
                 itself: inside the board pane it would be clipped at the seam, which
@@ -2396,7 +2336,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
           targets={spawnTargets}
           onOpenLaunched={openPendingChat}
           onStopSource={(commands, id, rows) => {
-            void stopSessionWithFeedback(commands, id, rows, openCloseReason)
+            void closeSessions(commands, [id], rows, openCloseReason)
           }}
         />
 
@@ -2406,7 +2346,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
           <FleetSheet
             key={fleetPanel}
             panel={fleetPanel}
-            lanes={slotLanes}
+            lanes={staffedLanes}
             sessions={sessionRows}
             preferredSessionId={effectiveTargetId ?? defaultChat.sessionId}
             preferredMachineId={effectiveSession?.machine_id ?? undefined}
@@ -2414,25 +2354,7 @@ const OverviewScreenContent = memo(function OverviewScreenContent({
             onOpenSession={onOpenSession}
           />
         ) : null}
-        {slotLane && slotsEditor ? (
-          <SlotsSheet
-            key={slotsEditor.visit}
-            lane={slotLane}
-            tasks={slotTasks}
-            sessions={sessionRows}
-            seatNumber={slotsEditor.seatNumber}
-            open={slotsEditor.open}
-            onClose={closeSlotsEditor}
-            onOpenTask={(id) => {
-              closeSlotsEditor()
-              openTask(id)
-            }}
-            onOpenSession={(id) => {
-              closeSlotsEditor()
-              onOpenSession(id)
-            }}
-          />
-        ) : null}
+        <SnoozeSheet {...attention.snoozeSheet} />
       </div>
     </AgentPauseProvider>
   )
@@ -2443,21 +2365,17 @@ const DEMO_BANNER_INSET = 46
 const DEMO_PAIR_BUTTON = { buttonStyle: 'borderedProminent', controlSize: 'small', tint: systemColor.systemBlue } as const
 const DEMO_EXIT_BUTTON = { buttonStyle: 'plain', controlSize: 'small', foregroundStyle: systemColor.secondaryLabel } as const
 
-type SplitVisibility = NonNullable<ComponentProps<typeof Swift.NavigationSplitView>['columnVisibility']>
+// how long after hiding the list a closing Duo can take to send the app away
+const FOLD_LEAVE_MS = 1500
+const columnMeasure = { ...overlayAbsoluteFill, pointerEvents: 'none' } as const
+type SplitVisibility = Parameters<typeof changeChatColumns>[0]
 // a menu trigger hosted in the shell's toolbar, square like the system's own items.
 // the native sidebar's selected cell: secondarySystemFill in a rounded rect
 // inset from the column edges (DuoReference capture), here level with the
 // group headers so the capsule and its title line up with them. a two-line
 // row keeps a gentler corner; the capsule reads only on the shorter child row.
-const CLOSE_GRACE_MS = 2_500
 const STUCK: OverviewCardMarks = { isStuck: true }
 const PARKED: OverviewCardMarks = { isParked: true }
-
-function withoutId(ids: ReadonlySet<string>, id: string) {
-  const next = new Set(ids)
-  next.delete(id)
-  return next
-}
 
 // an iPad split's sidebar marks its selected row as a native sidebar does: an inset rounded fill
 const SPLIT_SIDEBAR_ROWS = {
@@ -2469,7 +2387,7 @@ const SPLIT_SIDEBAR_ROWS = {
 // a phone list marks no selected row, so its text runs at the system's 16 point margin
 const PHONE_SIDEBAR_ROWS = { ...SPLIT_SIDEBAR_ROWS, inset: 8 }
 const TOOLBAR_SLOT_SIZE = 36
-const SHELL_SPLIT = { flex: 1 }
+const NAV_BAR_HEIGHT = 54
 
 const logoImage = style({ display: 'block', width: 30, height: 20, objectFit: 'contain' })
 const logoUpdating = style(logoImage, { opacity: 0.45 })

@@ -26,7 +26,7 @@ pub fn run(request: ShareRequest) -> Result<i32> {
             options,
             thread,
             timeout,
-            no_wait,
+            wait,
             json,
         } => create(ShareCreate {
             session,
@@ -37,7 +37,7 @@ pub fn run(request: ShareRequest) -> Result<i32> {
             options,
             thread,
             timeout,
-            no_wait,
+            wait,
             json,
         }),
         ShareRequest::List { limit, json } => list(limit, json),
@@ -101,7 +101,7 @@ struct ShareCreate {
     options: Vec<String>,
     thread: Option<String>,
     timeout: u64,
-    no_wait: bool,
+    wait: bool,
     json: bool,
 }
 
@@ -115,13 +115,14 @@ fn create(request: ShareCreate) -> Result<i32> {
         options,
         thread,
         timeout,
-        no_wait,
+        wait,
         json,
     } = request;
     if message.as_deref().is_some_and(|m| m.trim().is_empty()) {
         bail!("--message is empty; pass the text to share or omit -m");
     }
     if let Some(question) = question {
+        let question = crate::redaction::strip_typed("tm share", question);
         crate::commands::inbox::validate_new_question(&question)?;
         let mut payload = crate::inbox::InboxPayload::default();
         let mut session_id = None;
@@ -169,7 +170,7 @@ fn create(request: ShareCreate) -> Result<i32> {
                 options,
                 thread,
                 timeout_seconds: timeout,
-                no_wait,
+                wait,
                 json,
             },
             body,
@@ -1077,7 +1078,6 @@ mod tests {
             "Ship the build?",
             "--option",
             "Ship",
-            "--no-wait",
         ];
         for args in [text.as_slice(), text.as_slice(), question.as_slice()] {
             let crate::cli::Invocation::Share(request) =

@@ -11,6 +11,8 @@ type Task = {
 }
 type Filters = { task?: string; parent?: string; label?: string }
 
+const unfinished = (row: Task) => row.status !== 'done' && row.status !== 'canceled'
+
 function dependencyChains(tasks: Task[], filters: Filters) {
   const { task, parent, label } = filters
   const all = new Map(tasks.map((row) => [row.id, row]))
@@ -28,7 +30,7 @@ function dependencyChains(tasks: Task[], filters: Filters) {
     previousSize = selected.size
     for (const row of tasks) {
       const blockers = row.blocked_by ?? []
-      if (selected.has(row.id)) {
+      if (selected.has(row.id) && unfinished(row)) {
         for (const blocker of blockers) selected.add(blocker)
       }
       if ((task && blockers.some((id) => selected.has(id))) ||
@@ -40,7 +42,7 @@ function dependencyChains(tasks: Task[], filters: Filters) {
 
   const pending = new Map([...selected].sort().flatMap((id) => {
     const row = all.get(id)
-    return row && row.status !== 'done' && row.status !== 'canceled' ? [[id, row]] : []
+    return row && unfinished(row) ? [[id, row]] : []
   }))
   const paths = new Map<string, string[]>()
   const order = []
@@ -92,19 +94,19 @@ export default defineScript({
       task: { type: 'string' },
     },
   },
-  async run(ctx, { args }) {
-    const child = Bun.spawn(['tm', 'task', 'list', '--all', '--json'], {
-      cwd: ctx.cwd,
-      stdout: 'pipe',
-      stderr: 'inherit',
-    })
-    const output = await new Response(child.stdout).text()
-    if (await child.exited) throw new Error('task dependency snapshot is incomplete')
-    const tasks: Task[] = JSON.parse(output)
-    return dependencyChains(tasks, {
+  hostCalls: ['shell'],
+  async run(_ctx, { args, sh }) {
+    const filters = {
       label: typeof args.label === 'string' ? args.label : undefined,
       parent: typeof args.parent === 'string' ? args.parent : undefined,
       task: typeof args.task === 'string' ? args.task : undefined,
-    })
+    }
+    if (filters.label && !filters.parent && !filters.task) {
+      const label = filters.label.replaceAll("'", "'\\''")
+      const lane = dependencyChains(JSON.parse(await sh(`tm task list --label='${label}' --json`)), filters)
+      // only a missing prerequisite needs the closed and cross-lane records.
+      if (!lane.order.some(row => row.unresolved.length)) return lane
+    }
+    return dependencyChains(JSON.parse(await sh('tm task list --all --json')), filters)
   },
 })

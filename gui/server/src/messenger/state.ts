@@ -1,5 +1,5 @@
 import { mkdir, open, readFile, rename } from "node:fs/promises";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 
 import { visibleReply } from "./protocol";
 
@@ -25,6 +25,8 @@ export type MessengerRoute = {
   status: "pending" | "accepted" | "completed";
   threadId: string;
   turnId?: string;
+  files?: { name: string; url: string }[];
+  mentionsBot?: boolean;
 };
 
 export type MessengerState = {
@@ -79,18 +81,24 @@ export class MessengerStateStore {
     return store;
   }
 
-  async beginInbound(route: Omit<MessengerRoute, "status">) {
-    const existing = this.state.routes[route.clientMessageId];
-    if (existing) {
-      await this.flush();
-      return existing.status === "pending";
-    }
-    if (this.pendingInboundRoutes().length >= MAX_ROUTES)
+  async beginInbound(...routes: Omit<MessengerRoute, "status">[]) {
+    const fresh = routes.filter((r) => !this.state.routes[r.clientMessageId]);
+    if (fresh.length && this.pendingInboundRoutes().length + fresh.length > MAX_ROUTES)
       throw new Error("messenger pending queue is full");
-    this.state.routes[route.clientMessageId] = { ...route, status: "pending" };
-    this.prune(Date.now());
+    for (const route of fresh) this.state.routes[route.clientMessageId] = { ...route, status: "pending" };
+    if (fresh.length) this.prune(Date.now());
     await this.flush();
-    return true;
+    return routes.some((r) => this.pendingInbound(r.clientMessageId));
+  }
+
+  async postedThreads(): Promise<Record<string, number>> {
+    const path = join(dirname(this.path), "messenger-threads.json");
+    try {
+      return JSON.parse(await readFile(path, "utf8"));
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      return {};
+    }
   }
 
   async acceptInbound(clientMessageId: string, receipt?: string) {
@@ -109,10 +117,10 @@ export class MessengerStateStore {
     await this.flush();
   }
 
-  async migrateBindings(references: Map<string, string>) {
-    for (const route of Object.values(this.state.routes)) {
-      if (route.status !== "completed" && !route.sessionReference) route.sessionReference = references.get(route.accountId);
-    }
+  async assignInbound(clientMessageId: string, sessionReference: string) {
+    const route = this.state.routes[clientMessageId];
+    if (!route || route.status !== "pending") throw new Error("route is not pending");
+    route.sessionReference = sessionReference;
     await this.flush();
   }
 

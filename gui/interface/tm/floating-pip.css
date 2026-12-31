@@ -8,11 +8,22 @@
 
 .tm-pip-backdrop {
   position: absolute;
-  top: 0;
-  bottom: 0;
+  inset: 0;
   z-index: 1;
   background: #000;
   pointer-events: none;
+}
+
+.tm-pip-floor {
+  position: absolute;
+  inset: 0;
+  overflow-y: scroll;
+  scrollbar-width: none;
+  touch-action: none;
+}
+
+.tm-pip-floor > div {
+  height: calc(100% + 1px);
 }
 
 .tm-pip-dismiss {
@@ -62,11 +73,7 @@
 }
 
 .tm-pip-shadow {
-  box-shadow: 0 8px 18px rgba(0, 0, 0, 0.18);
-}
-
-.tm-pip-shadow-inline {
-  box-shadow: 0 2px 6px light-dark(rgba(0, 0, 0, 0.08), rgba(0, 0, 0, 0.22));
+  box-shadow: 0 9px 18px light-dark(rgba(0, 0, 0, 0.135), rgba(0, 0, 0, 0.18));
 }
 
 .tm-pip-sheet-header {

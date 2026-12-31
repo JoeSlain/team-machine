@@ -1,11 +1,10 @@
+import type { ChatFilters } from './chatFacets'
 import type { OverviewCard as OverviewCardModel } from './overviewModel'
 import type { MenuAction } from './menuActions'
 import type { SessionRow } from '~/features/tm/zeroSchema'
 import type { ReactNode, RefObject } from 'react'
 import type { VirtualListProps } from 'one'
 import type { Value } from 'one/values'
-import type { LaneSlots } from '~/features/tasks/taskSlots'
-import type { OverviewRowTitle } from './overviewTitlePref'
 import type { PendingReparent } from './mobile/multiSelection'
 import type { ShadowScheme } from './style'
 import type { AttentionEntry, AttentionKind } from './needsAttention'
@@ -29,6 +28,8 @@ export type OverviewGridProps = {
   // the session the chat pane shows. it differs from the highlighted row only
   // when nothing is selected and the pane shows the configured default chat.
   chatTargetSessionId?: string
+  // a pick changes the chat beside the list instead of pushing one
+  chatBesideList?: boolean
   centerSessionRequest?: { sessionId: string; token: number; direction?: 'up' | 'down' }
   onSelectSession?: (sessionId: string) => void
   onDoubleTapSession?: (sessionId: string) => void
@@ -56,10 +57,9 @@ export type OverviewGridProps = {
   // contentInset, which extends the reachable scroll range upward by exactly
   // the hidden amount instead of shifting the content.
   clippedTop?: number
-  filter?: string
+  filters?: ChatFilters
+  onClearFilters?: () => void
   searchQuery?: string
-  onFilterChange?: (id: string) => void
-  hideFilterRow?: boolean
   onScrollY?: (y: number, dragging?: boolean) => void
   active?: boolean
   orderResetKey?: string | number
@@ -76,12 +76,9 @@ export type OverviewGridProps = {
   emptyProjects?: readonly OverviewEmptyProject[]
   // workspace keys whose project has a launchable tree; only those headers offer +
   launchableWorkspaceKeys?: ReadonlySet<string>
-  selectedMachineIds?: readonly string[]
   // publish visible session order so a pushed chat's right-edge swipe walks
   // the exact main list the user came from.
   publishMainOrder?: boolean
-  slotLanes?: readonly LaneSlots[]
-  onConfigureSlots?: (laneId: string, seatNumber?: number) => void
   // sessions that need the person, drawn as a section above the groups
   attention?: readonly AttentionEntry[]
 }
@@ -91,12 +88,17 @@ export type OverviewAdminRowProps = {
   retro?: boolean
   childrenCollapsed?: boolean
   onToggleChildren?: (sessionId: string) => void
+  // how many sessions sit under the row
+  childCount?: number
+  // why a session folded away under the row needs the person
+  needs?: string
   // the session's shell jobs, summarized for its accessory line.
   jobs?: string
   // the session needs the person and the board marks it in place
   attentionMark?: AttentionKind
   // the row is the session's copy in Needs attention, which says why
   attention?: AttentionKind
+  showProject?: boolean
   selected?: boolean
   // the row is the chat pane's session, so its menu swaps chat and terminal.
   chatTarget?: boolean
@@ -112,11 +114,11 @@ export type OverviewAdminRowProps = {
   listHandlesSelection?: boolean
   multiSelecting?: boolean
   pendingReparent?: PendingReparent | null
-  rowTitle?: OverviewRowTitle
   scheme?: ShadowScheme
 }
 
 export type OverviewListGroupItem = {
+  topPadding?: number
   collapsed?: boolean
   // the rows a collapsed group hides
   count?: number
@@ -131,35 +133,29 @@ export type OverviewListGroupItem = {
   // to open the new-chat sheet. kept apart from the display id: an agent
   // section's id names the section, which no spawn target is keyed on.
   workspaceGroupKey: string
+  // the person who shares this project, on a group from another Team Machine
+  owner?: string
 }
 
-export type OverviewListSlotItem = {
-  type: 'slot'
+// a chat another person shares, or the state of the link to them
+export type OverviewListSharedItem = {
+  type: 'shared'
   id: string
-  laneId: string
-  number: number
-  // its lead's depth plus one, so it sits on the lead's child column
-  depth: number
-  title?: string
+  device: string
+  title: string
   detail?: string
-  paused?: boolean
-  pausedCount?: number
-  group?: string
-  effort?: string
-  // open seats after this one
-  more: number
-}
-
-export type OverviewListSpacerItem = {
-  type: 'spacer'
-  id: string
-  height: number
+  target?: string
+  retry?: boolean
 }
 
 export type OverviewListCardItem = {
   type: 'card'
   card: OverviewCardModel
   hasChildren?: boolean
+  childCount?: number
+  needs?: string
+  // the sessions folded away under the row, until the board has read what they need
+  folded?: OverviewCardModel[]
   childrenCollapsed?: boolean
   // the session's shell jobs, summarized for its accessory line.
   jobs?: string
@@ -169,12 +165,19 @@ export type OverviewListCardItem = {
   attention?: AttentionKind
   // the row itself needs the person, shown in place of the section
   attentionMark?: AttentionKind
+  // the group above says a status, so the row names its project
+  showProject?: boolean
 }
 
 export type OverviewListChildItem = {
   type: 'child'
   card: OverviewCardModel
+  // its root is a bot, whose name starts past its icon
+  underBot?: boolean
   hasChildren?: boolean
+  childCount?: number
+  needs?: string
+  folded?: OverviewCardModel[]
   childrenCollapsed?: boolean
   depth: number
   jobs?: string
@@ -211,8 +214,7 @@ export type OverviewListWorkflowItem = {
 
 export type OverviewListItem =
   | OverviewListGroupItem
-  | OverviewListSpacerItem
   | OverviewListCardItem
   | OverviewListChildItem
   | OverviewListWorkflowItem
-  | OverviewListSlotItem
+  | OverviewListSharedItem

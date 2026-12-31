@@ -4,24 +4,11 @@ import RoyalVNCKit
 import Security
 
 enum ScreenShareConnection {
-  static func resolve(_ name: String) -> String? {
-    var hints = addrinfo()
-    hints.ai_flags = AI_DEFAULT
-    hints.ai_family = AF_UNSPEC
-    hints.ai_socktype = SOCK_STREAM
-    var list: UnsafeMutablePointer<addrinfo>?
-    guard getaddrinfo(name, nil, &hints, &list) == 0, let first = list else { return nil }
-    defer { freeaddrinfo(list) }
-    var buffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-    guard getnameinfo(first.pointee.ai_addr, first.pointee.ai_addrlen, &buffer, socklen_t(buffer.count), nil, 0, NI_NUMERICHOST) == 0 else { return nil }
-    return String(cString: buffer)
-  }
-
-  static func make(address: String, displayLink: Bool, scalesToFit: Bool = false) -> VNCConnection {
+  static func make(_ endpoint: ScreenShareTunnel.Endpoint, displayLink: Bool, scalesToFit: Bool = false) -> VNCConnection {
     let settings = VNCConnection.Settings(
       isDebugLoggingEnabled: false,
-      hostname: address,
-      port: 5900,
+      hostname: endpoint.host,
+      port: endpoint.port,
       isShared: true,
       isScalingEnabled: scalesToFit,
       useDisplayLink: displayLink,
@@ -42,13 +29,42 @@ struct ScreenShareCredential: Codable {
 enum ScreenShareKeychain {
   private static let service = "team-machine.screen-share"
 
-  static func read(host: String, context: LAContext) -> ScreenShareCredential? {
+  // the login just typed, for the attempt that follows it: typing it already proved
+  // who is there, so that attempt does not ask for touch id or face id as well.
+  @MainActor private static var typed: (host: String, credential: ScreenShareCredential)?
+
+  @MainActor static func takeTyped(host: String) -> ScreenShareCredential? {
+    defer { typed = nil }
+    return typed?.host == host ? typed?.credential : nil
+  }
+
+  @MainActor static func keepTyped(host: String, credential: ScreenShareCredential) {
+    typed = (host, credential)
+  }
+
+  // whether a login is saved, without asking anyone to unlock it.
+  static func hasSaved(host: String) -> Bool {
+    let context = LAContext()
+    context.interactionNotAllowed = true
+    var query = item(for: host)
+    query[kSecUseAuthenticationContext as String] = context
+    return SecItemCopyMatching(query as CFDictionary, nil) != errSecItemNotFound
+  }
+
+  // nil only when this host has no saved login; any other keychain failure throws, so it
+  // shows as an error instead of asking for the login again.
+  static func read(host: String, context: LAContext) throws -> ScreenShareCredential? {
     var query = item(for: host)
     query[kSecReturnData as String] = true
     query[kSecUseAuthenticationContext as String] = context
     var result: AnyObject?
-    guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess, let data = result as? Data else { return nil }
-    return try? JSONDecoder().decode(ScreenShareCredential.self, from: data)
+    let status = SecItemCopyMatching(query as CFDictionary, &result)
+    if status == errSecItemNotFound { return nil }
+    guard status == errSecSuccess, let data = result as? Data else {
+      let message = SecCopyErrorMessageString(status, nil) as String? ?? "keychain error \(status)"
+      throw NSError(domain: NSOSStatusErrorDomain, code: Int(status), userInfo: [NSLocalizedDescriptionKey: message])
+    }
+    return try JSONDecoder().decode(ScreenShareCredential.self, from: data)
   }
 
   static func save(host: String, credential: ScreenShareCredential) throws {

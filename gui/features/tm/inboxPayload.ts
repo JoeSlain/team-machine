@@ -41,11 +41,13 @@ export type InboxPayload = {
   /// a status-board item can be traced back across replacements.
   readonly replace_key?: string
   /// `question` items: whether a caller is still parked waiting on the answer.
-  /// `tm session inbox ask --no-wait` and a wait that timed out write `false`; absent means
-  /// yes, which is what an ordinary `tm session inbox ask` writes. A question nobody is
-  /// waiting on stops pinning itself above the fold.
+  /// only `--wait` writes `true`; the answer reaches the session's chat either way.
   readonly awaiting_answer?: boolean
-  /// `tm app secret <name>` questions: the phone answers with the named password
-  /// sealed to this one-time base64url X25519 key (features/tm/secrets).
-  readonly secret_request?: { readonly name: string; readonly public_key: string }
+  /// `tm app secret <name>` questions: the app answers with the value sealed to
+  /// this one-time base64url X25519 key (features/tm/secrets). `url` is a
+  /// sign-in or setup page.
+  readonly secret_request?: { readonly name: string; readonly public_key: string; readonly url?: string }
+  /// `tm app secret <name> --show`: the value stays on the posting machine,
+  /// fetched on demand by this item's id until `expires_at_ms`.
+  readonly secret_shown?: { readonly name: string; readonly url?: string; readonly expires_at_ms: number }
 }

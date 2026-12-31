@@ -88,6 +88,7 @@ impl Turn {
             Activity::ToolCall { .. }
             | Activity::FileChange { .. }
             | Activity::SessionDiff { .. }
+            | Activity::Plan { .. }
             | Activity::Question { .. } => true,
             Activity::AssistantMessage { text, .. } => !text.trim().is_empty(),
             Activity::ModelUsage { usage, .. } => usage.output_tokens > 0,
@@ -447,6 +448,9 @@ pub struct ChangeSetFile {
 pub struct CommitDiffResponse {
     pub sha: String,
     pub subject: String,
+    // Team Machine sessions its trailers name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<String>,
     pub repo_root: String,
     pub files: Vec<ChangeSetFile>,
 }
@@ -467,12 +471,15 @@ pub enum TimelineRole {
 #[serde(rename_all = "snake_case")]
 pub enum TimelineKind {
     Message,
+    /// an agent's progress note between its steps.
+    Note,
     ToolCall,
     ActivityGroup,
     Share,
     Notice,
     FileChange,
     Question,
+    Plan,
     SessionDiff,
     TurnMarker,
 }
@@ -480,10 +487,15 @@ pub enum TimelineKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct TimelineActivityItem {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub call_id: Option<String>,
     pub kind: String,
     pub title: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body: Option<String>,
+    /// what the agent says this call does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub status: Option<String>,
     pub ts_ms: u64,
@@ -528,6 +540,8 @@ pub struct TimelineEntry {
     pub tool_call_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub options: Option<Vec<crate::activity::QuestionOption>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<Vec<crate::activity::PlanStep>>,
     /// Turn trigger or end status for `TurnMarker` entries.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub marker: Option<String>,
@@ -843,6 +857,7 @@ pub(crate) fn empty_entry(seq: u64, ts_ms: u64) -> TimelineEntry {
         deletions: None,
         tool_call_id: None,
         options: None,
+        steps: None,
         marker: None,
         activity_count: None,
         activity_summary: None,
@@ -868,6 +883,12 @@ fn timeline_entry_for_activity(
             model: model.clone(),
             ..base
         }),
+        Activity::Note { text } => Some(TimelineEntry {
+            role: TimelineRole::Assistant,
+            kind: TimelineKind::Note,
+            text: Some(text.clone()),
+            ..base
+        }),
         Activity::ModelUsage { .. } => None,
         Activity::UserMessage {
             text, message_id, ..
@@ -884,6 +905,7 @@ fn timeline_entry_for_activity(
             args_preview,
             status,
             result,
+            description,
         } => {
             if crate::activity::is_question_tool(tool) {
                 if let Some(question) =
@@ -899,9 +921,13 @@ fn timeline_entry_for_activity(
                 }
                 return None;
             }
+            if let Some(steps) = crate::activity::plan_tool_steps(tool, args_preview) {
+                return Some(plan_entry(base, steps));
+            }
             Some(TimelineEntry {
                 role: TimelineRole::Tool,
                 kind: TimelineKind::ToolCall,
+                text: description.clone(),
                 tool_call_id: call_id.clone(),
                 tool: Some(tool.clone()),
                 args_preview: Some(args_preview.clone()),
@@ -938,6 +964,7 @@ fn timeline_entry_for_activity(
             tool_call_id: tool_call_id.clone(),
             ..base
         }),
+        Activity::Plan { steps } => Some(plan_entry(base, steps.clone())),
         Activity::SessionDiff { .. } => Some(TimelineEntry {
             role: TimelineRole::File,
             kind: TimelineKind::SessionDiff,
@@ -945,6 +972,20 @@ fn timeline_entry_for_activity(
         }),
         // harness already shows its own error banner
         Activity::AccountQuotaRefusal { .. } => None,
+    }
+}
+
+// a turn has one list, so each restatement carries the id of the row it updates.
+fn plan_entry(base: TimelineEntry, steps: Vec<crate::activity::PlanStep>) -> TimelineEntry {
+    TimelineEntry {
+        id: match &base.turn_id {
+            Some(turn_id) => format!("plan:{turn_id}"),
+            None => base.id,
+        },
+        role: TimelineRole::Tool,
+        kind: TimelineKind::Plan,
+        steps: Some(steps),
+        ..base
     }
 }
 
@@ -1301,7 +1342,7 @@ pub(crate) fn worktree_target_change_set(
         return worktree_change_set(worktree_id, path, patches, selected_path);
     };
     let head = if committed_only {
-        Some(crate::git::head_fresh(&repo).context("checkout has no commit")?)
+        Some(crate::git::head(&repo).context("checkout has no commit")?)
     } else {
         None
     };
@@ -1334,7 +1375,7 @@ pub(crate) fn worktree_target_change_set(
         turn_id: None,
         scope: ChangeSetScope::WorkingTree,
         base: Some(base),
-        head: head.or_else(|| crate::git::head_fresh(&repo)),
+        head: head.or_else(|| crate::git::head(&repo)),
         files,
     })
 }
@@ -1492,7 +1533,7 @@ fn resolve_target_base(repo: &Path, target_branch: Option<&str>) -> Option<Strin
             }
         }
     }
-    crate::git::head_fresh(repo)
+    crate::git::head(repo)
 }
 
 #[derive(Debug, Clone)]
@@ -1624,7 +1665,7 @@ pub(crate) fn build_commit_diff_from(
 ) -> Result<CommitDiffResponse> {
     let output = git(&[
         "show",
-        "--format=tformat:%H%x00%s",
+        "--format=tformat:%H%x00%(trailers:key=Team-Machine-Session,valueonly,separator=%x2C)%x00%s",
         "--diff-merges=first-parent",
         "--root",
         "--raw",
@@ -1643,6 +1684,7 @@ pub(crate) fn build_commit_diff_from(
         "--",
     ])?;
     let (sha, rest) = output.split_once('\0').context("missing commit SHA")?;
+    let (sessions, rest) = rest.split_once('\0').context("missing commit trailers")?;
     let (subject, diff) = rest.split_once('\0').context("missing commit subject")?;
     let files = if diff.is_empty() {
         Vec::new()
@@ -1653,6 +1695,12 @@ pub(crate) fn build_commit_diff_from(
     Ok(CommitDiffResponse {
         sha: sha.into(),
         subject: subject.into(),
+        sessions: sessions
+            .split(',')
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(Into::into)
+            .collect(),
         repo_root: repo_root.to_string_lossy().into_owned(),
         files,
     })
@@ -2385,6 +2433,7 @@ mod tests {
                 args_preview: "ls".into(),
                 status: ToolStatus::Running,
                 result: None,
+                description: None,
             },
         }
     }
@@ -2558,10 +2607,15 @@ mod tests {
         .unwrap();
         std::fs::write(repo.join("binary"), b"\0\x01\x02").unwrap();
         run(&["add", "-A"]);
-        run(&["commit", "-qm", "mixed changes"]);
+        run(&[
+            "commit",
+            "-qm",
+            "mixed changes\n\nTeam-Machine-Session: m1\nTeam-Machine-Session: m2",
+        ]);
 
         let diff = build_commit_diff(repo, "HEAD").unwrap();
         assert_eq!(diff.subject, "mixed changes");
+        assert_eq!(diff.sessions, ["m1", "m2"]);
         assert_eq!(diff.files.len(), 3);
         for (file, path, status, pathspecs) in [
             (
@@ -2683,6 +2737,7 @@ mod tests {
             provider_limit_wedge: None,
             awaiting_since_ms: None,
             latest_summary: None,
+            last_error: None,
             activity_status: None,
             last_action: None,
             last_action_ts_ms: None,

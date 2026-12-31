@@ -37,7 +37,7 @@ Shipped defaults cover the whole tree. Drop a file at the same path to override 
 
 ## Private and self-hosted
 
-Nothing leaves your local network by default. For access away from home, connect through your own Cloudflare account with end-to-end encryption so transcripts, tasks and commands stay unreadable outside your machines.
+Nothing leaves your local network by default. Away from home, connect over [Tailscale](/guides/reach-your-phone-away-from-home) or through your own Cloudflare account. The Cloudflare relay is end-to-end encrypted, so your tasks and commands stay unreadable outside your machines.
 
 ## Start in two minutes
 

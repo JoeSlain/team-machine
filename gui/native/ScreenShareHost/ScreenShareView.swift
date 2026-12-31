@@ -2,17 +2,23 @@ import LocalAuthentication
 import RoyalVNCKit
 import UIKit
 
-// a fleet mac's screen over apple screen sharing (rfb on 5900, reached across the
-// tailnet). every connect passes face id first, and the mac account login it signs
-// in with lives in the keychain behind that same check, so a stolen unlocked phone
-// still cannot open a screen. the login goes to the mac through apple's own
-// account authentication (rfb security type 30), never the short legacy vnc
-// password.
+// a fleet mac's screen over apple screen sharing (rfb on 5900), reached directly or
+// through the fleet daemon this app is connected to. every connect passes face id first, and the
+// mac account login it signs in with lives in the keychain behind that same check, so
+// a stolen unlocked phone still cannot open a screen. the login goes to the mac
+// through apple's own account authentication (rfb security type 30), never the short
+// legacy vnc password.
 public final class ScreenShareView: UIView, VNCConnectionDelegate, UIScrollViewDelegate, UIKeyInput {
   public var onStatus: ((String, String?) -> Void)?
   public var onZoom: ((Bool) -> Void)?
 
   private var host = ""
+  // the daemon socket that carries this mac's screen; the host label keys the saved
+  // login and names the machine.
+  private var tunnelURL = ""
+  private var address = ""
+  private var route = ""
+  private var tunnel: ScreenShareTunnel?
   private var attempt = 0
   private var connection: VNCConnection?
   private var credential: ScreenShareCredential?
@@ -24,6 +30,8 @@ public final class ScreenShareView: UIView, VNCConnectionDelegate, UIScrollViewD
   // still deliver nothing, and that must not read as a black screen.
   private var showingPicture = false
   private var renderPending = false
+  private var changedFramebuffer: VNCFramebuffer?
+  private let pictureQueue = DispatchQueue(label: "team-machine.screen-share.picture", qos: .userInitiated)
   private var dragging = false
   // trackpad mode moves the mac's pointer by the finger's motion from anywhere on
   // the phone and clicks where the pointer is; touch mode clicks under the finger.
@@ -104,6 +112,11 @@ public final class ScreenShareView: UIView, VNCConnectionDelegate, UIScrollViewD
     scrollView.zoom(to: CGRect(x: pointer.x - size.width / 2, y: pointer.y - size.height / 2, width: size.width, height: size.height), animated: true)
   }
 
+  public func setRoutes(address: String, tunnelURL: String) {
+    self.address = address
+    self.tunnelURL = tunnelURL
+  }
+
   public func setHost(_ next: String) {
     guard next != host else { return }
     host = next
@@ -134,17 +147,29 @@ public final class ScreenShareView: UIView, VNCConnectionDelegate, UIScrollViewD
   private func restart() {
     disconnect()
     guard window != nil, !host.isEmpty else { return }
-    emit("authenticating")
     let target = host
+    if let typed = ScreenShareKeychain.takeTyped(host: target) {
+      credential = typed
+      return connect(to: target)
+    }
+    guard ScreenShareKeychain.hasSaved(host: target) else { return emit("needsCredential") }
+    emit("authenticating")
     let context = LAContext()
     context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Show the screen of \(target)") { ok, error in
       DispatchQueue.main.async {
         guard self.host == target, self.window != nil else { return }
         guard ok else {
-          self.emit("locked", message: error?.localizedDescription ?? "Face ID did not pass")
+          self.emit("locked", message: error?.localizedDescription ?? "Authentication failed")
           return
         }
-        guard let stored = ScreenShareKeychain.read(host: target, context: context) else {
+        let stored: ScreenShareCredential?
+        do {
+          stored = try ScreenShareKeychain.read(host: target, context: context)
+        } catch {
+          self.emit("error", message: "Could not read the saved login: \(error.localizedDescription)")
+          return
+        }
+        guard let stored else {
           self.emit("needsCredential")
           return
         }
@@ -156,40 +181,30 @@ public final class ScreenShareView: UIView, VNCConnectionDelegate, UIScrollViewD
 
   private func connect(to target: String) {
     emit("connecting")
-    // machines go by their short tailnet names. network.framework does not apply
-    // dns search domains to a single label, so resolve through getaddrinfo, which
-    // does, and hand rfb the address.
-    DispatchQueue.global(qos: .userInitiated).async {
-      let address = Self.resolve(target)
-      DispatchQueue.main.async {
-        guard self.host == target, self.credential != nil else { return }
-        guard let address else {
-          self.emit("error", message: "Could not find \(target) on the tailnet.")
-          return
-        }
-        self.open(address)
+    guard let url = URL(string: tunnelURL) else {
+      emit("error", message: "Not connected to Team Machine.")
+      return
+    }
+    let tunnel = ScreenShareTunnel(url: url, address: address)
+    self.tunnel = tunnel
+    tunnel.open { result in
+      guard self.tunnel === tunnel else { return }
+      switch result {
+      case .success(let endpoint):
+        self.route = endpoint.route
+        self.open(endpoint)
+      case .failure(let failure):
+        self.tunnel = nil
+        self.emit(failure.status, message: failure.message)
       }
     }
   }
 
-  private static func resolve(_ name: String) -> String? {
-    var hints = addrinfo()
-    hints.ai_flags = AI_DEFAULT
-    hints.ai_family = AF_UNSPEC
-    hints.ai_socktype = SOCK_STREAM
-    var list: UnsafeMutablePointer<addrinfo>?
-    guard getaddrinfo(name, nil, &hints, &list) == 0, let first = list else { return nil }
-    defer { freeaddrinfo(list) }
-    var buffer = [CChar](repeating: 0, count: Int(NI_MAXHOST))
-    guard getnameinfo(first.pointee.ai_addr, first.pointee.ai_addrlen, &buffer, socklen_t(buffer.count), nil, 0, NI_NUMERICHOST) == 0 else { return nil }
-    return String(cString: buffer)
-  }
-
-  private func open(_ address: String) {
+  private func open(_ endpoint: ScreenShareTunnel.Endpoint) {
     let settings = VNCConnection.Settings(
       isDebugLoggingEnabled: false,
-      hostname: address,
-      port: 5900,
+      hostname: endpoint.host,
+      port: endpoint.port,
       isShared: true,
       isScalingEnabled: false,
       useDisplayLink: false,
@@ -209,6 +224,8 @@ public final class ScreenShareView: UIView, VNCConnectionDelegate, UIScrollViewD
     resignFirstResponder()
     connection?.disconnect()
     connection = nil
+    tunnel?.close()
+    tunnel = nil
     credential = nil
   }
 
@@ -229,7 +246,7 @@ public final class ScreenShareView: UIView, VNCConnectionDelegate, UIScrollViewD
         self.connection = nil
         switch connectionState.error {
         case let error as VNCError where error.isAuthenticationError:
-          self.emit("error", message: "\(self.host) did not accept this login.")
+          self.emit("error", message: "\(self.host) did not accept this login. Check the account name and password.")
         case let error as VNCError where !error.shouldDisplayToUser:
           self.emit("disconnected")
         case let error?:
@@ -264,21 +281,50 @@ public final class ScreenShareView: UIView, VNCConnectionDelegate, UIScrollViewD
   }
 
   public func connection(_ connection: VNCConnection, didUpdateFramebuffer framebuffer: VNCFramebuffer, x: UInt16, y: UInt16, width: UInt16, height: UInt16) {
-    // updates arrive per rectangle, often many per frame; draw once per main-queue
-    // turn from the whole framebuffer.
+    // updates arrive per rectangle, often many per frame; one picture of the whole
+    // framebuffer is made at a time, and changes during it start the next.
     DispatchQueue.main.async {
-      guard !self.renderPending else { return }
-      self.renderPending = true
+      guard connection === self.connection else { return }
+      self.changedFramebuffer = framebuffer
+      self.drawChanges()
+    }
+  }
+
+  private func drawChanges() {
+    guard !renderPending, let connection, let framebuffer = changedFramebuffer else { return }
+    changedFramebuffer = nil
+    renderPending = true
+    pictureQueue.async {
+      let image = Self.picture(of: framebuffer)
       DispatchQueue.main.async {
         self.renderPending = false
-        guard let image = framebuffer.cgImage else { return }
-        self.imageView.image = UIImage(cgImage: image)
-        if !self.showingPicture {
-          self.showingPicture = true
-          self.emit("connected")
+        if connection === self.connection, let image {
+          self.imageView.image = image
+          if !self.showingPicture {
+            self.showingPicture = true
+            self.emit("connected", message: self.route)
+          }
         }
+        self.drawChanges()
       }
     }
+  }
+
+  // the library's own cgImage goes through core image, which reloads its shader archives
+  // from disk for every picture. the framebuffer is already plain 32-bit bgra.
+  private nonisolated static func picture(of framebuffer: VNCFramebuffer) -> UIImage? {
+    let width = Int(framebuffer.size.width)
+    let height = Int(framebuffer.size.height)
+    guard width > 0, height > 0 else { return nil }
+    return CGContext(
+      data: framebuffer.surfaceAddress,
+      width: width,
+      height: height,
+      bitsPerComponent: 8,
+      bytesPerRow: framebuffer.surfaceByteCount / height,
+      space: CGColorSpaceCreateDeviceRGB(),
+      bitmapInfo: CGImageAlphaInfo.noneSkipFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+    )?.makeImage().flatMap { UIImage(cgImage: $0).preparingForDisplay() }
   }
 
   public func connection(_ connection: VNCConnection, didUpdateCursor cursor: VNCCursor) {
@@ -559,13 +605,42 @@ enum ScreenShareKeychain {
     return query
   }
 
-  static func read(host: String, context: LAContext) -> ScreenShareCredential? {
+  // the login just typed, for the attempt that follows it: typing it already proved
+  // who is there, so that attempt does not ask for touch id or face id as well.
+  @MainActor private static var typed: (host: String, credential: ScreenShareCredential)?
+
+  @MainActor static func takeTyped(host: String) -> ScreenShareCredential? {
+    defer { typed = nil }
+    return typed?.host == host ? typed?.credential : nil
+  }
+
+  @MainActor static func keepTyped(host: String, credential: ScreenShareCredential) {
+    typed = (host, credential)
+  }
+
+  // whether a login is saved, without asking anyone to unlock it.
+  static func hasSaved(host: String) -> Bool {
+    let context = LAContext()
+    context.interactionNotAllowed = true
+    var query = item(for: host)
+    query[kSecUseAuthenticationContext as String] = context
+    return SecItemCopyMatching(query as CFDictionary, nil) != errSecItemNotFound
+  }
+
+  // nil only when this host has no saved login; any other keychain failure throws, so it
+  // shows as an error instead of asking for the login again.
+  static func read(host: String, context: LAContext) throws -> ScreenShareCredential? {
     var query = item(for: host)
     query[kSecReturnData as String] = true
     query[kSecUseAuthenticationContext as String] = context
     var result: AnyObject?
-    guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess, let data = result as? Data else { return nil }
-    return try? JSONDecoder().decode(ScreenShareCredential.self, from: data)
+    let status = SecItemCopyMatching(query as CFDictionary, &result)
+    if status == errSecItemNotFound { return nil }
+    guard status == errSecSuccess, let data = result as? Data else {
+      let message = SecCopyErrorMessageString(status, nil) as String? ?? "keychain error \(status)"
+      throw NSError(domain: NSOSStatusErrorDomain, code: Int(status), userInfo: [NSLocalizedDescriptionKey: message])
+    }
+    return try JSONDecoder().decode(ScreenShareCredential.self, from: data)
   }
 
   static func save(host: String, credential: ScreenShareCredential) throws {

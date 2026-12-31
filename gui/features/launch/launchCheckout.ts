@@ -12,7 +12,6 @@ export type LaunchCheckout = {
   useCurrent: () => void
   useExisting: (id: string) => void
   useFolder: (path: string) => void
-  onFolderChange: (path: string) => void
   onBaseChange: (ref: string) => void
 }
 type CheckoutForm = {
@@ -23,6 +22,9 @@ type CheckoutForm = {
   selectedMachineId?: string
   onCreateTreeChange?: (next: boolean) => void
 }
+
+// a chat that belongs to no project starts in the machine's home folder.
+export const NO_PROJECT = { id: 'folder:none', folder: '~', title: 'No Project' } as const
 
 export function shortRef(ref: string) {
   return ref.replace(/^refs\/(heads|remotes)\//, '')
@@ -49,7 +51,6 @@ export function checkoutSelection({ checkout, createTree }: Pick<CheckoutForm, '
 export function chooseCheckout(form: Pick<CheckoutForm, 'checkout' | 'onCreateTreeChange'>, id: string) {
   const { checkout } = form
   if (id === 'current') checkout.useCurrent()
-  else if (id === 'folder') checkout.useFolder('')
   else if (id === 'new') {
     checkout.useCurrent()
     checkout.onBaseChange(checkout.defaultTree?.branch ? `refs/heads/${checkout.defaultTree.branch}` : 'HEAD')

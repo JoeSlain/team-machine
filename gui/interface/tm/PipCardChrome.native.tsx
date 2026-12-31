@@ -30,21 +30,19 @@ export const pipSheetFill = { position: 'absolute', top: 0, right: 0, bottom: 0,
 export function PipSheetShadow({
   height,
   radius = DECK_SHEET_RADIUS,
-  subtle,
   motion,
 }: {
   height: number
   radius?: number
-  subtle?: boolean
   motion?: MotionStyle
 }) {
-  return (
-    <div
-      className={subtle ? 'tm-pip-sheet tm-pip-shadow-inline' : 'tm-pip-sheet tm-pip-shadow'}
-      style={{ height, borderRadius: radius }}
-      motion={motion}
-    />
-  )
+  return <div className="tm-pip-sheet tm-pip-shadow" style={{ height, borderRadius: radius }} motion={motion} />
+}
+
+// the shadow a card drawn small as a tile casts, for a layer drawn at `scale`
+// so it lands at the tile's size
+export function pipTileShadow(scale: number) {
+  return `0 ${4.4 / scale}px ${12 / scale}px light-dark(rgba(0, 0, 0, 0.15), rgba(0, 0, 0, 0.45))`
 }
 
 export function PipSheetGlass({ children, radius = DECK_SHEET_RADIUS }: { children?: ReactNode; radius?: number }) {
@@ -71,6 +69,7 @@ export const PipDockedHeader = memo(function PipDockedHeader({
     return (
       <div className="tm-pip-deck-header tm-pip-deck-header-compact">
         <div className="tm-pip-deck-title-compact" style={hardware ? { fontFamily: TE_FONT_UI } : undefined}>{text}</div>
+        <div className="tm-pip-deck-detail" style={hardware ? { fontFamily: TE_FONT_MECH, letterSpacing: 0.2 } : undefined}>{subtitle}</div>
         {accessories}
       </div>
     )
@@ -110,7 +109,7 @@ const PipDeckHeaderChipInner = memo(function PipDeckHeaderChipInner({
     const labels = session.machine_id && shortLabel ? { [session.machine_id]: shortLabel } : {}
     return sessionMetaCard(session, sessionDisplayTitle(session), map, labels)
   }, [machine, session, shortLabel])
-  return <SessionRowMeta card={card} showMachineStatus />
+  return <SessionRowMeta card={card} hideDuration />
 })
 
 const PipDeckHeaderChip = memo(function PipDeckHeaderChip({ session }: { session: SessionRow }) {
@@ -158,6 +157,7 @@ export function PipDockClose({
   live,
   color,
   size,
+  reach,
 }: {
   label: string
   onClose: () => void
@@ -165,6 +165,7 @@ export function PipDockClose({
   live: boolean
   color: string
   size: number
+  reach: number
 }) {
   const handleLongPressCloseAll = useStableCallback(() => onCloseAll?.())
   const hasCloseAll = !!onCloseAll
@@ -178,6 +179,7 @@ export function PipDockClose({
       ref={hold}
       className="tm-pip-dock-action"
       data-one-id="pip-dock-close"
+      style={{ '--one-hit-slop-bottom': `${reach}px`, '--one-hit-slop-right': `${reach / 2}px` }}
       role="button"
       aria-label={label}
       aria-description={onCloseAll ? 'Hold to close every card' : undefined}

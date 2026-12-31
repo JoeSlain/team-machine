@@ -33,11 +33,13 @@ pub const HOOK_EVENTS: &[&str] = &[
     "PreToolUse",
     "PostToolUse",
     "PostToolUseFailure",
+    "PermissionRequest",
     "Stop",
     "StopFailure",
     "UserPromptSubmit",
     "Notification",
     "MessageDisplay",
+    "SubagentStop",
 ];
 
 const TRANSCRIPT_POLL_INTERVAL: Duration = Duration::from_millis(50);
@@ -51,24 +53,22 @@ pub fn build_hook_settings(exe: &Path, id: &str, shell_hook: Option<&Path>) -> s
     );
     let mut hooks = serde_json::Map::new();
     for event in HOOK_EVENTS {
-        let mut groups = vec![serde_json::json!({
-            "hooks": [ { "type": "command", "command": command, "timeout": tm_policy::hooks::PROVIDER_WATCHDOG_SECS } ]
-        })];
-        if *event == "PreToolUse"
+        let event_command = if *event == "PreToolUse"
             && let Some(path) = shell_hook
         {
-            groups.push(serde_json::json!({
-                "matcher": "Bash|Monitor",
-                "hooks": [ { "type": "command", "command": shell_hook_command(path) } ]
-            }));
-        }
+            format!(
+                "{command} --shell-hook {}",
+                shell_quote(path.to_string_lossy().as_ref())
+            )
+        } else {
+            command.clone()
+        };
+        let groups = vec![serde_json::json!({
+            "hooks": [ { "type": "command", "command": event_command, "timeout": tm_policy::hooks::PROVIDER_WATCHDOG_SECS } ]
+        })];
         hooks.insert((*event).to_string(), serde_json::Value::Array(groups));
     }
     serde_json::json!({ "hooks": hooks })
-}
-
-pub fn shell_hook_command(path: &Path) -> String {
-    format!("{} hook", shell_quote(path.to_string_lossy().as_ref()))
 }
 
 /// a hook `command` runs through a shell in claude (`--settings`) and codex (`$SHELL -lc`), and the path can contain spaces.
@@ -101,9 +101,24 @@ pub fn cleanup_hook_settings(id: &str) {
     }
 }
 
-/// `tm _harness-hook <id>`: forwards the hook payload to the session's bridge socket and reads back the policy verdict (roles.md §4). a `PreToolUse` block emits claude's `permissionDecision: "deny"`; everything else is observe-only.
-/// fail-open by contract: any error (no bridge, timeout, parse failure) allows the tool and exits 0, bounded by short timeouts.
-pub fn forward_hook_payload(session_id: &str) -> i32 {
+fn bridge_reply(session_id: &str, payload: &[u8]) -> Option<serde_json::Value> {
+    let mut stream = UnixStream::connect(crate::paths::hook_socket_path(session_id).ok()?).ok()?;
+    stream
+        .set_write_timeout(Some(Duration::from_millis(500)))
+        .ok()?;
+    stream
+        .set_read_timeout(Some(Duration::from_secs(
+            tm_policy::hooks::PROVIDER_WATCHDOG_SECS,
+        )))
+        .ok()?;
+    stream.write_all(payload).ok()?;
+    stream.shutdown(Shutdown::Write).ok()?;
+    let mut line = String::new();
+    BufReader::new(&stream).read_line(&mut line).ok()?;
+    serde_json::from_str(&line).ok()
+}
+
+pub fn forward_hook_payload(session_id: &str, shell_hook: Option<&Path>) -> i32 {
     let mut payload = Vec::new();
     if std::io::stdin().read_to_end(&mut payload).is_err() {
         return 0;
@@ -111,51 +126,44 @@ pub fn forward_hook_payload(session_id: &str) -> i32 {
     if payload.is_empty() {
         return 0;
     }
-    if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&payload)
+    let parsed_payload = serde_json::from_slice::<serde_json::Value>(&payload).ok();
+    if let Some(value) = parsed_payload.as_ref()
         && value
             .get("hook_event_name")
             .and_then(serde_json::Value::as_str)
             == Some("PiUsage")
     {
-        if let Err(error) = super::pi_transport::record_usage(session_id, &value) {
+        if let Err(error) = super::pi_transport::record_usage(session_id, value) {
             tracing::warn!("record pi usage: {error:#}");
         }
         return 0;
     }
-    let Ok(socket_path) = crate::paths::hook_socket_path(session_id) else {
-        return 0;
-    };
-    let Ok(mut stream) = UnixStream::connect(&socket_path) else {
-        return 0;
-    };
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(
-        tm_policy::hooks::PROVIDER_WATCHDOG_SECS,
-    )));
     payload.push(b'\n');
-    if stream.write_all(&payload).is_err() {
-        return 0;
-    }
-    let _ = stream.flush();
-    // half-close the write side so the bridge's read-to-end returns and it can send the verdict back.
-    let _ = stream.shutdown(Shutdown::Write);
-
-    let mut line = String::new();
-    if BufReader::new(&stream).read_line(&mut line).is_err() {
-        return 0;
-    }
-    let verdict: serde_json::Value = match serde_json::from_str(line.trim()) {
-        Ok(v) => v,
-        Err(_) => return 0,
+    let mut verdict = match bridge_reply(session_id, &payload) {
+        Some(value) => value,
+        // a missing bridge must not change where a shell command runs.
+        None if shell_hook.is_some() => serde_json::Value::Null,
+        None => return 0,
     };
-    let event = serde_json::from_slice::<serde_json::Value>(&payload)
-        .ok()
-        .and_then(|p| {
-            p.get("hook_event_name")
-                .and_then(|e| e.as_str())
-                .map(String::from)
-        })
+    let event = parsed_payload
+        .as_ref()
+        .and_then(|p| p.get("hook_event_name").and_then(|e| e.as_str()))
         .unwrap_or_default();
+    // a deploy replaces this shim while the session process keeps the build it started with, so the installed build judges the tool call.
+    if event == "PreToolUse"
+        && verdict.get("build").and_then(|build| build.as_str())
+            != Some(crate::build_info::current().git_sha.as_str())
+    {
+        let (Some(hook), Ok(dir)) = (
+            ClaudeNativeAdapter::parse_hook(&payload),
+            std::env::current_dir(),
+        ) else {
+            return 0;
+        };
+        let cwd = hook.cwd.as_deref().map(Path::new).unwrap_or(&dir);
+        let own = policy_verdict(&policy::Policy::load_for(cwd), session_id, &hook, cwd);
+        verdict = verdict_reply(&own);
+    }
     // held mail the bridge claimed rides the turn as hook context. a failed write must not panic the hook (`println!` would): the bridge restores the mail when the transcript never records it.
     if event == "UserPromptSubmit"
         && let Some(context) = verdict.get("context").and_then(|c| c.as_str())
@@ -165,6 +173,13 @@ pub fn forward_hook_payload(session_id: &str) -> i32 {
         let _ = stdout.flush();
     }
     if verdict.get("decision").and_then(|d| d.as_str()) != Some("block") {
+        if event == "PreToolUse"
+            && let Some(hook) = shell_hook
+            && let Some(payload_json) = parsed_payload.as_ref()
+            && matches!(payload_json["tool_name"].as_str(), Some("Bash" | "Monitor"))
+        {
+            crate::execution_target::print_shell_hook_response(hook, payload_json);
+        }
         return 0;
     }
 
@@ -207,6 +222,8 @@ struct TranscriptTailer {
     prompts: VecDeque<PromptObservation>,
     last_assistant: Option<(String, String)>,
     stop_assistant: Option<(String, String)>,
+    prompt_at_ms: u64,
+    permission_mode: Option<&'static str>,
 }
 
 struct PromptObservation {
@@ -223,6 +240,8 @@ impl TranscriptTailer {
             prompts: VecDeque::new(),
             last_assistant: None,
             stop_assistant: None,
+            prompt_at_ms: 0,
+            permission_mode: None,
         }
     }
 
@@ -394,6 +413,12 @@ fn process_transcript_rows(
             turn_id.as_deref(),
             session_id,
         );
+        // the notes claude writes for the person watching are decoded above; this is its own scratch, shown only live.
+        if record["thinkingDisplay"] != "updates"
+            && let Some(thinking) = transcript_thinking(&record)
+        {
+            sink.thinking(&format!("{thinking}\n"));
+        }
         for activity in transcript_tool_calls(&record) {
             sink.emit_with(
                 activity,
@@ -413,6 +438,21 @@ fn process_transcript_rows(
             sink.emit_turn_end(&turn_id, TurnStatus::Completed, "claude_transcript");
         }
     }
+}
+
+/// claude often records a thinking block with its text left out; that says nothing.
+fn transcript_thinking(record: &serde_json::Value) -> Option<&str> {
+    if record["type"] != "assistant"
+        || record["isSidechain"] == true
+        || record.get("agentId").is_some_and(|id| !id.is_null())
+    {
+        return None;
+    }
+    record["message"]["content"]
+        .as_array()?
+        .iter()
+        .filter_map(|block| block["thinking"].as_str())
+        .rfind(|thinking| !thinking.trim().is_empty())
 }
 
 fn transcript_tool_calls(record: &serde_json::Value) -> Vec<Activity> {
@@ -442,6 +482,7 @@ fn transcript_tool_calls(record: &serde_json::Value) -> Vec<Activity> {
             ),
             status: ToolStatus::Running,
             result: None,
+            description: block.get("input").and_then(super::call_description),
         })
         .collect()
 }
@@ -634,9 +675,6 @@ impl HookBridge {
                             display.update(batch, &turn);
                         }
                     }
-                    HookQueueItem::Flush(done) => {
-                        let _ = done.send(());
-                    }
                     HookQueueItem::Work(work) => {
                         if work.payload.agent_id.is_none()
                             && matches!(
@@ -663,26 +701,15 @@ impl HookBridge {
         let listener_hook_tx = hook_tx.clone();
         let listener_stop = Arc::clone(&transcript_stop);
         let listener_rides = Arc::clone(&rides);
-        let listener_tailer = Arc::clone(&tailer);
-        let listener_turn_state = Arc::clone(&turn_state);
-        let listener_activity_gate = Arc::clone(&activity_gate);
-        let listener_sink = sink.clone();
         let listener_thread = thread::spawn(move || {
             for stream in listener.incoming() {
                 if listener_stop.load(Ordering::Acquire) {
                     break;
                 }
                 match stream {
-                    Ok(stream) => handle_hook_stream(
-                        stream,
-                        &listener_hook_tx,
-                        &ctx,
-                        &listener_rides,
-                        &listener_tailer,
-                        &listener_turn_state,
-                        &listener_activity_gate,
-                        &listener_sink,
-                    ),
+                    Ok(stream) => {
+                        handle_hook_stream(stream, &listener_hook_tx, &ctx, &listener_rides)
+                    }
                     Err(_) => break,
                 }
             }
@@ -774,7 +801,6 @@ impl Drop for HookBridge {
 enum HookQueueItem {
     Work(Box<HookEventWork>),
     Display(DisplayBatch),
-    Flush(std::sync::mpsc::SyncSender<()>),
 }
 
 #[derive(Deserialize)]
@@ -844,16 +870,11 @@ struct HookEventWork {
 }
 
 /// answer before queuing transcript and activity work: the provider hook is on the tool's critical path and transcript processing can take far longer than the policy decision.
-#[allow(clippy::too_many_arguments)]
 fn handle_hook_stream(
     mut stream: UnixStream,
     work_tx: &std::sync::mpsc::Sender<HookQueueItem>,
     ctx: &PolicyCtx,
     rides: &HookRides,
-    tailer: &Mutex<TranscriptTailer>,
-    turn_state: &Mutex<TurnTracker>,
-    activity_gate: &Mutex<()>,
-    sink: &ActivitySink,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     let mut raw = Vec::new();
@@ -886,32 +907,10 @@ fn handle_hook_stream(
         (path, offset)
     });
 
-    // flush prior hook work and drain the transcript before evaluating Stop, so a wrap-up usage-limit row wedges the session before `untyped_turn_end` decides whether to block.
-    if payload.hook_event_name == "Stop" && !payload.stop_hook_active {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        if work_tx.send(HookQueueItem::Flush(tx)).is_ok() {
-            let _ = rx.recv_timeout(Duration::from_secs(2));
-        }
-        if let Some(transcript_path) = payload.transcript_path.as_deref() {
-            drain_hook_transcript(
-                Path::new(transcript_path),
-                activity_gate,
-                tailer,
-                turn_state,
-                sink,
-                &ctx.session_id,
-            );
-        }
-    }
-
     let verdict = evaluate_payload(ctx, &payload);
     let ride = claim_prompt_mail(ctx, &payload, transcript_baseline.as_ref());
-    let decision = if verdict.is_block() { "block" } else { "allow" };
-    let response = serde_json::json!({
-        "decision": decision,
-        "reason": verdict.reason,
-        "context": ride.as_ref().map(|ride| ride.context.as_str()),
-    });
+    let mut response = verdict_reply(&verdict);
+    response["context"] = ride.as_ref().map(|ride| ride.context.as_str()).into();
     // pending before the answer leaves, so a settle racing the reply still restores it; an unanswered ride is never recorded and restores at its deadline.
     if let Some(ride) = ride {
         rides.add(ride);
@@ -968,6 +967,8 @@ fn process_hook_event(
             .then(|| verdict.reason.clone().unwrap_or_default()),
     );
 
+    note_permission_mode(&payload, tailer, &ctx.session_id);
+
     // `process_hook_payload_with_gate` primes the shared tailer before exposing a resumed transcript to either poller, so a resumed conversation is not replayed as new activity.
     if let Some(transcript_path) = payload.transcript_path.as_deref() {
         let mut guard = transcript_for_polls
@@ -976,6 +977,38 @@ fn process_hook_event(
         if guard.is_none() {
             *guard = Some(PathBuf::from(transcript_path));
         }
+    }
+}
+
+/// an approved plan or a key pressed in the terminal moves the mode without asking us, and the record is what the app shows and a resume uses.
+fn note_permission_mode(
+    payload: &ClaudeHookPayload,
+    tailer: &Mutex<TranscriptTailer>,
+    session_id: &str,
+) {
+    let Some(mode) = payload
+        .permission_mode
+        .as_deref()
+        .filter(|_| payload.agent_id.is_none())
+        .and_then(crate::codex_modal::claude_mode_from_hook)
+    else {
+        return;
+    };
+    let previous = tailer
+        .lock()
+        .expect("hook tailer poisoned")
+        .permission_mode
+        .replace(mode);
+    if previous.is_none_or(|previous| previous == mode) {
+        return;
+    }
+    if let Err(error) = crate::session::mutate_record(session_id, |record| {
+        record.runner_options.insert(
+            "approval".to_string(),
+            crate::config_engine::OptionValue::String(mode.to_string()),
+        );
+    }) {
+        tracing::warn!("record Claude's permission mode: {error:#}");
     }
 }
 
@@ -1073,6 +1106,29 @@ fn drain_hook_transcript_locked(
         }
         emit_activities(sink, vec![activity], "claude_transcript", turn, session_id);
     }
+    // no hook fires for an interrupt. one read after the next prompt opened belongs to the turn before it.
+    let interrupted = rows
+        .iter()
+        .filter_map(|row| interrupted_at_ms(row))
+        .any(|at| at > tailer.prompt_at_ms);
+    if interrupted && let Some(turn_id) = turn_state.lock().expect("turn state poisoned").close() {
+        sink.emit_turn_end(&turn_id, TurnStatus::Interrupted, "claude_transcript");
+    }
+}
+
+fn interrupted_at_ms(row: &str) -> Option<u64> {
+    const NOTICE: &str = "[Request interrupted by user";
+    if !row.contains(NOTICE) {
+        return None;
+    }
+    let row: serde_json::Value = serde_json::from_str(row).ok()?;
+    let own = row["type"] == "user" && row["isSidechain"] != true && row["agentId"].is_null();
+    let text = row
+        .pointer("/message/content/0/text")
+        .or_else(|| row.pointer("/message/content"))?
+        .as_str()?;
+    (own && text.starts_with(NOTICE))
+        .then(|| crate::timeutil::parse_rfc3339_ms(row["timestamp"].as_str()?))?
 }
 
 fn emit_activities(
@@ -1103,67 +1159,38 @@ fn record_quota_refusal_for_session(session_id: &str, message: &str) {
     }
 }
 
+fn policy_verdict(
+    policy: &policy::Policy,
+    session_id: &str,
+    payload: &ClaudeHookPayload,
+    cwd: &Path,
+) -> Verdict {
+    policy::evaluate_hook_with_caller(
+        policy,
+        &payload.hook_event_name,
+        payload.tool_name.as_deref(),
+        &policy::command_haystack(payload.tool_input.as_ref()),
+        cwd,
+        Some(policy::PrivilegeCaller::from_session(session_id)),
+    )
+}
+
+/// the bridge's answer to the shim; `build` lets a newer shim see that it outlived this process.
+fn verdict_reply(verdict: &Verdict) -> serde_json::Value {
+    serde_json::json!({
+        "decision": if verdict.is_block() { "block" } else { "allow" },
+        "reason": verdict.reason,
+        "build": crate::build_info::current().git_sha,
+    })
+}
+
 fn evaluate_payload(ctx: &PolicyCtx, payload: &ClaudeHookPayload) -> Verdict {
     // a continued stop may fire again: never turn a policy block into a loop.
     if payload.hook_event_name == "Stop" && payload.stop_hook_active {
         return Verdict::allow();
     }
-    let haystack = policy::command_haystack(payload.tool_input.as_ref());
     let cwd = payload.cwd.as_deref().map(Path::new).unwrap_or(&ctx.cwd);
-    let verdict = policy::evaluate_hook_with_caller(
-        &ctx.policy.current(cwd),
-        &payload.hook_event_name,
-        payload.tool_name.as_deref(),
-        &haystack,
-        cwd,
-        Some(policy::PrivilegeCaller::from_session(&ctx.session_id)),
-    );
-    if payload.hook_event_name == "Stop" && !verdict.is_block() && untyped_turn_end(&ctx.session_id)
-    {
-        return Verdict {
-            action: Action::Block,
-            reason: Some(UNTYPED_TURN_END.to_string()),
-            message_to: None,
-        };
-    }
-    verdict
-}
-
-/// the stop continuation for a turn ending in none of the contract's states. it names the legal endings and never the offered action, so it grants nothing: approval stays with `tm share --question` and the pre-tool guards.
-const UNTYPED_TURN_END: &str = "Your turn is ending without finishing, waiting or asking, and nobody is attached to this session. Approved lane work continues now: do the next step yourself instead of offering it. A decision only the human can make (stable release, force-push to a protected branch, credentials, money, a shared mainline, a product choice) goes through `tm share --question`. A real wait is one `tm wait`. Finished work ends with `tm finish`.";
-
-/// true when a detached, unwatched session ends its turn in none of the contract's typed states (finished, open wait, pending question, provider wedge, agent session). a person attached, typing or messaging within the conversation window may be owed a plain answer, so those stops stand, as does anything unreadable.
-fn untyped_turn_end(session_id: &str) -> bool {
-    let Ok(record) = crate::session::load_record(session_id) else {
-        return false;
-    };
-    if !record.headless
-        || matches!(record.state, crate::state::State::Exited)
-        || record.finished_at_ms.is_some()
-        || record.awaiting_answer
-        || record.pending_question.is_some()
-        || record.provider_limit_wedge.is_some()
-    {
-        return false;
-    }
-    if record.agent.is_some() {
-        return false;
-    }
-    let now = crate::session::now_ms();
-    if crate::commands::wait::has_open_wait(&record.id, now) {
-        return false;
-    }
-    if record.socket_path.exists() {
-        match crate::control::probe_presence(&record.socket_path) {
-            Ok(presence) if presence.attached_clients == 0 && !presence.unsubmitted_input => {}
-            _ => return false,
-        }
-    }
-    let since = now.saturating_sub(crate::events::HUMAN_CONVERSATION_MS);
-    matches!(
-        crate::events::human_send_since(&record.events_path, since),
-        Ok(None)
-    )
+    policy_verdict(&ctx.policy.current(cwd), &ctx.session_id, payload, cwd)
 }
 
 /// non-block verdict effects: `message` delivers mailbox mail to the rule's target (agent id or session reference); `interrupt` injects the harness interrupt key. `block` is enforced by the shim; `warn`/`log`/`allow` are observation-only here.
@@ -1275,6 +1302,7 @@ fn process_hook_payload_with_gate(
             let mut state = turn_state.lock().expect("turn state poisoned");
             state.open(None)
         };
+        tailer.lock().expect("hook tailer poisoned").prompt_at_ms = crate::session::now_ms();
         if let Some(prev) = previous {
             sink.emit_turn_end(&prev, TurnStatus::Unknown, "claude_hook");
         }
@@ -1332,6 +1360,58 @@ fn process_hook_payload_with_gate(
         );
     }
     hook_activities.extend(ClaudeNativeAdapter::decode_hook_activity(payload));
+    match payload.hook_event_name.as_str() {
+        "PermissionRequest" => sink.expect_permission(
+            !payload
+                .tool_name
+                .as_deref()
+                .is_some_and(super::is_question_tool),
+        ),
+        "PreToolUse" | "Notification" => {}
+        // a helper's hook can land before the main agent's prompt is read, and must not hide it.
+        _ if payload.agent_id.is_some() => {}
+        _ => sink.expect_permission(false),
+    }
+    let launched = payload.tool_response.as_ref().filter(|response| {
+        payload.agent_id.is_none()
+            && payload.tool_name.as_deref() == Some(super::helpers::TOOL)
+            && response["status"] == "async_launched"
+    });
+    if payload.agent_id.is_some() {
+        // a helper's calls are its own; what it changed is still this session's work.
+        hook_activities.retain(|activity| matches!(activity, Activity::FileChange { .. }));
+        if payload.hook_event_name == "SubagentStop" {
+            sink.helper_finished(
+                payload.agent_id.as_deref().unwrap_or_default(),
+                false,
+                payload.last_assistant_message.as_deref(),
+            );
+        }
+    } else if let Some(launched) = launched {
+        // the call returned but its helper runs on, so the call stays open until `SubagentStop`.
+        for activity in hook_activities.drain(..) {
+            if let Activity::ToolCall {
+                call_id: Some(call_id),
+                args_preview,
+                ..
+            } = activity
+            {
+                sink.helper_launched(
+                    launched["agentId"].as_str().unwrap_or_default(),
+                    &call_id,
+                    &args_preview,
+                    "claude_hook",
+                    turn_state
+                        .lock()
+                        .expect("turn state poisoned")
+                        .current_or_last()
+                        .as_deref(),
+                );
+            }
+        }
+    } else if let Some((call_id, text)) = ClaudeNativeAdapter::hook_output(payload) {
+        sink.tool_output(call_id, &text, false);
+    }
     // claude fires no PostToolUse for a call our policy denied, so the refused call ends at its open edge or later idle nudges read the session as busy.
     if payload.hook_event_name == "PreToolUse"
         && let Some(reason) = refusal.as_deref()
@@ -1433,7 +1513,27 @@ mod tests {
                 socket.shutdown(Shutdown::Write).unwrap();
                 socket.read_to_end(&mut Vec::new()).unwrap();
             };
-            post(json!({"hook_event_name":"UserPromptSubmit","prompt":"write two lines"}));
+            let transcript = dir.path().join("transcript.jsonl");
+            std::fs::write(&transcript, "").unwrap();
+            post(json!({
+                "hook_event_name":"UserPromptSubmit", "prompt":"write two lines", "transcript_path":transcript
+            }));
+            let thought = |text| {
+                json!({"type":"assistant", "thinkingDisplay":"updates", "message":{
+                    "content":[{"type":"thinking", "thinking":text}]
+                }})
+            };
+            let rows = format!("{}\n{}\n", thought(""), thought("Two lines, then done."));
+            std::fs::write(&transcript, rows).unwrap();
+            assert!(wait_until(|| {
+                crate::events::read_all(&events)
+                    .unwrap()
+                    .iter()
+                    .any(|event| {
+                        matches!(event, Event::Activity { activity: Activity::Note { text }, .. }
+                        if text == "Two lines, then done.")
+                    })
+            }));
             let send = |index, delta, finished| {
                 post(json!({
                     "hook_event_name":"MessageDisplay", "message_id":"msg", "index":index, "delta":delta, "final":finished
@@ -1486,12 +1586,11 @@ mod tests {
             let cmd = hooks["PreToolUse"][0]["hooks"][0]["command"]
                 .as_str()
                 .unwrap();
-            assert!(cmd.contains("_harness-hook ab-test-1"), "cmd: {cmd}");
-            assert_eq!(hooks["PreToolUse"][1]["matcher"], "Bash|Monitor");
             assert_eq!(
-                hooks["PreToolUse"][1]["hooks"][0]["command"],
-                "'/h/remote shell.ts' hook"
+                cmd,
+                "/usr/local/bin/tm _harness-hook ab-test-1 --shell-hook '/h/remote shell.ts'"
             );
+            assert_eq!(hooks["PreToolUse"].as_array().unwrap().len(), 1);
             assert_eq!(hooks["PostToolUse"].as_array().unwrap().len(), 1);
         }
     }
@@ -1812,35 +1911,28 @@ mod tests {
             assert_eq!(invoke("PostToolUse", &path), "allow");
         }
         drop(tailer_guard);
+        bridge.cleanup();
 
-        let deadline = std::time::Instant::now() + Duration::from_secs(1);
-        let completed_reads = loop {
-            let events = crate::events::read_all(&events_path).unwrap_or_default();
-            let completed = events
-                .iter()
-                .filter(|event| {
-                    matches!(
-                        event,
-                        Event::Activity {
-                            source,
-                            activity: Activity::ToolCall {
-                                tool,
-                                status: ToolStatus::Done,
-                                result: Some(crate::activity::ToolResult::Ok { .. }),
-                                ..
-                            },
-                            ..
-                        } if source == "claude_hook" && tool == "Read"
-                    )
-                })
-                .count();
-            if completed >= 2 || std::time::Instant::now() >= deadline {
-                break completed;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        assert_eq!(completed_reads, 2, "both hook results must be recorded");
         let events = crate::events::read_all(&events_path).unwrap();
+        let completed_reads = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    Event::Activity {
+                        source,
+                        activity: Activity::ToolCall {
+                            tool,
+                            status: ToolStatus::Done,
+                            result: Some(crate::activity::ToolResult::Ok { .. }),
+                            ..
+                        },
+                        ..
+                    } if source == "claude_hook" && tool == "Read"
+                )
+            })
+            .count();
+        assert_eq!(completed_reads, 2, "both hook results must be recorded");
         let assistant_texts = events
             .iter()
             .filter_map(|event| match event {
@@ -1855,7 +1947,6 @@ mod tests {
         assert!(!assistant_texts.contains(&"prior resume context"));
         assert!(assistant_texts.contains(&"first native transcript result"));
         assert!(assistant_texts.contains(&"second native transcript result"));
-        bridge.cleanup();
     }
 
     #[test]
@@ -1889,6 +1980,7 @@ mod tests {
             process_hook_payload(
                 &ClaudeHookPayload {
                     tool_use_id: None,
+                    permission_mode: None,
                     hook_event_name: name.into(),
                     transcript_path: None,
                     tool_name: (name == "PreToolUse").then(|| "Bash".into()),
@@ -1901,6 +1993,7 @@ mod tests {
                     last_assistant_message: None,
                     agent_id: None,
                     error: None,
+                    tool_response: None,
                     error_details: None,
                 },
                 &tailer,
@@ -1946,6 +2039,7 @@ mod tests {
             process_hook_payload(
                 &ClaudeHookPayload {
                     tool_use_id: None,
+                    permission_mode: None,
                     hook_event_name: "UserPromptSubmit".into(),
                     transcript_path: None,
                     tool_name: None,
@@ -1957,6 +2051,7 @@ mod tests {
                     last_assistant_message: None,
                     agent_id: None,
                     error: None,
+                    tool_response: None,
                     error_details: None,
                 },
                 &tailer,
@@ -1968,6 +2063,7 @@ mod tests {
             process_hook_payload(
                 &ClaudeHookPayload {
                     tool_use_id: None,
+                    permission_mode: None,
                     hook_event_name: "PreToolUse".into(),
                     transcript_path: None,
                     tool_name: Some("Bash".into()),
@@ -1979,6 +2075,7 @@ mod tests {
                     last_assistant_message: None,
                     agent_id: None,
                     error: None,
+                    tool_response: None,
                     error_details: None,
                 },
                 &tailer,
@@ -1990,6 +2087,7 @@ mod tests {
             process_hook_payload(
                 &ClaudeHookPayload {
                     tool_use_id: None,
+                    permission_mode: None,
                     hook_event_name: "PostToolUse".into(),
                     transcript_path: None,
                     tool_name: Some("Bash".into()),
@@ -2001,6 +2099,7 @@ mod tests {
                     last_assistant_message: None,
                     agent_id: None,
                     error: None,
+                    tool_response: None,
                     error_details: None,
                 },
                 &tailer,
@@ -2012,6 +2111,7 @@ mod tests {
             process_hook_payload(
                 &ClaudeHookPayload {
                     tool_use_id: None,
+                    permission_mode: None,
                     hook_event_name: "Stop".into(),
                     transcript_path: None,
                     tool_name: None,
@@ -2023,6 +2123,7 @@ mod tests {
                     last_assistant_message: None,
                     agent_id: None,
                     error: None,
+                    tool_response: None,
                     error_details: None,
                 },
                 &tailer,
@@ -2129,6 +2230,7 @@ mod tests {
             process_hook_payload(
                 &ClaudeHookPayload {
                     tool_use_id: None,
+                    permission_mode: None,
                     hook_event_name: "UserPromptSubmit".into(),
                     transcript_path: Some(transcript.to_string_lossy().into()),
                     tool_name: None,
@@ -2140,6 +2242,7 @@ mod tests {
                     last_assistant_message: None,
                     agent_id: None,
                     error: None,
+                    tool_response: None,
                     error_details: None,
                 },
                 &tailer,
@@ -2161,6 +2264,7 @@ mod tests {
             process_hook_payload(
                 &ClaudeHookPayload {
                     tool_use_id: None,
+                    permission_mode: None,
                     hook_event_name: "Stop".into(),
                     transcript_path: Some(transcript.to_string_lossy().into()),
                     tool_name: None,
@@ -2172,6 +2276,7 @@ mod tests {
                     last_assistant_message: None,
                     agent_id: None,
                     error: None,
+                    tool_response: None,
                     error_details: None,
                 },
                 &tailer,

@@ -1,11 +1,14 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 
 pub(crate) const ENV: &str = "TM_EXECUTION_TARGET";
+pub(crate) const ENV_READ_CHECKED_ENV: &str = "TM_ENV_READ_CHECKED";
 pub(crate) fn is_explicit(request: &crate::commands::spawn::SpawnRequest) -> bool {
     request
         .execution_target
@@ -41,14 +44,7 @@ pub(crate) fn unattached_managed_tree(cwd: &Path) -> bool {
 }
 
 pub(crate) fn repo_name(cwd: &std::path::Path) -> Option<String> {
-    let output = Command::new("git")
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .current_dir(cwd)
-        .stderr(Stdio::null())
-        .output()
-        .ok()
-        .filter(|output| output.status.success())?;
-    let common = PathBuf::from(String::from_utf8(output.stdout).ok()?.trim());
+    let common = crate::git::common_dir(cwd).ok()?;
     Some(common.parent()?.file_name()?.to_string_lossy().into_owned())
 }
 
@@ -88,15 +84,42 @@ pub struct CatalogEntry {
     pub description: Option<String>,
 }
 
+type CapacitySampleKey = (String, PathBuf, String);
+type CapacitySampleCache =
+    BTreeMap<CapacitySampleKey, (Instant, crate::fleet_state::TargetObservation)>;
+
+// FleetState invalidates on every local window StateStamp change (often once a second),
+// while remote builder capacity changes slowly; caching avoids spawning cold `offer --json`
+// subprocesses on every `/api/machines` poll.
+const CAPACITY_SAMPLE_TTL: Duration = Duration::from_secs(15);
+
+fn capacity_sample_cache() -> &'static Mutex<CapacitySampleCache> {
+    static CACHE: OnceLock<Mutex<CapacitySampleCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
 pub(crate) fn sample_capacity(
     id: String,
     target: crate::config_engine::ExecutionTarget,
 ) -> crate::fleet_state::TargetObservation {
     use crate::fleet_state::{TargetHealth, TargetHost, TargetObservation};
+    let adapter = crate::config_engine::WindowsSettings::resolve_dispatcher(&target.adapter);
+    let config_json = serde_json::to_string(&target.config).unwrap_or_default();
+    let cache_key = (id.clone(), adapter.clone(), config_json);
+    if !cfg!(test)
+        && let Some((sampled_at, cached)) = capacity_sample_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&cache_key)
+            .cloned()
+        && sampled_at.elapsed() < CAPACITY_SAMPLE_TTL
+    {
+        return cached;
+    }
     let hosts = (|| {
         let binding = Binding {
             id,
-            adapter: crate::config_engine::WindowsSettings::resolve_dispatcher(&target.adapter),
+            adapter,
             config: target.config,
             state: serde_json::Value::Null,
         };
@@ -120,11 +143,21 @@ pub(crate) fn sample_capacity(
         Some(_) => TargetHealth::Unavailable,
         None => TargetHealth::Unknown,
     };
-    TargetObservation {
+    let observation = TargetObservation {
         label: target.label,
         health,
         hosts,
+    };
+    if !cfg!(test) {
+        let mut cache = capacity_sample_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= 32 {
+            cache.retain(|_, (sampled_at, _)| sampled_at.elapsed() < CAPACITY_SAMPLE_TTL);
+        }
+        cache.insert(cache_key, (Instant::now(), observation.clone()));
     }
+    observation
 }
 
 /// kept at the workspace root while it exists; the engine reads which target holds it and treats live sessions under that root or with a registered attachment as users.
@@ -153,12 +186,30 @@ struct Tree {
     binding: Option<Binding>,
 }
 
-fn tree_of(dir: &Path) -> Option<Tree> {
+fn tree_record<T: serde::de::DeserializeOwned>(dir: &Path) -> Option<(&Path, T)> {
     let root = dir
         .ancestors()
         .find(|path| path.join(TREE_RECORD).is_file())?;
-    let record: TreeRecord =
-        serde_json::from_slice(&std::fs::read(root.join(TREE_RECORD)).ok()?).ok()?;
+    let bytes = std::fs::read(root.join(TREE_RECORD)).ok()?;
+    Some((root, serde_json::from_slice(&bytes).ok()?))
+}
+
+// switching to local clears the session binding but keeps the live mirror for reattachment.
+pub(crate) fn detached_shell_root(dir: &Path) -> Option<PathBuf> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Mirror {
+        mac: PathBuf,
+        remote: PathBuf,
+        local_shell: bool,
+        state: String,
+    }
+    let (root, mirror) = tree_record::<Mirror>(dir)?;
+    (mirror.local_shell && mirror.state == "live" && mirror.mac == root).then_some(mirror.remote)
+}
+
+fn tree_of(dir: &Path) -> Option<Tree> {
+    let (root, record) = tree_record::<TreeRecord>(dir)?;
     let state = record.state.unwrap_or_else(|| {
         if record.finishing {
             "finishing"
@@ -621,6 +672,237 @@ pub(crate) fn route_shell_command(
         .filter(|rewritten| rewritten != command))
 }
 
+pub(crate) fn print_shell_hook_response(hook: &Path, payload: &serde_json::Value) {
+    let bound = std::env::var_os(ENV).is_some_and(|v| !v.is_empty());
+    match run_shell_hook_if_needed(hook, payload, bound) {
+        Ok(Some(out)) => println!("{}", out.trim_end()),
+        Ok(None) => {}
+        Err(reason) => println!("{}", tm_policy::pre_tool_use_deny_output(&reason)),
+    }
+}
+
+/// run `shell_hook` for a `PreToolUse` payload only when it can actually act.
+/// for `remote-shell.ts`, fast-exits in Rust without spawning `bun` on non-shell tools,
+/// non-routed local commands, low-load Macs, or local-mode workspaces. passes
+/// `TM_ENV_READ_CHECKED=1` because the caller's policy check already enforced env-read.
+pub(crate) fn run_shell_hook_if_needed(
+    hook: &Path,
+    payload: &serde_json::Value,
+    bound: bool,
+) -> std::result::Result<Option<String>, String> {
+    if hook.file_name().and_then(|name| name.to_str()) == Some("remote-shell.ts")
+        && !remote_shell_hook_needed(payload)
+    {
+        return Ok(None);
+    }
+    let cwd = payload
+        .get("cwd")
+        .and_then(|v| v.as_str())
+        .filter(|dir| Path::new(dir).is_dir());
+    let mut child = Command::new(hook);
+    child
+        .arg("hook")
+        .env(ENV_READ_CHECKED_ENV, "1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+    if let Some(cwd) = cwd {
+        child.current_dir(cwd);
+    }
+    let encoded = serde_json::to_vec(payload).map_err(|error| error.to_string())?;
+    let output = child.spawn().and_then(|mut proc| {
+        use std::io::Write;
+        // a hook may answer without reading its input, so its exit and output decide
+        if let Some(mut stdin) = proc.stdin.take() {
+            let _ = stdin.write_all(&encoded);
+        }
+        proc.wait_with_output()
+    });
+    let stdout = match output {
+        Ok(output) if output.status.success() => output.stdout,
+        Ok(output) if bound => {
+            return Err(format!(
+                "shell hook {} exited {}",
+                hook.display(),
+                output.status
+            ));
+        }
+        Err(error) if bound => {
+            return Err(format!(
+                "shell hook {} did not run: {error}",
+                hook.display()
+            ));
+        }
+        _ => return Ok(None),
+    };
+    if stdout.iter().all(u8::is_ascii_whitespace) {
+        return Ok(None);
+    }
+    Ok(Some(String::from_utf8_lossy(&stdout).into_owned()))
+}
+
+fn remote_shell_hook_needed(payload: &serde_json::Value) -> bool {
+    if std::env::var_os("TM_REMOTE_SHELL").is_some_and(|v| v == "off") {
+        return false;
+    }
+    let tool_name = payload.get("tool_name").and_then(|v| v.as_str());
+    if !matches!(tool_name, Some("Bash" | "Monitor")) {
+        return false;
+    }
+    let Some(tool_input) = payload.get("tool_input") else {
+        return false;
+    };
+    let Some(command) = tool_input.get("command").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    let base = payload
+        .get("cwd")
+        .and_then(|v| v.as_str())
+        .map(PathBuf::from)
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let cwd = match tool_input.get("workdir").and_then(|v| v.as_str()) {
+        Some(workdir) if Path::new(workdir).is_absolute() => PathBuf::from(workdir),
+        Some(workdir) => base.join(workdir),
+        None => base,
+    };
+    if !cwd.is_absolute()
+        || cwd
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+    {
+        return true;
+    }
+    let env_bound = std::env::var_os(ENV).is_some_and(|v| !v.is_empty());
+    if let Some(marker_dir) = cwd
+        .ancestors()
+        .find(|dir| std::fs::symlink_metadata(dir.join(TREE_RECORD)).is_ok())
+    {
+        if !env_bound && is_local_mode_tree_marker(marker_dir) {
+            return false;
+        }
+        return true;
+    }
+    if env_bound {
+        return true;
+    }
+    cwd.ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .is_some_and(|root| remote_shell_route_may_match(root, command))
+}
+
+fn is_local_mode_tree_marker(dir: &Path) -> bool {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct LocalMarker {
+        #[serde(default)]
+        state: Option<String>,
+        #[serde(default)]
+        local_shell: bool,
+        #[serde(default)]
+        mac: Option<PathBuf>,
+    }
+    let marker = dir.join(TREE_RECORD);
+    let Ok(meta) = std::fs::symlink_metadata(&marker) else {
+        return false;
+    };
+    let Ok(bytes) = std::fs::read(&marker) else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_slice::<LocalMarker>(&bytes) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() && parsed.mac.as_deref() != Some(dir) {
+        return false;
+    }
+    parsed.state.as_deref() == Some("local") || parsed.local_shell
+}
+
+fn resolve_remote_shell_config_path() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("TM_REMOTE_SHELL_CONFIG").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(path));
+    }
+    if let Some(dir) = std::env::var_os("TM_CONFIG_DIR").filter(|v| !v.is_empty()) {
+        return Some(PathBuf::from(dir).join("defaults.yaml"));
+    }
+    let tm_home = std::env::var_os("TM_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| crate::paths::home_dir().ok())?;
+    Some(tm_home.join("config").join("fleet").join("defaults.yaml"))
+}
+
+fn five_min_load_per_core() -> Option<f64> {
+    #[cfg(unix)]
+    {
+        let mut avg = [0.0_f64; 3];
+        // SAFETY: `getloadavg` writes up to `nelem` doubles into `avg`.
+        let count = unsafe { libc::getloadavg(avg.as_mut_ptr(), 3) };
+        if count < 2 {
+            return None;
+        }
+        let cores = std::thread::available_parallelism().ok()?.get() as f64;
+        Some(avg[1] / cores)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+/// conservative prefilter matching `remote-shell.ts` `hook()` + `rewrite()`.
+/// returns `false` only when `remote-shell.ts hook` is guaranteed to return empty stdout.
+fn remote_shell_route_may_match(root: &Path, command: &str) -> bool {
+    #[derive(Deserialize)]
+    struct DefaultsFile {
+        remote_shell: Option<crate::config::RemoteShellConfig>,
+    }
+    let Some(path) = resolve_remote_shell_config_path() else {
+        return true;
+    };
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return true;
+    };
+    let Ok(parsed) = serde_yaml::from_str::<DefaultsFile>(&raw) else {
+        return true;
+    };
+    let Some(config) = parsed.remote_shell else {
+        return true;
+    };
+    if let Some(limit) = config.local_load_per_core
+        && let Some(per_core) = five_min_load_per_core()
+        && per_core < limit
+    {
+        return false;
+    }
+    // the adapter splits and trims each shell command, so end anchors, redirects
+    // and absolute worktree paths can never rule out a route here.
+    if command.contains("<<") {
+        return false;
+    }
+    if command.contains(root.to_string_lossy().as_ref()) {
+        return true;
+    }
+    config
+        .repos
+        .values()
+        .flat_map(|cfg| &cfg.route)
+        .any(|pattern| {
+            let Ok(hir) = regex_syntax::parse(pattern) else {
+                return true;
+            };
+            let prefixes = regex_syntax::hir::literal::Extractor::new()
+                .limit_class(0)
+                .limit_literal_len(12)
+                .extract(&hir);
+            prefixes.literals().is_none_or(|parts| {
+                parts.iter().any(|part| {
+                    command.contains(std::str::from_utf8(part.as_bytes()).unwrap_or_default())
+                })
+            })
+        })
+}
+
 fn invoke(binding: &Binding, cwd: &Path, phase: &str) -> Result<()> {
     invoke_workspace(binding, cwd, phase, None)
 }
@@ -632,15 +914,32 @@ fn invoke_workspace(
     transfer: Option<&str>,
 ) -> Result<()> {
     let output = invoke_output(binding, cwd, phase, |command| {
+        if phase == "finish" {
+            command.stderr(Stdio::piped());
+        }
         if let Some(transfer) = transfer {
             command.env("TM_EXECUTION_MOVE", transfer);
         }
     })?;
+    workspace_result(binding, phase, &output)
+}
+
+fn workspace_result(binding: &Binding, phase: &str, output: &Output) -> Result<()> {
     let status = output.status;
-    if !status.success() {
-        bail!("execution target {} {phase} exited {status}", binding.id);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = stderr.trim();
+    if status.success() || (phase == "verify-finish" && matches!(status.code(), Some(2 | 3))) {
+        if !detail.is_empty() {
+            eprintln!("{detail}");
+        }
+        return Ok(());
     }
-    Ok(())
+    let message = format!("execution target {} {phase} exited {status}", binding.id);
+    if detail.is_empty() {
+        bail!("{message}");
+    }
+    let detail: String = detail.chars().take(2048).collect();
+    bail!("{message}:\n{detail}")
 }
 
 fn invoke_output(
@@ -674,6 +973,7 @@ fn invoke_output(
     Ok(output)
 }
 
+/// a tree outlives the deployed generation it was made with, so its binding names the deploy's own path.
 fn current_binding(binding: &Binding, cwd: &std::path::Path) -> Binding {
     let adapter = crate::config_engine::runtime_snapshot(cwd)
         .ok()
@@ -684,10 +984,9 @@ fn current_binding(binding: &Binding, cwd: &std::path::Path) -> Binding {
                 .value
                 .execution_targets
                 .get(&binding.id)?;
-            std::fs::canonicalize(crate::config_engine::WindowsSettings::resolve_dispatcher(
-                &target.adapter,
-            ))
-            .ok()
+            let adapter =
+                crate::config_engine::WindowsSettings::resolve_dispatcher(&target.adapter);
+            adapter.is_file().then_some(adapter)
         })
         .unwrap_or_else(|| binding.adapter.clone());
     let mut updated = binding.clone();
@@ -698,10 +997,9 @@ fn current_binding(binding: &Binding, cwd: &std::path::Path) -> Binding {
 fn configured_binding(id: &str, cwd: &Path) -> Option<Binding> {
     let snapshot = crate::config_engine::runtime_snapshot(cwd).ok()?;
     let target = snapshot.engine.as_ref()?.value.execution_targets.get(id)?;
-    let adapter = crate::config_engine::WindowsSettings::resolve_dispatcher(&target.adapter);
     Some(Binding {
         id: id.to_string(),
-        adapter: std::fs::canonicalize(&adapter).unwrap_or(adapter),
+        adapter: crate::config_engine::WindowsSettings::resolve_dispatcher(&target.adapter),
         config: target.config.clone(),
         state: serde_json::Value::Null,
     })
@@ -724,7 +1022,15 @@ pub(crate) fn switch_shell(id: &str) -> Result<i32> {
     let holders = tree_in_use(&root, Some(&session_id))?;
     let managed = crate::worktree_lifecycle::active_managed_root(&root)?;
     if holders.in_use {
-        bail!("another session uses this worktree; switch when you are its only user");
+        match holders.holder {
+            Some(holder) => bail!(
+                "session {holder} holds this worktree; switch after it runs tm git worktree release {}",
+                root.display()
+            ),
+            None => bail!(
+                "another session is working in this worktree; switch when you are its only user"
+            ),
+        }
     }
     let tree = tree_of(&root);
     let binding = if id == "local" {
@@ -920,12 +1226,8 @@ pub(crate) fn preflight_finish(record: &crate::session::SessionRecord) -> Result
         let output = invoke_output(&binding, &tree.root, "verify-finish", |command| {
             command.stderr(Stdio::piped());
         })?;
+        workspace_result(&binding, "verify-finish", &output)?;
         let status = output.status;
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.trim();
-        if !detail.is_empty() && matches!(status.code(), Some(0 | 2 | 3)) {
-            eprintln!("{detail}");
-        }
         if status.success() {
             guard.pending.push((binding, tree.root));
         } else if status.code() == Some(2) {
@@ -934,18 +1236,6 @@ pub(crate) fn preflight_finish(record: &crate::session::SessionRecord) -> Result
         } else if status.code() == Some(3) {
             invoke(&binding, &tree.root, "park")?;
             guard.ended.push((binding, tree.root));
-        } else {
-            if !detail.is_empty() {
-                let detail: String = detail.chars().take(2048).collect();
-                bail!(
-                    "execution target {} verify-finish exited {status}:\n{detail}",
-                    binding.id
-                );
-            }
-            bail!(
-                "execution target {} verify-finish exited {status}",
-                binding.id
-            );
         }
     }
     guard.restore_on_drop = false;
@@ -1405,6 +1695,71 @@ esac
                 missing.to_string().contains("missing-target"),
                 "{missing:#}"
             );
+        }
+
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            let (_env, dir) = crate::test_env::EnvGuard::isolated_home();
+            let repo = dir.path().join("contrast");
+            std::fs::create_dir_all(repo.join(".git")).expect("git dir");
+            let calls = dir.path().join("hook-calls.log");
+            let hook = dir.path().join("remote-shell.ts");
+            std::fs::write(
+                &hook,
+                format!(
+                    "#!/bin/sh\nprintf '%s\\n' \"$TM_ENV_READ_CHECKED\" >> '{}'\nprintf '{{\"hookSpecificOutput\":{{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"allow\",\"updatedInput\":{{\"command\":\"routed\"}}}}}}\\n'\n",
+                    calls.display()
+                ),
+            )
+            .expect("write hook");
+            let mut perms = std::fs::metadata(&hook).expect("meta").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&hook, perms).expect("chmod");
+
+            let config = dir.path().join("defaults.yaml");
+            std::fs::write(
+                &config,
+                "remote_shell:\n  hosts: [beast]\n  local_load_per_core: 0\n  repos:\n    contrast:\n      route:\n        - '^cargo check(?: |$)'\n",
+            )
+            .expect("write defaults");
+            let mut _cfg = crate::test_env::EnvGuard::set("TM_REMOTE_SHELL_CONFIG", &config);
+            _cfg.remove_var(ENV).remove_var("TM_REMOTE_SHELL");
+
+            let invoke = |tool: &str, input: serde_json::Value| {
+                let payload = serde_json::json!({
+                    "hook_event_name": "PreToolUse", "tool_name": tool,
+                    "cwd": repo, "tool_input": input,
+                });
+                run_shell_hook_if_needed(&hook, &payload, false).expect("hook")
+            };
+            let bash = |cmd: &str| invoke("Bash", serde_json::json!({"command":cmd}));
+            let local = "git status --short";
+            assert!(invoke("Read", serde_json::json!({"path":"README.md"})).is_none());
+            assert!(bash(local).is_none());
+            assert!(!calls.exists());
+
+            let routed = |cmd: &str| {
+                let out = bash(cmd).expect("routed");
+                assert!(out.contains(r#""command":"routed""#), "out: {out}");
+            };
+            // the hook answers without reading this, which is more than a pipe holds
+            routed(&format!(
+                "cd sub && cargo check>log; echo {}",
+                "x".repeat(1 << 17)
+            ));
+            assert_eq!(std::fs::read_to_string(&calls).unwrap(), "1\n");
+
+            let mark = |state: &str| {
+                let marker = serde_json::json!({"target":"linux","state":state});
+                std::fs::write(repo.join(TREE_RECORD), marker.to_string()).unwrap();
+            };
+            mark("live");
+            routed(local);
+            assert_eq!(std::fs::read_to_string(&calls).unwrap(), "1\n1\n");
+            mark("local");
+            assert!(bash(local).is_none());
+            assert_eq!(std::fs::read_to_string(&calls).unwrap(), "1\n1\n");
         }
     }
 }

@@ -10,6 +10,12 @@ export type TelegramAccountConfig = {
   userName: string
 }
 
+export type SlackBinding = {
+  session: string
+  mention?: string
+  allowChannelPosts?: boolean
+}
+
 export type SlackAccountConfig = {
   id: string
   platform: 'slack'
@@ -19,8 +25,8 @@ export type SlackAccountConfig = {
   teamId: string
   owner?: string
   allowChannelPosts: boolean
-  // channel id to configured agent; other channels reach `session`
-  channelAgents: Record<string, string>
+  channelAgents: Record<string, SlackBinding[]>
+  ignoreInboundChannels?: string[]
 }
 
 export type MessengerAccountConfig = TelegramAccountConfig | SlackAccountConfig
@@ -64,14 +70,15 @@ export function parseMessengerConfig(value: unknown): MessengerConfig {
         teamId: requiredString(raw.teamId, 'Slack installing workspace'),
         allowChannelPosts: raw.allowChannelPosts === true,
         channelAgents: channelAgents(raw.channelAgents),
+        ignoreInboundChannels: ignoreInboundChannels(raw.ignoreInboundChannels),
       }
-      const keys = ['id', 'platform', 'session', 'botToken', 'appToken', 'teamId', 'owner', 'allowChannelPosts', 'channelAgents']
+      const keys = ['id', 'platform', 'session', 'botToken', 'appToken', 'teamId', 'owner', 'allowChannelPosts', 'channelAgents', 'ignoreInboundChannels']
       if (Object.keys(raw).some((key) => !keys.includes(key))) throw new Error('unknown Slack account field')
       if (typeof raw.allowChannelPosts !== 'boolean') throw new Error('Slack allowChannelPosts must be boolean')
       if (!/^[a-z0-9][a-z0-9_-]*$/.test(account.id) || ids.has(account.id)) throw new Error('invalid or duplicate Slack id')
       if (raw.owner !== undefined) {
         if (typeof raw.owner !== 'string' || !/^[UW][A-Z0-9]+$/.test(raw.owner)) throw new Error('invalid Slack owner member ID')
-        if (account.allowChannelPosts || Object.keys(account.channelAgents).length) throw new Error('Slack owner account needs a private DM')
+        if (account.allowChannelPosts || (isRecord(raw.channelAgents) && Object.keys(raw.channelAgents).length) || account.ignoreInboundChannels?.length) throw new Error('Slack owner account needs a private DM')
         account.owner = raw.owner
       }
       if (!account.botToken.startsWith('xoxb-') || !account.appToken.startsWith('xapp-')) throw new Error('invalid Slack token type')
@@ -141,22 +148,58 @@ export function privateOwner(account: MessengerAccountConfig) {
   if (account.allowedChatIds.length === 1 && account.allowedUserIds.length === 1 && chat === account.allowedUserIds[0]) return chat
 }
 
-// the agent a message in `channelId` reaches: its channel's own agent, else the
-// account's binding. the daemon resolves the same way (src/commands/messenger.rs).
-export function slackChannelAgent(account: SlackAccountConfig, channelId: string | undefined) {
-  return (channelId && account.channelAgents[channelId]) || account.session
+export function slackBindings(account: SlackAccountConfig, channel: string | undefined): SlackBinding[] {
+  if (channel && account.ignoreInboundChannels?.includes(channel)) return []
+  return (channel && account.channelAgents[channel]) || [{ session: account.session }]
 }
 
-function channelAgents(value: unknown): Record<string, string> {
-  if (value === undefined) return {}
-  if (!isRecord(value)) throw new Error('Slack channelAgents must map channel ids to agents')
-  const out: Record<string, string> = {}
-  for (const [channel, agent] of Object.entries(value)) {
-    if (!/^[CG][A-Z0-9]+$/.test(channel)) throw new Error('Slack channelAgents has an invalid channel id')
-    if (typeof agent !== 'string' || !/^(global|project):[a-z0-9][a-z0-9_-]*$/.test(agent)) {
-      throw new Error('Slack channelAgents requires configured agents')
+function ignoreInboundChannels(value: unknown): string[] {
+  if (value === undefined) return []
+  if (!Array.isArray(value)) throw new Error('Slack ignoreInboundChannels must be an array of channel ids')
+  const channels = new Set<string>()
+  for (const item of value) {
+    if (typeof item !== 'string' || !/^[CG][A-Z0-9]+$/.test(item)) {
+      throw new Error('Slack ignoreInboundChannels has an invalid channel id')
     }
-    out[channel] = agent
+    channels.add(item)
+  }
+  return [...channels]
+}
+
+function channelAgents(value: unknown): SlackAccountConfig['channelAgents'] {
+  if (value === undefined) return {}
+  if (!isRecord(value)) throw new Error('Slack channelAgents must map channel ids to bindings')
+  const out: SlackAccountConfig['channelAgents'] = {}
+  for (const [channel, raw] of Object.entries(value)) {
+    if (!/^[CG][A-Z0-9]+$/.test(channel)) throw new Error('Slack channelAgents has an invalid channel id')
+    const bindings = typeof raw === 'string' ? [{ session: raw }] : raw
+    if (!Array.isArray(bindings) || !bindings.length) throw new Error('Slack channel needs a binding')
+    const handles = new Set<string | undefined>()
+    const targets = new Set<string>()
+    const recipients = bindings.flatMap((binding: unknown): SlackBinding[] => {
+      if (!isRecord(binding) || Object.keys(binding).some((key) => !['session', 'mention', 'allowChannelPosts', 'postFrom'].includes(key))) {
+        throw new Error('invalid Slack binding')
+      }
+      const { session, mention, allowChannelPosts } = binding
+      if (typeof session !== 'string' || !/^(?:(?:global|project):[a-z0-9][a-z0-9_-]*|[a-z]+\d{3,}|ab-[a-zA-Z0-9]+-\d+)$/.test(session)) {
+        throw new Error('Slack channel needs an agent or canonical session id')
+      }
+      if (mention !== undefined && (typeof mention !== 'string' || !/^[a-z0-9][a-z0-9_-]*$/.test(mention))) throw new Error('invalid Slack mention handle')
+      if (allowChannelPosts !== undefined && typeof allowChannelPosts !== 'boolean') throw new Error('invalid Slack posting grant')
+      if (targets.has(session)) throw new Error('duplicate Slack session')
+      targets.add(session)
+      if (binding.postFrom !== undefined) {
+        if (typeof binding.postFrom !== 'string' || !/^mc-[a-zA-Z0-9_-]{0,157}$/.test(binding.postFrom) ||
+          mention !== undefined || allowChannelPosts !== true || session.includes(':')) {
+          throw new Error('invalid post-only Slack binding')
+        }
+        return []
+      }
+      if (handles.has(mention)) throw new Error('duplicate Slack handle')
+      handles.add(mention)
+      return [{ session, mention, allowChannelPosts }]
+    })
+    if (recipients.length) out[channel] = recipients
   }
   return out
 }

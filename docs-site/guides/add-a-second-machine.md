@@ -19,6 +19,12 @@ tm machine network invite --label desk
 
 A non-loopback bind generates an access token for you. `--label` names the new machine. The invite prints a join URL and a QR code.
 
+To connect the two over Tailscale, put your primary machine's Tailscale address in the invite:
+
+```sh
+tm machine network invite --label desk --url http://<tailscale-address>:7777
+```
+
 ## On the second machine
 
 ```sh

@@ -1,4 +1,4 @@
-//! local dev-server discovery (`plans/remote.md` §4b, `plans/apps.md` §5): scan listening local processes, probe each with a few cheap HTTP requests and classify the framework so the phone/app can open a project's dev server. ported from SootSim's scanner, widened to every process on development ports below 20000. explicit sharing can classify any port; automatic discovery leaves high-port test listeners alone.
+//! local dev-server discovery: scan listening local processes, probe each with a few cheap HTTP requests and classify the framework so the phone/app can open a project's dev server. ported from SootSim's scanner, widened to every process on development ports below 20000. explicit sharing can classify any port; automatic discovery leaves high-port test listeners alone.
 //! detection priority comes from captures of live servers (`tests/fixtures/local-servers/CAPTURE_NOTES.md`):
 //! 1. Expo: the manifest probe returns `expo-protocol-version`. Expo runs Metro underneath, so only the manifest header tells them apart; check it first.
 //! 2. Metro: `/status` body `packager-status:running` or the `X-React-Native-Project-Root` header.
@@ -12,14 +12,14 @@
 use std::collections::{HashMap, HashSet};
 use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
-use std::process::{Command, Output};
+use std::process::Output;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
 use crate::projects::ProjectRecord;
 
-/// A discovered local dev server (`remote.md` §4b — canonical shape).
+/// A discovered local dev server.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 pub struct LocalServerRecord {
     pub server_id: String,
@@ -694,7 +694,7 @@ fn pull_chunk_wire(
 
 /// `lsof` can hang on a stuck mount or zombie pid and `Command::output()` has no timeout, so it runs on a throwaway thread abandoned on overrun; the orphan exits on its own.
 fn lsof_capture(args: Vec<String>, timeout: Duration) -> Option<Output> {
-    let mut cmd = Command::new("lsof");
+    let mut cmd = tm_machine::program::command("lsof");
     cmd.args(&args);
     cmd.current_dir("/");
     cmd.stdout(std::process::Stdio::piped());
@@ -757,6 +757,7 @@ pub(crate) fn cwd_for_pids(pids: &[u32]) -> std::collections::HashMap<u32, Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
     fn listener_inventory_uses_the_live_process_and_parses_spaced_paths() {

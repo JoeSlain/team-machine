@@ -38,6 +38,7 @@ pub(super) async fn dispatch_fed_server_frame(
     bulk_tx: &tokio::sync::mpsc::Sender<TungMessage>,
     cmd_tx: &tokio::sync::mpsc::Sender<FedServerMsg>,
     read_limits: &FederatedReadLimits,
+    coordinator_version: u32,
     msg: FedServerMsg,
 ) -> FrameAction {
     match msg {
@@ -145,6 +146,11 @@ pub(super) async fn dispatch_fed_server_frame(
             });
             FrameAction::Continue
         }
+        FedServerMsg::PluginValue { row } => {
+            let writer = Arc::clone(&state.sync_writer);
+            tokio::spawn(async move { writer.copy_plugin(*row).await });
+            FrameAction::Continue
+        }
         FedServerMsg::ShareSnapshot { machine_id, shares } => {
             // the coordinator forwards its whole fleet view: file each item under its owning
             // machine rather than the sender (unstamped items belong to the sender), through the
@@ -192,80 +198,10 @@ pub(super) async fn dispatch_fed_server_frame(
             FrameAction::Continue
         }
         FedServerMsg::Spawn { request_id, spec } => {
-            // the attempt is pre-recorded under the caller's launch token before anything that can
-            // outlive this frame, as the local `/api/spawn` path does: a `SpawnLookup` during
-            // resolution must see "preparing", never "absent", and a frame arriving after the
-            // caller abandoned the attempt must not launch a second session.
             let out = control_tx.clone();
             let launch_state = state.clone();
             tokio::spawn(async move {
-                let gate = match hold_launch_gate(&launch_state) {
-                    Ok(gate) => gate,
-                    Err(error) => {
-                        send_request_ack(&out, request_id, Err(error)).await;
-                        return;
-                    }
-                };
-                let launch_token = spec.launch_token.clone();
-                if let Some(token) = launch_token.as_deref()
-                    && let Err(error) = crate::launch_attempt::bind_payload(
-                        token,
-                        &(&spec.cwd, &spec.command, &spec.env, &spec.permissions),
-                        spec.stdin_b64.as_deref(),
-                    )
-                {
-                    send_request_ack(&out, request_id, Err(error)).await;
-                    return;
-                }
-                let attempt = match launch_token.as_deref() {
-                    Some(token) => match crate::launch_attempt::begin_for_session(
-                        token,
-                        spec.adopt_session_id.as_deref(),
-                    ) {
-                        Ok(attempt) => Some(attempt),
-                        Err(error) => {
-                            if let Some(ack) = duplicate_spawn_receipt(token).await {
-                                send_request_ack(&out, request_id, Ok(ack)).await;
-                            } else {
-                                send_request_ack(
-                                    &out,
-                                    request_id,
-                                    Err(anyhow::anyhow!(used_launch_token_message(token, &error))),
-                                )
-                                .await;
-                            }
-                            return;
-                        }
-                    },
-                    None => None,
-                };
-                let result = start_local_spawn(&launch_state, *spec, attempt, Some(gate)).await;
-                // an unsettled launch is no rejection: answer pending so the coordinator reconciles
-                // by token instead of retrying elsewhere.
-                let result = match result {
-                    Err(error)
-                        if error.is::<crate::commands::spawn::SessionPreparationPending>() =>
-                    {
-                        Ok(RequestAck {
-                            session_id: None,
-                            payload: Some(
-                                serde_json::json!({ "pending": true, "preparing": true }),
-                            ),
-                        })
-                    }
-                    Err(error) if error.is::<launch_executor::Unconfirmed>() => Ok(RequestAck {
-                        session_id: None,
-                        payload: Some(serde_json::json!({ "pending": true })),
-                    }),
-                    other => other.map(|session_id| RequestAck {
-                        session_id: Some(session_id),
-                        payload: None,
-                    }),
-                };
-                let result = result.and_then(|ack| match launch_token.as_deref() {
-                    Some(token) => execution_lookup_ack(token, ack),
-                    None => Ok(ack),
-                });
+                let result = run_peer_spawn(&launch_state, *spec).await;
                 send_request_ack(&out, request_id, result).await;
             });
             FrameAction::Continue
@@ -586,7 +522,7 @@ pub(super) async fn dispatch_fed_server_frame(
                 if is_view {
                     drop(_permit);
                 }
-                send_data_ack(
+                send_data_reply(
                     &out,
                     request_id,
                     result,
@@ -595,6 +531,16 @@ pub(super) async fn dispatch_fed_server_frame(
                         semaphore_wait_us,
                         compute_us,
                     }),
+                    match kind {
+                        DataRequestKind::Secret => DataReply::Verbatim,
+                        DataRequestKind::SessionList
+                            if coordinator_version
+                                >= federation::FEDERATION_PROTOCOL_COMPACT_SESSIONS =>
+                        {
+                            DataReply::Compressed
+                        }
+                        _ => DataReply::Redacted,
+                    },
                 )
                 .await;
             });
@@ -776,14 +722,13 @@ pub(super) async fn dispatch_fed_server_frame(
             FrameAction::Continue
         }
         FedServerMsg::FleetPolicies { summary } => {
-            match tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
-                crate::fleet_policies::write_synced_summary(&summary)?;
-                crate::owner_status::sync_live_sessions(true)?;
-                Ok(())
+            match tokio::task::spawn_blocking(move || {
+                crate::fleet_policies::write_synced_summary(&summary)
             })
             .await
             {
                 Ok(Ok(())) => {
+                    // session reconciliation runs the owner-status hook off the peer read loop.
                     *state.reference_projection_next_reconcile.lock().await = Instant::now();
                 }
                 Ok(Err(error)) => {
@@ -907,7 +852,6 @@ pub(super) async fn apply_command_once(
                 control_kind: FedSendKind::Send,
                 priority,
                 bypass_attached_human,
-                wake_cold,
                 hold,
             } => {
                 let delivery = safe_send(
@@ -920,7 +864,6 @@ pub(super) async fn apply_command_once(
                         client_message_id,
                         bypass_attached_human,
                         priority,
-                        wake_cold,
                         hold,
                         actor: actor.clone(),
                     },
@@ -1360,11 +1303,29 @@ async fn send_data_ack(
     result: Result<Json>,
     trace: Option<DataAckTrace>,
 ) {
+    send_data_reply(out_tx, request_id, result, trace, DataReply::Redacted).await
+}
+
+enum DataReply {
+    Redacted,
+    Compressed,
+    Verbatim,
+}
+
+async fn send_data_reply(
+    out_tx: &tokio::sync::mpsc::Sender<TungMessage>,
+    request_id: String,
+    result: Result<Json>,
+    trace: Option<DataAckTrace>,
+    format: DataReply,
+) {
     let trace_request_id = request_id.clone();
     let prepare_started = Instant::now();
     let ack = match result {
         Ok(mut payload) => {
-            crate::redaction::redact_json_value(&mut payload);
+            if !matches!(format, DataReply::Verbatim) {
+                crate::redaction::redact_json_value(&mut payload);
+            }
             FedServerMsg::DataAck {
                 request_id,
                 ok: true,
@@ -1389,10 +1350,24 @@ async fn send_data_ack(
     let prepare_us = prepare_started.elapsed().as_micros();
     let serialize_started = Instant::now();
     if let Ok(text) = serde_json::to_string(&ack) {
+        let text: tokio_tungstenite::tungstenite::Utf8Bytes = text.into();
+        let frame = if matches!(format, DataReply::Compressed)
+            && text.len() >= 64 * 1024
+            && let Ok(Ok(bytes)) = tokio::task::spawn_blocking({
+                let text = text.clone();
+                move || gzip_snapshot(&text)
+            })
+            .await
+            && bytes.len() < text.len()
+        {
+            TungMessage::Binary(bytes.into())
+        } else {
+            TungMessage::Text(text)
+        };
         let serialize_us = serialize_started.elapsed().as_micros();
-        let frame_bytes = text.len();
+        let frame_bytes = frame.len();
         let enqueue_started = Instant::now();
-        let enqueued = out_tx.send(TungMessage::Text(text.into())).await.is_ok();
+        let enqueued = out_tx.send(frame).await.is_ok();
         if let Some(trace) = trace {
             let served = SERVED_DATA_TALLY
                 .lock()
@@ -1462,6 +1437,52 @@ async fn send_context_propose_ack(
     };
     if let Ok(text) = serde_json::to_string(&ack) {
         let _ = out_tx.send(TungMessage::Text(text.into())).await;
+    }
+}
+
+// reserve before quiet admission so a lookup during the wait sees a pending launch.
+pub(super) async fn run_peer_spawn(
+    state: &AppState,
+    spec: federation::SpawnSpec,
+) -> Result<RequestAck> {
+    let gate = hold_launch_gate(state)?;
+    let launch_token = spec.launch_token.clone();
+    let attempt = if let Some(token) = launch_token.as_deref() {
+        crate::launch_attempt::bind_payload(
+            token,
+            &(&spec.cwd, &spec.command, &spec.env, &spec.permissions),
+            spec.stdin_b64.as_deref(),
+        )?;
+        match crate::launch_attempt::begin_for_session(token, spec.adopt_session_id.as_deref()) {
+            Ok(attempt) => Some(attempt),
+            Err(error) => {
+                return duplicate_spawn_receipt(token)
+                    .await
+                    .ok_or_else(|| anyhow::anyhow!(used_launch_token_message(token, &error)));
+            }
+        }
+    } else {
+        None
+    };
+    let ack = match start_local_spawn(state, spec, attempt, Some(gate)).await {
+        Err(error) if error.is::<crate::commands::spawn::SessionPreparationPending>() => {
+            RequestAck {
+                session_id: None,
+                payload: Some(serde_json::json!({ "pending": true, "preparing": true })),
+            }
+        }
+        Err(error) if error.is::<launch_executor::Unconfirmed>() => RequestAck {
+            session_id: None,
+            payload: Some(serde_json::json!({ "pending": true })),
+        },
+        other => RequestAck {
+            session_id: Some(other?),
+            payload: None,
+        },
+    };
+    match launch_token.as_deref() {
+        Some(token) => execution_lookup_ack(token, ack),
+        None => Ok(ack),
     }
 }
 
@@ -2400,6 +2421,21 @@ async fn apply_rebound_machine_action_with_state(
             payload: serde_json::to_value(cached_machine_endpoints(state).await?)?,
         });
     }
+    if matches!(&action, federation::MachineAction::InstallRelease) {
+        let machine_id = state.machine_id.to_string();
+        let isolated = state.isolated;
+        tokio::task::spawn_blocking(move || {
+            let actor = refresh_long_lived_principal(&actor)
+                .map_err(|error| anyhow::anyhow!(error.message))?;
+            authorize_local_machine_action(&actor, &action, &machine_id)?;
+            install_release(isolated)
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("install release: {error}"))??;
+        return Ok(MachineActionOutcome {
+            payload: serde_json::json!({ "updating": true }),
+        });
+    }
     if let federation::MachineAction::SessionMove { action } = action {
         let actor = if action.replacement_predecessor().is_some() {
             actor
@@ -2483,9 +2519,10 @@ pub(super) fn apply_local_machine_action(
                 }),
             })
         }
+        federation::MachineAction::InstallRelease => bail!("release installs run in the daemon"),
         federation::MachineAction::RestartDaemon => {
             crate::commands::daemon::validate_restartable()?;
-            let helper_pid = spawn_delayed_daemon_restart()?;
+            let helper_pid = spawn_delayed_daemon_restart(None)?;
             Ok(MachineActionOutcome {
                 payload: serde_json::json!({
                     "restart_scheduled": true,
@@ -2529,12 +2566,6 @@ pub(super) fn apply_local_machine_action(
             crate::accounts::merge_quota_state(*quota)?;
             Ok(MachineActionOutcome {
                 payload: serde_json::to_value(crate::accounts::quota_state_table()?)?,
-            })
-        }
-        federation::MachineAction::AccountCredentialSave { change } => {
-            let commit = crate::account_credentials::apply_change(*change)?;
-            Ok(MachineActionOutcome {
-                payload: serde_json::json!({ "saved": true, "commit": commit }),
             })
         }
         federation::MachineAction::CodexRefresh { request } => {
@@ -2652,6 +2683,7 @@ pub(super) fn authorize_local_machine_action(
 ) -> Result<()> {
     let required = match action {
         federation::MachineAction::RestartDaemon
+        | federation::MachineAction::InstallRelease
         | federation::MachineAction::InstallBinaryUpdate { .. }
         // writes routing state on the target machine, so it needs the same admin rights as a
         // restart.
@@ -2671,9 +2703,6 @@ pub(super) fn authorize_local_machine_action(
         | federation::MachineAction::Agents { .. }
         | federation::MachineAction::ContextState => crate::authorization::Action::FleetObserve,
         federation::MachineAction::ContextProposal { .. } => crate::authorization::Action::PolicyWrite,
-        federation::MachineAction::AccountCredentialSave { .. } => {
-            crate::authorization::Action::AccountWrite
-        }
         federation::MachineAction::AttachmentRead { .. } => {
             bail!("attachment reads require their persisted owner session")
         }
@@ -2698,12 +2727,14 @@ pub(super) fn authorize_local_machine_action(
 fn build_local_inventory() -> Result<MachineInventoryPayload> {
     let machine = crate::machine::Machine::load_or_init()?;
     let machine_id = machine.id().to_string();
-    let mut sessions = session::list_records(ScopeFilter {
-        scope: None,
-        all_scopes: true,
-        include_exited: false,
-    })
-    .unwrap_or_default();
+    let projects = crate::projects::configured_projects(Some(&machine_id));
+    let (mut sessions, catalogs) = match crate::agents::live_sessions() {
+        Ok(sessions) => {
+            let catalogs = crate::agents::catalogs_for_projects_with_live(&projects, &sessions);
+            (sessions, catalogs)
+        }
+        Err(error) => (Vec::new(), Err(error)),
+    };
     sessions.retain(|record| SessionKindFilter::Worker.matches(record.kind));
     for record in &mut sessions {
         record.machine_id = Some(machine_id.clone());
@@ -2711,25 +2742,23 @@ fn build_local_inventory() -> Result<MachineInventoryPayload> {
         record.worktree_id = None;
     }
 
-    let projects = crate::projects::configured_projects(Some(&machine_id));
     let mut worktrees = Vec::new();
     for project in &projects {
         worktrees.extend(crate::worktrees::list_for_project_projection(
             project, &sessions, true,
         ));
     }
-    let (agent_catalogs, agent_catalogs_error) =
-        match crate::agents::catalogs_for_projects(&projects) {
-            Ok(catalogs) => (Some(catalogs), None),
-            Err(error) => {
-                let detail = format!("{error:#}");
-                tracing::warn!(
-                    "machine inventory: agent catalog is unavailable, reporting checkouts \
+    let (agent_catalogs, agent_catalogs_error) = match catalogs {
+        Ok(catalogs) => (Some(catalogs), None),
+        Err(error) => {
+            let detail = format!("{error:#}");
+            tracing::warn!(
+                "machine inventory: agent catalog is unavailable, reporting checkouts \
                      without it: {detail}"
-                );
-                (None, Some(detail))
-            }
-        };
+            );
+            (None, Some(detail))
+        }
+    };
     let catalogs_digest = agent_catalogs.as_deref().map(catalogs_digest).transpose()?;
     let fleet_configuration =
         crate::fleet_policies::configuration(machine.label(), &machine_id, true);
@@ -3039,6 +3068,7 @@ pub(super) fn machine_config_catalog_projection(
         project_id: context.project_id.clone(),
         agent_catalog: context.catalog.clone(),
         workflow_catalog: context.workflow_catalog.clone(),
+        plugin_catalog: context.plugin_catalog.clone(),
         fleet_configuration: None,
     }
 }
@@ -3058,7 +3088,7 @@ pub(super) fn machine_config_catalog_id(machine_id: &str, project_id: Option<&st
     format!("{machine_id}:{}", project_id.unwrap_or("global"))
 }
 
-fn spawn_delayed_daemon_restart() -> Result<u32> {
+pub(super) fn spawn_delayed_daemon_restart(bind: Option<std::net::IpAddr>) -> Result<u32> {
     let exe = crate::tcc::cli_executable().context("resolve current Team Machine binary")?;
     let mut command = Command::new(exe);
     command
@@ -3066,6 +3096,9 @@ fn spawn_delayed_daemon_restart() -> Result<u32> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if let Some(bind) = bind {
+        command.arg("--bind").arg(bind.to_string());
+    }
     // launchd terminates descendants in the daemon's process group; this helper must survive long
     // enough to ask launchd for the replacement daemon.
     unsafe {
@@ -3102,7 +3135,14 @@ pub(super) fn apply_local_data_request(
                 .get("chunk_limit")
                 .and_then(Json::as_u64)
                 .map(|n| n as usize);
-            let response = build_context_response(session_id, tail_lines, since_seq, chunk_limit)?;
+            let query = ContextQuery {
+                tail_lines,
+                since_seq: Some(since_seq),
+                consumer: None,
+                advance: false,
+                chunk_limit,
+            };
+            let response = build_context_response(session_id, None, query)?;
             serde_json::to_value(response).context("serialize context response")
         }
         DataRequestKind::SessionView => {
@@ -3151,7 +3191,7 @@ pub(super) fn apply_local_data_request(
                 .into_iter()
                 .map(|mut record| {
                     normalize_local_record_identity(&mut record, state);
-                    session::enrich_latest_summary_read_only(&mut record);
+                    session::enrich_latest_summary(&mut record);
                     session::enrich_derived_from_events(&mut record);
                     let live = session::is_record_live(&record);
                     session_view(record, live, true, None)
@@ -3212,11 +3252,27 @@ pub(super) fn apply_local_data_request(
             serde_json::to_value(turns).context("serialize turns")
         }
         DataRequestKind::Output => {
+            let query: OutputQuery = if params.is_null() {
+                Default::default()
+            } else {
+                serde_json::from_value(params).context("decode output query")?
+            };
+            if let Some(call_id) = &query.call_id {
+                let read = read_tool_output(session_id, call_id, query.seen.as_deref())?;
+                return serde_json::to_value(read).context("serialize tool output");
+            }
             let record = session::load_record(session_id)?;
             let events = crate::events::read_all_shared(&record.events_path)?;
             let turns = crate::turns::build_turns(&events);
             serde_json::to_value(crate::turns::extract_final_output(session_id, &turns))
                 .context("serialize final output")
+        }
+        DataRequestKind::Secret => {
+            let id = params
+                .get("id")
+                .and_then(Json::as_str)
+                .context("secret read needs an id")?;
+            crate::commands::secret::shown_payload(session_id, id)
         }
         DataRequestKind::Changes => {
             let record = session::load_record(session_id)?;
@@ -3552,7 +3608,6 @@ fn apply_local_command(session_id: &str, command: FedCommand) -> Result<()> {
                 machine: None,
                 text,
                 enter,
-                wake_cold: false,
             })?;
         }
         FedCommand::Send {
@@ -3573,7 +3628,6 @@ fn apply_local_command(session_id: &str, command: FedCommand) -> Result<()> {
                     machine: None,
                     selection: AnswerSelection::Text(text),
                     enter,
-                    wake_cold: false,
                 },
                 request_id,
             )?;

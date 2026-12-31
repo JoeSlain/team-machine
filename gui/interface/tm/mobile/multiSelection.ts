@@ -1,7 +1,7 @@
 import { useSyncExternalStore } from 'react'
 
 export type PendingReparent = {
-  sourceId: string
+  sourceIds: readonly string[]
   invalidTargetIds: ReadonlySet<string>
 }
 
@@ -11,9 +11,28 @@ let pendingMention: readonly string[] = []
 let mentionGeneration = 0
 let pendingReparent: PendingReparent | null = null
 let reparentGeneration = 0
+let landing: { parentId: string } | undefined
 const listeners = new Set<() => void>()
 
+// rows stay out of the list's own selection for a moment after a choice ends, so
+// neither that touch nor a quick second tap opens the chat.
+const CHOICE_SETTLE_MS = 700
+let choosing = false
+let settle: ReturnType<typeof setTimeout> | undefined
+
 function emit() {
+  const active = selected.length > 0 || pendingReparent !== null
+  if (active) {
+    clearTimeout(settle)
+    settle = undefined
+    choosing = true
+  } else if (choosing && !settle) {
+    settle = setTimeout(() => {
+      settle = undefined
+      choosing = false
+      emit()
+    }, CHOICE_SETTLE_MS)
+  }
   listeners.forEach((listener) => listener())
 }
 
@@ -56,13 +75,17 @@ export function multipleSelectionEnabled() {
   return enabled
 }
 
-export function beginReparentSession(sourceId: string, invalidTargetIds: ReadonlySet<string>) {
+// a cancelled move puts back the chats that were selected for it
+export function beginReparentSession(sourceIds: readonly string[], invalidTargetIds: ReadonlySet<string>) {
+  const previous = selected
   selected = []
-  pendingReparent = { sourceId, invalidTargetIds }
+  pendingReparent = { sourceIds, invalidTargetIds }
   const generation = ++reparentGeneration
   emit()
   return () => {
-    if (generation === reparentGeneration) cancelReparentSession()
+    if (generation !== reparentGeneration) return
+    if (enabled) selected = previous
+    cancelReparentSession()
   }
 }
 
@@ -71,6 +94,16 @@ export function cancelReparentSession() {
   pendingReparent = null
   reparentGeneration += 1
   emit()
+}
+
+// the list opens the parent chats just moved under, so they show where they landed
+export function showMovedUnder(parentId: string) {
+  landing = { parentId }
+  emit()
+}
+
+export function useMovedUnder() {
+  return useSyncExternalStore(subscribe, () => landing)
 }
 
 export function getPendingReparent() {
@@ -99,6 +132,14 @@ export function takeMultipleMention() {
   const result = pendingMention
   cancelMultipleMention()
   return result
+}
+
+export function choiceSettling() {
+  return settle !== undefined
+}
+
+export function useChoosingSessions() {
+  return useSyncExternalStore(subscribe, () => choosing)
 }
 
 export function useMultipleSessions() {

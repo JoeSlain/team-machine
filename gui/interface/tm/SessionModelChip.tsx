@@ -7,26 +7,31 @@ import {
   modelDisplayLabel,
   modelFullLabel,
 } from '~/features/tm/spawnModel'
+import { sessionFasterSpeed, type SessionSpeedSource } from '~/features/tm/sessionSpeed'
 import { backendProvider, harnessBrand, type BackendIdentitySession, type Harness } from './modelLogoData'
 import { HarnessLogo } from './modelLogos'
 import { machineColor } from './machineColor'
 import { sessionAccountName } from './overviewModel'
 import { SessionMetaHint } from './SessionMetaHint'
+import { SessionSpeedMark } from './SessionSpeedMark'
 import { One, style } from 'one'
 import { column, row, textSize } from '~/interface/layout'
 import { META_FONT } from './style'
 
 // one mark per session: the provider's logo (with account initial on its bottom
-// left), followed by a compact vertical stack of model initial (top) and effort
+// left and a faster speed's bolt on its bottom right), followed by a compact vertical stack of model initial (top) and effort
 // pie (bottom) mirroring the machine status stack on the left of the chip.
 const MARK_HEIGHT = 18
 const LOGO_SIZE = 14.5
-const ACCOUNT_INSET_X = 2.2
-const ACCOUNT_INSET_Y = 2
+// how far in from the logo's bottom corners the account initial and the speed bolt are centered
+const ACCOUNT_INSET_X = 3.4
+const ACCOUNT_INSET_Y = 3.7
+const SPEED_INSET_X = 2.4
+const SPEED_INSET_Y = 3.7
 const ACCOUNT_LETTER = 7.5
 const ACCOUNT_BOX = 12
-const LETTER_REACH = 2.5
-const LOGO_LEFT = LETTER_REACH - ACCOUNT_INSET_X + 0.25
+const SPEED_BOLT = 10
+const LOGO_LEFT = 0.55
 const LOGO_TOP = (MARK_HEIGHT - LOGO_SIZE) / 2
 const STACK_GAP = 5 / 3
 const STACK_WIDTH = 8.5
@@ -43,7 +48,7 @@ const LETTER_NUDGE_Y = One.platform === 'ios' ? 1 / 3 : 0
 const STACK_NUDGE_Y = -0.75
 
 const markGroup = style(row, { alignItems: 'center', flexShrink: 0, userSelect: 'none' })
-const logoWrap = style({ position: 'relative', flexShrink: 0 })
+const logoWrap = style({ position: 'relative', zIndex: 0, flexShrink: 0 })
 const logoFrame = style(row, { position: 'absolute', alignItems: 'center', justifyContent: 'center' })
 const modelEffortStack = style(column, { position: 'relative', alignItems: 'center', justifyContent: 'space-between', flexShrink: 0 })
 const modelStackLabel = style(textSize[1], {
@@ -53,6 +58,7 @@ const modelStackLabel = style(textSize[1], {
   letterSpacing: 0,
   whiteSpace: 'nowrap',
 })
+const speedCorner = style({ position: 'absolute' })
 const effortPie = style({ display: 'block', flexShrink: 0 })
 const initialLabel = style(textSize[1], {
   position: 'absolute',
@@ -84,7 +90,6 @@ const AccountInitial = memo(function AccountInitial({
     return (
       <span
         {...initialLabel}
-        aria-hidden
         style={{
           left: corner.left,
           top: corner.top + LETTER_NUDGE_Y,
@@ -114,7 +119,6 @@ const AccountInitial = memo(function AccountInitial({
         <span
           key={index}
           {...initialLabel}
-          aria-hidden
           style={{ ...baseStyle, left: corner.left + dx, top: corner.top + LETTER_NUDGE_Y + dy, color: 'var(--background)' }}
         >
           {initial}
@@ -122,7 +126,6 @@ const AccountInitial = memo(function AccountInitial({
       ))}
       <span
         {...initialLabel}
-        aria-hidden
         style={{ ...baseStyle, left: corner.left, top: corner.top + LETTER_NUDGE_Y, color }}
       >
         {initial}
@@ -181,8 +184,8 @@ export type SessionMarksSession = BackendIdentitySession & {
   model?: string | null
   effort?: string | null
   runner_schema?: ApiResolvedRunnerSchema | null
-  launch_account?: { name?: string | null } | null
-}
+  launch_account?: ({ name?: string | null } & NonNullable<SessionSpeedSource['launch_account']>) | null
+} & Pick<SessionSpeedSource, 'runner_options'>
 
 export function sameSessionMarks(a: SessionMarksSession | undefined, b: SessionMarksSession | undefined) {
   if (a === b) return true
@@ -192,6 +195,7 @@ export function sameSessionMarks(a: SessionMarksSession | undefined, b: SessionM
     && a.effort === b.effort
     && a.runner_schema === b.runner_schema
     && sessionAccountName(a) === sessionAccountName(b)
+    && sessionFasterSpeed(a)?.id === sessionFasterSpeed(b)?.id
     && backendProvider(a) === backendProvider(b)
 }
 
@@ -200,11 +204,14 @@ export const SessionMarks = memo(function SessionMarks({
   session,
   account = true,
   model = true,
+  logoOnly = false,
   scale = 1,
 }: {
   session: SessionMarksSession
   account?: boolean
   model?: boolean
+  // the harness logo alone, its account, model and effort read on hover
+  logoOnly?: boolean
   scale?: number
 }) {
   const accountLabel = account ? sessionAccountName(session) : undefined
@@ -221,10 +228,11 @@ export const SessionMarks = memo(function SessionMarks({
   const ink = bare ?? 'var(--color12)'
   const effort = modelName ? sessionEffort(session) : undefined
   const accountSeed = accountLabel?.trim().toLowerCase()
-  const hint = [accountLabel && `Account ${accountLabel}`, modelName && sessionModelEffortLabel(session)].filter(Boolean).join(', ')
+  const speed = modelName ? sessionFasterSpeed(session) : undefined
+  const hint = [accountLabel && `Account ${accountLabel}`, modelName && sessionModelEffortLabel(session), speed?.label].filter(Boolean).join(', ')
   const logo = LOGO_SIZE * scale
   const pie = PIE_DRAWN * scale
-  const hasStack = Boolean(modelName || (effort && effort.count > 0))
+  const hasStack = !logoOnly && Boolean(modelName || (effort && effort.count > 0))
   const modelInitial = modelName ? modelChipLabel(modelName) : undefined
   const condenseModel = modelInitial === 'W' || modelInitial === 'M' ? 'scaleX(0.75)' : undefined
   return (
@@ -235,6 +243,7 @@ export const SessionMarks = memo(function SessionMarks({
         aria-label={[
           accountLabel && `Account ${accountLabel}`,
           modelName && `${provider ?? session.harness ?? 'session'} ${modelDisplayLabel(modelName)} effort ${effort!.label}`,
+          speed && `${speed.label} speed`,
         ].filter(Boolean).join(', ')}
         style={{
           width: (hasStack ? MARK_FULL_WIDTH : MARK_LOGO_WIDTH) * scale,
@@ -242,18 +251,29 @@ export const SessionMarks = memo(function SessionMarks({
           gap: hasStack ? STACK_GAP * scale : 0,
         }}
       >
-        <div {...logoWrap} style={{ width: MARK_LOGO_WIDTH * scale, height: MARK_HEIGHT * scale }}>
+        {/* the group's label says all of this, and one hidden box costs iOS one view instead of one for each letter copy */}
+        <div {...logoWrap} aria-hidden style={{ width: MARK_LOGO_WIDTH * scale, height: MARK_HEIGHT * scale }}>
           <div {...logoFrame} style={{ left: LOGO_LEFT * scale, top: LOGO_TOP * scale, width: logo, height: logo }}>
             <HarnessLogo harness={provider ?? session.harness} size={logo} color={monochrome ? 'color12' : bare} singleLetter />
           </div>
-          {accountSeed ? <AccountInitial initial={accountSeed.charAt(0).toUpperCase() || '?'} color={machineColor(accountSeed)} scale={scale} /> : null}
+          {accountSeed && !logoOnly ? <AccountInitial initial={accountSeed.charAt(0).toUpperCase() || '?'} color={machineColor(accountSeed)} scale={scale} /> : null}
+          {speed && !logoOnly ? (
+            <div
+              {...speedCorner}
+              style={{
+                left: (LOGO_LEFT + LOGO_SIZE - SPEED_INSET_X - SPEED_BOLT / 2) * scale,
+                top: (LOGO_TOP + LOGO_SIZE - SPEED_INSET_Y - SPEED_BOLT / 2) * scale,
+              }}
+            >
+              <SessionSpeedMark speed={speed.id} size={SPEED_BOLT * scale} outlined />
+            </div>
+          ) : null}
         </div>
         {hasStack ? (
-          <div {...modelEffortStack} style={{ width: STACK_WIDTH * scale, height: STACK_HEIGHT * scale, top: STACK_NUDGE_Y * scale }}>
+          <div {...modelEffortStack} aria-hidden style={{ width: STACK_WIDTH * scale, height: STACK_HEIGHT * scale, top: STACK_NUDGE_Y * scale }}>
             {modelInitial ? (
               <span
                 {...modelStackLabel}
-                aria-hidden
                 style={{
                   color: ink,
                   fontSize: MODEL_LETTER * scale,

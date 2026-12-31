@@ -36,9 +36,6 @@ pub enum SessionMoveAction {
     Prepare {
         session_id: String,
         target: String,
-        /// fresh successor replaces the session, so an in-flight turn need not be idle.
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        replace: bool,
     },
     Preflight {
         requirements: Box<MoveRequirements>,
@@ -46,8 +43,6 @@ pub enum SessionMoveAction {
     Release {
         session_id: String,
         target: String,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        replace: bool,
     },
     Manifest {
         session_id: String,
@@ -161,6 +156,7 @@ impl ReplacementSource {
     pub(crate) fn materialize(
         self,
         request: &crate::commands::respawn::RespawnDaemonRequest,
+        person: bool,
     ) -> Result<SessionRecord> {
         let home = home()?;
         let source_cwd = &self.record.cwd;
@@ -173,6 +169,7 @@ impl ReplacementSource {
                     Path::new(&project),
                     &self.record.id,
                     tree,
+                    person,
                 )?
                 .to_string_lossy()
                 .into_owned(),
@@ -271,12 +268,12 @@ pub struct BundleChunk {
     pub eof: bool,
 }
 
-pub fn prepare(session_id: &str, target: &str, replace: bool) -> Result<MoveRequirements> {
+pub fn prepare(session_id: &str, target: &str) -> Result<MoveRequirements> {
     let this = crate::machine::this_machine_id().context("machine identity is unavailable")?;
     if target == this {
         bail!("session `{session_id}` already runs on this machine");
     }
-    let record = load_movable(session_id, replace)?;
+    let record = load_movable(session_id)?;
     if cloud_publish_withheld(session_id) {
         bail!("session `{session_id}` is already being moved");
     }
@@ -295,7 +292,7 @@ pub fn prepare(session_id: &str, target: &str, replace: bool) -> Result<MoveRequ
     })
 }
 
-fn load_movable(session_id: &str, replace: bool) -> Result<SessionRecord> {
+fn load_movable(session_id: &str) -> Result<SessionRecord> {
     let mut record = session::load_record(session_id)?;
     crate::authorization::refuse_finished_relaunch(&record, false)?;
     if record.state == crate::state::State::Exited || !session::is_record_live_fresh(&record) {
@@ -320,17 +317,6 @@ fn load_movable(session_id: &str, replace: bool) -> Result<SessionRecord> {
     }
     if record.runner.is_none() {
         bail!("session `{id}` has no captured runner, so the target cannot relaunch it");
-    }
-    if !replace
-        && !matches!(
-            record.state,
-            crate::state::State::Idle | crate::state::State::LimitWedged
-        )
-    {
-        bail!(
-            "session `{id}` is {}; move it once it is idle",
-            record.state.as_str()
-        );
     }
     Ok(record)
 }
@@ -365,8 +351,8 @@ fn move_account(record: &SessionRecord) -> Option<MoveAccount> {
     })
 }
 
-pub fn release(session_id: &str, target: &str, replace: bool) -> Result<Option<MoveManifest>> {
-    let record = load_movable(session_id, replace)?;
+pub fn release(session_id: &str, target: &str) -> Result<Option<MoveManifest>> {
+    let record = load_movable(session_id)?;
     // flag move before stop so stop and exiting wrapper spare children during move.
     if !claim_release(session_id, target)? {
         return Ok(None);
@@ -551,13 +537,14 @@ pub fn rollback(session_id: &str) -> Result<()> {
     )?;
     if !session::is_record_live(&record) {
         let argv = harness_resume(&record).context("harness has no native resume command")?;
-        let request = crate::commands::resume::resume_spawn_request(
+        let mut request = crate::commands::resume::resume_spawn_request(
             &record,
             argv,
             None,
             record.machine_id.clone(),
             false,
         )?;
+        request.launch.prompt_override = crate::commands::resume::interrupted_work_prompt(&record);
         // stamp relaunch time so wait_for_ready_since ignores the prior exited record.
         let relaunched_at_ms = session::now_ms();
         let id = crate::commands::spawn::spawn_one(&request)?;
@@ -617,7 +604,7 @@ pub(crate) fn native_home_key(harness: Harness) -> Option<&'static str> {
         Harness::Codex => Some("CODEX_HOME"),
         Harness::Muse => Some("TM_MUSE_HOME"),
         Harness::Grok => Some("GROK_HOME"),
-        Harness::Agy => Some("HOME"),
+        Harness::Agy => Some("AGY_HOME"),
         _ => None,
     }
 }
@@ -637,6 +624,18 @@ pub(crate) fn native_files(record: &SessionRecord) -> Result<Vec<PathBuf>> {
     )
 }
 
+fn provider_conversation(
+    harness: Harness,
+    req: &crate::scripts::HarnessConversationRequest<'_>,
+) -> Result<crate::scripts::HarnessConversationResult> {
+    crate::scripts::harness_conversation(harness.as_str(), req)?.with_context(|| {
+        format!(
+            "the {} harness has no movable native state",
+            harness.as_str()
+        )
+    })
+}
+
 fn native_files_at(
     record: &SessionRecord,
     launched: Option<&Path>,
@@ -646,99 +645,58 @@ fn native_files_at(
     let native = record
         .harness_session_id
         .as_deref()
-        .map(str::trim)
-        .filter(|id| !id.is_empty() && *id != "." && *id != ".." && !id.contains(['/', '\\']))
         .context("session has no valid native conversation id")?;
-    let home = home()?;
-    let root = |default: &str| launched.map_or_else(|| home.join(default), Path::to_path_buf);
-    let mut required = Vec::new();
-    let mut optional = Vec::new();
-    match record.harness {
-        Harness::Claude => {
-            let config = root(".claude");
-            let project = config
-                .join("projects")
-                .join(claude_project_key(&cwd.to_string_lossy()));
-            required.push(project.join(format!("{native}.jsonl")));
-            optional.push(project.join(native));
-            optional.push(config.join("file-history").join(native));
-        }
-        Harness::Codex => {
-            let suffix = format!("-{native}.jsonl");
-            let root = launched
-                .map(Path::to_path_buf)
-                .unwrap_or_else(crate::external_codex::codex_home);
-            let mut rollouts = Vec::new();
-            for dir in if source {
-                &["sessions"][..]
-            } else {
-                &["sessions", "archived_sessions"][..]
-            } {
-                rollouts.extend(walk(&root.join(dir))?.into_iter().filter(|path| {
-                    path.file_name()
-                        .and_then(|name| name.to_str())
-                        .is_some_and(|name| name.starts_with("rollout-") && name.ends_with(&suffix))
-                }));
-            }
-            if source && rollouts.len() != 1 {
-                bail!(
-                    "expected one codex rollout for thread {native} in {}, found {}",
-                    root.display(),
-                    rollouts.len()
-                );
-            }
-            return Ok(rollouts);
-        }
-        Harness::Muse => {
-            let sessions = muse_sessions(launched, &home);
-            let dated = walk_dirs(&sessions, 3)
-                .into_iter()
-                .find(|path| path.file_name().and_then(|name| name.to_str()) == Some(native))
-                .with_context(|| format!("no muse session directory for {native}"))?;
-            required.push(dated);
-            optional.push(sessions.join(".msp-view-v1").join(native));
-        }
-        Harness::Grok => {
-            required.push(
-                root(".grok")
-                    .join("sessions")
-                    .join(crate::activity::encode_session_group(cwd))
-                    .join(native),
-            );
-        }
-        Harness::Agy => {
-            let cli = root("").join(".gemini/antigravity-cli");
-            let db = cli.join("conversations").join(format!("{native}.db"));
-            optional.push(db.with_extension("db-wal"));
-            required.push(db);
-            optional.push(cli.join("brain").join(native));
-        }
-        other => bail!("the {} harness has no movable native state", other.as_str()),
-    }
-    let mut files = Vec::new();
-    for path in required {
-        let entries = walk(&path)?;
-        if source && entries.is_empty() {
-            bail!(
-                "{} resume state for `{}` is missing at {}",
-                record.harness.as_str(),
-                record.id,
-                path.display()
-            );
-        }
-        files.extend(entries);
-    }
-    for path in optional {
-        files.extend(walk(&path)?);
-    }
-    Ok(files)
+    let conv = provider_conversation(
+        record.harness,
+        &crate::scripts::HarnessConversationRequest {
+            session_id: &record.id,
+            id: native,
+            home: launched,
+            cwd,
+            source,
+            target_cwd: None,
+            rewrite_paths: None,
+            fork_before: None,
+        },
+    )?;
+    Ok(conv
+        .files
+        .into_iter()
+        .map(|f| PathBuf::from(f.path))
+        .collect())
 }
 
-fn muse_sessions(muse_home: Option<&Path>, home: &Path) -> PathBuf {
-    match muse_home {
-        Some(muse_home) => muse_home.join("data/muse/sessions"),
-        None => home.join(".local/share/muse/sessions"),
-    }
+pub(crate) fn fork_native_conversation(
+    record: &SessionRecord,
+    target_native_id: &str,
+    text: &str,
+    ts_ms: u64,
+) -> Result<()> {
+    let launched = native_home(record)?;
+    let native = record.harness_session_id.as_deref().unwrap_or("");
+    let conv = crate::scripts::harness_conversation(
+        record.harness.as_str(),
+        &crate::scripts::HarnessConversationRequest {
+            session_id: &record.id,
+            id: native,
+            home: launched.as_deref(),
+            cwd: Path::new(&record.cwd),
+            source: false,
+            target_cwd: None,
+            rewrite_paths: None,
+            fork_before: Some(crate::scripts::HarnessConversationForkBefore {
+                target_id: target_native_id,
+                text,
+                ts_ms,
+            }),
+        },
+    )?
+    .context("only a Claude chat can go back to an earlier message")?;
+    anyhow::ensure!(
+        conv.forked,
+        "only a Claude chat can go back to an earlier message"
+    );
+    Ok(())
 }
 
 /// copy native thread into target_env's home and rekey cwd-scoped paths without modifying originals.
@@ -784,35 +742,65 @@ pub(crate) fn plan_native_thread_carry(
     target_env: &BTreeMap<String, String>,
     target_cwd: &Path,
 ) -> Result<Vec<(PathBuf, PathBuf)>> {
-    let default = match record.harness {
-        Harness::Claude => home()?.join(".claude"),
-        Harness::Codex => crate::external_codex::codex_home(),
-        Harness::Grok => home()?.join(".grok"),
-        Harness::Muse => {
-            let launched = native_home(record)?;
-            let requested = target_env.get("TM_MUSE_HOME").map(PathBuf::from);
-            if launched != requested {
-                bail!("{}", muse_thread_is_account_bound(&record.id));
-            }
-            return Ok(Vec::new());
+    if record.harness == Harness::Muse {
+        let launched = native_home(record)?;
+        let requested = target_env.get("TM_MUSE_HOME").map(PathBuf::from);
+        if launched != requested {
+            bail!("{}", muse_thread_is_account_bound(&record.id));
         }
-        _ => return Ok(Vec::new()),
-    };
+        return Ok(Vec::new());
+    }
+    if !matches!(
+        record.harness,
+        Harness::Claude | Harness::Codex | Harness::Grok
+    ) {
+        return Ok(Vec::new());
+    }
     let key = native_home_key(record.harness).context("harness has no native home")?;
-    let source = native_home(record)?.unwrap_or_else(|| default.clone());
-    let target = target_env.get(key).map(PathBuf::from).unwrap_or(default);
+    let native = record
+        .harness_session_id
+        .as_deref()
+        .context("session has no valid native conversation id")?;
     let source_cwd = Path::new(&record.cwd);
-    if source == target && (source_cwd == target_cwd || record.harness == Harness::Codex) {
+    let launched_home = native_home(record)?;
+    let source_conv = provider_conversation(
+        record.harness,
+        &crate::scripts::HarnessConversationRequest {
+            session_id: &record.id,
+            id: native,
+            home: launched_home.as_deref(),
+            cwd: source_cwd,
+            source: true,
+            target_cwd: Some(target_cwd),
+            rewrite_paths: None,
+            fork_before: None,
+        },
+    )?;
+    let target_conv = provider_conversation(
+        record.harness,
+        &crate::scripts::HarnessConversationRequest {
+            session_id: &record.id,
+            id: native,
+            home: target_env.get(key).map(Path::new),
+            cwd: target_cwd,
+            source: false,
+            target_cwd: None,
+            rewrite_paths: None,
+            fork_before: None,
+        },
+    )?;
+    let source = PathBuf::from(&source_conv.home);
+    let target = PathBuf::from(&target_conv.home);
+    if source == target && (!source_conv.cwd_scoped || source_cwd == target_cwd) {
         return Ok(Vec::new());
     }
     let mut expected = BTreeMap::new();
-    for path in native_files(record)? {
-        let relative = path.strip_prefix(&source)?;
-        let relative = rekey_for_cwd(record.harness, relative, source_cwd, target_cwd);
-        let destination = target.join(relative);
-        expected.insert(destination, path);
+    for file in source_conv.files {
+        let destination = target.join(file.relative_path);
+        expected.insert(destination, PathBuf::from(file.path));
     }
-    for path in native_files_at(record, Some(&target), target_cwd, false)? {
+    for existing in target_conv.files {
+        let path = PathBuf::from(existing.path);
         if !expected.contains_key(&path) {
             bail!(
                 "{} already holds a different copy of session `{}`'s native thread",
@@ -867,15 +855,31 @@ fn is_older_jsonl(older: &Path, newer: &Path) -> Result<bool> {
 }
 
 pub(crate) fn ensure_native_account_switch(record: &SessionRecord) -> Result<()> {
-    match record.harness {
-        Harness::Claude | Harness::Codex | Harness::Grok => Ok(()),
-        Harness::Muse => bail!("{}", muse_thread_is_account_bound(&record.id)),
-        harness => bail!(
-            "{} session `{}` cannot resume under another account; use a fresh handoff",
-            harness.as_str(),
-            record.id
-        ),
+    if record.harness == Harness::Muse {
+        bail!("{}", muse_thread_is_account_bound(&record.id));
     }
+    let switchable = provider_conversation(
+        record.harness,
+        &crate::scripts::HarnessConversationRequest {
+            session_id: &record.id,
+            id: "",
+            home: None,
+            cwd: Path::new(&record.cwd),
+            source: false,
+            target_cwd: None,
+            rewrite_paths: Some(&[]),
+            fork_before: None,
+        },
+    )
+    .is_ok_and(|conv| conv.can_switch_account);
+    if switchable {
+        return Ok(());
+    }
+    bail!(
+        "{} session `{}` cannot resume under another account; use a fresh handoff",
+        record.harness.as_str(),
+        record.id
+    )
 }
 
 fn same_bytes(a: &Path, b: &Path) -> Result<bool> {
@@ -896,38 +900,6 @@ fn same_bytes(a: &Path, b: &Path) -> Result<bool> {
     }
 }
 
-fn rekey_for_cwd(
-    harness: Harness,
-    relative: &Path,
-    source_cwd: &Path,
-    target_cwd: &Path,
-) -> PathBuf {
-    let (root, from, to) = match harness {
-        Harness::Claude => (
-            "projects",
-            claude_project_key(&source_cwd.to_string_lossy()),
-            claude_project_key(&target_cwd.to_string_lossy()),
-        ),
-        Harness::Grok => (
-            "sessions",
-            crate::activity::encode_session_group(source_cwd),
-            crate::activity::encode_session_group(target_cwd),
-        ),
-        _ => return relative.to_path_buf(),
-    };
-    match relative.strip_prefix(Path::new(root).join(from)) {
-        Ok(rest) => Path::new(root).join(to).join(rest),
-        Err(_) => relative.to_path_buf(),
-    }
-}
-
-/// claude project dir key replaces non-[A-Za-z0-9] with '-'.
-fn claude_project_key(cwd: &str) -> String {
-    cwd.chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-        .collect()
-}
-
 fn harness_version(harness: Harness, env: BTreeMap<String, String>) -> Option<String> {
     let mut command = crate::accounts::real_cli_command(harness.as_str());
     command.arg("--version").envs(env);
@@ -938,7 +910,7 @@ fn harness_version(harness: Harness, env: BTreeMap<String, String>) -> Option<St
     (output.status.success() && !version.is_empty()).then(|| version.to_string())
 }
 
-pub fn preflight(requirements: &MoveRequirements) -> Result<PreflightReport> {
+pub fn preflight(requirements: &MoveRequirements, person: bool) -> Result<PreflightReport> {
     let home = home()?;
     let project_cwd = target_cwd(
         &requirements.cwd,
@@ -963,6 +935,10 @@ pub fn preflight(requirements: &MoveRequirements) -> Result<PreflightReport> {
     })?;
     if !cwd_metadata.is_dir() {
         bail!("move target working directory `{cwd}` is not a directory");
+    }
+    // import runs after the source stopped the agent, so a full disk has to refuse here.
+    if requirements.worktree.is_some() && !Path::new(&cwd).exists() {
+        crate::windows::WorktreeDiskGuard::resolve_for(Path::new(&cwd), person)?.check()?;
     }
     if let Ok(record) = session::load_record(&requirements.session_id)
         && session::is_record_live(&record)
@@ -1060,6 +1036,7 @@ pub fn import(
     source_machine: &str,
     session_id: &str,
     account: Option<&str>,
+    person: bool,
 ) -> Result<SessionRecord> {
     if let Ok(record) = session::load_record(session_id)
         && session::is_record_live(&record)
@@ -1126,29 +1103,41 @@ pub fn import(
         }
         map_home(text, &manifest.source_home, &home)
     };
-    let rewrite = |path: &str| -> PathBuf {
-        let path = path
-            .replace(
-                &format!("/projects/{}/", claude_project_key(&source_cwd)),
-                &format!("/projects/{}/", claude_project_key(&target_cwd)),
-            )
-            .replace(
-                &format!(
-                    "/sessions/{}/",
-                    crate::activity::encode_session_group(Path::new(&source_cwd))
-                ),
-                &format!(
-                    "/sessions/{}/",
-                    crate::activity::encode_session_group(Path::new(&target_cwd))
-                ),
-            );
-        PathBuf::from(rehome(&path))
-    };
-    // write import marker before copying so failed imports abort cleanly and stay withheld from cloud.
-    let destinations: Vec<PathBuf> = manifest
+    let raw_paths: Vec<String> = manifest
         .files
         .iter()
-        .map(|file| rewrite(&file.path))
+        .map(|file| file.path.clone())
+        .collect();
+    let rewritten_paths = if source_cwd != target_cwd && !raw_paths.is_empty() {
+        let rewritten = provider_conversation(
+            manifest.record.harness,
+            &crate::scripts::HarnessConversationRequest {
+                session_id,
+                id: "",
+                home: None,
+                cwd: Path::new(&source_cwd),
+                source: false,
+                target_cwd: Some(Path::new(&target_cwd)),
+                rewrite_paths: Some(&raw_paths),
+                fork_before: None,
+            },
+        )?
+        .rewritten_paths;
+        anyhow::ensure!(
+            rewritten.len() == raw_paths.len(),
+            "{} moved {} of {} conversation files to the new folder",
+            manifest.record.harness.as_str(),
+            rewritten.len(),
+            raw_paths.len()
+        );
+        rewritten
+    } else {
+        raw_paths
+    };
+    // write import marker before copying so failed imports abort cleanly and stay withheld from cloud.
+    let destinations: Vec<PathBuf> = rewritten_paths
+        .iter()
+        .map(|path| PathBuf::from(rehome(path)))
         .collect();
     let imported_marker = imported_path(session_id)?;
     // save any existing retirement fence so abort restores it.
@@ -1182,6 +1171,7 @@ pub fn import(
             Path::new(&project_cwd),
             session_id,
             tree,
+            person,
         )?;
     }
     let mut record = None;
@@ -1525,28 +1515,34 @@ fn owners_path() -> Result<PathBuf> {
     Ok(crate::paths::state_dir()?.join("moved-sessions.json"))
 }
 
-fn load_owners() -> BTreeMap<String, String> {
-    owners_path()
-        .ok()
-        .and_then(|path| std::fs::read(path).ok())
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
-}
+type Owners = BTreeMap<String, String>;
 
 pub fn moved_owner(session_id: &str) -> Option<String> {
-    load_owners().remove(session_id)
+    use std::sync::Arc;
+    static OWNERS: session::StampedMemo<session::FileVersion, Arc<Owners>> =
+        session::StampedMemo::new();
+    let path = owners_path().ok()?;
+    let version = session::file_version(&path).ok()??;
+    OWNERS
+        .get_or_read(&path, version, || {
+            crate::paths::read_json(&path).map(Arc::new)
+        })
+        .ok()?
+        .get(session_id)
+        .cloned()
 }
 
 pub fn set_owner(session_id: &str, machine_id: &str, prefix_owner: Option<&str>) -> Result<()> {
     static OWNER_WRITES: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _write = OWNER_WRITES.lock().expect("move owner lock poisoned");
-    let mut owners = load_owners();
+    let path = owners_path()?;
+    let mut owners: Owners = crate::paths::read_json_opt(&path)?.unwrap_or_default();
     if prefix_owner == Some(machine_id) {
         owners.remove(session_id);
     } else {
         owners.insert(session_id.to_string(), machine_id.to_string());
     }
-    crate::paths::atomic_write_private(&owners_path()?, &serde_json::to_vec_pretty(&owners)?)
+    crate::paths::atomic_write_private(&path, &serde_json::to_vec_pretty(&owners)?)
 }
 
 /// preserve the driver before release since stopping cancels waits and revokes its bearer.
@@ -1620,7 +1616,7 @@ pub fn run(
         if source == target {
             continue;
         }
-        let report = request_move(&daemon, id, &target, account, false).with_context(|| {
+        let report = request_move(&daemon, id, &target, account).with_context(|| {
             if moved.is_empty() {
                 format!("move `{id}`")
             } else {
@@ -1672,9 +1668,6 @@ pub(crate) const MOVE_REQUEST_TIMEOUT: Duration = Duration::from_secs(1_800);
 pub(crate) struct MoveToMachineBody {
     pub machine_id: String,
     pub account: Option<String>,
-    /// fresh successor replaces the session on target.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub replace: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize, utoipa::ToSchema)]
@@ -1687,14 +1680,12 @@ fn request_move(
     session_id: &str,
     target: &str,
     account: Option<&str>,
-    replace: bool,
 ) -> Result<MoveToMachineResult> {
     daemon.post_json_with_timeout(
         &crate::commands::federated::session_path(session_id, "move-to-machine"),
         &MoveToMachineBody {
             machine_id: target.to_string(),
             account: account.map(str::to_string),
-            replace,
         },
         MOVE_REQUEST_TIMEOUT,
     )
@@ -1707,7 +1698,6 @@ pub(crate) async fn run_machine_move(
     source: &str,
     target: &str,
     account: Option<&str>,
-    replace: bool,
 ) -> Result<PreflightReport> {
     use crate::serve::resume_moved_session;
 
@@ -1720,7 +1710,6 @@ pub(crate) async fn run_machine_move(
             SessionMoveAction::Prepare {
                 session_id: id.clone(),
                 target: target.to_string(),
-                replace,
             },
         )
         .await?,
@@ -1763,7 +1752,6 @@ pub(crate) async fn run_machine_move(
         SessionMoveAction::Release {
             session_id: id.clone(),
             target: target.to_string(),
-            replace,
         },
     )
     .await;
@@ -2034,29 +2022,33 @@ fn walk(path: &Path) -> Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-fn walk_dirs(root: &Path, depth: usize) -> Vec<PathBuf> {
-    let mut level = vec![root.to_path_buf()];
-    for _ in 0..=depth {
-        level = level
-            .iter()
-            .filter_map(|dir| std::fs::read_dir(dir).ok())
-            .flat_map(|entries| entries.flatten().map(|entry| entry.path()))
-            .filter(|path| path.is_dir())
-            .collect();
-    }
-    level
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn moved_owner_tracks_replacements_without_overwriting_unreadable_routes() {
+        let _home = crate::machine::TempStateHome::new();
+        let path = owners_path().unwrap();
+        assert_eq!(moved_owner("s1"), None);
+        set_owner("s1", "mc-a", None).unwrap();
+        assert_eq!(moved_owner("s1").as_deref(), Some("mc-a"));
+        set_owner("s1", "mc-b", None).unwrap();
+        assert_eq!(moved_owner("s1").as_deref(), Some("mc-b"));
+        set_owner("s1", "mc-c", Some("mc-c")).unwrap();
+        assert_eq!(moved_owner("s1"), None);
+        crate::paths::atomic_write_private(&path, b"{").unwrap();
+        assert!(set_owner("s2", "mc-a", None).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), b"{");
+    }
+
+    #[test]
     fn respawn_account_switch_carries_claude_thread_without_losing_turns() {
+        let _home = crate::machine::TempStateHome::new();
         let dir = tempfile::tempdir().unwrap();
         let work = dir.path().join("work");
         let oss = dir.path().join("oss");
-        let project = work.join("projects").join(claude_project_key("/tmp/proj"));
+        let project = work.join("projects").join("-tmp-proj");
         std::fs::create_dir_all(&project).unwrap();
         std::fs::write(project.join("n1.jsonl"), "thread").unwrap();
         let record: SessionRecord = serde_json::from_value(serde_json::json!({
@@ -2082,10 +2074,7 @@ mod tests {
         )]);
 
         carry_native_thread_to(&record, &target, Path::new(&record.cwd)).unwrap();
-        let carried = oss
-            .join("projects")
-            .join(claude_project_key("/tmp/proj"))
-            .join("n1.jsonl");
+        let carried = oss.join("projects").join("-tmp-proj").join("n1.jsonl");
         assert_eq!(std::fs::read_to_string(&carried).unwrap(), "thread");
 
         carry_native_thread_to(&record, &target, Path::new(&record.cwd)).unwrap();

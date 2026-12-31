@@ -17,6 +17,9 @@ pub struct Reading<'a> {
     pub home_free_disk_gib: Option<f64>,
     /// the volume `home_free_disk_gib` was measured on.
     pub home_free_disk_volume: Option<&'a Path>,
+    /// used share of the job volume (`free_disk_volume`) when it is a
+    /// different filesystem from HOME; absent when it is HOME's.
+    pub external_disk_used_percent: Option<f64>,
     pub memory_pressure: Option<MemoryPressureLevel>,
     pub memory_available_bytes: Option<u64>,
 }
@@ -29,6 +32,10 @@ impl Reading<'_> {
             free_disk_volume: None,
             home_free_disk_gib: load.home_disk_free_bytes.map(|bytes| bytes as f64 / GIB),
             home_free_disk_volume: None,
+            external_disk_used_percent: load
+                .disk_free_bytes
+                .zip(load.external_disk_total_bytes)
+                .and_then(|(free, total)| used_percent(free, total)),
             memory_pressure: load.memory_pressure,
             memory_available_bytes: load.memory_available_bytes,
         }
@@ -42,7 +49,12 @@ pub struct Floors {
     pub idle_percent: f64,
     pub free_disk_gib: f64,
     pub home_free_disk_gib: f64,
+    /// refuse when an external job volume is at least this full (percent of
+    /// its total). 0 turns it off.
+    pub max_external_disk_used_percent: f64,
     pub available_memory_mib: u64,
+    /// CPU idle a request for every schedulable core needs to start, with no other grant holding cores; absent keeps the noise allowance below.
+    pub whole_host_idle_percent: Option<f64>,
 }
 
 /// a missing reading is unknown and does not refuse; callers needing a sample check first. an enabled HOME floor requires its own sample so an older peer cannot bypass it.
@@ -106,6 +118,19 @@ pub fn disk_blocker(reading: Reading<'_>, floors: Floors) -> Option<String> {
             "free disk {shown} GiB{on} is under the {floor} GiB floor"
         ));
     }
+    if floors.max_external_disk_used_percent > 0.0
+        && let Some(used) = reading.external_disk_used_percent
+        && used >= floors.max_external_disk_used_percent
+    {
+        let on = reading
+            .free_disk_volume
+            .map(|volume| format!(" {}", volume.display()))
+            .unwrap_or_default();
+        return Some(format!(
+            "external volume{on} is {used:.1}% used, at or over the {}% cap",
+            floors.max_external_disk_used_percent
+        ));
+    }
     if floors.home_free_disk_gib > 0.0
         && let Some(free) = reading.home_free_disk_gib
         && free < floors.home_free_disk_gib
@@ -120,6 +145,11 @@ pub fn disk_blocker(reading: Reading<'_>, floors: Floors) -> Option<String> {
         ));
     }
     None
+}
+
+/// share of a volume's total bytes not available to the current user.
+pub fn used_percent(available: u64, total: u64) -> Option<f64> {
+    (total > 0).then(|| 100.0 * total.saturating_sub(available) as f64 / total as f64)
 }
 
 /// prints the sample and floor with the fewest decimals (up to three) that keep them apart, so a sample just under a floor never reads as equal; whole numbers stay whole.
@@ -145,7 +175,7 @@ const WHOLE_BUDGET_NOISE: f64 = 0.1;
 /// cores the machine has minus the larger of sampled busy CPU and cores held by heavy windows: reservations and observed use overlap, so charge the maximum.
 pub fn free_cores(load: &MachineLoad, idle_percent: f64) -> f64 {
     let total = load.cores as f64;
-    let held = load.windows.map_or(0, |windows| {
+    let held = load.windows.as_ref().map_or(0, |windows| {
         windows
             .heavy_reserved_cores
             .saturating_add(windows.heavy_waiting_cores)
@@ -203,6 +233,23 @@ pub fn heavy_blocker(reading: Reading<'_>, floors: Floors, capacity: Capacity) -
     // a request larger than the budget never fits, so it keeps its full size.
     // window admission refuses such a request outright (`max_request_cores`).
     let requested = capacity.requested_cores as f64;
+    if let Some(start) = floors.whole_host_idle_percent
+        && requested >= budget
+        && requested <= budget.ceil()
+    {
+        if capacity.held_cores > 0 {
+            return Some(format!(
+                "{} cores reserved by other work; a whole-host request starts with none",
+                capacity.held_cores
+            ));
+        }
+        if idle < start {
+            return Some(format!(
+                "CPU {idle:.0}% idle, under the {start:.0}% a whole-host request needs to start"
+            ));
+        }
+        return None;
+    }
     let needed = if requested <= budget.ceil() {
         requested.min(budget * (1.0 - WHOLE_BUDGET_NOISE))
     } else {
@@ -232,7 +279,9 @@ mod tests {
             idle_percent: 0.0,
             free_disk_gib: 15.0,
             home_free_disk_gib: 15.0,
+            max_external_disk_used_percent: 0.0,
             available_memory_mib: 0,
+            whole_host_idle_percent: None,
         }
     }
 
@@ -277,5 +326,88 @@ mod tests {
                 "HOME free disk 13 GiB on /System/Volumes/Data is under the 15 GiB floor"
             );
         }
+
+        {
+            const GIB: u64 = 1 << 30;
+            let job = Path::new("/Volumes/Air-2TB");
+            let capped = Floors {
+                max_external_disk_used_percent: 80.0,
+                ..floors()
+            };
+            let external = |available: u64, total: u64| Reading {
+                free_disk_gib: Some((available / GIB) as f64),
+                free_disk_volume: Some(job),
+                external_disk_used_percent: used_percent(available, total),
+                ..Default::default()
+            };
+            assert_eq!(
+                disk_blocker(external(400 * GIB, 2_000 * GIB), capped).as_deref(),
+                Some("external volume /Volumes/Air-2TB is 80.0% used, at or over the 80% cap")
+            );
+            // the same 1600 GiB of data on a volume grown to 4000 GiB is judged on the new total.
+            assert_eq!(
+                disk_blocker(external(2_400 * GIB, 4_000 * GIB), capped),
+                None
+            );
+            assert_eq!(disk_blocker(external(401 * GIB, 2_000 * GIB), capped), None);
+            let home_job = Reading {
+                external_disk_used_percent: None,
+                ..external(100 * GIB, 2_000 * GIB)
+            };
+            assert_eq!(disk_blocker(home_job, capped), None);
+        }
+    }
+
+    #[test]
+    fn a_whole_host_request_starts_on_the_measured_baseline_with_no_other_grant() {
+        // (busy %, cores reserved by others) from the 10-core release gate's refusals on ci-64.
+        let gate = |busy: f64, held: u32, requested: u32, start: Option<f64>, disk: f64| {
+            heavy_blocker(
+                Reading {
+                    cpu_idle_percent: Some(100.0 - busy),
+                    free_disk_gib: Some(disk),
+                    home_free_disk_gib: Some(disk),
+                    memory_pressure: Some(MemoryPressureLevel::Normal),
+                    ..Default::default()
+                },
+                Floors {
+                    whole_host_idle_percent: start,
+                    ..floors()
+                },
+                Capacity {
+                    total_cores: 10,
+                    held_cores: held,
+                    requested_cores: requested,
+                },
+            )
+        };
+        let admitted: Vec<_> = [
+            (74.0, 5),
+            (54.0, 1),
+            (51.0, 0),
+            (39.0, 0),
+            (33.0, 0),
+            (15.0, 0),
+        ]
+        .into_iter()
+        .map(|(busy, held)| gate(busy, held, 10, Some(60.0), 400.0).is_none())
+        .collect();
+        assert_eq!(admitted, [false, false, false, true, true, true]);
+        assert_eq!(
+            gate(5.0, 1, 10, Some(60.0), 400.0).as_deref(),
+            Some("1 cores reserved by other work; a whole-host request starts with none")
+        );
+        assert!(
+            gate(15.0, 0, 10, Some(60.0), 13.0).is_some(),
+            "disk floor still gates"
+        );
+        assert!(
+            gate(15.0, 0, 10, None, 400.0).is_some(),
+            "unconfigured hosts keep the 90% bar"
+        );
+        assert!(
+            gate(33.0, 0, 8, Some(60.0), 400.0).is_some(),
+            "smaller requests keep their size"
+        );
     }
 }

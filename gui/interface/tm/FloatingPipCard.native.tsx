@@ -1,15 +1,17 @@
-import { One, type Value, useSystemScheme } from 'one'
-import { Values, useKeyboardValues, useValue } from 'one/values'
+import { One, type Value, useSystemScheme, useKeyboardValues } from 'one'
+import { Values, useValue } from 'one/values'
 import { Gestures, useGesture } from 'one/gestures'
 import * as UI from 'one/ui'
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { recordDiagnosticEvent } from '~/features/tm/diagnostics'
+import { cancelScrollUpdate, deferWhileScrolling } from '~/features/tm/zero/scrollUpdates'
 import '~/theme/one-ui.css'
 import './floating-pip.css'
 import { dismissKeyboard, onMobileKeyboardEvent } from '~/interface/tm/mobile/keyboardControl'
 import { themes } from '~/theme/themes'
 import { ChevronLeft, ChevronUp } from '~/interface/icons/lucide'
-import { HIDDEN_LEFT, HIDDEN_NONE } from './floatingCardGeometry'
-import type { PipBandTitle } from './PipControlBand'
+import { HIDDEN_LEFT, HIDDEN_NONE, type Point } from './floatingCardGeometry'
+import { usePipContentBottomInset, type PipBandTitle } from './PipControlBand'
 import {
   ARCHIVE_SLIDE_X,
   DOCK_SPRING,
@@ -22,6 +24,7 @@ import {
   THROW_CORNER,
   THROW_EDGE,
   THROW_EDGE_HEIGHT,
+  MINI_MARGIN,
   computeTuckedSlotTarget,
   deckExpandedFrame,
   DECK_SHEET_RADIUS,
@@ -44,16 +47,14 @@ import { pipPoof, pipPullProgress } from './pipMotion'
 import {
   TRASH_HOLD_MS,
   TRASH_INSTANT_LOCK_PEEK,
-  TRASH_PEEK_START_X,
   TRASH_QUICK_THROW_MIN_CRUMPLE,
-  isInTrashHoldZone,
   trashDragCrumple,
   trashPeekAmount,
 } from './pipTrashModel'
 import { useLatestRef, useStableCallback } from './useStableCallback'
 import { PortalHost } from '~/interface/platform/overlayPortals'
 import { ease } from './ease'
-import { PIP_BODY_RADIUS, PipDockedHeader, PipDeckHeader, PipDockClose, PipSheetGlass, PipSheetShadow, ThrowBadges } from './PipCardChrome.native'
+import { PIP_BODY_RADIUS, PipDockedHeader, PipDeckHeader, PipDockClose, PipSheetGlass, PipSheetShadow, pipTileShadow, ThrowBadges } from './PipCardChrome.native'
 const STACK_PEEK_LIFT = 8
 const STACK_PEEK_SHRINK = 0.06
 const STACK_PEEK_TILT = -0.0175
@@ -67,11 +68,21 @@ const RUBBER_BAND = 110
 const DOCK_MORPH_SPRING = { damping: 22, stiffness: 240, mass: 0.85 }
 const EXPAND_SPRING = { damping: 27, stiffness: 240, mass: 0.85 }
 const ZOOM_SPRING = { damping: 30, stiffness: 240, mass: 1.05 }
-// the share of a return zoom over which the card hands back to its row.
-const RETURN_CROSSFADE = 0.3
-// the return is within 1% of its row and fully faded here; the spring's own rest test runs 230ms longer.
+// the return is within 1% of its row here; the spring's own rest test runs 230ms longer.
 const ZOOM_RETURN_MS = 380
+const ENTRY_SHADOWS = {
+  position: 'absolute',
+  top: 0,
+  left: 0,
+  right: 0,
+  pointerEvents: 'none',
+} as const
+const ENTRY_SHADOW = { bottom: 0, borderRadius: DECK_SHEET_RADIUS } as const
 const ENTRY_CLIP = {
+  position: 'absolute',
+  top: 0,
+  left: 0,
+  right: 0,
   overflow: 'hidden',
   borderRadius: DECK_SHEET_RADIUS,
 } as const
@@ -82,6 +93,11 @@ const THROW_TILT = (10 * Math.PI) / 180
 const THROW_TILT_Y = (11 * Math.PI) / 180
 const THROW_TILT_X = (4.5 * Math.PI) / 180
 const TRASH_FADE_MS = 220
+
+// only the scrolling body follows the reply composer's measured height.
+export function PipInsetContent({ children }: { children: (bottomInset: number) => ReactNode }) {
+  return children(usePipContentBottomInset())
+}
 
 export type FloatingPipRenderArgs = {
   minimize: () => void
@@ -115,6 +131,8 @@ export const FloatingPipCard = memo(function FloatingPipCard({
   instanceKey,
   screen,
   dockInsets,
+  beside,
+  hidden = false,
   pos,
   stackCount = 1,
   stackDepth = 0,
@@ -187,19 +205,23 @@ export const FloatingPipCard = memo(function FloatingPipCard({
   const scheme = useSystemScheme()
   const dark = scheme === 'dark' ? 1 : 0
   const { color12 } = themes[scheme]
-  const ef = useMemo(() => deckExpandedFrame(screen, dockInsets), [screen, dockInsets])
-  const expandedTitle = bandTitle ?? compactTitle
+  const ef = useMemo(() => deckExpandedFrame(screen, dockInsets, beside), [screen, dockInsets, beside])
+  const pane = beside === 'pane'
+  const expandedTitle = pane ? undefined : bandTitle ?? compactTitle
   const headerH = expandedTitle ? deckHeaderHeight(screen) : 0
   const frameTop = ef.y - headerH
   const bodyBottom = headerH + ef.h
   const actionH = deckActionsHeight(screen)
-  const footerH = actionH + deckSheetFoot(screen)
+  const footerH = pane ? 0 : actionH + deckSheetFoot(screen)
   const frameH = bodyBottom + footerH
   const miniScale = Math.min(MINI_W / ef.w, MINI_H / bodyBottom)
   const miniWidth = ef.w * miniScale
   const miniHeight = Math.min(frameH * miniScale, MINI_H)
   const bodyCutoff = frameH - miniHeight / miniScale
   const dockIconSize = deckActionsCompact(screen) ? 26 : 15 / miniScale
+  // the docked card's buttons are a thin strip a thumb lands low on, so their
+  // touch area runs on through the gap under the card.
+  const dockReach = MINI_MARGIN / miniScale
   const dismissRegions = useMemo(
     () => [
       { top: 0, left: dockInsets.left, width: screen.w - dockInsets.left - dockInsets.right, height: frameTop },
@@ -231,31 +253,24 @@ export const FloatingPipCard = memo(function FloatingPipCard({
     setLastArrival(arrival)
     setMinimized(!arrivalExpanded)
   }
-  // keep expanded-only chrome and behind-card content unmounted while settled
-  // docked. always start behind cards un-preloaded so closing/swiping in an
-  // expanded deck never mounts a brand-new neighbor card's body synchronously on
-  // the close frame; preload the immediate behind card (stackDepth === 1) once
-  // the expand/close transition settles (~220ms).
-  const wantsBehindPreload = deckExpanded && !stackActive && stackDepth === 1
-  const [behindPreloaded, setBehindPreloaded] = useState(false)
+  // the card behind the front one keeps its body, docked or open, so it is
+  // drawn when the deck opens and through promotion. wait for the slide before
+  // mounting a new neighbor and for the dock spring before releasing it.
+  const preload = !stackActive && stackDepth === 1
+  const [keepExpandedTree, setKeepExpandedTree] = useState(!minimized)
+  if (!minimized && !keepExpandedTree) setKeepExpandedTree(true)
+  // the front card a new card opens over keeps its body as it steps back
+  const [wasStackActive, setWasStackActive] = useState(stackActive)
+  if (stackActive !== wasStackActive) {
+    setWasStackActive(stackActive)
+    if (!stackActive && stackDepth === 1 && !keepExpandedTree) setKeepExpandedTree(true)
+  }
   useEffect(() => {
-    if (!wantsBehindPreload) {
-      if (behindPreloaded) setBehindPreloaded(false)
-      return
-    }
-    if (behindPreloaded) return
-    const timer = setTimeout(() => setBehindPreloaded(true), 220)
+    if (!minimized || keepExpandedTree === preload) return
+    const timer = setTimeout(() => setKeepExpandedTree(preload), preload ? 220 : 320)
     return () => clearTimeout(timer)
-  }, [behindPreloaded, wantsBehindPreload])
-  const wantsExpandedTree = !minimized || (wantsBehindPreload && behindPreloaded)
-  const [keepExpandedTree, setKeepExpandedTree] = useState(wantsExpandedTree)
-  if (wantsExpandedTree && !keepExpandedTree) setKeepExpandedTree(true)
-  useEffect(() => {
-    if (wantsExpandedTree || !keepExpandedTree) return
-    const timer = setTimeout(() => setKeepExpandedTree(false), 320)
-    return () => clearTimeout(timer)
-  }, [keepExpandedTree, wantsExpandedTree])
-  const expandedTree = wantsExpandedTree || keepExpandedTree
+  }, [keepExpandedTree, minimized, preload])
+  const expandedTree = !minimized || keepExpandedTree
   const expandedHeader = expandedTree || (deckExpanded && stackDepth <= 1)
   // keep at most two Liquid Glass sheets mounted (front + immediate behind card)
   // so 3+ card clears never stack a third full-screen UIGlassEffect behind the
@@ -277,8 +292,6 @@ export const FloatingPipCard = memo(function FloatingPipCard({
   }, [behindSheetReady, stackDepth])
   const showSheet = stackDepth === 0 || (stackDepth === 1 && behindSheetReady)
   const showBody = stackActive || expandedTree
-  const [presentedOnce, setPresentedOnce] = useState(stackActive)
-  if (stackActive && !presentedOnce) setPresentedOnce(true)
   // the content takes touches only once the card has settled open, so a tap that
   // lands while the card grows under the finger cannot press an answer.
   const [contentArmed, setContentArmed] = useState(false)
@@ -316,7 +329,7 @@ export const FloatingPipCard = memo(function FloatingPipCard({
     }, 220)
     return () => clearTimeout(timer)
   }, [minimized, stackActive])
-  useEffect(() => () => onExpandedChangeRef.current?.(false), [])
+  useLayoutEffect(() => () => onExpandedChangeRef.current?.(false), [])
 
   // the card's docked(1)<->expanded(0) position.
   const mini = useValue(stackActive && !initiallyMinimized ? 0 : 1)
@@ -359,7 +372,7 @@ export const FloatingPipCard = memo(function FloatingPipCard({
   const save = useStableCallback(() => onSaveRef.current?.())
 
   const { rowPan, archive: close } = useFloatingPipRow({
-    enabled: stackActive,
+    enabled: stackActive && !pane,
     fullCard: overscrollMinimize,
     stackKey,
     pos,
@@ -386,7 +399,8 @@ export const FloatingPipCard = memo(function FloatingPipCard({
   const lastEntry = useRef<PipOrigin | null | undefined>(undefined)
   useLayoutEffect(() => {
     const entry = origin ?? null
-    if (!stackActive && entry && enter.get() !== 1) {
+    // a card zooming back into its source finishes leaving when another card takes the front.
+    if (!stackActive && entry && !returning && enter.get() !== 1) {
       enter.set(1)
       enterFade.set(1)
       setSettledOrigin(entry)
@@ -401,11 +415,15 @@ export const FloatingPipCard = memo(function FloatingPipCard({
       void enterFade.setSource(ease(1, 160))
       return
     }
+    // a card grown out of a tile starts as that tile's picture, so it shows at once
+    const startFade = entry.width && entry.height ? 1 : 0.35
     Values.batch(() => {
       enter.set(0)
-      enterFade.set(0.35)
+      enterFade.set(startFade)
     })
     const start = () => Values.batch(() => {
+      // the tile stays until the card has painted its picture over it
+      entry.source?.opacity.set(0)
       void enterFade.setSource(ease(1, 115))
       void enter.setSource(Values.spring(1, ZOOM_SPRING)).then((finished) => {
         if (finished && lastEntry.current === entry) setSettledOrigin(entry)
@@ -418,7 +436,7 @@ export const FloatingPipCard = memo(function FloatingPipCard({
     // let the source rect and docked deck paint before advancing either spring.
     let frame = requestAnimationFrame(() => { frame = requestAnimationFrame(start) })
     return () => cancelAnimationFrame(frame)
-  }, [enter, enterFade, origin, stackActive])
+  }, [enter, enterFade, origin, returning, stackActive])
   // the row the card grew out of hides while the card stands in for it, as a
   // native zoom hides its source view, and shows again once the card docks or
   // leaves.
@@ -426,11 +444,16 @@ export const FloatingPipCard = memo(function FloatingPipCard({
   useLayoutEffect(() => () => zoomSource?.opacity.set(1), [zoomSource])
   useLayoutEffect(() => {
     if (!zoomSource) return
-    if (stackActive && !minimized) zoomSource.opacity.set(0)
+    // a card still waiting to grow out of the tile hides it when it starts
+    if (stackActive && !minimized) {
+      if (enter.get() === 1) zoomSource.opacity.set(0)
+    }
     else if (zoomSource.opacity.get() < 1) void zoomSource.opacity.setSource(ease(1, 160))
-  }, [minimized, stackActive, zoomSource])
+  }, [enter, minimized, stackActive, zoomSource])
+  // only the last card zooms back into its tile; a card in a stack takes the stack's own close.
   const zoomBack = useStableCallback((finish: () => void) => {
     if (returning) return true
+    if (stackCount > 1) return false
     const to = !minimized && stackActive ? zoomSource?.measure() : undefined
     if (!to?.width || !to.height || to.y + to.height / 2 <= 0 || to.y - to.height / 2 >= screen.h) return false
     if (archiveKey.get() !== NO_ARCHIVE_KEY) return false
@@ -439,39 +462,40 @@ export const FloatingPipCard = memo(function FloatingPipCard({
   })
   useEffect(() => {
     if (!returning || !zoomSource) return
-    const { clamp, multiply, subtract } = Values
-    // the row comes back under the card through the last stretch of the move.
-    Values.batch(() => {
-      if (stackCount > 1) {
-        archiveKey.set(stackKey)
-        void archiveProgress.setSource(subtract(1, clamp(enter, 0, 1)))
-      }
-      void zoomSource.opacity.setSource(clamp(subtract(1, multiply(enter, 1 / RETURN_CROSSFADE)), 0, 1))
-      void enter.setSource(Values.spring(0, { ...ZOOM_SPRING, restMs: ZOOM_RETURN_MS })).then((finished) => {
-        if (!finished) return
+    // the reverse of the open: the card shrinks whole into the row's rect, and the
+    // row takes over only once the card lands on it.
+    void enter.setSource(Values.spring(0, { ...ZOOM_SPRING, restMs: ZOOM_RETURN_MS })).then((finished) => {
+      if (!finished) return
+      Values.batch(() => {
+        enter.set(0)
         zoomSource.opacity.set(1)
-        returning.finish()
       })
+      returning.finish()
     })
-  }, [archiveKey, archiveProgress, enter, returning, stackCount, stackKey, zoomSource])
-  const [enterMotion, enterContentsMotion] = useMemo(() => {
-    if (!genie) return [{ opacity: enterFade }, undefined] as const
-    const { add, clamp, divide, max, multiply, subtract } = Values
+  }, [enter, returning, zoomSource])
+  const [enterMotion, entryClipMotion, entryShadowMotion] = useMemo(() => {
+    if (!genie) return [{ opacity: enterFade }, undefined, undefined] as const
+    const { add, clamp, multiply, subtract } = Values
     const remaining = subtract(1, enter)
     const x = multiply(remaining, genie.dx)
     const y = multiply(remaining, genie.dy)
-    const opacity = returning ? clamp(multiply(enter, 1 / RETURN_CROSSFADE), 0, 1) : enterFade
     if (genie.kind === 'rect') {
-      const initialScaleX = Math.min(1, genie.width / ef.w)
-      const initialScaleY = Math.min(1, genie.height / frameH)
-      const scaleX = max(0.01, add(initialScaleX, multiply(enter, 1 - initialScaleX)))
-      const scaleY = max(0.01, add(initialScaleY, multiply(enter, 1 - initialScaleY)))
-      // outer clip matches the exact source tile rect on the compositor; inner contents
-      // scale uniformly at scaleX (zero aspect distortion) while clipping cleanly in Y.
-      return [{ opacity: returning ? opacity : undefined, x, y, scaleX, scaleY }, { scaleY: divide(scaleX, scaleY) }] as const
+      // the tile is this card drawn small and cut at the tile's height: one
+      // scale grows it whole while the cut opens to the full card.
+      const fromScale = Math.min(1, genie.width / ef.w)
+      const fromHeight = Math.min(frameH, genie.height / fromScale)
+      const scale = add(fromScale, multiply(enter, 1 - fromScale))
+      const height = add(fromHeight, multiply(enter, frameH - fromHeight))
+      const shown = clamp(enter, 0, 1)
+      // the tile's shadow hands over to the card's as it grows
+      return [
+        { x, y, scale },
+        { height },
+        { fromScale, tile: { opacity: subtract(1, shown) }, card: { opacity: shown } },
+      ] as const
     }
-    return [{ opacity, x, y, scale: add(0.35, multiply(enter, 0.65)) }, undefined] as const
-  }, [ef.w, enter, enterFade, frameH, genie, returning])
+    return [{ opacity: enterFade, x, y, scale: add(0.35, multiply(enter, 0.65)) }, undefined, undefined] as const
+  }, [ef.w, enter, enterFade, frameH, genie])
 
   // cards behind blend their fan and row layouts with the presented card's morph.
   const morphTo = useCallback(
@@ -557,53 +581,23 @@ export const FloatingPipCard = memo(function FloatingPipCard({
   const pullPivotY = useValue(0)
   // binary UIKit visibility handoff when the real 3D mesh takes over (0 = UIKit card, 1 = 3D mesh)
   const card3DActive = useValue(0)
-  // the card's pixels for the crumple mesh, captured once per pull; a newer count drops one in flight.
   const fillRef = useRef<Element | null>(null)
-  const captureCount = useRef(0)
-  const captureRequested = useRef(false)
-  const dropCapture = () => {
-    if (!captureRequested.current) return
-    captureRequested.current = false
-    captureCount.current++
-  }
+  const capture = useRef<{ meta?: { scale: number; offsetX: number; offsetY: number } } | null>(null)
   const pullDetached = useRef(false)
   const pullArmed = useRef(false)
   const trashArmedRef = useRef(false)
   const trashThrowingRef = useRef(false)
   const trashDragging3DRef = useRef(false)
-  const trashSeedRef = useRef(1)
   const lastCrumpleTargetRef = useRef(0)
   const lastFingerRef = useRef({ x: 0, y: 0, t: 0 })
   const smoothVelRef = useRef({ vx: 0, vy: 0 })
-  const snapshotMetaRef = useRef<{
-    ready: boolean
-    scale: number
-    offsetX: number
-    offsetY: number
-  }>({ ready: false, scale: 1, offsetX: 0, offsetY: 0 })
-  const hideUiKitRafRef = useRef<number | undefined>(undefined)
   const trashHoldTimerRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
   const headerTuckPts = Math.min(headerH, 40)
   const footerTuckPts = Math.min(footerH, 40)
-  // the pull captures the card at y >= 24 (tuck = 24/28 = 0.857); match that exact tucked frame so the
-  // top glass edge and header align to 0px with zero clipping on the 3D handoff frame.
   const captureTopPts = Math.round(headerTuckPts * 0.85)
   const tuckedCardH = Math.max(40, frameH - captureTopPts - Math.round(footerTuckPts * 0.85))
 
-  const clearHideUiKitRaf = useCallback(() => {
-    if (hideUiKitRafRef.current !== undefined) {
-      cancelAnimationFrame(hideUiKitRafRef.current)
-      hideUiKitRafRef.current = undefined
-    }
-  }, [])
-
-  useEffect(
-    () => () => {
-      if (trashHoldTimerRef.current !== undefined) clearTimeout(trashHoldTimerRef.current)
-      clearHideUiKitRaf()
-    },
-    [clearHideUiKitRaf],
-  )
+  useEffect(() => () => clearTimeout(trashHoldTimerRef.current), [])
   const { visible: keyboardVisible } = useKeyboardValues()
   const keyboardPullDistance = useRef(0)
   const pullMinimizeThreshold = PULL_DETACH_DISTANCE + PULL_MINIMIZE_DISTANCE
@@ -643,9 +637,9 @@ export const FloatingPipCard = memo(function FloatingPipCard({
       pullXVal: number,
       pullYVal: number,
     ) => {
-      if (!pos.trash || !snapshotMetaRef.current.ready) return
+      const meta = capture.current?.meta
+      if (!pos.trash || !meta) return
       const pulled = computePulledTuckedFrame()
-      const meta = snapshotMetaRef.current
       const baseX = pulled.centerX + meta.offsetX
       const baseY = pulled.centerY + meta.offsetY
       const followFinger = armed ? 1 : crumpleTarget * crumpleTarget
@@ -691,85 +685,101 @@ export const FloatingPipCard = memo(function FloatingPipCard({
 
   const lockIntoTrashWad = useStableCallback(() => {
     if (archiveKey.get() === stackKey || trashThrowingRef.current || trashArmedRef.current) return
+    if (!capture.current?.meta) return
     trashArmedRef.current = true
     void One.Haptics.impact('medium')
     const f = lastFingerRef.current
     engage3DCard(1, 1, true, f.x, f.y, pullX.get(), pullY.get())
   })
 
+  const updateTrashDrag = useStableCallback((x: number, y: number) => {
+    if (!pos.trash || !capture.current?.meta) return
+    const finger = lastFingerRef.current
+    const peek = trashPeekAmount(screen, finger, x, y)
+    if (peek >= TRASH_INSTANT_LOCK_PEEK) return lockIntoTrashWad()
+    if (peek > 0) {
+      if (trashHoldTimerRef.current === undefined) {
+        trashHoldTimerRef.current = setTimeout(lockIntoTrashWad, TRASH_HOLD_MS)
+      }
+      engage3DCard(peek, trashDragCrumple(peek), false, finger.x, finger.y, x, y)
+    } else if (trashDragging3DRef.current) {
+      clearTimeout(trashHoldTimerRef.current)
+      trashHoldTimerRef.current = undefined
+      trashDragging3DRef.current = false
+      lastCrumpleTargetRef.current = 0
+      pos.trash.cancelCardDrag(() => {
+        if (!trashDragging3DRef.current && !trashThrowingRef.current) card3DActive.set(0)
+      })
+    }
+  })
+
   const handleCardSnapshot = useStableCallback(
     (image: ImageBitmap, { x: rx, y: ry, width: rw, height: rh }: { x: number; y: number; width: number; height: number }) => {
-      if (!pos.trash || trashThrowingRef.current || archiveKey.get() === stackKey) {
+      if (!capture.current || !pos.trash || trashThrowingRef.current || archiveKey.get() === stackKey) {
         image.close()
         return
       }
       const pulled = computePulledTuckedFrame()
       const seed = Math.floor(Math.random() * 900) + 1
-      trashSeedRef.current = seed
-      snapshotMetaRef.current = {
-        ready: true,
-        scale: pulled.scale,
-        offsetX: rx + rw * 0.5 - pulled.centerX,
-        offsetY: ry + rh * 0.5 - pulled.centerY,
-      }
       pos.trash.setCardSnapshot(
         image,
         { x: rx, y: ry, w: rw, h: rh },
         DECK_SHEET_RADIUS * pulled.scale,
         seed,
       )
-      // if the user already crossed into the trash drag zone while the snapshot was encoding,
-      // engage real 3D deformation immediately on the very next tick!
-      const px = pullX.get()
-      const py = pullY.get()
-      const peek = trashPeekAmount(px, py)
-      if (trashArmedRef.current || peek > 0.005) {
-        const f = lastFingerRef.current
-        const target = trashArmedRef.current ? 1 : trashDragCrumple(px, py)
-        engage3DCard(trashArmedRef.current ? 1 : peek, target, trashArmedRef.current, f.x, f.y, px, py)
+      capture.current.meta = {
+        scale: pulled.scale,
+        offsetX: rx + rw * 0.5 - pulled.centerX,
+        offsetY: ry + rh * 0.5 - pulled.centerY,
       }
+      if (lastFingerRef.current.t) updateTrashDrag(pullX.get(), pullY.get())
     },
   )
 
-  const requestCardCapture = useStableCallback(() => {
-    if (captureRequested.current || !fillRef.current || !pos.trash || card3DActive.get() !== 0) return
-    captureRequested.current = true
+  const requestCardCapture = useStableCallback((warm: boolean) => {
+    if (capture.current || !fillRef.current || !pos.trash || card3DActive.get() !== 0) return
+    const request = {}
+    capture.current = request
     pos.trash.prepare()
-    const count = ++captureCount.current
     void UI.captureElement(fillRef.current, {
       rect: { x: 0, y: captureTopPts, width: ef.w, height: tuckedCardH },
     }).then((shot) => {
-      if (!shot) return
-      if (count === captureCount.current) handleCardSnapshot(shot.image, shot.bounds)
-      else shot.image.close()
+      if (capture.current !== request) return shot?.image.close()
+      if (shot) return handleCardSnapshot(shot.image, shot.bounds)
+      // a missed pre-capture leaves the pull free to capture once, never on every move.
+      if (warm) capture.current = null
     })
   })
 
-  // pre-capture the card snapshot, GPU texture, and 3D crumple mesh off the gesture
-  // path right after expand settles so pulling into the trash never stalls mid-drag.
+  // copying the card's layer tree can cost several scroll frames.
   useEffect(() => {
     if (!stackActive || minimized || !contentArmed || !pos.trash) {
-      dropCapture()
-      snapshotMetaRef.current.ready = false
+      capture.current = null
       return
     }
-    const timer = setTimeout(() => {
+    const warm = () => {
       if (!trashDragging3DRef.current && !trashThrowingRef.current && pullY.get() === 0) {
-        requestCardCapture()
+        requestCardCapture(true)
       }
+    }
+    const timer = setTimeout(() => {
+      if (!deferWhileScrolling(warm)) warm()
     }, 420)
-    return () => clearTimeout(timer)
+    return () => {
+      clearTimeout(timer)
+      cancelScrollUpdate(warm)
+      capture.current = null
+    }
   }, [contentArmed, minimized, pos.trash, pullY, requestCardCapture, stackActive])
 
-  const handlePull = useStableCallback((x: number, y: number, pivotX: number, pivotY: number) => {
+  const handlePull = useStableCallback((x: number, y: number, pivotX: number, pivotY: number, finger: Point) => {
     if (archiveKey.get() === stackKey || trashThrowingRef.current) return
     if (keyboardPullDistance.current > 0 || (pullY.get() === 0 && keyboardVisible.get())) {
       keyboardPullDistance.current = y
       return
     }
     const now = performance.now()
-    const fingerX = ef.x + pivotX + x
-    const fingerY = frameTop + pivotY + y
+    const { x: fingerX, y: fingerY } = finger
     const prevF = lastFingerRef.current
     const dtSec = prevF.t > 0 ? Math.max(0.004, Math.min(0.05, (now - prevF.t) / 1000)) : 0.016
     const instVx = prevF.t > 0 ? (fingerX - prevF.x) / dtSec : 0
@@ -786,10 +796,7 @@ export const FloatingPipCard = memo(function FloatingPipCard({
       return
     }
 
-    // fallback if the user starts dragging before the post-expand pre-capture finishes.
-    if (!captureRequested.current && y >= 12 && x <= -4) {
-      requestCardCapture()
-    }
+    if (!capture.current && y >= 12 && x <= -4) requestCardCapture(false)
     Values.batch(() => {
       pullPivotX.set(pivotX)
       pullPivotY.set(pivotY)
@@ -809,51 +816,7 @@ export const FloatingPipCard = memo(function FloatingPipCard({
       pullArmed.current = false
     }
 
-    if (pos.trash) {
-      if (x < TRASH_PEEK_START_X + 8 && y >= PULL_DETACH_DISTANCE) {
-        pos.trash.prepare()
-      }
-      const peek = trashPeekAmount(x, y)
-      const dragCrumple = trashDragCrumple(x, y)
-      if (peek > 0.005) {
-        if (peek >= TRASH_INSTANT_LOCK_PEEK && snapshotMetaRef.current.ready) {
-          if (trashHoldTimerRef.current !== undefined) {
-            clearTimeout(trashHoldTimerRef.current)
-            trashHoldTimerRef.current = undefined
-          }
-          lockIntoTrashWad()
-          return
-        }
-        const inZone = isInTrashHoldZone(x, y, trashArmedRef.current)
-        if (inZone) {
-          if (!trashArmedRef.current && trashHoldTimerRef.current === undefined) {
-            trashHoldTimerRef.current = setTimeout(() => {
-              trashHoldTimerRef.current = undefined
-              lockIntoTrashWad()
-            }, TRASH_HOLD_MS)
-          }
-        } else if (trashHoldTimerRef.current !== undefined) {
-          clearTimeout(trashHoldTimerRef.current)
-          trashHoldTimerRef.current = undefined
-        }
-        engage3DCard(peek, dragCrumple, false, fingerX, fingerY, x, y)
-      } else {
-        if (trashHoldTimerRef.current !== undefined) {
-          clearTimeout(trashHoldTimerRef.current)
-          trashHoldTimerRef.current = undefined
-        }
-        if (trashDragging3DRef.current) {
-          trashDragging3DRef.current = false
-          lastCrumpleTargetRef.current = 0
-          clearHideUiKitRaf()
-          pos.trash.cancelCardDrag(() => {
-            if (!trashDragging3DRef.current && !trashThrowingRef.current) {
-              card3DActive.set(0)
-            }
-          })
-        }
-      }
-    }
+    updateTrashDrag(x, y)
   })
 
   const handlePullRelease = useStableCallback((x: number, y: number, cancelled: boolean) => {
@@ -866,18 +829,28 @@ export const FloatingPipCard = memo(function FloatingPipCard({
     const wasTrashArmed = trashArmedRef.current
     const wasDragging3D = trashDragging3DRef.current
     const releaseCrumple = lastCrumpleTargetRef.current
-    const hadSnapshot = snapshotMetaRef.current.ready
+    if (!capture.current?.meta) capture.current = null
     trashArmedRef.current = false
     trashDragging3DRef.current = false
     lastCrumpleTargetRef.current = 0
     lastFingerRef.current.t = 0
     smoothVelRef.current = { vx: 0, vy: 0 }
-    clearHideUiKitRaf()
 
     const keyboardDistance = keyboardPullDistance.current
     keyboardPullDistance.current = 0
-    const quickThrow =
-      wasDragging3D && hadSnapshot && releaseCrumple >= TRASH_QUICK_THROW_MIN_CRUMPLE
+    if (pullY.get() >= PULL_DETACH_DISTANCE || keyboardDistance > 0) {
+      recordDiagnosticEvent('share.pip_pull', {
+        dx: Math.round(pullX.get()),
+        dy: Math.round(keyboardDistance || pullY.get()),
+        keyboard: keyboardDistance > 0,
+        cancelled,
+        snapshot: !!capture.current,
+        dragging3D: wasDragging3D,
+        armed: wasTrashArmed,
+        presented: card3DActive.get() > 0,
+      })
+    }
+    const quickThrow = wasDragging3D && releaseCrumple >= TRASH_QUICK_THROW_MIN_CRUMPLE
     if (
       keyboardDistance === 0 &&
       !cancelled &&
@@ -886,8 +859,7 @@ export const FloatingPipCard = memo(function FloatingPipCard({
       archiveKey.get() !== stackKey &&
       pos.trash
     ) {
-      dropCapture()
-      snapshotMetaRef.current.ready = false
+      capture.current = null
       trashThrowingRef.current = true
       const alreadyPresented = card3DActive.get() > 0
       const hideUiKitForThrow = () => {
@@ -955,15 +927,15 @@ export const FloatingPipCard = memo(function FloatingPipCard({
   const pullPan = useMemo(
     () =>
       createPipPullGesture({
-        enabled: stackActive && !minimized && overscrollMinimize,
+        enabled: stackActive && !minimized && overscrollMinimize && !pane,
         bodyBottom,
         isLocked: isTrashLocked,
         onPull: handlePull,
         onRelease: handlePullRelease,
       }),
-    [bodyBottom, handlePull, handlePullRelease, isTrashLocked, minimized, overscrollMinimize, stackActive]
+    [bodyBottom, handlePull, handlePullRelease, isTrashLocked, minimized, overscrollMinimize, pane, stackActive]
   )
-  const pageRef = useGesture(Gestures.race(pullPan, rowPan))
+  const pageRef = useGesture(Gestures.exclusive(pullPan, rowPan))
   const setFill = useCallback(
     (element: Element | null) => {
       fillRef.current = element
@@ -1199,7 +1171,7 @@ export const FloatingPipCard = memo(function FloatingPipCard({
     const bodyHeight = subtract(ef.h, cutoff)
     const sheetHeight = subtract(frameH, cutoff)
     const tuckedSheetHeight = subtract(sheetHeight, multiply(pullTuck, headerTuck + footerTuck))
-    const radius = add(PIP_BODY_RADIUS, multiply(pullProgress, 22))
+    const radius = pane ? value(0) : add(PIP_BODY_RADIUS, multiply(pullProgress, 22))
     const chromeOpacity = multiply(presented, expanded)
     const notDropped = derive(() => Number(droppedKey.get() !== stackKey))
     // a right throw (or either way in a two-card deck) returns the outgoing
@@ -1220,11 +1192,11 @@ export const FloatingPipCard = memo(function FloatingPipCard({
             add(multiply(subtract(finalScale, 1), frameH / 2), multiply(pop, multiply(sheetHeight, -0.5))))
         ),
         scale: finalScale,
-        rotate: add(
+        rotate: pane ? value(0) : add(
           multiply(multiply(pxNorm, THROW_TILT), expanded),
           multiply(behindActive, multiply(expanded, STACK_PEEK_TILT)),
         ),
-        rotateY: multiply(multiply(pxNorm, THROW_TILT_Y), expanded),
+        rotateY: pane ? value(0) : multiply(multiply(pxNorm, THROW_TILT_Y), expanded),
         rotateX: multiply(multiply(pyNorm, -THROW_TILT_X), expanded),
         opacity,
       },
@@ -1299,6 +1271,7 @@ export const FloatingPipCard = memo(function FloatingPipCard({
     order,
     pageX,
     pageY,
+    pane,
     pullX,
     pullY,
     returningPeekBlend,
@@ -1400,12 +1373,15 @@ export const FloatingPipCard = memo(function FloatingPipCard({
     () => (showBody ? children({ minimize, archive, minimized: false }) : null),
     [archive, children, minimize, showBody]
   )
-  const live = minimized ? 'none' : 'auto'
-  const viewportStyle = { left: dockInsets.left, right: dockInsets.right }
+  // a card zooming back into its source no longer takes touches, so a tap on the
+  // screen it uncovers lands there, as after a native zoom dismissal.
+  const live = minimized || returning ? 'none' : 'auto'
+  const contentLive = contentArmed && !returning ? 'auto' : 'none'
+  const viewportStyle = { left: dockInsets.left, right: pane ? dockInsets.right : dockInsets.dockRight }
   const cardStyle = { width: ef.w, height: frameH }
   const sheetStyle = { height: frameH, borderRadius: DECK_SHEET_RADIUS, overflow: 'hidden' } as const
   const headerStyle = { height: headerH }
-  const surfaceStyle = { top: headerH, height: ef.h, borderRadius: PIP_BODY_RADIUS }
+  const surfaceStyle = { top: headerH, height: ef.h, borderRadius: pane ? 0 : PIP_BODY_RADIUS }
   const compactHeader = deckActionsCompact(screen)
   const deckHeader = expandedHeader && expandedTitle ? (
     <PipDeckHeader
@@ -1415,7 +1391,8 @@ export const FloatingPipCard = memo(function FloatingPipCard({
       compact={compactHeader}
     />
   ) : null
-  const returningPeek = presentedOnce && expandedTree && deckExpanded && stackCount > 1 ? (
+  // only the front card can start a throw. keep its preview through the glass handoff.
+  const returningPeek = expandedTree && deckExpanded && stackCount > 1 && (stackActive || droppedKey.get() === stackKey) ? (
     <div className="tm-pip-host" style={{ zIndex: baseZ - 3 }} aria-hidden>
       <div className="tm-pip-viewport" style={viewportStyle}>
         <div className="tm-pip-card" style={cardStyle} motion={motion.returningPeek}>
@@ -1441,11 +1418,11 @@ export const FloatingPipCard = memo(function FloatingPipCard({
   const card = (
     <div
       className="tm-pip-host"
-      style={{ zIndex: baseZ - stackDepth }}
+      style={{ zIndex: baseZ - stackDepth, pointerEvents: returning ? 'none' : undefined, visibility: hidden ? 'hidden' : undefined }}
       motion={motion.dropped}
-      aria-modal={!minimized && stackActive}
+      aria-modal={!beside && !minimized && stackActive}
     >
-      {stackActive && !minimized
+      {stackActive && !minimized && !beside
         ? dismissRegions.map((region, index) => (
             <div
               key={index}
@@ -1460,10 +1437,25 @@ export const FloatingPipCard = memo(function FloatingPipCard({
       <div className="tm-pip-viewport" style={viewportStyle}>
         <div className="tm-pip-card" style={cardStyle} motion={motion.card}>
           <div className="tm-pip-entry" style={genie?.kind === 'rect' ? { transformOrigin: 'top center' } : undefined} motion={enterMotion}>
-            <PipSheetShadow height={frameH} motion={motion.sheet} />
-            <div className="tm-pip-entry" style={clipping ? ENTRY_CLIP : undefined}>
-            <div ref={setFill} className="tm-pip-fill" motion={enterContentsMotion}>
-              <div
+            {pane ? null : clipping && entryShadowMotion ? (
+              <div style={ENTRY_SHADOWS} motion={entryClipMotion}>
+                <div
+                  className="tm-pip-sheet"
+                  style={{ ...ENTRY_SHADOW, boxShadow: pipTileShadow(entryShadowMotion.fromScale) }}
+                  motion={entryShadowMotion.tile}
+                />
+                <div className="tm-pip-sheet tm-pip-shadow" style={ENTRY_SHADOW} motion={entryShadowMotion.card} />
+              </div>
+            ) : (
+              <PipSheetShadow height={frameH} motion={motion.sheet} />
+            )}
+            <div
+              className={clipping ? undefined : 'tm-pip-entry'}
+              style={clipping ? ENTRY_CLIP : undefined}
+              motion={clipping ? entryClipMotion : undefined}
+            >
+            <div ref={setFill} className="tm-pip-fill" style={clipping ? { bottom: 'auto', height: frameH } : undefined}>
+              {pane ? null : <div
                 className="tm-pip-sheet"
                 style={{
                   ...sheetStyle,
@@ -1475,13 +1467,13 @@ export const FloatingPipCard = memo(function FloatingPipCard({
                 motion={motion.sheet}
               >
                 {showSheet ? <PipSheetGlass /> : null}
-              </div>
+              </div>}
               {expandedTitle && showSheet ? (
                 <div className="tm-pip-sheet-header" style={headerStyle} motion={motion.header} aria-hidden={!stackActive}>
                   {deckHeader ?? <PipDockedHeader title={expandedTitle} compact={compactHeader} />}
                 </div>
               ) : null}
-              {expandedHeader ? (
+              {expandedHeader && !pane ? (
                 <div className="tm-pip-sheet" style={{ ...sheetStyle, zIndex: 2 }}>
                   <div className="tm-pip-content-surface" style={surfaceStyle} motion={motion.bodySurface} />
                 </div>
@@ -1490,13 +1482,13 @@ export const FloatingPipCard = memo(function FloatingPipCard({
                 <div className="tm-pip-clip" style={surfaceStyle} motion={motion.bodyClip}>
                   <div
                     className="tm-pip-content"
-                    style={{ width: ef.w, height: ef.h, paddingBottom: keyboardOverlap, pointerEvents: contentArmed ? 'auto' : 'none' }}
+                    style={{ width: ef.w, height: ef.h, paddingBottom: keyboardOverlap, pointerEvents: contentLive }}
                   >
                     {renderedChildren}
                   </div>
                   {stackActive && expandedTree && contentControls ? (
                     <div className="tm-pip-content-controls" motion={motion.expandedChrome}>
-                      <div className="tm-pip-pass" style={{ pointerEvents: contentArmed ? 'auto' : 'none' }}>
+                      <div className="tm-pip-pass" style={{ pointerEvents: contentLive }}>
                         {contentControls}
                       </div>
                     </div>
@@ -1512,7 +1504,7 @@ export const FloatingPipCard = memo(function FloatingPipCard({
                 </div>
               ) : null}
               {!stackActive && expandedHeader ? <div className="tm-pip-scrim" style={{ top: headerH }} motion={motion.scrim} /> : null}
-              {stackActive ? (
+              {stackActive && !pane ? (
                 <>
                   <div className="tm-pip-sheet-footer" style={{ top: bodyBottom, height: footerH }} motion={motion.footer}>
                     {expandedTree ? (
@@ -1527,11 +1519,11 @@ export const FloatingPipCard = memo(function FloatingPipCard({
                       motion={motion.compactBand}
                       aria-hidden={!minimized}
                     >
-                      <div className="tm-pip-dock-action" role="button" aria-label={onPrevious ? 'Next floating card' : 'Expand floating card'} onClick={onPrevious ?? expandFromTap}>
+                      <div className="tm-pip-dock-action" style={{ '--one-hit-slop-bottom': `${dockReach}px` }} role="button" aria-label={onPrevious ? 'Next floating card' : 'Expand floating card'} onClick={onPrevious ?? expandFromTap}>
                         {onPrevious ? <ChevronLeft size={dockIconSize} color={color12} /> : <ChevronUp size={dockIconSize} color={color12} />}
                       </div>
                       <div className="tm-pip-dock-divider" aria-hidden />
-                      <PipDockClose label={closeLabel} onClose={close} onCloseAll={onCloseAll} live={minimized} color={color12} size={dockIconSize} />
+                      <PipDockClose label={closeLabel} onClose={close} onCloseAll={onCloseAll} live={minimized} color={color12} size={dockIconSize} reach={dockReach} />
                     </div>
                   </div>
                   {/* keep the composer's keyboard geometry in screen coordinates. */}

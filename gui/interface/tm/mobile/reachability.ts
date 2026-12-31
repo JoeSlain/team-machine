@@ -188,7 +188,8 @@ function probeCandidates(
   timeoutMs: number,
   attempt: number,
   token?: string,
-  pin?: string
+  pin?: string,
+  firstReachable = false,
 ): Promise<{
   winner: ReachabilityCandidate | null
   probes: ReachabilityProbeResult[]
@@ -202,7 +203,7 @@ function probeCandidates(
         if (settled) return
         answers[index] = result
         const winnerIndex = answers.findIndex((answer) => answer?.ok)
-        if (winnerIndex >= 0 && answers.slice(0, winnerIndex).every((answer) => answer !== null)) {
+        if (winnerIndex >= 0 && (firstReachable || answers.slice(0, winnerIndex).every((answer) => answer !== null))) {
           settled = true
           const winner = ranked[winnerIndex] ?? null
           recordDiagnosticEvent('reachability.winner', {
@@ -247,7 +248,8 @@ export async function resolveReachableBaseUrlDetailed(
   timeoutMs: number = DEFAULT_TIMEOUT_MS,
   token?: string,
   attempts: number = DEFAULT_ATTEMPTS,
-  pin?: string
+  pin?: string,
+  firstReachable = false,
 ): Promise<ReachabilityResult> {
   const candidateInputs = normalizeBaseUrls(baseUrls)
   const candidates = candidateInputs.map((candidate) => candidate.url)
@@ -255,7 +257,7 @@ export async function resolveReachableBaseUrlDetailed(
   if (candidates.length === 0) return { baseUrl: null, candidates, probes, machine: null }
 
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
-    const result = await probeCandidates(candidateInputs, timeoutMs, attempt, token, pin)
+    const result = await probeCandidates(candidateInputs, timeoutMs, attempt, token, pin, firstReachable)
     probes.push(...result.probes)
     if (result.winner) {
       return {

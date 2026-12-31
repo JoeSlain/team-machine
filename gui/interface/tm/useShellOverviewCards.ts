@@ -6,6 +6,8 @@ import { readSessionViewCursors, seedSessionViewCursors, useSessionViewCursorsHy
 import { useOverviewAgentPresentations } from './mobile/overview/useOverviewAgentPresentations'
 import { useControlRoomOverviewCards } from './useControlRoomOverviewCards'
 import { useControlRoomRows } from './useControlRoomRows'
+import { isLive } from '~/features/tm/sessionView'
+import { useParkedRows } from './useParkedRows'
 
 export type ShellOverviewCardsValue = ReturnType<typeof useControlRoomOverviewCards> & {
   machineRows: ReturnType<typeof useControlRoomRows>['rows']['machineRows']
@@ -41,10 +43,13 @@ export function useShellOverviewCardsSource(): ShellOverviewCardsValue {
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [cursorsHydrated, rows.sessionRows],
   )
-  const agents = useOverviewAgentPresentations(useMachineConfigCatalogGlobals().rows)
+  const catalogRows = useMachineConfigCatalogGlobals().rows
+  const agents = useOverviewAgentPresentations(catalogRows)
+  const { parkedRows } = useParkedRows(catalogRows, useMemo(() => rows.sessionRows.filter(isLive), [rows.sessionRows]))
   const result = useControlRoomOverviewCards({
     active: true,
     sessionRows: rows.sessionRows,
+    parkedRows,
     projectRows: rows.projectRows,
     worktreeRows: rows.worktreeRows,
     machineRows: rows.machineRows,

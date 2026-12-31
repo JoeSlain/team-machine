@@ -44,6 +44,11 @@ export function messengerPrompt(account: TelegramAccountConfig, message: Inbound
   return `${body}\n\n[This message came from ${location} from ${sender}. To reply visibly in Telegram, start a response with @user. Responses without that prefix stay inside Team Machine.]`
 }
 
+// what the person wrote, without the note messengerPrompt adds
+export function messageText(route: { inboundText: string }) {
+  return route.inboundText.replace(/\n\n\[This message came from Telegram [^\n]*\]$/, '')
+}
+
 export function visibleReply(text: string) {
   const trimmed = text.trimStart()
   if (!outboundMarker.test(trimmed)) return null

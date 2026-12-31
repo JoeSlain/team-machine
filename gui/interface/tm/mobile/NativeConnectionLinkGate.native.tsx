@@ -1,3 +1,6 @@
+import { InviteSheet } from '../access/InviteSheet'
+import { joinLink } from '~/features/tm/access/member'
+import { openInvite, startSharedLinks } from '~/features/tm/access/links.native'
 import { useEffect, useState, type ReactNode } from "react";
 import { Linking } from '~/interface/platform/linking'
 import { Alert } from '~/interface/platform/alert'
@@ -76,14 +79,21 @@ export function NativeConnectionLinkGate({ children }: { children: ReactNode }) 
       setConnectOpen(true);
     }
 
-    const handleUrl = (url: string | null) =>
-      openConnectionLink(url, {
+    const handleUrl = async (url: string | null) => {
+      if (url && joinLink.test(url)) {
+        setConnectOpen(false)
+        dismissMobileKeyboard()
+        void openInvite(url)
+        return 'ignored'
+      }
+      return openConnectionLink(url, {
         configureConnection,
         closeConnect: () => setConnectOpen(false),
         dismissKeyboard: dismissMobileKeyboard,
         openManualConnect,
         isCancelled: () => cancelled,
       });
+    }
 
     void (async () => {
       try {
@@ -128,6 +138,8 @@ export function NativeConnectionLinkGate({ children }: { children: ReactNode }) 
       }
     })();
 
+    const stopSharedLinks = conformanceState ? undefined : startSharedLinks()
+
     // Deep-link a notification tap that cold-launched the app. Running after
     // the root navigator mounts lets the overview navigation resolve on the
     // first try; the queued chat intent still survives if navigation is late.
@@ -139,12 +151,14 @@ export function NativeConnectionLinkGate({ children }: { children: ReactNode }) 
     return () => {
       cancelled = true;
       sub();
+      stopSharedLinks?.()
     };
   }, [configureConnection, releaseInitialLoad]);
 
   return (
     <>
       {children}
+      <InviteSheet />
       {/*
         The fleet view really is reduced here, so this has to stay visible while
         it is true. It is a small centered chip rather than a bar: it never takes

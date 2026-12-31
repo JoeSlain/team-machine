@@ -1,4 +1,5 @@
 #![allow(clippy::disallowed_methods)] // denied per module that must not hold pipes (see clippy.toml)
+mod access;
 mod account_credentials;
 mod accounts;
 pub mod activity;
@@ -9,6 +10,7 @@ mod agent_tabs;
 mod agents;
 mod ansi;
 mod answer;
+mod approval;
 mod artifacts;
 mod attribution;
 mod authorization;
@@ -29,7 +31,6 @@ mod cloud_row;
 mod cloud_spawn_privilege;
 mod codex_modal;
 mod codex_refresh;
-mod codex_trust;
 pub mod commands;
 mod computer;
 mod config;
@@ -40,6 +41,7 @@ mod conversation;
 mod crypto;
 mod cursors;
 mod daemon_restart;
+mod decision_model;
 mod delivery;
 mod delivery_policy;
 mod diag;
@@ -84,6 +86,7 @@ pub(crate) use tm_machine::{admission, log_rotation, machine, paths, session_id}
 mod http;
 mod mail_nudge;
 mod mailbox;
+mod markup;
 mod measurement_guard;
 pub(crate) mod model_selection;
 mod names;
@@ -96,7 +99,6 @@ mod hooks;
 mod placement;
 mod placement_blockers;
 mod policy_command;
-pub(crate) mod process_classifier;
 mod process_env;
 mod process_exit;
 mod process_hygiene;
@@ -125,6 +127,8 @@ mod serve;
 mod service_credentials;
 mod service_sender;
 mod session;
+mod session_fork;
+mod session_launch;
 mod session_move;
 mod session_placement;
 mod session_relocate;
@@ -218,9 +222,9 @@ pub fn entrypoint(build_identity: Option<&str>) {
 
     install_broken_pipe_handler();
     restore_blocking_output();
-    for (name, value) in serve::path_with_existing_direct_git().into_iter().flatten() {
+    if let Some(path) = serve::path_with_direct_git(false) {
         // safety: no other thread has started yet.
-        unsafe { std::env::set_var(name, value) };
+        unsafe { std::env::set_var("PATH", path) };
     }
 
     let result = run();
@@ -309,6 +313,19 @@ pub(crate) fn is_broken_pipe(error: &anyhow::Error) -> bool {
     })
 }
 
+fn cli_send_id(machine: &str, source: Option<&str>) -> String {
+    let prefix = if source.is_some_and(delivery::is_automated_mail_sender) {
+        events::INJECTION_MESSAGE_ID_PREFIX
+    } else {
+        "local:"
+    };
+    format!(
+        "{prefix}cli:{machine}:{}:{}",
+        session::now_ms(),
+        federation::random_hex(6),
+    )
+}
+
 fn send_to_children(request: &cli::SendRequest, subtree: bool) -> Result<i32> {
     let (targets, complete) =
         commands::list::live_worker_children(request.session.clone(), subtree)?;
@@ -361,7 +378,6 @@ fn send_to_session(
         request.source_session.as_deref(),
         message_id,
         request.priority,
-        request.wake_cold,
     );
     match delivery {
         Ok(delivery) => {
@@ -414,6 +430,7 @@ fn warn_for_stale_project_agents(invocation: &cli::Invocation) {
 
 fn run() -> Result<i32> {
     tm_policy::set_hook_evaluator(hooks::evaluate);
+    tm_policy::set_approver(approval::decide);
     tm_policy::set_session_ended(|id| match session::load_record_readonly(id) {
         Ok(record) => session::session_has_ended(&record),
         Err(error) => error.is::<session::SessionNotFound>(),
@@ -562,6 +579,7 @@ fn run() -> Result<i32> {
                     anyhow::bail!("tm send --stdin received an empty message");
                 }
             }
+            request.text = redaction::strip_typed("tm send", request.text);
             let local_machine = machine::Machine::load_or_init()?;
             let is_agent = authorization::current_session().is_some();
             let is_service = request
@@ -584,14 +602,9 @@ fn run() -> Result<i32> {
                     None => format!("cli@{}", local_machine.label),
                 });
             }
-            if request.client_message_id.is_none() {
-                request.client_message_id = Some(format!(
-                    "local:cli:{}:{}:{}",
-                    local_machine.id(),
-                    session::now_ms(),
-                    federation::random_hex(6),
-                ));
-            }
+            request.client_message_id.get_or_insert_with(|| {
+                cli_send_id(local_machine.id(), request.source_session.as_deref())
+            });
             if let Some(subtree) = request.children_recursive {
                 return send_to_children(&request, subtree);
             }
@@ -611,7 +624,6 @@ fn run() -> Result<i32> {
                 &session,
                 request.machine.as_deref(),
             )?;
-            commands::federated::ensure_warm_target(&session, 0, request.wake_cold)?;
             let code = match control::command(request.clone()) {
                 Ok(code) => code,
                 Err(local_err) => {
@@ -647,7 +659,6 @@ fn run() -> Result<i32> {
                 &session,
                 request.machine.as_deref(),
             )?;
-            commands::federated::ensure_warm_target(&session, 0, request.wake_cold)?;
             let code = match control::answer(request.clone()) {
                 Ok(code) => code,
                 Err(local_err) => {
@@ -743,7 +754,7 @@ fn run() -> Result<i32> {
         cli::Invocation::Stop(request) => commands::control_verbs::run_stop(request),
         cli::Invocation::Detach(request) => commands::control_verbs::run_detach(request),
         cli::Invocation::Organize(request) => commands::control_verbs::run_organize(request),
-        cli::Invocation::Respawn(request) => commands::respawn::run(request),
+        cli::Invocation::Respawn(request) => commands::respawn::run(*request),
         cli::Invocation::RespawnSettle {
             session,
             request_id,
@@ -764,9 +775,13 @@ fn run() -> Result<i32> {
         cli::Invocation::FinishNotice(request) => commands::finish_notice::run(request),
         cli::Invocation::Throttle(request) => commands::throttle::run(request),
         cli::Invocation::Pause(request) => commands::pause::run(request),
-        cli::Invocation::HarnessHook { session_id } => {
-            Ok(activity::forward_hook_payload(&session_id))
-        }
+        cli::Invocation::HarnessHook {
+            session_id,
+            shell_hook,
+        } => Ok(activity::forward_hook_payload(
+            &session_id,
+            shell_hook.as_deref(),
+        )),
         cli::Invocation::MuseMailHook { session_id } => {
             Ok(activity::forward_muse_mail_payload(&session_id))
         }
@@ -816,14 +831,16 @@ fn run() -> Result<i32> {
             codex_hook,
             grok_hook,
             env_read,
+            shell_hook,
             event,
             tool,
             cwd,
         } => Ok(if let Some(args) = privilege_shim {
-            measurement_guard::shim_check(&args)
+            measurement_guard::lab_device_check(&args)
+                .or_else(|| measurement_guard::shim_check(&args))
                 .unwrap_or_else(|| policy::run_privilege_shim_check(&args))
         } else if codex_hook {
-            policy::run_codex_hook_check()
+            run_codex_hook_with_shell(shell_hook.as_deref())
         } else if grok_hook {
             policy::run_grok_hook_check()
         } else if env_read {
@@ -840,12 +857,16 @@ fn run() -> Result<i32> {
         cli::Invocation::Mcp { http } => commands::mcp::run(http),
         cli::Invocation::Permissions { grant } => commands::permissions::run(grant),
         cli::Invocation::CloudWriter(code) => Ok(code),
+        cli::Invocation::Access(cmd) => commands::access::run(cmd),
         cli::Invocation::Messenger(request) => commands::messenger::run(request),
         cli::Invocation::MessengerSetup(request) => commands::messenger::run_setup(request),
         cli::Invocation::Cloud(code) => Ok(code),
         cli::Invocation::Setup { yes } => commands::setup::run(yes),
         cli::Invocation::SetupShell(request) => commands::setup_shell::run(request),
         cli::Invocation::SetupGit(request) => commands::setup_git::run(request),
+        cli::Invocation::SetupWorkspace { path, remove } => {
+            commands::setup::workspace(path, remove).map(|()| 0)
+        }
         cli::Invocation::Machine(request) => commands::machine::run(request),
         cli::Invocation::Hooks(command) => hooks::run(command),
         cli::Invocation::ScheduledCommands(request) => commands::scheduled_commands::run(request),
@@ -853,6 +874,7 @@ fn run() -> Result<i32> {
         cli::Invocation::Network(request) => commands::network::run(request),
         cli::Invocation::Connect(request) => commands::connect::run(request),
         cli::Invocation::Artifacts(request) => commands::artifacts::run(request),
+        cli::Invocation::Plugin(request) => commands::plugin::run(request),
         cli::Invocation::Gui(request) => commands::gui::run(request),
         cli::Invocation::ReleaseUpdate(channel) => commands::release_update::run(channel),
         cli::Invocation::Load(request) => commands::load::run(request),
@@ -864,29 +886,28 @@ fn run() -> Result<i32> {
         } => disk_cache::refresh(force, continuation).map(|()| 0),
         cli::Invocation::Whoami(request) => commands::whoami::run(request),
         cli::Invocation::Usage(request) => commands::usage::run(request),
-        cli::Invocation::Classify(args) => {
-            let is_truthy = |s: &str| matches!(s.trim(), "1" | "true" | "yes" | "y");
-            let classification = process_classifier::classify(
-                &args.comm,
-                &args.args,
-                args.uid,
-                is_truthy(&args.sim_ancestor),
-                is_truthy(&args.tm_ancestor),
-                is_truthy(&args.interactive_ancestor),
-                &args.ancestor_comms,
-            );
-            let killable = if classification.killable { 1 } else { 0 };
-            println!(
-                "{}\t{}\t{}",
-                classification.class.as_str(),
-                classification.reason,
-                killable
-            );
-            Ok(0)
-        }
         cli::Invocation::RunLocal(request) => run_local_command(request),
         cli::Invocation::Exit(code) => Ok(code),
     }
+}
+
+fn run_codex_hook_with_shell(shell_hook: Option<&std::path::Path>) -> i32 {
+    use std::io::Read;
+    let mut raw = Vec::new();
+    if std::io::stdin().read_to_end(&mut raw).is_err() {
+        return 0;
+    }
+    let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        return 0;
+    };
+    if let Some(denial) = policy::check_codex_hook_payload(&payload) {
+        println!("{denial}");
+        return 0;
+    }
+    if let Some(hook) = shell_hook {
+        execution_target::print_shell_hook_response(hook, &payload);
+    }
+    0
 }
 
 fn run_local_command(request: cli::RunLocalRequest) -> Result<i32> {
@@ -937,8 +958,14 @@ mod tests {
         let _second = serve::acquire_serve_gate().unwrap();
         let pidfile = paths::daemon_runtime_path("serve.pid").unwrap();
         std::fs::create_dir_all(pidfile.parent().unwrap()).unwrap();
-        std::fs::write(pidfile, std::process::id().to_string()).unwrap();
+        std::fs::write(&pidfile, std::process::id().to_string()).unwrap();
         assert!(serve::ensure_serve_pidfile_available().is_err());
+        // a file from before a reboot names a pid that another process has now.
+        std::fs::File::open(&pidfile)
+            .unwrap()
+            .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(86_400))
+            .unwrap();
+        assert!(serve::ensure_serve_pidfile_available().is_ok());
     }
 
     #[test]

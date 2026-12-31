@@ -104,8 +104,35 @@ pub const MACOS_PRIVATE_HOME_DIRS: [&str; 7] = [
 /// of `HOME` or `TM_HOME`, which a child process can replace before invoking `tm`.
 #[cfg(unix)]
 pub fn login_home_dir() -> Result<PathBuf> {
-    use std::ffi::CStr;
     use std::os::unix::ffi::OsStringExt;
+
+    let bytes = login_account_field(|account| account.pw_dir)?;
+    if bytes.is_empty() {
+        bail!("the login account has no home directory");
+    }
+    Ok(PathBuf::from(std::ffi::OsString::from_vec(bytes)))
+}
+
+/// the first name on the login account, as people sharing with this machine's owner see it.
+#[cfg(unix)]
+pub fn login_first_name() -> Option<String> {
+    let bytes = login_account_field(|account| account.pw_gecos).ok()?;
+    // linux keeps office and phone numbers after the name, separated by commas
+    let name = String::from_utf8(bytes).ok()?;
+    let first = name.split(',').next()?.split_whitespace().next()?;
+    Some(first.to_owned())
+}
+
+#[cfg(not(unix))]
+pub fn login_first_name() -> Option<String> {
+    None
+}
+
+#[cfg(unix)]
+fn login_account_field(
+    field: impl Fn(&libc::passwd) -> *const std::ffi::c_char,
+) -> Result<Vec<u8>> {
+    use std::ffi::CStr;
 
     let uid = unsafe { libc::geteuid() };
     let suggested = unsafe { libc::sysconf(libc::_SC_GETPW_R_SIZE_MAX) };
@@ -128,16 +155,16 @@ pub fn login_home_dir() -> Result<PathBuf> {
         }
         if status != 0 {
             return Err(std::io::Error::from_raw_os_error(status))
-                .context("resolve login home directory");
+                .context("read the login account");
         }
         if result.is_null() {
             bail!("no login account found for uid {uid}");
         }
-        let bytes = unsafe { CStr::from_ptr((*result).pw_dir) }.to_bytes();
-        if bytes.is_empty() {
-            bail!("login account for uid {uid} has no home directory");
+        let value = field(unsafe { &*result });
+        if value.is_null() {
+            return Ok(Vec::new());
         }
-        return Ok(PathBuf::from(std::ffi::OsString::from_vec(bytes.to_vec())));
+        return Ok(unsafe { CStr::from_ptr(value) }.to_bytes().to_vec());
     }
 }
 
@@ -156,9 +183,8 @@ pub fn home_dir() -> Result<PathBuf> {
 
     #[cfg(any(test, feature = "test-support"))]
     {
-        static TEST_HOME: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
-        let home = TEST_HOME.get_or_init(|| tempfile::tempdir().expect("create the test TM_HOME"));
-        Ok(home.path().to_path_buf())
+        static TEST_HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+        Ok(process_temp_dir(&TEST_HOME, "tm-test-home-")?.to_path_buf())
     }
 
     #[cfg(not(any(test, feature = "test-support")))]
@@ -166,6 +192,44 @@ pub fn home_dir() -> Result<PathBuf> {
         let home = std::env::var_os("HOME").context("HOME is not set")?;
         Ok(PathBuf::from(home).join(".team-machine"))
     }
+}
+
+/// a private directory that lives as long as this process: statics never drop, so the creating process removes it at exit, and a forked child that exits leaves its parent's copy in place.
+pub fn process_temp_dir(
+    slot: &'static std::sync::OnceLock<PathBuf>,
+    prefix: &str,
+) -> Result<&'static Path> {
+    static OWNED: std::sync::Mutex<Vec<(u32, PathBuf)>> = std::sync::Mutex::new(Vec::new());
+    extern "C" fn remove_owned() {
+        // never block exit on a lock another thread still holds.
+        if let Ok(owned) = OWNED.try_lock() {
+            let pid = std::process::id();
+            for (owner, dir) in owned.iter() {
+                if *owner == pid {
+                    let _ = fs::remove_dir_all(dir);
+                }
+            }
+        }
+    }
+    if let Some(dir) = slot.get() {
+        return Ok(dir);
+    }
+    let mut owned = OWNED
+        .lock()
+        .map_err(|_| anyhow::anyhow!("process temp dir registry poisoned"))?;
+    if let Some(dir) = slot.get() {
+        return Ok(dir);
+    }
+    let dir = tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir()
+        .context("create a process temp dir")?
+        .keep();
+    if owned.is_empty() {
+        unsafe { libc::atexit(remove_owned) };
+    }
+    owned.push((std::process::id(), dir.clone()));
+    Ok(slot.get_or_init(|| dir))
 }
 
 pub fn daemon_runtime_path_at(root: &Path, name: &str) -> Result<PathBuf> {
@@ -1060,7 +1124,7 @@ fn ensure_dir(path: &Path) -> Result<()> {
 /// from the canonicalized binary path (`.deploy/tm` → repo root). compile-time `CARGO_MANIFEST_DIR` goes
 /// stale when the release is cut from a throwaway worktree.
 pub fn repo_dir(name: &str) -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?.canonicalize().ok()?;
+    let exe = running_binary().ok()?.canonicalize().ok()?;
     repo_dir_from(&exe, name)
 }
 
@@ -1107,14 +1171,29 @@ fn checkout_root_from(exe: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+#[cfg(target_os = "macos")]
+pub fn mac_app_for_binary(executable: &Path) -> Option<&Path> {
+    if !(executable.ends_with("Contents/Resources/tm")
+        || executable.ends_with("Contents/Resources/tm-agent"))
+    {
+        return None;
+    }
+    let app = executable.ancestors().nth(3)?;
+    (app.extension()? == "app").then_some(app)
+}
+
 /// the stable path this binary is served from: what the launchd plist must name and the shell wrappers
 /// must exec. inside a checkout it is always `<checkout>/.deploy/tm`, never `current_exe()`, which could be
 /// cargo's output that the next build overwrites. a binary outside any checkout names itself.
 pub fn installed_binary() -> Result<PathBuf> {
-    let exe = std::env::current_exe()
+    let exe = running_binary()
         .context("failed to resolve the current Team Machine binary")?
         .canonicalize()
         .context("failed to canonicalize the current Team Machine binary")?;
+    #[cfg(target_os = "macos")]
+    if mac_app_for_binary(&exe).is_some() {
+        return Ok(exe.with_file_name(BINARY_NAME));
+    }
     match checkout_root_from(&exe) {
         Some(checkout) => {
             // a linked worktree's `.git` is a file; the primary checkout's is a directory. installing from a

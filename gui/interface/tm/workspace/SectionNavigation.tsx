@@ -15,26 +15,30 @@ import { feedNeedsYou } from '../feedPip'
 import { useShownSection, workspaceSections, type ShellTab } from './sections'
 import type { Animatable } from './sidebarGlide'
 
+const STRIP_PAD = 4
+const STRIP_GAP = 4
+const STRIP_BUTTON = 28
+
 const sectionStripWrap = style(column, {
   position: 'relative',
   flexShrink: 0,
-  paddingInline: 12,
-  paddingBottom: 10,
+  paddingInline: 10,
+  paddingBottom: 12,
 })
 
 const sectionStripTrack = style(row, {
   position: 'relative',
-  height: 34,
+  height: STRIP_BUTTON + 2 * STRIP_PAD,
   borderRadius: 999,
-  padding: 3,
-  gap: 2,
+  padding: STRIP_PAD,
+  gap: STRIP_GAP,
   alignItems: 'center',
   backgroundColor: 'light-dark(rgba(0, 0, 0, 0.05), rgba(255, 255, 255, 0.06))',
 })
 
 const sectionStripButton = style(row, fill, {
   position: 'relative',
-  height: 26,
+  height: STRIP_BUTTON,
   minWidth: 0,
   borderRadius: 999,
   alignItems: 'center',
@@ -52,10 +56,10 @@ const activeSectionStripButton = style(sectionStripButton, { backgroundColor: 't
 const SECTION_COUNT = workspaceSections.length
 const sectionPill = style({
   position: 'absolute',
-  top: 4,
-  left: 3,
-  height: 26,
-  width: `calc((100% - ${6 + 2 * (SECTION_COUNT - 1)}px) / ${SECTION_COUNT})`,
+  top: STRIP_PAD,
+  left: STRIP_PAD,
+  height: STRIP_BUTTON,
+  width: `calc((100% - ${2 * STRIP_PAD + STRIP_GAP * (SECTION_COUNT - 1)}px) / ${SECTION_COUNT})`,
   borderRadius: 999,
   backgroundColor: 'light-dark(#ffffff, rgba(255, 255, 255, 0.16))',
   boxShadow: '0 1px 2px rgba(0, 0, 0, 0.08)',
@@ -71,7 +75,7 @@ const pillAt = (now: number) => {
   const t = Math.min(1, (now - pillGlide.start) / PILL_GLIDE_MS)
   return pillGlide.from + (pillGlide.to - pillGlide.from) * (1 - (1 - t) ** 3)
 }
-const pillTransform = (index: number) => `translateX(calc(${index} * (100% + 2px)))`
+const pillTransform = (index: number) => `translateX(calc(${index} * (100% + ${STRIP_GAP}px)))`
 
 function SectionPill({ index }: { index: number }) {
   const ref = useRef<HTMLDivElement>(null)
@@ -92,8 +96,8 @@ function SectionPill({ index }: { index: number }) {
 
 const sectionStripDot = style(column, {
   position: 'absolute',
-  top: 5,
-  right: 12,
+  top: 6,
+  right: 14,
   width: 5,
   height: 5,
   borderRadius: 3,
@@ -106,21 +110,16 @@ const sectionStripDot = style(column, {
 // in a compact window, where the bar replaces the sidebar's section strip
 export function WebTabBar({ tab: routeTab, onSelect }: { tab: ShellTab; onSelect(tab: ShellTab): void }) {
   const tab = useShownSection(routeTab)
-  const { entries } = useFeed()
-  const cleared = useFeedCleared()
-  const feedBadge = feedNeedsYou(entries, cleared).length
   const router = useRouter()
   const skinId = useAppSkinId()
   const isChrome = skinId === 'chrome'
   const retro = skinId === 'retro'
   // retro and hardware sit their tabs on a solid strip, edge to edge, as on the iPhone
   const solidBar = retro || skinId === 'hardware'
-  const badgeOf = (id: ShellTab) => (id === 'feed' && feedBadge > 0 ? tabBadge(feedBadge) : '')
   const items = (
     <>
       {workspaceSections.map(({ id, label, icon: Icon }) => {
         const active = tab === id
-        const badge = badgeOf(id)
         return (
           <UI.Button
             key={id}
@@ -134,7 +133,6 @@ export function WebTabBar({ tab: routeTab, onSelect }: { tab: ShellTab; onSelect
           >
             <Icon size={retro ? 22 : 26} color={retro ? (active ? RETRO_TAB_ACTIVE : RETRO_TAB_IDLE) : active ? (isChrome ? CHROME_ACID : 'var(--blue10)') : 'color12'} strokeWidth={1.75} />
             {retro ? <span {...retroWebTabLabel} style={{ color: active ? '#ffffff' : RETRO_TAB_IDLE }}>{label}</span> : null}
-            {badge ? <span {...webTabBadge}>{badge}</span> : null}
           </UI.Button>
         )
       })}
@@ -154,10 +152,6 @@ export function WebTabBar({ tab: routeTab, onSelect }: { tab: ShellTab; onSelect
       )}
     </div>
   )
-}
-
-function tabBadge(badge: unknown) {
-  return typeof badge === 'number' ? (badge > 99 ? '99+' : String(badge)) : typeof badge === 'string' ? badge : ''
 }
 
 const webTabBarFrame = style(column, compactOnly, {
@@ -189,23 +183,6 @@ const webTab = style(column, fill, {
 const activeWebTab = style(webTab, {
   backgroundColor: 'light-dark(rgba(0, 0, 0, 0.07), rgba(255, 255, 255, 0.12))',
 })
-const webTabBadge = style({
-  position: 'absolute',
-  top: 6,
-  left: '55%',
-  minWidth: 18,
-  height: 18,
-  paddingInline: 5,
-  borderRadius: 9,
-  backgroundColor: 'var(--red10)',
-  color: 'white',
-  fontSize: 11,
-  fontWeight: '600',
-  lineHeight: '18px',
-  textAlign: 'center',
-  fontVariantNumeric: 'tabular-nums',
-})
-
 export function SectionStrip({ tab: routeTab, compact = false, onSelect }: {
   tab: ShellTab
   compact?: boolean

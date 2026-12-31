@@ -1,3 +1,5 @@
+import { IS_MOBILE } from '~/features/tm/platform'
+import { One } from 'one'
 import type { ComponentProps } from 'react'
 import type { Context, LogLevel, LogSink } from '@rocicorp/logger'
 import { app } from 'limesync:app'
@@ -43,7 +45,9 @@ import {
 import { useConformanceScenario } from './conformanceScenarioContext'
 import { loadConnectionProfile, profileDeviceID } from './connectionProfile'
 import { fleetLoops } from './data/fleetLoop/queries'
+import { recentInboxItemsByKinds, unreadInboxItems } from './data/inbox_item/queries'
 import { machines, machineStorage } from './data/machine/queries'
+import { machineConfigCatalogGlobals } from './data/machineConfigCatalog/queries'
 import { messagesBySession } from './data/message/queries'
 import { projects } from './data/project/queries'
 import { mobileParkedSessionRoster, mobileRecentExitedSessionRoster, mobileSessionRoster } from './data/session/queries'
@@ -56,7 +60,9 @@ import { frozenDemo } from './frozenDemo'
 import { launchSplashSignal, onMacSplashHidden, readLastMacChatId, setStartupDefaultChatId } from './macLaunchState'
 import { messageWindowQueryLimit } from '../session/selectedMessageWindowModel'
 import { isTerminalOnly } from './sessionView'
-import type { SessionRow } from './zeroSchema'
+import { FEED_INBOX_KINDS, FEED_PAGE, FEED_UNREAD } from './feed/model'
+import { parkedAgents } from './spawnModel'
+import type { MachineConfigCatalogRow, SessionRow } from './zeroSchema'
 import { MESSAGE_PAGE } from './storeConfig'
 import { nowMs } from './now'
 import { IS_MACOS } from './platform'
@@ -223,28 +229,6 @@ function triggerSharedZeroReMint(reason = 'client-state-not-found'): Promise<boo
   return operation
 }
 
-export async function waitForZeroReady(timeoutMs = 6_000): Promise<void> {
-  try {
-    if (!zero.closed) return
-  } catch {
-    // zero instance is mid-transition or not mounted yet — wait for publish below
-  }
-  kickNativeZeroRetry()
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), timeoutMs)
-  try {
-    while (!controller.signal.aborted) {
-      const instance = await app.client.waitForZero({ signal: controller.signal })
-      if (!instance.closed) return
-      await new Promise((resolve) => setTimeout(resolve, 25))
-    }
-    throw new Error('Sync is reconnecting — try sending again in a moment.')
-  } catch {
-    throw new Error('Sync is reconnecting — try sending again in a moment.')
-  } finally {
-    clearTimeout(timer)
-  }
-}
 const ZERO_SCHEMA_HEALTH_TIMEOUT_MS = 4_000
 const ZERO_SCHEMA_RECOVERY_POLL_MS = 30_000
 const MAX_ZERO_REASON_LENGTH = 500
@@ -370,7 +354,7 @@ function createLiveRuntime(zeroInstance: ZeroMaterializer): LiveZeroRuntime {
           deferDuringScroll.has(fn),
         ),
         ttl,
-        keepWarm: process.env.ONE_PLATFORM === 'ios' && fn === messagesBySession,
+        keepWarm: IS_MOBILE && fn === messagesBySession,
       }
     },
   }
@@ -410,6 +394,7 @@ type StartupRoster = {
 let startupRoster: {
   target: ZeroTarget
   ready: Promise<StartupRoster | undefined>
+  releaseLease?: () => void
   instance?: ZeroInstance
   value?: StartupRoster
 } | undefined
@@ -418,21 +403,47 @@ async function readCachedRoster(
   instance: ZeroInstance,
   runtime: LiveZeroRuntime,
   stops: (() => void)[],
-  queries: readonly [unknown, unknown],
   onRows?: () => void,
 ) {
-  await Promise.all(queries.map(async (query) => {
-    const entry = runtime.getView(query)
-    if (!entry) return
-    const onChange = () => {
-      if (!onRows) return
-      const rows = entry.view.getSnapshot()[0]
-      if (Array.isArray(rows) && rows.length > 0) onRows()
-    }
-    stops.push(entry.view.subscribe(onChange, entry.ttl))
-    entry.view.seedCachedRows(await instance.run(getQuery(query as never), { type: 'unknown' }))
-    onChange()
-  }))
+  await Promise.all([mobileSessionRoster, mobileRecentExitedSessionRoster].map((query) =>
+    readCachedRows(instance, runtime, stops, query, undefined, onRows)))
+}
+
+async function readCachedRows(
+  instance: ZeroInstance,
+  runtime: LiveZeroRuntime,
+  stops: (() => void)[],
+  query: unknown,
+  params?: unknown,
+  onRows?: () => void,
+) {
+  const entry = runtime.getView(query, params)
+  if (!entry) return
+  const onChange = () => {
+    if (!onRows) return
+    const rows = entry.view.getSnapshot()[0]
+    if (Array.isArray(rows) && rows.length > 0) onRows()
+  }
+  stops.push(entry.view.subscribe(onChange, entry.ttl))
+  entry.view.seedCachedRows(await instance.run(getQuery(query as never, params as never), { type: 'unknown' }))
+  onChange()
+  return entry.view.getSnapshot()[0]
+}
+
+// the rest of what the phone's Home draws, so its first frame has the share cards,
+// standing agents and task counts along with the chats.
+async function readCachedHome(instance: ZeroInstance, runtime: LiveZeroRuntime, stops: (() => void)[]) {
+  const read = (query: unknown, params?: unknown) => readCachedRows(instance, runtime, stops, query, params)
+  const readParked = async () => {
+    const agents = parkedAgents(await read(machineConfigCatalogGlobals) as readonly MachineConfigCatalogRow[] | undefined ?? [])
+    if (agents.length) await read(mobileParkedSessionRoster, { agents })
+  }
+  await Promise.all([
+    read(recentInboxItemsByKinds, { kinds: FEED_INBOX_KINDS, limit: FEED_PAGE }),
+    read(unreadInboxItems, FEED_UNREAD),
+    read(hotTaskAssignments),
+    readParked(),
+  ])
 }
 
 async function waitForMacRoster(
@@ -446,7 +457,7 @@ async function waitForMacRoster(
   const ready = () => resolve()
   signal.addEventListener('abort', ready, { once: true })
   try {
-    const read = readCachedRoster(instance, runtime, stops, [mobileSessionRoster, mobileRecentExitedSessionRoster], ready)
+    const read = readCachedRoster(instance, runtime, stops, ready)
     await Promise.race([read.then(() => promise), promise])
   } finally {
     signal.removeEventListener('abort', ready)
@@ -534,7 +545,6 @@ async function prepareNativeStartupZero(waitForLiveRoster: boolean) {
         instance,
         runtime,
         stops,
-        [mobileSessionRoster, mobileRecentExitedSessionRoster],
         () => { hasCachedRoster = true },
       )
       if (hasCachedRoster) {
@@ -560,14 +570,18 @@ async function prepareNativeStartupZero(waitForLiveRoster: boolean) {
         }
       }
     } else {
-      await readCachedRoster(instance, runtime, stops, [mobileSessionRoster, mobileRecentExitedSessionRoster])
+      await Promise.all([
+        readCachedRoster(instance, runtime, stops),
+        // the chats open without the rest, which then arrives as it syncs.
+        readCachedHome(instance, runtime, stops).catch(() => {}),
+      ])
     }
     return { instance, runtime }
   })
   const release = () => {
     if (startupRoster !== startup) return
     startupRoster = undefined
-    lease.release()
+    startup.releaseLease?.()
     for (const stop of stops.splice(0)) stop()
   }
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -578,7 +592,7 @@ async function prepareNativeStartupZero(waitForLiveRoster: boolean) {
     }, 2_000)
   })
   const ready = Promise.race([read, expiry])
-  const startup: NonNullable<typeof startupRoster> = { target, ready }
+  const startup: NonNullable<typeof startupRoster> = { target, ready, releaseLease: lease.release }
   startupRoster = startup
   try {
     startup.value = await ready
@@ -729,6 +743,7 @@ function ZeroRuntimeBridge({
     recordDiagnosticEvent('zero.connection', {
       state: state.name,
       reason,
+      appState: One.AppState.current(),
     })
     if (state.name === 'connected') {
       sharedReMintAttempts = 0
@@ -1135,6 +1150,11 @@ export const LiveZeroHost = memo(function LiveZeroHost({
   })
   const clientDisabled = disabled || (nativeZeroEnabled && !nativeZero)
   useEffect(() => {
+    // useNativeZero now owns the store. keep the seeded views without pinning the old route.
+    if (!disabled && startupRoster?.releaseLease) {
+      startupRoster.releaseLease()
+      startupRoster.releaseLease = undefined
+    }
     if (configReady && disabled) onRuntime(null)
   }, [configReady, disabled, onRuntime])
   setZeroClientDisabled(clientDisabled)

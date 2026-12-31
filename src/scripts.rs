@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex, OnceLock};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -18,7 +18,7 @@ use crate::hooks::HookEnvelope;
 use crate::hooks::runner::{Decision, Message, Reply};
 use crate::windows::BackgroundWindow;
 
-const DEFAULT_TREE: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/default_tree.rs"));
+static DEFAULT_TREE: &[(&str, &str)] = include!(concat!(env!("OUT_DIR"), "/default_tree.rs"));
 
 #[derive(Debug, Clone)]
 pub(crate) struct ResolvedScript {
@@ -38,6 +38,9 @@ pub(crate) struct ScriptContext {
     pub arch: &'static str,
     pub use_keychain: bool,
     pub machine: MachineRef,
+    /// what `ctx.decide` asks; absent when no decision model is set up
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub decision_model: Option<crate::decision_model::DecisionModel>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -47,7 +50,7 @@ pub(crate) struct MachineRef {
 }
 
 pub(crate) fn script_context(cwd: &Path) -> ScriptContext {
-    let login_home = crate::paths::login_home_dir()
+    let login_home = crate::accounts::login_home()
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_else(|_| std::env::var("HOME").unwrap_or_else(|_| "/".to_string()));
     let home = std::env::var("HOME").unwrap_or_else(|_| login_home.clone());
@@ -84,6 +87,7 @@ pub(crate) fn script_context(cwd: &Path) -> ScriptContext {
         arch,
         use_keychain,
         machine,
+        decision_model: crate::decision_model::configured(),
     }
 }
 
@@ -156,6 +160,10 @@ pub(crate) enum HarnessLoginResult {
         #[serde(default, rename = "envRemove")]
         env_remove: Vec<String>,
         cwd: Option<String>,
+        #[serde(rename = "browserOrigin")]
+        browser_origin: Option<String>,
+        #[serde(rename = "browserArgs")]
+        browser_args: Option<Vec<String>>,
     },
     Done {
         #[allow(dead_code)]
@@ -176,6 +184,7 @@ pub(crate) enum HarnessCredentialsAction {
     Describe,
     Read,
     Validate,
+    FromKey,
     CheckRestore,
     AfterRestore,
     CleanupKeychain,
@@ -241,6 +250,7 @@ pub(crate) struct HarnessUsageResult {
     pub available_model_week_percent: BTreeMap<String, f64>,
     pub credits_balance: Option<f64>,
     pub available_usage_resets: Option<u64>,
+    pub usage_reset_expires_at_ms: Option<u64>,
     pub subscription_usage_allowed: Option<bool>,
     pub primary_reset_at_ms: Option<u64>,
     pub secondary_reset_at_ms: Option<u64>,
@@ -276,6 +286,48 @@ pub(crate) struct HarnessPrepareHomeResult {
     pub keychain_checked: bool,
 }
 
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HarnessConversationForkBefore<'a> {
+    pub target_id: &'a str,
+    pub text: &'a str,
+    pub ts_ms: u64,
+}
+
+#[derive(Debug)]
+pub(crate) struct HarnessConversationRequest<'a> {
+    pub session_id: &'a str,
+    pub id: &'a str,
+    pub home: Option<&'a Path>,
+    pub cwd: &'a Path,
+    pub source: bool,
+    pub target_cwd: Option<&'a Path>,
+    pub rewrite_paths: Option<&'a [String]>,
+    pub fork_before: Option<HarnessConversationForkBefore<'a>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HarnessConversationFile {
+    pub path: String,
+    pub relative_path: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct HarnessConversationResult {
+    pub home: String,
+    pub can_switch_account: bool,
+    #[serde(default)]
+    pub cwd_scoped: bool,
+    #[serde(default)]
+    pub forked: bool,
+    #[serde(default)]
+    pub files: Vec<HarnessConversationFile>,
+    #[serde(default)]
+    pub rewritten_paths: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct HarnessCacheKey {
     harness: String,
@@ -293,8 +345,9 @@ struct HarnessCacheKey {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct FileStamp {
     len: u64,
-    modified_nanos: u128,
-    ino: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
 }
 
 struct CachedHarnessValue {
@@ -312,33 +365,31 @@ static HARNESS_CACHE: LazyLock<Mutex<HashMap<HarnessCacheKey, CachedHarnessValue
     LazyLock::new(Default::default);
 
 #[cfg(test)]
-static HARNESS_INVOCATIONS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+thread_local! {
+    static HARNESS_INVOCATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
 
 #[cfg(test)]
 pub(crate) fn harness_invocations_count() -> u64 {
-    HARNESS_INVOCATIONS.load(std::sync::atomic::Ordering::Relaxed)
+    HARNESS_INVOCATIONS.with(std::cell::Cell::get)
 }
 
 fn stat_file_stamp(path: &Path) -> Option<FileStamp> {
-    let meta = fs::metadata(path).ok()?;
-    let modified_nanos = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+    fs::metadata(path).ok().map(file_stamp)
+}
+
+fn file_stamp(meta: fs::Metadata) -> FileStamp {
     #[cfg(unix)]
-    let ino = {
+    let identity = {
         use std::os::unix::fs::MetadataExt;
-        meta.ino()
+        (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
     };
-    #[cfg(not(unix))]
-    let ino = 0;
-    Some(FileStamp {
+    FileStamp {
         len: meta.len(),
-        modified_nanos,
-        ino,
-    })
+        modified: meta.modified().ok(),
+        #[cfg(unix)]
+        identity,
+    }
 }
 
 fn snapshot_cache_files(
@@ -390,14 +441,21 @@ fn run_harness_raw(
     timeout: Duration,
 ) -> Result<serde_json::Value> {
     #[cfg(test)]
-    HARNESS_INVOCATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    HARNESS_INVOCATIONS.with(|count| count.set(count.get() + 1));
+    let fallback_cwd;
+    let run_cwd = if cwd.is_dir() {
+        cwd
+    } else {
+        fallback_cwd = default_cwd();
+        &fallback_cwd
+    };
     let empty_env = BTreeMap::new();
     let output = workflow::run_bun_module(
         &resolved.path,
         Some(export_name),
         input,
         &ScriptRunOptions {
-            cwd,
+            cwd: run_cwd,
             timeout,
             env: &empty_env,
             background: false,
@@ -462,11 +520,29 @@ pub(crate) fn harness_version(name: &str) -> Result<Option<HarnessVersionResult>
     decode_harness_output(name, "version", value).map(Some)
 }
 
+pub(crate) fn install_harness(name: &str) -> Result<()> {
+    let script = resolve_account_harness(name)?.context("provider unavailable")?;
+    let cwd = default_cwd();
+    run_harness_raw(
+        &script,
+        "install",
+        serde_json::json!({"ctx": script_context(&cwd)}),
+        &cwd,
+        Duration::from_secs(240),
+    )?;
+    anyhow::ensure!(
+        harness_version(name)?.is_some_and(|v| v.installed),
+        "installation failed"
+    );
+    Ok(())
+}
+
 pub(crate) fn harness_login(
     name: &str,
     account: &str,
     home: &str,
     env: &BTreeMap<String, String>,
+    browser: bool,
 ) -> Result<Option<HarnessLoginResult>> {
     let Some(resolved) = resolve_account_harness(name)? else {
         return Ok(None);
@@ -477,6 +553,7 @@ pub(crate) fn harness_login(
         &resolved,
         "login",
         serde_json::json!({
+            "browser": browser,
             "ctx": ctx,
             "account": account,
             "home": home,
@@ -614,7 +691,12 @@ pub(crate) fn harness_signed_in_batch(
         return Ok(());
     }
     #[cfg(test)]
-    HARNESS_INVOCATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    HARNESS_INVOCATIONS.with(|count| count.set(count.get() + 1));
+    let run_cwd = if effective_cwd.is_dir() {
+        effective_cwd.clone()
+    } else {
+        default_cwd()
+    };
     let items: Vec<workflow::ScriptBatchItem<'_>> = pending
         .iter()
         .map(|(home, _)| workflow::ScriptBatchItem {
@@ -626,14 +708,14 @@ pub(crate) fn harness_signed_in_batch(
                 "env": serde_json::Value::Null,
                 "probeCli": false,
             }),
-            cwd: &effective_cwd,
+            cwd: &run_cwd,
         })
         .collect();
     let empty_env = BTreeMap::new();
     let output = workflow::run_bun_batch(
         &items,
         &ScriptRunOptions {
-            cwd: &effective_cwd,
+            cwd: &run_cwd,
             timeout: HARNESS_SCRIPT_TIMEOUT,
             env: &empty_env,
             background: false,
@@ -767,6 +849,65 @@ pub(crate) fn harness_usage(
     decode_harness_output(name, "usage", value).map(Some)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ResetOutcome {
+    Reset,
+    NothingToReset,
+    NoneLeft,
+}
+
+/// One answer from a model on this account, with no tools, project or saved chat.
+pub(crate) fn harness_ask(
+    name: &str,
+    env: &BTreeMap<String, String>,
+    model: &str,
+    system: &str,
+    text: &str,
+) -> Result<String> {
+    let resolved =
+        resolve_account_harness(name)?.with_context(|| format!("{name} has no account harness"))?;
+    let cwd = default_cwd();
+    let value = run_harness_raw(
+        &resolved,
+        "ask",
+        serde_json::json!({
+            "ctx": script_context(&cwd),
+            "env": env,
+            "model": model,
+            "system": system,
+            "text": text,
+        }),
+        &cwd,
+        Duration::from_secs(35),
+    )?;
+    decode_harness_output(name, "ask", value)
+}
+
+pub(crate) fn harness_use_reset(
+    name: &str,
+    account: &str,
+    env: &BTreeMap<String, String>,
+    attempt: &str,
+) -> Result<ResetOutcome> {
+    let resolved =
+        resolve_account_harness(name)?.with_context(|| format!("{name} has no account harness"))?;
+    let cwd = default_cwd();
+    let value = run_harness_raw(
+        &resolved,
+        "useReset",
+        serde_json::json!({
+            "ctx": script_context(&cwd),
+            "account": account,
+            "env": env,
+            "attempt": attempt,
+        }),
+        &cwd,
+        Duration::from_secs(45),
+    )?;
+    decode_harness_output(name, "useReset", value)
+}
+
 pub(crate) fn harness_prepare_home(
     name: &str,
     home: Option<&Path>,
@@ -839,6 +980,35 @@ pub(crate) fn harness_prepare_home(
         );
     }
     Ok(Some(parsed))
+}
+
+pub(crate) fn harness_conversation(
+    name: &str,
+    req: &HarnessConversationRequest<'_>,
+) -> Result<Option<HarnessConversationResult>> {
+    let Some(resolved) = resolve_account_harness(name)? else {
+        return Ok(None);
+    };
+    let ctx = script_context(req.cwd);
+    let run_cwd = default_cwd();
+    let value = run_harness_raw(
+        &resolved,
+        "conversation",
+        serde_json::json!({
+            "ctx": ctx,
+            "sessionId": req.session_id,
+            "id": req.id,
+            "home": req.home.map(|p| p.to_string_lossy().into_owned()),
+            "cwd": req.cwd.to_string_lossy(),
+            "source": req.source,
+            "targetCwd": req.target_cwd.map(|p| p.to_string_lossy().into_owned()),
+            "rewritePaths": req.rewrite_paths,
+            "forkBefore": req.fork_before,
+        }),
+        &run_cwd,
+        HARNESS_SCRIPT_TIMEOUT,
+    )?;
+    decode_harness_output(name, "conversation", value).map(Some)
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -970,7 +1140,7 @@ pub(crate) fn run_module_json<O: DeserializeOwned>(
         .map(Path::to_path_buf)
         .unwrap_or_else(std::env::temp_dir);
     let empty_env = BTreeMap::new();
-    let output = workflow::run_bun_module(
+    let output = workflow::run_bun_module_persistent(
         module,
         None,
         input,
@@ -985,7 +1155,6 @@ pub(crate) fn run_module_json<O: DeserializeOwned>(
             hook_event: None,
             session_id: None,
         },
-        None,
     )?;
     let value = output
         .result
@@ -1021,15 +1190,8 @@ fn default_tree_digest() -> &'static str {
 /// tests before `TM_HOME` is created), so defaults never land at a predictable
 /// path in shared `/tmp`.
 fn private_fallback_cache_dir() -> Result<&'static Path> {
-    static FALLBACK: OnceLock<tempfile::TempDir> = OnceLock::new();
-    if let Some(dir) = FALLBACK.get() {
-        return Ok(dir.path());
-    }
-    let dir = tempfile::Builder::new()
-        .prefix("tm-default-tree-")
-        .tempdir()
-        .context("create private default scripts cache dir")?;
-    Ok(FALLBACK.get_or_init(|| dir).path())
+    static FALLBACK: OnceLock<PathBuf> = OnceLock::new();
+    crate::paths::process_temp_dir(&FALLBACK, "tm-default-tree-")
 }
 
 fn default_tree_cache_root() -> Result<PathBuf> {
@@ -1084,7 +1246,22 @@ fn cached_defaults_verified(target: &Path) -> bool {
             return false;
         }
     }
-    fs::read_to_string(&ready).is_ok_and(|stamp| stamp.trim() == default_tree_digest())
+    // cache the digest read, never the existence or ownership of the scripts tree.
+    static VERIFIED: Mutex<Option<(PathBuf, FileStamp, Instant)>> = Mutex::new(None);
+    let stamp = file_stamp(ready_meta);
+    if let Ok(guard) = VERIFIED.lock()
+        && let Some((path, cached, at)) = guard.as_ref()
+        && *path == ready
+        && *cached == stamp
+        && at.elapsed() < Duration::from_secs(5)
+    {
+        return true;
+    }
+    let valid = fs::read_to_string(&ready).is_ok_and(|text| text.trim() == default_tree_digest());
+    if valid && let Ok(mut guard) = VERIFIED.lock() {
+        *guard = Some((ready, stamp, Instant::now()));
+    }
+    valid
 }
 
 fn restrict_dir_mode(path: &Path) -> Result<()> {
@@ -1282,6 +1459,7 @@ mod tests {
             "work",
             &claude_home.to_string_lossy(),
             &BTreeMap::new(),
+            false,
         )
         .unwrap_err();
         assert!(login_err.to_string().contains("setup token"));

@@ -6,22 +6,15 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 
-use crate::process_env::rusage;
+use crate::process_env::{rusage, ticks_per_ns};
 
 // the budget only accounts: debt left at release is reserved against later
 // admission, so it samples at the supervision loop's cadence; kernel
 // reaped-child counters still carry children that exit between samples.
 pub(super) const INTERVAL: Duration = Duration::from_millis(100);
 
-#[repr(C)]
-struct Timebase {
-    numer: u32,
-    denom: u32,
-}
-
-unsafe extern "C" {
-    fn mach_timebase_info(info: *mut Timebase) -> libc::c_int;
-}
+/// the shortest gap between two updates of a grant's members, well under the lending sample's.
+pub(super) const MEMBERS_INTERVAL: Duration = Duration::from_secs(5);
 
 pub(super) struct Budget {
     root: u32,
@@ -34,15 +27,12 @@ pub(super) struct Budget {
     charged: u64,
     debt_ticks: f64,
     ticks_per_ns: Option<f64>,
+    /// live descendants launchd adopted outside the command's group: neither the parent chain nor the group leads to them.
+    pub(super) detached: Vec<(u32, u64)>,
 }
 
 impl Budget {
     pub(super) fn new(root: u32, cores: u32, anchored: Arc<Mutex<HashMap<u32, u64>>>) -> Self {
-        let mut timebase = Timebase { numer: 0, denom: 0 };
-        // safety: the kernel writes the platform's clock conversion ratio.
-        let status = unsafe { mach_timebase_info(&mut timebase) };
-        let ticks_per_ns = (status == 0 && timebase.numer != 0 && timebase.denom != 0)
-            .then_some(f64::from(timebase.denom) / f64::from(timebase.numer));
         let now = Instant::now();
         Self {
             root,
@@ -53,7 +43,8 @@ impl Budget {
             previous: now,
             charged: 0,
             debt_ticks: 0.0,
-            ticks_per_ns,
+            ticks_per_ns: ticks_per_ns(),
+            detached: Vec::new(),
         }
     }
 
@@ -79,24 +70,23 @@ impl Budget {
         // own usage from this first read is kept for a member that is gone by
         // the second read. the kernel start stamp ties each read to one process,
         // since a pid can be reused between the reads.
-        let first_read: HashMap<u32, (u64, u64, u64)> = identities
-            .iter()
-            .filter(|&(&pid, &start)| !self.retired.contains(&(pid, start)))
-            .filter_map(|(&pid, _)| {
-                rusage(pid).ok().map(|info| {
-                    let own = info.ri_user_time.saturating_add(info.ri_system_time);
-                    let reaped = info
-                        .ri_child_user_time
-                        .saturating_add(info.ri_child_system_time);
-                    (pid, (own, reaped, info.ri_proc_start_abstime))
-                })
-            })
-            .collect();
-        let mut present = HashSet::new();
+        let mut members = Vec::new();
         for (&pid, &start) in &identities {
             if self.retired.contains(&(pid, start)) {
                 continue;
             }
+            let first = rusage(pid).ok().map(|info| {
+                let own = info.ri_user_time.saturating_add(info.ri_system_time);
+                let reaped = info
+                    .ri_child_user_time
+                    .saturating_add(info.ri_child_system_time);
+                (own, reaped, info.ri_proc_start_abstime)
+            });
+            members.push((pid, start, first));
+        }
+        let mut present = HashSet::with_capacity(members.len());
+        self.detached.clear();
+        for (pid, start, first) in members {
             let info = match rusage(pid) {
                 Ok(info) => info,
                 Err(error) => match error.raw_os_error() {
@@ -104,8 +94,8 @@ impl Budget {
                         // a known member whose parent is outside the window
                         // reaches no tracked reaped counter, so its last
                         // usage is the first read of this tick.
-                        if let (Some(&(own, _, stamp)), Some(usage)) =
-                            (first_read.get(&pid), self.used.get(&(pid, start)))
+                        if let (Some((own, _, stamp)), Some(usage)) =
+                            (first, self.used.get(&(pid, start)))
                             && stamp == usage.stamp
                             && usage
                                 .parent
@@ -139,6 +129,9 @@ impl Budget {
                 self.retired.insert((pid, start));
                 continue;
             }
+            if bsd.pbi_ppid == 1 && bsd.pbi_pgid != self.root {
+                self.detached.push((pid, start));
+            }
             let own = info.ri_user_time.saturating_add(info.ri_system_time);
             let parent = identities
                 .get(&bsd.pbi_ppid)
@@ -150,7 +143,7 @@ impl Budget {
                 stamp: info.ri_proc_start_abstime,
             });
             usage.own = usage.own.max(own);
-            if let Some(&(_, reaped, stamp)) = first_read.get(&pid)
+            if let Some((_, reaped, stamp)) = first
                 && stamp == usage.stamp
             {
                 usage.reaped = usage.reaped.max(reaped);

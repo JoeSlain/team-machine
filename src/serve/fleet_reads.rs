@@ -4,6 +4,9 @@ use super::*;
 pub(crate) struct MachineInfo {
     pub(crate) machine_id: String,
     pub(crate) label: String,
+    /// the name people gave it in the app, when it differs from `label`
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) shown_name: Option<String>,
     #[serde(rename = "team_machine_version")]
     pub(crate) team_machine_version: Option<String>,
     pub(crate) online: bool,
@@ -207,6 +210,9 @@ fn projected_machine_load(row: Option<&Json>) -> Option<crate::machine::MachineL
     let home_disk_free_bytes = row
         .get("home_disk_free_bytes")
         .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|n| n as u64)));
+    let external_disk_total_bytes = row
+        .get("external_disk_total_bytes")
+        .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|n| n as u64)));
     let windows = row
         .get("windows")
         .filter(|value| !value.is_null())
@@ -238,6 +244,7 @@ fn projected_machine_load(row: Option<&Json>) -> Option<crate::machine::MachineL
         console_aqua: None,
         agent_screen_recording: None,
         work_disk_is_home: None,
+        external_disk_total_bytes,
         storage_volumes: row
             .get("storage")
             .and_then(|storage| storage.get("volumes"))
@@ -245,6 +252,7 @@ fn projected_machine_load(row: Option<&Json>) -> Option<crate::machine::MachineL
             .and_then(|value| serde_json::from_value(value.clone()).ok()),
         stalled_volumes: Vec::new(),
         io_stalled_processes: None,
+        io_full_avg60: None,
         live_sessions,
         live_remote_sessions: None,
         simulator_claims: None,
@@ -259,6 +267,11 @@ fn projected_machine_load(row: Option<&Json>) -> Option<crate::machine::MachineL
     })
 }
 
+fn projected_shown_name(row: Option<&Json>, label: &str) -> Option<String> {
+    let name = row?.get("label")?.as_str()?;
+    (name != label).then(|| name.to_string())
+}
+
 pub(super) fn projected_machine_info(
     row: Option<&Json>,
     completeness: &crate::fleet::MachineCompleteness,
@@ -269,6 +282,7 @@ pub(super) fn projected_machine_info(
     let online = completeness.state == crate::fleet::ProjectionState::Complete;
     MachineInfo {
         machine_id: machine_id.clone(),
+        shown_name: projected_shown_name(row, &label),
         label,
         team_machine_version: None,
         restarting: row
@@ -339,14 +353,7 @@ pub(super) async fn cloud_fleet_snapshot(
         recent_exited,
         recent_exited_since_ms,
         kind: query.kind,
-        since_ms: None,
-        limit: None,
-        model: None,
-        session: None,
-        closed_only: false,
-        complete: false,
-        lineage: false,
-        history_page: None,
+        ..Default::default()
     };
     let local_views = local_session_views(state, local_query).await?;
     let local_sessions = local_views
@@ -583,14 +590,7 @@ async fn degraded_local_fleet_snapshot(
                 recent_exited: query.recent_exited,
                 recent_exited_since_ms: query.recent_exited_since_ms,
                 kind: query.kind,
-                since_ms: None,
-                limit: None,
-                model: None,
-                session: None,
-                closed_only: false,
-                complete: false,
-                lineage: false,
-                history_page: None,
+                ..Default::default()
             },
         )
         .await?
@@ -731,6 +731,9 @@ pub(super) fn merge_projected_machines(
         if info.load.is_none() {
             info.load = projected_machine_load(projected.machine.as_ref());
         }
+        if info.shown_name.is_none() {
+            info.shown_name = projected_shown_name(projected.machine.as_ref(), &info.label);
+        }
         info.projection_state = Some(projected.completeness.state);
         machines.push(info);
     }
@@ -800,6 +803,10 @@ pub(crate) async fn build_machines(state: &AppState) -> Vec<MachineInfo> {
             .as_ref()
             .map(|engine| engine.machine_policy(machine_id, label).placement)
     };
+    let shown_name = |machine_id: &str, label: &str| {
+        let name = engine.as_ref()?.network.shown_names.get(machine_id)?;
+        (name != label).then(|| name.clone())
+    };
     let self_id = state.machine.id().to_string();
     let self_label = state.machine.current_label();
     let now_ms = events::now_ms();
@@ -807,6 +814,7 @@ pub(crate) async fn build_machines(state: &AppState) -> Vec<MachineInfo> {
     let mut out = vec![MachineInfo {
         machine_id: self_id.clone(),
         label: self_label.clone(),
+        shown_name: shown_name(&self_id, &self_label),
         team_machine_version: Some(env!("CARGO_PKG_VERSION").to_string()),
         restarting: false,
         online: true,
@@ -835,6 +843,7 @@ pub(crate) async fn build_machines(state: &AppState) -> Vec<MachineInfo> {
             out.push(MachineInfo {
                 machine_id: machine_id.clone(),
                 label: label.clone(),
+                shown_name: shown_name(&machine_id, &label),
                 team_machine_version: peer.team_machine_version.clone(),
                 restarting: false,
                 online: peer.is_online(),
@@ -870,6 +879,7 @@ pub(crate) async fn build_machines(state: &AppState) -> Vec<MachineInfo> {
                 .and_then(|drops| drops.get(&record.machine_id).map(|(_, at_ms)| *at_ms))
                 .unwrap_or(0);
             out.push(MachineInfo {
+                shown_name: shown_name(&record.machine_id, &record.label),
                 machine_id: record.machine_id,
                 label: record.label,
                 team_machine_version: None,
@@ -897,7 +907,7 @@ pub(crate) async fn current_machine_load(state: &AppState) -> Option<crate::mach
     let machine = state.machine.clone();
     let (sampled_stamp, mut load) = state
         .local_machine_samples
-        .get(mock_idle, || {
+        .get_stale_while_revalidate(mock_idle, || {
             let read = tokio::task::spawn_blocking(move || {
                 let stamp = crate::windows::current_state_stamp();
                 sample_machine_load_for(&machine, mock_idle).map(|load| (stamp, load))
@@ -908,7 +918,7 @@ pub(crate) async fn current_machine_load(state: &AppState) -> Option<crate::mach
     // refresh only the cheap window summary so pooled placement sees a release at once.
     let stamp = crate::windows::current_state_stamp();
     if stamp != sampled_stamp {
-        let fresh = current_local_windows(state, stamp).await;
+        let fresh = current_local_windows(state, stamp, &load).await;
         if fresh != load.windows {
             load.windows = fresh;
             load.sampled_at_ms = Some(events::now_ms());
@@ -959,9 +969,11 @@ fn alert_missing_console_aqua(host: &str, aqua: Option<bool>) {
 }
 
 fn sample_local_windows(
+    machine: &crate::machine::Machine,
     windows: crate::windows::WindowState,
     policy: &crate::config_engine::MachinePolicy,
     windows_config: &crate::config_engine::WindowsSettings,
+    mut load: crate::window_policy::Load,
 ) -> Option<crate::machine::WindowSummary> {
     let heavy_live_agents = policy
         .heavy_limits
@@ -971,36 +983,48 @@ fn sample_local_windows(
         &windows,
         policy,
         crate::emulators::heavy_occupants(policy),
-        windows_config.narrow_grants_per_slot,
+        windows_config,
         paused_jobs,
+        load.cpu_idle_percent,
     );
-    let now_ms = events::now_ms();
-    let lent = windows.lent_to_heavy(
-        now_ms,
-        windows_config.idle_heavy_lend_ms,
-        windows_config.idle_heavy_sample_ms.saturating_mul(2),
-    );
-    summary.heavy_reserved_cores =
-        crate::windows::reserved_heavy_cores_beside(&windows, &lent, now_ms);
+    let now = events::now_ms();
+    summary.quiet_loan_until_ms = crate::windows::quiet_loan_until_ms(machine.id(), now);
+    load.quiet_loan_until_ms = summary.quiet_loan_until_ms;
+    // a peer cannot see this host's grants, lane locks or disk stalls.
+    summary.heavy_hold =
+        match crate::window_policy::evaluate_local(machine, now, load, Default::default()) {
+            Ok(decision) => decision.heavy_hold(),
+            Err(error) => {
+                tracing::warn!(%error, "local window policy projection failed");
+                Some(crate::machine::HeavyWindowHold {
+                    reason: "window policy is unavailable on this host".into(),
+                    pass_priority: None,
+                    pass_cores: None,
+                })
+            }
+        };
     summary.heavy_admission_counts =
         heavy_live_agents.map(|agents| crate::windows::heavy_admission_counts(&windows, agents));
     summary.heavy_memory_full = crate::windows::heavy_memory_full(&windows, policy);
+    summary.heavy_free_memory_mib = crate::windows::heavy_free_memory_mib(&windows, policy);
     Some(summary)
 }
 
 pub(super) async fn current_local_windows(
     state: &AppState,
     stamp: Option<crate::windows::StateStamp>,
+    load: &crate::machine::MachineLoad,
 ) -> Option<crate::machine::WindowSummary> {
     let machine = state.machine.clone();
+    let observation = crate::window_policy::Load::from(load);
     state
         .local_window_samples
-        .get(stamp, || {
+        .get((stamp, load.sampled_at_ms), || {
             let read = tokio::task::spawn_blocking(move || {
                 let engine = crate::config_engine::runtime_global_engine().ok()?;
                 let policy = engine.machine_policy(machine.id(), &machine.current_label());
                 let windows = crate::windows::snapshot().ok()?;
-                sample_local_windows(windows, &policy, &engine.windows)
+                sample_local_windows(&machine, windows, &policy, &engine.windows, observation)
             });
             async move { read.await.ok().flatten() }
         })
@@ -1036,14 +1060,14 @@ pub(super) fn sample_machine_load_for(
     crate::storage_admission::apply_fallback(&mut policy, &load.stalled_volumes).ok()?;
     if load.stalled_volumes.is_empty() || policy.storage_fallback_root.is_some() {
         let work_volume = crate::windows::job_volume(&policy).ok()?;
-        load.disk_free_bytes = Some(crate::machine::disk_free_bytes_at(&work_volume)?);
-        load.work_disk_is_home = std::env::var_os("HOME")
-            .and_then(|home| tm_machine::storage::filesystem_id_at(std::path::Path::new(&home)))
-            .zip(tm_machine::storage::filesystem_id_at(&work_volume))
-            .map(|(home, work)| home == work);
+        let (total, free) = tm_machine::storage::capacity_at(&work_volume)?;
+        load.disk_free_bytes = Some(free);
+        load.work_disk_is_home = crate::windows::work_disk_is_home(&work_volume);
+        load.external_disk_total_bytes = (load.work_disk_is_home == Some(false)).then_some(total);
     } else {
         load.disk_free_bytes = None;
         load.work_disk_is_home = None;
+        load.external_disk_total_bytes = None;
     }
     let active_window_ms = engine.placement.active_window_ms;
     // an unreadable owner directory leaves session counts unknown; it never drops the sample, since a machine with no sample is refused as capacity.
@@ -1092,15 +1116,17 @@ pub(super) fn sample_machine_load_for(
     load.sampled_at_ms = Some(events::now_ms());
     load.heavy_command_refusals = refusal_count;
     load.routes = Some(crate::routes::sample());
-    load.windows = crate::windows::load_snapshot(&policy, &engine.windows)
-        .ok()
-        .and_then(|windows| sample_local_windows(windows, &policy, &engine.windows));
     // debug builds only, so no production path can fake load; the endpoint writer also requires an isolated daemon.
     #[cfg(debug_assertions)]
     if let Some(mock_idle) = _mock_cpu_idle {
         load.cpu_idle_percent = Some(mock_idle);
         load.cpu_idle_5m_percent = Some(mock_idle);
     }
+    load.windows = crate::windows::load_snapshot(&policy, &engine.windows)
+        .ok()
+        .and_then(|windows| {
+            sample_local_windows(machine, windows, &policy, &engine.windows, (&load).into())
+        });
     crate::hooks::observe_pressure(machine.id(), &load, &policy);
     Some(load)
 }
@@ -1551,7 +1577,13 @@ async fn refresh_coordinator_placement(state: &AppState) {
 pub(super) async fn update_cached_placement_ranking(state: &AppState) {
     refresh_coordinator_placement(state).await;
     let (policy, machine_pools, machine_policies) = crate::config_engine::runtime_global_engine()
-        .map(|engine| (engine.placement, engine.machine_pools, engine.machines))
+        .map(|engine| {
+            (
+                engine.placement.clone(),
+                engine.machine_pools.clone(),
+                engine.machines.clone(),
+            )
+        })
         .unwrap_or_default();
     let machines: Vec<crate::commands::network::MachineInfo> = build_machines(state)
         .await
@@ -1662,7 +1694,7 @@ pub(super) async fn update_cached_placement_ranking(state: &AppState) {
             now_ms,
             &local_machine_id,
             None,
-            false,
+            crate::placement::LaunchNeeds::default(),
         )
         .and_then(|capacity| {
             match decisions
@@ -1690,7 +1722,7 @@ pub(super) async fn update_cached_placement_ranking(state: &AppState) {
             heavy_blocker: machine
                 .load
                 .as_ref()
-                .and_then(|l| l.windows)
+                .and_then(|l| l.windows.as_ref())
                 .and_then(|w| w.heavy_blocker_at(now_ms)),
             machine_id: machine.machine_id,
             label: machine.label,
@@ -1757,14 +1789,17 @@ pub(super) async fn update_cached_placement_ranking(state: &AppState) {
         candidates: cached_candidates,
     };
 
-    if let Ok(path) = paths::placement_cache_path() {
-        let tmp = path.with_extension("tmp");
-        if let Ok(raw) = serde_json::to_vec_pretty(&ranking)
-            && std::fs::write(&tmp, &raw).is_ok()
-        {
-            let _ = std::fs::rename(&tmp, &path);
+    let _ = tokio::task::spawn_blocking(move || {
+        if let Ok(path) = paths::placement_cache_path() {
+            let tmp = path.with_extension("tmp");
+            if let Ok(raw) = serde_json::to_vec(&ranking)
+                && std::fs::write(&tmp, &raw).is_ok()
+            {
+                let _ = std::fs::rename(&tmp, &path);
+            }
         }
-    }
+    })
+    .await;
 }
 
 /// `GET /api/load` — host load and governor status, reniced processes, and recent actions.
@@ -1874,7 +1909,6 @@ pub(crate) async fn safe_send_governor_notice(state: &AppState, session_id: &str
         )),
         bypass_attached_human: false,
         priority: SendPriority::Regular,
-        wake_cold: false,
         hold: None,
         actor,
     };

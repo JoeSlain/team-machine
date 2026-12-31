@@ -21,6 +21,8 @@ import type { MachineCapabilityAuthority } from './capability-authority'
 import { assertOwnerOnly, writeOwnerOnlyJSON } from './owner-file'
 
 const COMMAND_RESULT_MAX_BYTES = 262_144
+// what the app sets on an agent; every other setting is a model's
+const AGENT_SETTINGS: ReadonlySet<string> = new Set(['icon', 'label', 'who', 'effort_level', 'always'])
 
 export type DaemonMachineClient = {
   applyCommand(
@@ -209,6 +211,7 @@ export function createDaemonMachineClient(options: {
     pendingSpawn?: boolean
     worktreeResult?: boolean
     daemonErrorResult?: boolean
+    messengerOrigin?: string
     respawnOrigin?: string
   }): Promise<CloudCommandJSON | void> => {
     let response: Response
@@ -217,6 +220,7 @@ export function createDaemonMachineClient(options: {
         method: callOptions.method ?? 'POST',
         headers: {
           ...daemonHeaders,
+          ...(callOptions.messengerOrigin ? { 'x-team-machine-messenger-origin': callOptions.messengerOrigin } : {}),
           ...(callOptions.respawnOrigin ? { 'x-team-machine-respawn-origin': callOptions.respawnOrigin } : {}),
           ...(callOptions.requestingDeviceID
             ? { 'x-team-machine-cloud-device': callOptions.requestingDeviceID }
@@ -321,6 +325,7 @@ export function createDaemonMachineClient(options: {
           case 'spawn':
             return call({
               path: '/api/spawn',
+              pendingSpawn: true,
               requestingDeviceID,
               payload,
               result: true,
@@ -357,6 +362,18 @@ export function createDaemonMachineClient(options: {
               worktreeResult: true,
             })
           }
+          case 'machine-rename':
+          case 'machine-update':
+            if (payload.machine_id !== command.machine_id) throw new Error('wrong machine for ' + command.kind)
+            return call({ path: '/api/network/' + command.kind.slice(8), requestingDeviceID, payload, result: true })
+          case 'model-setting-save':
+            return call({
+              method: 'PUT',
+              path: `/api/config/${isRecord(payload.change) && Object.keys(payload.change).every((key) => AGENT_SETTINGS.has(key)) ? 'agents' : 'models'}/${encodeURIComponent(String(payload.name))}`,
+              requestingDeviceID,
+              payload: payload.change,
+              result: true,
+            })
           case 'speech-config-save':
             return call({
               method: 'PUT',
@@ -391,6 +408,14 @@ export function createDaemonMachineClient(options: {
             if (!isRecord(response) || !isRecord(response.payload)) throw new RetryCloudCommandError('invalid landing check receipt; retain request id')
             return response.payload as CloudCommandJSON
           }
+          case 'messenger-post':
+            return call({
+              path: `/api/messenger/accounts/${encodeURIComponent(String(payload.account))}/post`,
+              requestingDeviceID,
+              messengerOrigin: String(payload.origin),
+              payload: payload.body,
+              result: true,
+            })
           case 'agent-stop': {
             // the host route wraps its result like every machine route; the
             // carrier carries only the stop result, so the origin wraps it once.
@@ -447,6 +472,12 @@ export function createDaemonMachineClient(options: {
               path: '/api/local-servers/scan',
               requestingDeviceID,
               result: true,
+            })
+          case 'plugin-action':
+            return call({
+              path: '/api/plugins/actions',
+              requestingDeviceID,
+              payload,
             })
           case 'fleet-membership':
             return call({
@@ -587,7 +618,7 @@ export function createDaemonMachineClient(options: {
           return call({ path: `/api/sessions/${session}/pause`, requestingDeviceID, payload, result: true })
         case 'session-settings':
           return call({
-            path: `/api/sessions/${session}/settings`,
+            path: `/api/sessions/${session}/${'name' in payload ? 'slug' : 'settings'}`,
             requestingDeviceID,
             payload,
             result: true,
@@ -801,6 +832,20 @@ function assertCommandLedgerTime(label: string, value: unknown): asserts value i
   }
 }
 
+function validateCredential(body: Record<string, CloudCommandJSON>, companion = false) {
+  exactKeys(body, ['version', 'provider', 'account', 'credential_file', 'source_machine_id', 'updated_at_ms', 'cipher', 'nonce', 'ciphertext', 'plaintext_sha256', 'companions'])
+  if (body.version !== 1 || body.cipher !== 'xchacha20poly1305' ||
+      ['provider', 'account', 'credential_file', 'source_machine_id', 'nonce', 'ciphertext', 'plaintext_sha256'].some(
+        (key) => typeof body[key] !== 'string' || !body[key]) ||
+      !Number.isSafeInteger(body.updated_at_ms) ||
+      (body.companions !== undefined && (!Array.isArray(body.companions) || companion))) {
+    throw new Error('invalid encrypted account credential payload')
+  }
+  if (Array.isArray(body.companions)) {
+    for (const item of body.companions) validateCredential(record(item, 'account companion'), true)
+  }
+}
+
 function parseLocalCommandPayload(kind: CloudCommandKind, value: CloudCommandJSON) {
   const body = record(value, `${kind} command payload`)
   switch (kind) {
@@ -815,7 +860,6 @@ function parseLocalCommandPayload(kind: CloudCommandKind, value: CloudCommandJSO
         'source_session',
         'bypass_attached_human',
         'priority',
-        'wake_cold',
         'hold',
         'cloud_service_sender',
       ])
@@ -830,7 +874,6 @@ function parseLocalCommandPayload(kind: CloudCommandKind, value: CloudCommandJSO
           body.priority !== 'regular' &&
           body.priority !== 'priority' &&
           body.priority !== 'urgent') ||
-        (body.wake_cold !== undefined && typeof body.wake_cold !== 'boolean') ||
         (body.hold !== undefined && !validSendHold(body.hold)) ||
         (body.cloud_service_sender !== undefined && !validCloudServiceSender(body.cloud_service_sender))
       ) {
@@ -904,15 +947,17 @@ function parseLocalCommandPayload(kind: CloudCommandKind, value: CloudCommandJSO
       }
       return body
     case 'respawn':
-      exactKeys(body, [...launchSpecKeys, 'resume', 'resume_mode', 'cwd', 'keep_original', 'request_id', 'idle', 'handoff', 'account_authority', 'reroute', 'confirm_model_change', 'confirm_resume', 'target_machine', 'cloud_origin'])
+      exactKeys(body, [...launchSpecKeys, 'resume', 'resume_mode', 'cwd', 'keep_original', 'request_id', 'idle', 'handoff', 'account_authority', 'reroute', 'confirm_model_change', 'confirm_resume', 'fork_before', 'at_turn_end', 'target_machine', 'cloud_origin'])
       if (
         typeof body.resume !== 'boolean' ||
         (body.cloud_origin !== undefined && (typeof body.cloud_origin !== 'string' || !body.cloud_origin || body.cloud_origin.length > 16_384)) ||
         (body.resume_mode !== undefined && (!body.resume || !['check', 'summary'].includes(String(body.resume_mode)))) ||
         (body.idle !== undefined && typeof body.idle !== 'boolean') ||
+        (body.at_turn_end !== undefined && !['summary', 'full', 'cancel'].includes(String(body.at_turn_end))) ||
         (body.reroute !== undefined && typeof body.reroute !== 'boolean') ||
         (body.confirm_model_change !== undefined && typeof body.confirm_model_change !== 'boolean') ||
         (body.confirm_resume !== undefined && typeof body.confirm_resume !== 'boolean') ||
+        (body.fork_before !== undefined && (!body.resume || !Number.isSafeInteger(body.fork_before) || Number(body.fork_before) < 1)) ||
         (body.account_authority != null && (typeof body.account_authority !== 'string' || !body.account_authority.trim())) ||
         (body.handoff != null && typeof body.handoff !== 'string') ||
         (body.keep_original !== undefined && typeof body.keep_original !== 'boolean') ||
@@ -955,6 +1000,11 @@ function parseLocalCommandPayload(kind: CloudCommandKind, value: CloudCommandJSO
       ) throw new Error('invalid throttle payload')
       return body
     case 'session-settings':
+      if ('name' in body) {
+        exactKeys(body, ['name'])
+        if (typeof body.name !== 'string' || !body.name.trim()) throw new Error('invalid chat name')
+        return body
+      }
       if ('restart_policy' in body) {
         exactKeys(body, ['restart_policy'])
         if (body.restart_policy !== 'off' && body.restart_policy !== 'same_group' && body.restart_policy !== 'same_model') {
@@ -967,8 +1017,12 @@ function parseLocalCommandPayload(kind: CloudCommandKind, value: CloudCommandJSO
         if (typeof body.final_updates !== 'boolean') throw new Error('invalid final updates setting')
         return body
       }
-      exactKeys(body, ['runner', 'options'])
-      if (!validRunnerId(body.runner) || !validRunnerOptions(body.options)) {
+      exactKeys(body, ['runner', 'options', 'interrupt'])
+      if (
+        !validRunnerId(body.runner) ||
+        !validRunnerOptions(body.options) ||
+        (body.interrupt !== undefined && typeof body.interrupt !== 'boolean')
+      ) {
         throw new Error('invalid session-settings payload')
       }
       return body
@@ -1050,6 +1104,14 @@ function parseLocalCommandPayload(kind: CloudCommandKind, value: CloudCommandJSO
         exactKeys(body, ['operation', 'project_id', 'request_id'])
       } else throw new Error('invalid landing check operation')
       return body
+    case 'messenger-post':
+      exactKeys(body, ['account', 'origin', 'body'])
+      if (typeof body.account !== 'string' || !/^[a-z0-9][a-z0-9_-]*$/.test(body.account) ||
+        typeof body.origin !== 'string' || !/^[A-Za-z0-9_-]{1,16384}$/.test(body.origin) || !isRecord(body.body)) {
+        throw new Error('invalid messenger-post payload')
+      }
+      exactKeys(body.body, ['channel', 'thread', 'text', 'reuseParent'])
+      return body
     case 'agent-stop':
     case 'agent-start':
       exactKeys(body, ['agent'])
@@ -1088,16 +1150,31 @@ function parseLocalCommandPayload(kind: CloudCommandKind, value: CloudCommandJSO
         throw new Error('invalid account-status payload')
       }
       return body
+    case 'machine-rename':
+      exactKeys(body, ['machine_id', 'label'])
+      if (typeof body.machine_id !== 'string' || typeof body.label !== 'string') throw new Error('invalid machine rename')
+      return body
+    case 'machine-update':
+      exactKeys(body, ['machine_id'])
+      if (typeof body.machine_id !== 'string') throw new Error('invalid machine update')
+      return body
+    case 'model-setting-save':
+      exactKeys(body, ['name', 'change'])
+      if (typeof body.name !== 'string' || !/^[a-zA-Z0-9_-][a-zA-Z0-9._-]*$/.test(body.name) || !isRecord(body.change)) {
+        throw new Error('invalid model setting')
+      }
+      return body
     case 'speech-config-save':
       exactKeys(body, ['config'])
       if (!isRecord(body.config)) throw new Error('invalid speech-config payload')
-      exactKeys(body.config, ['stt_engine', 'custom_dictionary'])
+      exactKeys(body.config, ['stt_engine', 'custom_dictionary', 'cleanup_model'])
       if (
         (body.config.stt_engine !== 'system-speech' &&
           body.config.stt_engine !== 'parakeet-ultra' &&
           body.config.stt_engine !== 'phonon-2') ||
         !Array.isArray(body.config.custom_dictionary) ||
-        body.config.custom_dictionary.some((word) => typeof word !== 'string')
+        body.config.custom_dictionary.some((word) => typeof word !== 'string') ||
+        (body.config.cleanup_model != null && typeof body.config.cleanup_model !== 'string')
       ) {
         throw new Error('invalid speech-config payload')
       }
@@ -1113,18 +1190,35 @@ function parseLocalCommandPayload(kind: CloudCommandKind, value: CloudCommandJSO
       ) throw new Error('invalid fleet policy update')
       return body
     case 'account-credential-save':
-      exactKeys(body, ['version', 'provider', 'account', 'credential_file', 'source_machine_id', 'updated_at_ms', 'cipher', 'nonce', 'ciphertext', 'plaintext_sha256', 'companions'])
-      if (body.version !== 1 || body.cipher !== 'xchacha20poly1305' ||
-          ['provider', 'account', 'credential_file', 'source_machine_id', 'nonce', 'ciphertext', 'plaintext_sha256'].some(
-            (key) => typeof body[key] !== 'string' || !body[key]) ||
-          !Number.isSafeInteger(body.updated_at_ms) ||
-          (body.companions !== undefined && !Array.isArray(body.companions))) {
-        throw new Error('invalid encrypted account credential payload')
+      if ('registration' in body) {
+        exactKeys(body, ['registration', 'envelope'])
+        const profile = record(body.registration, 'account profile')
+        exactKeys(profile, ['home', 'make_default', 'display_email'])
+        if (typeof profile.home !== 'string' || typeof profile.make_default !== 'boolean' ||
+            (profile.display_email !== undefined && typeof profile.display_email !== 'string')) {
+          throw new Error('invalid account registration')
+        }
+        validateCredential(record(body.envelope, 'account credential'))
+      } else if ('default_account' in body) {
+        exactKeys(body, ['provider', 'default_account'])
+        if (typeof body.provider !== 'string' || typeof body.default_account !== 'string') throw new Error('invalid account selection')
+      } else if (!('version' in body)) {
+        exactKeys(body, ['provider', 'account'])
+        if (typeof body.provider !== 'string' || typeof body.account !== 'string') throw new Error('invalid account removal')
+      } else {
+        validateCredential(body)
       }
       return body
     case 'local-servers-scan':
     case 'fleet-membership':
       exactKeys(body, [])
+      return body
+    case 'plugin-action':
+      exactKeys(body, ['scope', 'plugin', 'action', 'args'])
+      if (
+        ['scope', 'plugin', 'action'].some((key) => typeof body[key] !== 'string' || !body[key]) ||
+        !isRecord(body.args) || Object.values(body.args).some((value) => typeof value !== 'string')
+      ) throw new Error('invalid plugin action')
       return body
     case 'fleet-membership-install':
       exactKeys(body, ['version', 'admin_identity_public_key', 'snapshot', 'signature'])
@@ -1181,6 +1275,7 @@ const launchSpecKeys = [
   'execution_target',
   'prompt_override',
   'slug',
+  'chat_name',
   'task',
   'worktree',
   'no_hydrate',
@@ -1216,6 +1311,7 @@ function validLaunchSpec(body: Record<string, unknown>) {
         body.account_pool.some((account) => typeof account !== 'string'))) ||
     (body.prompt_override != null && typeof body.prompt_override !== 'string') ||
     (body.slug != null && typeof body.slug !== 'string') ||
+    (body.chat_name != null && (body.slug != null || typeof body.chat_name !== 'string' || !body.chat_name.trim())) ||
     (body.task != null && typeof body.task !== 'string') ||
     (body.worktree != null && typeof body.worktree !== 'string') ||
     (body.execution_target != null && typeof body.execution_target !== 'string') ||

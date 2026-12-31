@@ -6,9 +6,19 @@ pub(super) async fn session_manager_loop(state: AppState) {
     interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     let mut last_waits = None;
     let mut machine_resources = None;
+    let mut next_placement_refresh = Instant::now();
+    let handing_off = Default::default();
     loop {
         interval.tick().await;
-        if let Err(err) = reconcile_fanouts(&state, &mut last_waits, &mut machine_resources).await {
+        held_respawn::run_due(&state, &handing_off).await;
+        if let Err(err) = reconcile_fanouts(
+            &state,
+            &mut last_waits,
+            &mut machine_resources,
+            &mut next_placement_refresh,
+        )
+        .await
+        {
             tracing::warn!("session manager reconcile failed: {err:#}");
         }
     }
@@ -18,6 +28,7 @@ async fn reconcile_fanouts(
     state: &AppState,
     last_waits: &mut Option<Vec<crate::commands::wait::ActiveWait>>,
     machine_resources: &mut Option<crate::sync::machine_resources::FleetResourceHistory>,
+    next_placement_refresh: &mut Instant,
 ) -> Result<()> {
     let refresh_references = {
         let next = state.reference_projection_next_reconcile.lock().await;
@@ -32,6 +43,9 @@ async fn reconcile_fanouts(
             .exited_history_reconciled
             .load(std::sync::atomic::Ordering::Acquire);
     let (records, versions, recent_exited, waits) = tokio::task::spawn_blocking(move || {
+        if let Err(e) = crate::access::member::drain() {
+            tracing::error!("deliver collaborator prompt: {e}")
+        }
         let filter = ScopeFilter {
             scope: None,
             all_scopes: true,
@@ -67,7 +81,10 @@ async fn reconcile_fanouts(
             records,
             versions,
             recent_exited,
-            crate::commands::wait::active_waits(),
+            crate::commands::wait::active_waits().map(|mut waits| {
+                waits.extend(held_respawn::waits());
+                waits
+            }),
         ))
     })
     .await
@@ -200,7 +217,20 @@ async fn reconcile_fanouts(
             None => false,
         };
         if !mirror_current {
-            state.sync_writer.mirror_live_session_if_due(record).await;
+            let fold_now = state
+                .fanouts
+                .read()
+                .await
+                .get(&record.id)
+                .is_some_and(|fanout| {
+                    fanout
+                        .fold_now
+                        .swap(false, std::sync::atomic::Ordering::AcqRel)
+                });
+            state
+                .sync_writer
+                .mirror_live_session_if_due(record, fold_now)
+                .await;
         }
     }
     state
@@ -271,6 +301,7 @@ async fn reconcile_fanouts(
             tracing::debug!("fanout dropped for {}", record.id);
         }
         drop(guard);
+        crate::access::member::SESSIONS.send_replace(());
         {
             let mut fingerprints = state.session_projection_fingerprints.lock().await;
             for (record, _) in &to_drop {
@@ -344,7 +375,11 @@ async fn reconcile_fanouts(
         refresh_fleet_endpoint_catalog(state),
         refresh_fleet_mirror(state)
     );
-    update_cached_placement_ranking(state).await;
+    let now = Instant::now();
+    if *next_placement_refresh <= now {
+        *next_placement_refresh = now + COORDINATOR_PLACEMENT_TTL;
+        update_cached_placement_ranking(state).await;
+    }
 
     let peer_sessions = peer_sessions_for_zero_mirror(state).await;
     for record in &peer_sessions {
@@ -382,10 +417,23 @@ async fn reconcile_fanouts(
     Ok(())
 }
 
+struct HashWriter<'a>(&'a mut std::hash::DefaultHasher);
+
+impl std::io::Write for HashWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        std::hash::Hasher::write(self.0, buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn session_record_digest(record: &SessionRecord) -> serde_json::Result<u64> {
-    use std::hash::{DefaultHasher, Hash, Hasher};
+    use std::hash::{DefaultHasher, Hasher};
     let mut hash = DefaultHasher::new();
-    serde_json::to_vec(record)?.hash(&mut hash);
+    serde_json::to_writer(HashWriter(&mut hash), record)?;
     Ok(hash.finish())
 }
 
@@ -413,22 +461,32 @@ pub(super) async fn write_session_to_sync_if_changed(
     let Ok(digest) = cached_digest.map_or_else(|| session_record_digest(record), Ok) else {
         return state.sync_writer.write_session_upsert(record).await;
     };
-    match serde_json::to_vec(&(
-        digest,
-        state.sync_writer.session_skills_for(record).await,
-        record.roster_hidden,
-        live,
-        crate::session_move::cloud_publish_withheld(&record.id),
-        crate::pause::projection_for_machine(record, &state.machine_id),
-    )) {
-        Ok(bytes) => bytes.hash(&mut hasher),
-        Err(error) => {
-            tracing::warn!(
-                session_id = record.id,
-                "session projection fingerprint failed: {error}"
-            );
-            return state.sync_writer.write_session_upsert(record).await;
-        }
+    let skills = if owned {
+        state.sync_writer.session_skills_for(record).await
+    } else {
+        Vec::new()
+    };
+    let pause = if owned {
+        crate::pause::projection_for_machine(record, &state.machine_id)
+    } else {
+        record.pause
+    };
+    if let Err(error) = serde_json::to_writer(
+        HashWriter(&mut hasher),
+        &(
+            digest,
+            &skills,
+            record.roster_hidden,
+            live,
+            crate::session_move::cloud_publish_withheld(&record.id),
+            pause,
+        ),
+    ) {
+        tracing::warn!(
+            session_id = record.id,
+            "session projection fingerprint failed: {error}"
+        );
+        return state.sync_writer.write_session_upsert(record).await;
     }
     let fingerprint = hasher.finish();
     if state
@@ -461,6 +519,7 @@ async fn install_local_fanout(state: &AppState, record: SessionRecord) {
     let kind = record.kind;
     let fanout = SessionFanout::spawn(record, state.global_tx.clone());
     fanouts.insert(id.clone(), Arc::new(fanout));
+    crate::access::member::SESSIONS.send_replace(());
     tracing::info!("fanout spawned for {} ({})", id, kind.as_str());
 }
 
@@ -506,7 +565,10 @@ pub(super) async fn project_spawned_session_immediately(state: &AppState, sessio
     enrich_session_for_zero_mirror(&mut record, state);
     install_local_fanout(state, record.clone()).await;
     write_session_to_sync_if_changed(state, &record, None).await;
-    state.sync_writer.mirror_live_session_if_due(&record).await;
+    state
+        .sync_writer
+        .mirror_live_session_if_due(&record, false)
+        .await;
 }
 
 pub(super) async fn project_retired_predecessor_immediately(state: &AppState, session_id: &str) {
@@ -530,7 +592,7 @@ pub(super) async fn project_retired_predecessor_immediately(state: &AppState, se
 pub(super) fn enrich_session_for_zero_mirror(record: &mut SessionRecord, state: &AppState) {
     // normalize local machine_id so Zero upserts and presence reconcile agree
     normalize_local_record_identity(record, state);
-    session::enrich_latest_summary_read_only(record);
+    session::enrich_latest_summary(record);
     session::enrich_session_list_from_events(record);
     if let Err(error) = session::enrich_usage(record) {
         tracing::warn!(session_id = record.id, "project session usage: {error:#}");
@@ -936,28 +998,12 @@ async fn refresh_peer_inventories(state: &AppState) {
     }
 }
 
-#[derive(serde::Deserialize)]
-struct DashboardMetrics {
-    updated_at_ms: u64,
-    metrics: Vec<crate::sync::writer::DashboardMetric>,
-}
-
 async fn mirror_projects_and_machines_to_sync(
     state: &AppState,
     live: &[crate::session::SessionRecord],
     config: Option<&crate::config::Config>,
     resources: &mut crate::sync::machine_resources::FleetResourceHistory,
 ) {
-    if let Some(report) = paths::state_dir()
-        .ok()
-        .and_then(|root| std::fs::read(root.join("dashboard-metrics.json")).ok())
-        .and_then(|bytes| serde_json::from_slice::<DashboardMetrics>(&bytes).ok())
-    {
-        state
-            .sync_writer
-            .write_machine_dashboard(&state.machine_id, report.updated_at_ms, &report.metrics)
-            .await;
-    }
     mirror_accounts_to_sync(state).await;
     // fold cloud projection over self row on participants
     let machines = if state.reads_fleet_from_cloud() {
@@ -1014,7 +1060,7 @@ async fn mirror_projects_and_machines_to_sync(
             .sync_writer
             .write_machine_upsert(crate::sync::writer::MachineUpsert {
                 machine_id: &m.machine_id,
-                label: &m.label,
+                label: m.shown_name.as_ref().unwrap_or(&m.label),
                 online: m.online,
                 last_seen_ms: m.last_seen_ms,
                 role: m.role,
@@ -1022,7 +1068,7 @@ async fn mirror_projects_and_machines_to_sync(
                 retention: m.retention.as_ref(),
                 launch_admission: crate::sync::machine_resources::launch_admission(
                     m,
-                    engine.as_ref(),
+                    engine.as_deref(),
                     now_ms,
                 ),
                 legacy_inbox: is_self.then_some(crate::sync::writer::LegacyInboxProjection {
@@ -1055,6 +1101,7 @@ async fn mirror_projects_and_machines_to_sync(
     state.sync_writer.write_machines_prune(&keep_machines).await;
 
     let projects = combined_projects(state).await;
+    super::session_list::forget_identities_on_project_change(state, &projects);
     let unreported = unreported_peers(state).await;
     let (machine_agents, machine_config_catalogs, catalogs_complete, missing_catalogs) =
         combined_machine_agent_projections(state, &projects).await;
@@ -1091,7 +1138,14 @@ async fn mirror_projects_and_machines_to_sync(
         let id = state.machine.id().to_owned();
         let participant = state.participant;
         tokio::task::spawn_blocking(move || {
-            crate::fleet_policies::configuration(&label, &id, participant)
+            let mut config = crate::fleet_policies::configuration(&label, &id, participant);
+            config.access = crate::access::projection().unwrap_or_else(|e| {
+                tracing::error!("project access: {e}");
+                None
+            });
+            config.pending_device_approval =
+                crate::cloud_devices::pending_approval(crate::session::now_ms());
+            config
         })
         .await
         .ok()
@@ -1105,6 +1159,7 @@ async fn mirror_projects_and_machines_to_sync(
                 project_id: target.project_id.as_deref(),
                 agent_catalog: &target.agent_catalog,
                 workflow_catalog: &target.workflow_catalog,
+                plugin_catalog: &target.plugin_catalog,
                 fleet_configuration: if target.machine_id == state.machine.id()
                     && target.project_id.is_none()
                 {

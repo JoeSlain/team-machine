@@ -1,5 +1,5 @@
 //! `tm window run|status`: resource windows granted from machine policy
-//! (plans/fleet-policy.md §3, `crate::windows`).
+//! (docs/placement.md, `crate::windows`).
 
 use std::collections::HashMap;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -88,7 +88,8 @@ pub(crate) fn configured_profile(name: &str) -> Result<crate::config_engine::Win
     crate::config_engine::runtime_global_engine()?
         .windows
         .profiles
-        .remove(name)
+        .get(name)
+        .cloned()
         .with_context(|| format!("no windows.profiles.{name} in configuration"))
 }
 
@@ -113,7 +114,7 @@ fn profile_of(entry: &WindowEntry) -> Option<crate::config_engine::WindowProfile
 
 fn window_settings() -> crate::config_engine::WindowsSettings {
     crate::config_engine::runtime_global_engine()
-        .map(|engine| engine.windows)
+        .map(|engine| engine.windows.clone())
         .unwrap_or_default()
 }
 /// the exit code for a wait that timed out, as `bun remote` uses.
@@ -129,19 +130,67 @@ fn launcher_gone(launcher: Option<libc::pid_t>) -> bool {
 }
 /// how often a waiting request re-checks the gate and the machine.
 const POLL: Duration = Duration::from_secs(1);
+
+#[cfg(target_os = "macos")]
+const UNNICED_PRIORITY: i32 = windows::UNNICED_PRIORITY;
+/// what a heavy window asks for when it names no priority: before new bulk publishing, after every CI lane. an agent's build started over ssh carries no session, and publishing always names its own.
+const HEAVY_PRIORITY: i32 = 6;
+
+/// a job no wider than the machine's narrow size starts ahead of fresh wide and bulk work,
+/// but below one aging step above HEAVY_PRIORITY and below the aging ceiling so waiting >narrow
+/// jobs age past fresh narrow loops instead of starving indefinitely.
+fn default_heavy_priority(cores: u32, policy: &crate::config_engine::MachinePolicy) -> i32 {
+    match (policy.exec_narrow_cores, policy.priority_aging_ceiling) {
+        (Some(narrow), Some(ceiling)) if (1..=narrow.get()).contains(&cores) => {
+            let one_period = HEAVY_PRIORITY
+                .saturating_add(i32::try_from(policy.priority_aging_step).unwrap_or(i32::MAX))
+                .saturating_sub(1);
+            HEAVY_PRIORITY.max(one_period.min(ceiling.saturating_sub(1)))
+        }
+        _ => HEAVY_PRIORITY,
+    }
+}
 /// consecutive failed window rule runs a waiter rides out before it gives up.
 const POLICY_RETRIES: u32 = 120;
 /// how often an unchanged admission blocker is repeated to the caller.
 const WAIT_HEARTBEAT: Duration = Duration::from_secs(60);
 
+fn live_local_agent(machine_id: &str) -> bool {
+    let Some(id) = crate::authorization::current_session() else {
+        return false;
+    };
+    crate::authorization::local_actor(crate::session::now_ms()).is_ok_and(|actor| {
+        actor.kind == crate::authorization::ActorKind::AgentSession
+            && actor.id == id
+            && crate::session::load_record(&id).is_ok_and(|record| {
+                record.machine_id.as_deref() == Some(machine_id)
+                    && record.model.is_some()
+                    && crate::session::is_record_live(&record)
+            })
+    })
+}
+
 /// a profile's disk floor applies to both the job volume and home.
-fn profiled_policy(
+pub(super) fn profiled_policy(
     mut policy: crate::config_engine::MachinePolicy,
     profile: Option<&crate::config_engine::WindowProfile>,
+    continuing: bool,
 ) -> crate::config_engine::MachinePolicy {
     if let Some(floor) = profile.and_then(|p| p.minimum_free_disk_gib) {
         policy.minimum_free_disk_gib = floor;
         policy.minimum_home_free_disk_gib = floor;
+    } else if continuing
+        && let Some(percent) = policy
+            .existing_agent_disk_reserve_percent
+            .filter(|v| *v > 0.0 && *v < 100.0)
+    {
+        // both limits describe free space on the job volume. HOME keeps its independent floor.
+        let fraction = percent / 100.0;
+        policy.minimum_free_disk_gib *= fraction;
+        if policy.maximum_external_disk_used_percent > 0.0 {
+            policy.maximum_external_disk_used_percent =
+                100.0 - (100.0 - policy.maximum_external_disk_used_percent) * fraction;
+        }
     }
     if profile.is_some_and(|p| p.allow_when_heavy_disabled) {
         policy.heavy_windows = policy.heavy_windows.max(1);
@@ -155,12 +204,17 @@ fn local_window_config(
 ) -> Result<(
     crate::config_engine::MachinePolicy,
     crate::config_engine::WindowsSettings,
+    bool,
 )> {
     let engine = crate::config_engine::runtime_global_engine()?;
     let mut policy = engine.machine_policy(machine.id(), machine.label());
     let stalled = crate::storage_admission::read(&policy);
     crate::storage_admission::apply_fallback(&mut policy, &stalled)?;
-    Ok((policy, engine.windows))
+    let job_on_home = policy
+        .heavy_data_dir
+        .as_deref()
+        .is_none_or(|dir| windows::work_disk_is_home(dir) != Some(false));
+    Ok((policy, engine.windows.clone(), job_on_home))
 }
 
 /// how often a waiting request reads machine policy again.
@@ -182,8 +236,9 @@ pub struct GrantTerms {
     pub successor: bool,
     /// retain the reservation when work is invisible to process-tree sampling.
     pub hold_cores: bool,
-    pub queue_between_quiet_windows: bool,
     pub max_load_1m: Option<f64>,
+    /// the tree the job writes to: its volume, not the heavy data dir, takes the disk admission.
+    pub tree: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -235,6 +290,9 @@ pub enum WindowRequest {
 pub struct PlaceNeed {
     /// idle cores above the machine's heavy floor the job will use.
     pub cores: f64,
+    pub priority: Option<i32>,
+    /// memory the job will reserve; zero leaves the heavy budget unchecked.
+    pub memory_mib: u64,
     pub max_ms: Option<u64>,
     pub quiet_profile_max_ms: Option<u64>,
     pub needs_agent_screen_recording: bool,
@@ -316,7 +374,6 @@ fn run_request(request: WindowRequest) -> Result<i32> {
                 max_gpu_busy,
                 &terms,
                 &command,
-                windows::measure,
             )
         }
         WindowRequest::Status { all, json } => status(all, json),
@@ -502,7 +559,7 @@ fn quiet_refusal(command: &[String]) -> Option<String> {
         Ok(placement) => placement,
         Err(error) => return Some(format!("cannot load command placement policy: {error:#}")),
     };
-    match placement {
+    match placement.target {
         tm_policy::WindowCommandPlacement::Local => None,
         tm_policy::WindowCommandPlacement::Remote => Some(format!(
             "a quiet window is for local timing measurement; this routes off this machine: rerun as `tm run --window heavy -- {words}` and let it route"
@@ -515,7 +572,9 @@ fn quiet_refusal(command: &[String]) -> Option<String> {
         tm_policy::WindowCommandPlacement::Mac => Some(format!(
             "a quiet window is for local timing measurement; this builds on any eligible Mac: rerun as `tm run --window heavy -- {words}` and let it route"
         )),
-        tm_policy::WindowCommandPlacement::Exempt => None,
+        tm_policy::WindowCommandPlacement::Exempt | tm_policy::WindowCommandPlacement::Server => {
+            None
+        }
         tm_policy::WindowCommandPlacement::Narrow => Some(format!(
             "a quiet window is for local timing measurement; this admits beside other heavy work on resource fit: rerun as `tm run --window heavy -- {words}`"
         )),
@@ -539,7 +598,6 @@ fn run_in_window_terms(
     max_gpu_busy: Option<f64>,
     terms: &GrantTerms,
     command: &[String],
-    measure: impl Fn(&crate::config_engine::MachinePolicy) -> Result<windows::Measured>,
 ) -> Result<i32> {
     let (local, cores, narrow, service, no_cpu_pause, independent) = placement;
     // a window command belongs to the process that launched it; an independent
@@ -581,7 +639,9 @@ fn run_in_window_terms(
         1
     };
     let words = crate::commands::spawn::shell_words(command);
-    if windows::claims_screen_recording(&scopes) || tm_policy::needs_agent_screen_recording(&words)
+    let requires = tm_policy::command_requirements(&words);
+    if windows::claims_screen_recording(&scopes)
+        || requires.contains(&tm_policy::HostRequirement::ScreenRecording)
     {
         let grant = crate::commands::permissions::agent_screen_recording().or_else(|| {
             if cfg!(target_os = "macos") {
@@ -607,9 +667,6 @@ fn run_in_window_terms(
     }
     if terms.hold_cores && (kind != WindowKind::Heavy || !local) {
         bail!("--hold-cores requires a local heavy window");
-    }
-    if terms.queue_between_quiet_windows && (kind != WindowKind::Heavy || !local || narrow) {
-        bail!("--queue-between-quiet-windows requires a local, non-narrow heavy window");
     }
     let (timeout, wait) = timing;
     let requested = duration(max)?;
@@ -656,16 +713,17 @@ fn run_in_window_terms(
         bail!(
             "a window runs one bounded command; a bare shell holds it for as long as the shell \
              stays open, starving every queued request. Run the work itself: `tm run --window {} -- \
-             <command>`. Long-lived dev servers take no window.",
+             <command>`. Long-lived servers take no window.",
             match kind {
                 WindowKind::Heavy => "heavy",
                 WindowKind::Quiet => "quiet",
             }
         );
     }
-    if windows::is_dev_server_command(command) {
+    let placement = tm_policy::window_command_placement(&words)?;
+    if placement.target == tm_policy::WindowCommandPlacement::Server {
         bail!(
-            "a window runs one bounded command; a dev server holds it until stopped, starving \
+            "a window runs one bounded command; a server holds it until stopped, starving \
              every queued request. Run setup in a window, then run the server directly without \
              one: `{}`",
             command.join(" ")
@@ -733,9 +791,7 @@ fn run_in_window_terms(
             // names size that builder, not the ancestor's local grant.
             if kind == WindowKind::Heavy
                 && !local
-                && tm_policy::window_command_placement(&crate::commands::spawn::shell_words(
-                    command,
-                ))? == tm_policy::WindowCommandPlacement::Remote
+                && placement.target == tm_policy::WindowCommandPlacement::Remote
             {
                 eprintln!(
                     "[tm window] remote work owns admission on its destination; no local window"
@@ -769,10 +825,13 @@ fn run_in_window_terms(
                 let mut environment = local_heavy_environment(kind, local)?;
                 environment.insert("TM_WINDOW".into(), ancestor_kind.as_str().into());
                 if let Some(grant) = ancestor.filter(|grant| grant.kind == WindowKind::Heavy) {
-                    environment.insert("TM_EXEC_CPU_CORES".into(), grant.cores.to_string());
-                    if !caller_jobs() {
-                        environment.insert("JOBS".into(), grant.cores.to_string());
+                    let cores = grant.cores.to_string();
+                    for var in RUNTIME_THREAD_BUDGET_VARS {
+                        if !caller_budget_var(var) {
+                            environment.insert((*var).into(), cores.clone());
+                        }
                     }
+                    environment.insert("TM_EXEC_CPU_CORES".into(), cores);
                 }
                 return exec_in_place(command, &environment);
             }
@@ -789,13 +848,12 @@ fn run_in_window_terms(
     let mut resource_sized = false;
     let mut movable = false;
     if kind == WindowKind::Heavy {
-        let placement = tm_policy::window_command_placement(&words)?;
-        resource_sized = placement == tm_policy::WindowCommandPlacement::Narrow;
+        resource_sized = placement.target == tm_policy::WindowCommandPlacement::Narrow;
         movable = matches!(
-            placement,
+            placement.target,
             tm_policy::WindowCommandPlacement::Remote | tm_policy::WindowCommandPlacement::Portable
         );
-        if placement == tm_policy::WindowCommandPlacement::Exempt
+        if placement.target == tm_policy::WindowCommandPlacement::Exempt
             && !narrow
             && prepare.is_none()
             && profile_lease.is_none()
@@ -805,7 +863,7 @@ fn run_in_window_terms(
             return exec_in_place(command, &Default::default());
         }
         if !local && prepare.is_none() {
-            match placement {
+            match placement.target {
                 tm_policy::WindowCommandPlacement::Remote => {
                     eprintln!(
                         "[tm window] remote work owns admission on its destination; no local window"
@@ -851,9 +909,9 @@ fn run_in_window_terms(
                         Err(reason) => eprintln!("[tm window] stays on this Mac: {reason}"),
                     }
                 }
-                tm_policy::WindowCommandPlacement::Local if cfg!(target_os = "macos") => {
-                    if let tm_policy::MacJob::ThisMac(reason) = tm_policy::mac_job(&words) {
-                        eprintln!("[tm window] stays on this Mac: {reason}");
+                tm_policy::WindowCommandPlacement::Local => {
+                    if let Some(reason) = placement.reason {
+                        eprintln!("[tm window] stays on this machine: {reason}");
                     }
                 }
                 // narrow probes admit locally on resource fit below.
@@ -865,8 +923,12 @@ fn run_in_window_terms(
     let timeout_arg = timeout;
     let timeout = duration(timeout_arg)?;
     let machine = crate::machine::Machine::load_or_init().context("loading machine identity")?;
-    let (mut host_policy, mut configured) = local_window_config(&machine)?;
-    let mut policy = profiled_policy(host_policy.clone(), profile.as_ref());
+    let (mut host_policy, mut configured, mut job_on_home) = local_window_config(&machine)?;
+    let continuing = kind == WindowKind::Heavy
+        && !service
+        && host_policy.existing_agent_disk_reserve_percent.is_some()
+        && live_local_agent(machine.id());
+    let mut policy = profiled_policy(host_policy.clone(), profile.as_ref(), continuing);
     let starts_on_lending_host = policy.quiet_lending.is_some();
     let bound = match kind {
         WindowKind::Quiet => windows::exclusive_limit(
@@ -940,6 +1002,11 @@ fn run_in_window_terms(
         return Ok(refusal_code);
     }
     let pid = std::process::id();
+    // the window rule sizes a heavy request that names no cores; it answers on each pass.
+    let policy_cores = kind == WindowKind::Heavy && cores == 0;
+    let command_line = command.join(" ");
+    let job_kind = windows::job_kind(&command_line);
+    let session = std::env::var("TM_SESSION").ok();
     let mut me = WindowEntry {
         id: format!("{pid}-{}", crate::events::now_ms()),
         kind,
@@ -962,8 +1029,10 @@ fn run_in_window_terms(
         pgid: None,
         maintenance_reserves_core: false,
         members: Vec::new(),
-        session: std::env::var("TM_SESSION").ok(),
-        command: command.join(" "),
+        session: session.clone(),
+        command: command_line,
+        expected_memory_mib: windows::expected_memory_mib(&job_kind),
+        job_kind,
         argv: Some(command.to_vec()),
         since_ms: crate::events::now_ms(),
         granted_ms: None,
@@ -971,9 +1040,12 @@ fn run_in_window_terms(
         borrowed_quiet: false,
         command_started_ms: None,
         waiting_for: None,
+        quiet_blocker: None,
         quiet_wait: (kind == WindowKind::Quiet).then(|| windows::QuietWait::new(timeout)),
         noise_wait: false,
+        alone_since_ms: None,
         unavailable: false,
+        quiet_deferred: false,
         yielded: 0,
         min_cpu_idle_percent: min_idle,
         max_gpu_busy_percent: max_gpu_busy,
@@ -981,9 +1053,13 @@ fn run_in_window_terms(
         narrow,
         hold_cores: terms.hold_cores,
         resource_sized,
+        requires_console: requires.contains(&tm_policy::HostRequirement::Console),
         movable,
         service,
-        priority: priority.unwrap_or(0),
+        priority: priority.unwrap_or(match kind {
+            WindowKind::Heavy => default_heavy_priority(cores, &policy),
+            _ => 0,
+        }),
         boost: None,
         memory_mib: memory_mib.unwrap_or(0),
         memory_exempt: profile.as_ref().is_some_and(|p| p.memory_exempt),
@@ -995,6 +1071,11 @@ fn run_in_window_terms(
     let handoff = predecessor.as_ref().filter(|grant| {
         terms.successor && grant.narrow && grant.lease_ms.is_some() && grant.pgid == Some(pid)
     });
+    // background shells can leave SIGINT ignored. arm before queueing so a
+    // cancelled request cannot start a command later.
+    let mut signals =
+        signal_hook::iterator::Signals::new([libc::SIGINT, libc::SIGTERM, libc::SIGHUP])
+            .context("watching window termination signals")?;
     if let Some(grant) = handoff {
         windows::with_gate(|state| state.pending.push(me.clone()))?;
         phase_release::handoff(grant)?;
@@ -1002,27 +1083,26 @@ fn run_in_window_terms(
     let mut simulator_owner = None;
 
     let mut policy_read = Instant::now();
+    let mut quiet_work_free = std::cell::OnceCell::new();
 
     let started = Instant::now();
     let mut last_reason = String::new();
     let mut last_wait_line = Instant::now();
-    let mut offered_shell = false;
-    let mut offer_shell = || {
-        if kind == WindowKind::Heavy && !me.service && !offered_shell {
-            offered_shell = true;
-            let owner = me
-                .session
-                .clone()
-                .or_else(|| std::env::var("TM_WAIT_SESSION").ok());
-            if let Some(notice) = owner
-                .as_deref()
-                .and_then(crate::execution_target::pressure_offer)
-            {
-                eprintln!("[tm window] {notice}");
-            }
-        }
-    };
+    let can_compare = kind == WindowKind::Heavy
+        && !service
+        && !independent
+        && !no_cpu_pause
+        && !terms.hold_cores
+        && terms.tree.is_none()
+        && terms.boost_file.is_none()
+        && profile.is_none()
+        && prepare.is_none()
+        && me.scopes.is_empty()
+        && requires.is_empty()
+        && std::env::var_os("CI").is_none()
+        && std::env::var_os(crate::commands::execution::POOL_ENV).is_none();
     let mut queued = handoff.is_some();
+    let mut draining: Option<(String, Instant)> = None;
     // when the gate last turned busy without a decision in between.
     let mut gate_busy_since: Option<Instant> = None;
     let mut last_idle_sample_ms = 0u64;
@@ -1046,6 +1126,14 @@ fn run_in_window_terms(
         .then(WaitProgress::from_env)
         .flatten();
     loop {
+        if let Some(signal) = signals.pending().next() {
+            if queued {
+                windows::try_gate(POLL, |state| {
+                    state.pending.retain(|entry| entry.id != me.id)
+                })?;
+            }
+            return Ok(128 + signal);
+        }
         if launcher_gone(launcher) {
             eprintln!(
                 "[tm window] the process that launched this request is gone; leaving the queue"
@@ -1057,8 +1145,9 @@ fn run_in_window_terms(
         // window bounds and lending ride along, so a hot config edit applies
         // to waiters too.
         if policy_read.elapsed() >= POLICY_REREAD {
-            (host_policy, configured) = local_window_config(&machine)?;
-            policy = profiled_policy(host_policy.clone(), profile.as_ref());
+            (host_policy, configured, job_on_home) = local_window_config(&machine)?;
+            policy = profiled_policy(host_policy.clone(), profile.as_ref(), continuing);
+            quiet_work_free.take();
             policy_read = Instant::now();
         }
         let admission_timeout = me.quiet_wait.map_or(timeout, |quiet| quiet.limit(&policy));
@@ -1070,6 +1159,8 @@ fn run_in_window_terms(
         }
         let time_left = || admission_timeout.map(|limit| limit.saturating_sub(started.elapsed()));
         let timed_out = || time_left().is_some_and(|left| left.is_zero());
+        let expired = || Decision::Wait("admission deadline reached; command never started".into());
+        let poll_wait = || time_left().map_or(POLL, |left| POLL.min(left));
         if kind == WindowKind::Quiet && reported_quiet_deadline != Some(admission_timeout) {
             let effective = admission_timeout.map_or_else(
                 || "unbounded".into(),
@@ -1083,14 +1174,69 @@ fn run_in_window_terms(
             eprintln!("[tm window] quiet admission deadline: {effective} ({source})");
             reported_quiet_deadline = Some(admission_timeout);
         }
-        // a quiet window uses the home volume for disk admission.
-        let quiet_policy =
-            (kind == WindowKind::Quiet).then(|| crate::config_engine::MachinePolicy {
-                heavy_data_dir: None,
-                ..policy.clone()
-            });
-        let admission_policy = quiet_policy.as_ref().unwrap_or(&policy);
-        let mut measured = measure(admission_policy)?;
+        // followers running a policy process and a host census every second
+        // can themselves keep a whole-host request below its idle threshold.
+        if let Some((head, until)) = &draining
+            && Instant::now() < *until
+            && !timed_out()
+            && windows::snapshot().is_ok_and(|s| {
+                s.grants.is_empty() && s.pending.first().is_some_and(|p| &p.id == head)
+            })
+        {
+            std::thread::sleep(poll_wait());
+            continue;
+        }
+        draining = None;
+        // quiet windows and trees on home share the job floor only when builds use that disk.
+        let home_floor = |p: &crate::config_engine::MachinePolicy| {
+            if job_on_home {
+                p.minimum_free_disk_gib.max(p.minimum_home_free_disk_gib)
+            } else {
+                p.minimum_home_free_disk_gib
+            }
+        };
+        let on_home = kind == WindowKind::Quiet
+            || terms
+                .tree
+                .as_deref()
+                .is_some_and(|tree| windows::work_disk_is_home(tree) == Some(true));
+        let volume_policy = (on_home || terms.tree.is_some()).then(|| {
+            let mut target = policy.clone();
+            if on_home {
+                target.minimum_free_disk_gib = home_floor(&policy);
+                target.heavy_data_dir = None;
+            } else {
+                target.heavy_data_dir.clone_from(&terms.tree);
+            }
+            target
+        });
+        let admission_policy = volume_policy.as_ref().unwrap_or(&policy);
+        let mut cpu_window = tm_machine::machine::CpuIdleWindow::default();
+        let one_shot = kind == WindowKind::Heavy && !wait && !me.service;
+        let mut measured = windows::measure(admission_policy, one_shot.then_some(&mut cpu_window))?;
+        let confirming = confirmed_idle.is_some();
+        measured.cpu_idle_percent = confirmed_idle.take().or(measured.cpu_idle_percent);
+        let quiet_queue = if kind == WindowKind::Quiet {
+            let local_agents =
+                crate::session::count_live_local_agents(me.session.as_deref()).unwrap_or_default();
+            let timeout_ms =
+                admission_timeout.map(|limit| u64::try_from(limit.as_millis()).unwrap_or(u64::MAX));
+            windows::snapshot()
+                .ok()
+                .map(|state| quiet_queue_facts(&state, &me, &policy, local_agents, timeout_ms))
+        } else {
+            None
+        };
+        // quiet admission checks home. its batch schedule needs the work disk too.
+        let free_disk_gib = if kind == WindowKind::Quiet && !job_on_home {
+            *quiet_work_free.get_or_init(|| {
+                windows::disk_free_bytes(&host_policy)
+                    .ok()
+                    .map(|bytes| bytes as f64 / 2f64.powi(30))
+            })
+        } else {
+            measured.free_disk_gib
+        };
         // the rule is a script a starved host can run past its deadline; the
         // waiter keeps its place and asks again, giving up on a rule that stays down.
         measured.host.admission = match crate::window_policy::evaluate_local(
@@ -1099,7 +1245,12 @@ fn run_in_window_terms(
             crate::window_policy::Load {
                 cores: measured.cores,
                 load_1m: measured.load_1m,
+                cpu_idle_percent: measured.cpu_idle_percent,
                 io_stalled_processes: measured.io_stalled_processes,
+                free_disk_gib,
+                home_free_disk_gib: measured.home_free_disk_gib,
+                quiet_queue,
+                ..Default::default()
             },
             crate::window_policy::Terms {
                 profile: terms.profile.as_deref(),
@@ -1120,10 +1271,22 @@ fn run_in_window_terms(
             }
             Err(error) => return Err(error),
         };
+        if policy_cores {
+            me.cores = measured
+                .host
+                .admission
+                .default_cores(windows::light_heavy(&me) || me.service);
+        }
         if measured.host.admission.quiet_refusal().is_none() {
             quiet_admitted = true;
         } else if quiet_admitted {
             measured.host.admission.keep_quiet_admission();
+        }
+        let quiet_deferred =
+            kind == WindowKind::Quiet && measured.host.admission.quiet_wait().is_some();
+        me.quiet_deferred = quiet_deferred;
+        if quiet_deferred {
+            sampling = false;
         }
         measured.recovery_idle_percent = measured
             .host
@@ -1135,13 +1298,6 @@ fn run_in_window_terms(
             && !windows::light_heavy(&me))
         .then(|| crate::session::count_live_agents().ok())
         .flatten();
-        let confirming = confirmed_idle.is_some();
-        if let Some(idle) = confirmed_idle.take() {
-            measured.cpu_idle_percent = Some(idle);
-        }
-        // a gate owner that holds the lock past a poll counts as waiting, so
-        // --timeout bounds the lock wait as well.
-        let gate_wait = time_left().map_or(POLL, |left| POLL.min(left));
         // sample held heavy jobs at most every sample interval, outside the gate; the sample is recorded under the gate below, so refused heavy attempts and polling quiet requests share one idle history (a refused-at-once heavy attempt takes one sample, which can never prove sustained idleness alone).
         let mut job_cpu = std::collections::HashMap::new();
         if configured.idle_heavy_sample_ms > 0
@@ -1176,7 +1332,8 @@ fn run_in_window_terms(
         let mut on_cpu_idle = false;
         let mut orphans: Vec<u32> = Vec::new();
         let mut admitted = None;
-        let answer = windows::try_gate(gate_wait, |state| {
+        let mut queue = None;
+        let answer = windows::try_gate(poll_wait(), |state| {
             // the job census and gate wait can outlive the load sample while
             // memory fills; read it again at the decision that grants work.
             if !me.memory_exempt {
@@ -1189,8 +1346,7 @@ fn run_in_window_terms(
             let borrowing = (starts_on_lending_host || policy.quiet_lending.is_some())
                 && kind == WindowKind::Heavy
                 && !me.narrow
-                && !me.resource_sized
-                && !terms.queue_between_quiet_windows;
+                && !me.resource_sized;
             let lending_limit = policy.quiet_lending.and_then(|lending| {
                 windows::exclusive_limit(Some(lending.max_ms.get()), configured.quiet_max_ms)
             });
@@ -1209,6 +1365,7 @@ fn run_in_window_terms(
             let me = &WindowEntry {
                 boost,
                 borrowed_quiet: borrowing,
+                quiet_deferred,
                 ..me.clone()
             };
             let mut orphan_blocker = None;
@@ -1230,15 +1387,17 @@ fn run_in_window_terms(
                     )
                 });
             }
-            if kind == WindowKind::Quiet {
+            if kind == WindowKind::Quiet && !quiet_deferred {
                 orphans = windows::orphaned_maintenance_groups(state);
                 state.pending.retain(|entry| !entry.borrowed_quiet);
             }
             if !borrowing || lend_max.is_some() {
                 match state.pending.iter_mut().find(|entry| entry.id == me.id) {
                     Some(entry) => {
+                        entry.cores = me.cores;
                         entry.boost = boost;
                         entry.borrowed_quiet = borrowing;
+                        entry.quiet_deferred = quiet_deferred;
                     }
                     None => state.pending.push(me.clone()),
                 }
@@ -1258,11 +1417,7 @@ fn run_in_window_terms(
                         .as_ref()
                         .and_then(|name| configured.profiles.get(name))
                         .and_then(|profile| profile.minimum_free_disk_gib)
-                        .unwrap_or_else(|| {
-                            host_policy
-                                .minimum_free_disk_gib
-                                .max(host_policy.minimum_home_free_disk_gib)
-                        });
+                        .unwrap_or_else(|| home_floor(&host_policy));
                     quiet.unavailable = free < floor;
                 }
             }
@@ -1284,41 +1439,77 @@ fn run_in_window_terms(
             } else {
                 None
             };
-            // a sample spanning a drain counts the drained heavy's own processes
-            // as outside noise and would open another heavy turn at once; skip it
-            // so the next baseline starts on the drained host.
-            sampling = windows::quiet_needs_sample(state, me, &policy, measured.now_ms)
-                && !(kind == WindowKind::Quiet && windows::quiet_is_draining(state, me, &policy))
-                && simulator_grant.is_none();
             state.record_idle_samples(
                 &job_cpu,
                 measured.now_ms,
                 configured.idle_heavy_light_cores,
                 configured.idle_heavy_sample_ms,
             );
-            // quiet timing keeps lending only to truly idle jobs; a heavy
-            // request also sits beside light jobs, since measured CPU gates it.
-            let mut lent = if kind == WindowKind::Heavy {
-                state.lent_to_heavy(
-                    measured.now_ms,
+            let (
+                queued_decision,
+                heavy_waits_on_cpu_idle,
+                heavy_beside_idle,
+                heavy_draining_head,
+                heavy_quiet_blocker,
+                scope_blocker,
+                lent,
+                view,
+            ) = if kind == WindowKind::Heavy {
+                let outcome = match windows::decide_heavy_full(
+                    state,
+                    me,
+                    admission_policy,
+                    &measured,
                     configured.idle_heavy_lend_ms,
-                    configured.idle_heavy_sample_ms.saturating_mul(2),
+                    configured.idle_heavy_sample_ms,
+                    live_agents,
+                ) {
+                    Ok(outcome) => outcome,
+                    Err(error) => windows::HeavyAdmitOutcome::blocked(Decision::Wait(format!(
+                        "heavy window policy unavailable: {error:#}"
+                    ))),
+                };
+                // an agent waiting on its slice must not hold up work outside it.
+                #[cfg(not(target_os = "macos"))]
+                let outcome = if !matches!(outcome.decision, Decision::Refuse(_))
+                    && let Some(reason) = agent_slice_wait(state, me, admission_policy)
+                {
+                    windows::HeavyAdmitOutcome::blocked(Decision::Unavailable(reason))
+                } else {
+                    outcome
+                };
+                (
+                    outcome.decision,
+                    outcome.waits_on_cpu_idle,
+                    outcome.beside_idle,
+                    outcome.draining_whole_host_head,
+                    outcome.quiet_blocker,
+                    None,
+                    std::collections::HashSet::new(),
+                    state.clone(),
                 )
             } else {
-                state.lent_grants(measured.now_ms, configured.idle_heavy_lend_ms)
-            };
-            if kind == WindowKind::Quiet {
+                // quiet timing keeps lending only to truly idle jobs.
+                let mut lent = state.lent_grants(measured.now_ms, configured.idle_heavy_lend_ms);
                 for grant in state.grants.iter().filter(|grant| grant.borrowed_quiet) {
                     lent.remove(&grant.id);
                 }
-            }
-            let mut view = windows::without_lent(state, &lent);
-            if kind == WindowKind::Heavy && !windows::light_heavy(me) {
-                windows::retain_quiet_drain(state, &mut view, &policy, measured.now_ms);
-            }
-            // idle CPU capacity may be lent; ownership of a named resource
-            // lasts until release, even while its command is idle.
-            let scope_blocker = windows::admission_scope_wait(state, me, &policy, &measured);
+                let view = windows::without_lent(state, &lent);
+                // idle CPU capacity may be lent; ownership of a named resource
+                // lasts until release, even while its command is idle.
+                let scope_blocker = windows::admission_scope_wait(state, me, &policy, &measured);
+                let queued_decision = windows::decide(&view, me, admission_policy, &measured);
+                (
+                    queued_decision,
+                    false,
+                    false,
+                    None,
+                    None,
+                    scope_blocker,
+                    lent,
+                    view,
+                )
+            };
             let uses_simulator = kind == WindowKind::Heavy
                 && !claims.is_empty()
                 && simulator_owner
@@ -1332,24 +1523,15 @@ fn run_in_window_terms(
                         .then(|| windows::simulator_heavy_wait(state, me, &policy, measured.now_ms))
                         .flatten()
                 });
-            let heavy_limit_blocker = (kind == WindowKind::Heavy)
-                .then(|| {
-                    windows::heavy_limit_blocker(
-                        &policy,
-                        live_agents.map(|agents| windows::heavy_admission_counts(state, agents)),
-                        windows::light_heavy(me),
-                    )
-                })
-                .flatten();
-            let heavy_limit_reached = heavy_limit_blocker.is_some();
-            let queued_decision = heavy_limit_blocker
-                .map(Decision::Wait)
-                .unwrap_or_else(|| windows::decide(&view, me, admission_policy, &measured));
             let unavailable = matches!(queued_decision, Decision::Unavailable(_));
-            sampling &= !unavailable;
-            if kind == WindowKind::Quiet && simulator_policy {
-                sampling &= windows::quiet_queue_wait(&view, me, &policy, &measured).is_none();
-            }
+            // a sample spanning a drain counts the drained heavy's own processes
+            // as outside noise and would open another heavy turn at once; skip it
+            // so the next baseline starts on the drained host.
+            sampling = kind == WindowKind::Quiet
+                && windows::quiet_needs_sample(state, me, &policy, measured.now_ms)
+                && simulator_grant.is_none()
+                && !unavailable
+                && windows::quiet_queue_wait(&view, me, &policy, &measured).is_none();
             // a request larger than the host cannot fit as load changes. reject
             // it under the gate so it never persists as a queue blocker.
             let predecessor_grants = if handoff.is_some() {
@@ -1364,7 +1546,7 @@ fn run_in_window_terms(
             } else if borrowing && lend_max.is_none() {
                 if let Some(reason) = windows::heavy_quiet_wait(state, measured.now_ms) {
                     Decision::Wait(reason)
-                } else if state.has_quiet() {
+                } else if state.quiet_requested() {
                     Decision::Wait("a quiet request is waiting on this host".into())
                 } else {
                     Decision::Wait(
@@ -1387,15 +1569,7 @@ fn run_in_window_terms(
                     me.cores, measured.cores
                 ))
             } else if timed_out() {
-                Decision::Wait("admission deadline reached; command never started".into())
-            } else if matches!(queued_decision, Decision::Drain(_))
-                && let Some(reason) =
-                    windows::watchdog::contended_drain(state, me, &policy, measured.now_ms)
-            {
-                if let Err(error) = windows::watchdog::record_contended(me, &reason) {
-                    tracing::warn!(%error, "cannot record contended quiet drain notice");
-                }
-                Decision::Refuse(reason)
+                expired()
             } else if matches!(
                 queued_decision,
                 Decision::Refuse(_) | Decision::Unavailable(_)
@@ -1415,7 +1589,7 @@ fn run_in_window_terms(
                 Decision::Refuse(format!(
                     "heavy window {} (`{}`) holds the simulator for this same session {}, and this quiet request runs inside heavy work, so it would wait on itself until the deadline; run the quiet step after that command ends",
                     owner.id,
-                    owner.command,
+                    owner.command_preview(),
                     owner.session.as_deref().unwrap_or_default()
                 ))
             } else if let Some(reason) = &simulator_wait {
@@ -1448,42 +1622,104 @@ fn run_in_window_terms(
                 }
                 other => other,
             };
-            on_cpu_idle = !heavy_limit_reached
-                && scope_blocker.is_none()
-                && matches!(decision, Decision::Wait(_))
-                && windows::waits_on_cpu_idle(&view, me, &policy, &measured);
-            // the outside-noise monitor holds a request decide() already granted.
-            let noise_wait = me.kind == WindowKind::Quiet
-                && matches!(decision, Decision::Wait(_))
+            let decision = if kind == WindowKind::Quiet
+                && !quiet_deferred
+                && let Decision::Wait(current) = &decision
                 && !timed_out()
+                // an earlier queued request can mask a running build in the wait reason.
+                && (windows::quiet_is_draining(&view, me, &policy)
+                    || windows::quiet_loan_until_ms(&machine.id, measured.now_ms).is_none())
+                && let Some(reason) =
+                    windows::watchdog::contended_wait(state, me, &policy, measured.now_ms, current)
+            {
+                Decision::Refuse(reason)
+            } else {
+                decision
+            };
+            on_cpu_idle = kind == WindowKind::Heavy
+                && matches!(decision, Decision::Wait(_))
+                && simulator_wait.is_none()
+                && orphan_blocker.is_none()
+                && heavy_waits_on_cpu_idle;
+            if kind == WindowKind::Heavy
+                && !on_cpu_idle
+                && matches!(decision, Decision::Wait(_))
+                && let Some(head_id) = heavy_draining_head
+            {
+                let interval = POLL.saturating_mul(state.pending.len() as u32);
+                draining = Some((head_id, Instant::now() + interval.min(POLICY_REREAD)));
+            }
+            // no other window is held or goes first, so only this host's noise can hold it.
+            let alone = me.kind == WindowKind::Quiet
+                && !quiet_deferred
                 && orphan_blocker.is_none()
                 && scope_blocker.is_none()
                 && simulator_wait.is_none()
-                && (matches!(quiet_sample, quiet::Admission::Noise(_))
-                    && queued_decision == Decision::Grant
-                    || queued_decision != Decision::Grant
-                        && windows::quiet_waits_on_noise(&view, me, &policy, &measured));
+                && (queued_decision == Decision::Grant
+                    || windows::quiet_waits_on_noise(&view, me, &policy, &measured));
+            let alone_since_ms = alone.then(|| {
+                state
+                    .pending
+                    .iter()
+                    .find(|entry| entry.id == me.id)
+                    .and_then(|entry| entry.alone_since_ms)
+                    .unwrap_or(measured.now_ms)
+            });
+            // the outside-noise monitor holds a request decide() already granted.
+            let noise_wait = alone
+                && matches!(decision, Decision::Wait(_))
+                && !timed_out()
+                && (queued_decision != Decision::Grant
+                    || matches!(quiet_sample, quiet::Admission::Noise(_)));
             let decision = match decision {
                 Decision::Wait(reason) if noise_wait => {
-                    windows::quiet_noise_wait(me, &policy, measured.now_ms, reason)
+                    windows::quiet_noise_wait(alone_since_ms, &policy, measured.now_ms, reason)
                 }
                 decision => decision,
             };
             beside_idle = decision == Decision::Grant
-                && !lent.is_empty()
-                && windows::decide(state, me, admission_policy, &measured) != Decision::Grant;
+                && if kind == WindowKind::Heavy {
+                    heavy_beside_idle
+                } else {
+                    !lent.is_empty()
+                        && windows::decide(state, me, admission_policy, &measured)
+                            != Decision::Grant
+                };
+            if kind == WindowKind::Heavy
+                && last_reason.is_empty()
+                && matches!(decision, Decision::Wait(_) | Decision::Unavailable(_))
+            {
+                let (count, since) = state
+                    .pending
+                    .iter()
+                    .filter(|entry| {
+                        entry.id != me.id && !entry.unavailable && !entry.quiet_deferred
+                    })
+                    .fold((0, measured.now_ms), |(count, since), entry| {
+                        (count + 1, since.min(entry.since_ms))
+                    });
+                if count > 0 {
+                    queue = Some((count, measured.now_ms.saturating_sub(since)));
+                }
+            }
             match &decision {
                 // only a one-shot heavy check releases its queue place.
                 // explicit waiters and service provisioning keep their order
                 // and report the blocker through `tm machine windows`.
-                Decision::Wait(_) if kind == WindowKind::Heavy && !wait && !me.service => {
+                Decision::Wait(_) if one_shot => {
                     state.pending.retain(|entry| entry.id != me.id);
                 }
-                Decision::Wait(reason) | Decision::Drain(reason) => {
+                Decision::Wait(reason) => {
                     if let Some(entry) = state.pending.iter_mut().find(|entry| entry.id == me.id) {
                         entry.waiting_for = Some(reason.clone());
+                        entry.record_quiet_blocker(
+                            heavy_quiet_blocker.filter(|_| decision == queued_decision),
+                            measured.now_ms,
+                        );
                         entry.noise_wait = noise_wait;
+                        entry.alone_since_ms = alone_since_ms;
                         entry.unavailable = unavailable;
+                        entry.quiet_deferred = quiet_deferred;
                     }
                 }
                 _ => state.pending.retain(|entry| entry.id != me.id),
@@ -1499,10 +1735,17 @@ fn run_in_window_terms(
                 // here, so queued time never counts as held time.
                 let mut granted = me.clone();
                 granted.quiet_wait = None;
+                granted.quiet_deferred = false;
                 granted.granted_ms = Some(crate::events::now_ms());
                 if borrowing {
                     granted.lease_ms =
                         lend_max.map(|cap| granted.lease_ms.map_or(cap, |lease| lease.min(cap)));
+                }
+                if kind == WindowKind::Quiet
+                    && let Some(cap_ms) = measured.host.admission.quiet_max_lease_ms()
+                {
+                    granted.lease_ms =
+                        Some(granted.lease_ms.map_or(cap_ms, |lease| lease.min(cap_ms)));
                 }
                 // the ancestor's grant becomes this one under the same lock.
                 if let Some(ancestor) = &me.successor_of {
@@ -1529,7 +1772,7 @@ fn run_in_window_terms(
         // a merely busy gate says nothing about capacity: a one-shot heavy
         // keeps asking until the owner looks stuck instead of refusing.
         let gate_stuck = gate_busy_since.is_some_and(|since| since.elapsed() >= windows::GATE_WAIT);
-        let decision = answer.clone().unwrap_or_else(|| {
+        let mut decision = answer.clone().unwrap_or_else(|| {
             Decision::Wait(match windows::gate_holder() {
                 Some(holder) => format!("the admission gate is locked by {holder}"),
                 None => "the admission gate is locked by another process".into(),
@@ -1543,11 +1786,42 @@ fn run_in_window_terms(
         // over the configured window before it refuses or waits on.
         if on_cpu_idle && !confirming && configured.heavy_idle_confirm_ms > 0 {
             let window = Duration::from_millis(configured.heavy_idle_confirm_ms);
-            confirmed_idle = tm_machine::machine::cpu_idle_percent_over(window);
-            if confirmed_idle.is_some() {
-                continue;
+            if let Some(left) = time_left().filter(|left| *left <= window) {
+                // keep the queue place until expiry without deciding on a partial sample.
+                std::thread::sleep(left);
+                decision = expired();
+            } else {
+                confirmed_idle = cpu_window.confirm(window);
+                if confirmed_idle.is_some() {
+                    continue;
+                }
             }
         }
+        let report_queue = || {
+            if let Some((count, age)) = queue {
+                eprintln!(
+                    "[tm window] {} has {count} pending besides this request. Oldest wait {}.",
+                    machine.label,
+                    crate::commands::wait::format_duration_ms(age)
+                );
+            }
+        };
+        let not_admitted = || {
+            if one_shot {
+                report_queue();
+                eprintln!(
+                    "[tm window] {} declined this request. Add --wait before -- in your original tm run to queue, removing --param wait=false if set. Use --wait-timeout for admission and --max for execution.",
+                    machine.label
+                );
+                if prepare.is_some() {
+                    eprintln!("[tm window] preparation already ran. A new request repeats it.");
+                }
+            }
+            report_window_timing(kind, started.elapsed(), None);
+            if can_compare {
+                suggest_capacity(machine.id(), placement.target, &me, priority);
+            }
+        };
         match decision {
             Decision::Grant => {
                 me = admitted.expect("granted window");
@@ -1562,58 +1836,30 @@ fn run_in_window_terms(
             }
             Decision::Unavailable(reason) => {
                 eprintln!("[tm window] {} host ineligible: {reason}", kind.as_str());
-                offer_shell();
-                eprintln!(
-                    "[tm window] find an eligible host with tm machine place --json --cores {}",
-                    me.cores
-                );
-                eprintln!("{}", timeout_phase_line(kind, started.elapsed()));
+                not_admitted();
                 return Ok(EXIT_TIMED_OUT);
             }
             Decision::Refuse(reason) => {
                 eprintln!("[tm window] {} refused: {reason}", kind.as_str());
-                offer_shell();
                 return Ok(refusal_code);
             }
             // service provisioning polls through waits like --wait instead of
             // refusing at once, still bounded by --timeout.
-            Decision::Wait(_)
-                if answer.is_none()
-                    && !gate_stuck
-                    && kind == WindowKind::Heavy
-                    && !wait
-                    && !me.service
-                    && !timed_out() =>
-            {
+            Decision::Wait(_) if answer.is_none() && !gate_stuck && one_shot && !timed_out() => {
                 continue;
             }
-            Decision::Wait(reason) if kind == WindowKind::Heavy && !wait && !me.service => {
+            Decision::Wait(reason) if one_shot => {
                 eprintln!("[tm window] heavy refused now: {reason}");
-                offer_shell();
-                let rerun = format!(
-                    "tm run --window heavy --wait --cores {} -- {}",
-                    me.cores,
-                    crate::commands::spawn::shell_words(command)
-                );
-                eprintln!(
-                    "[tm window] to keep a queue place, run it as one detached watcher: {}",
-                    crate::commands::spawn::shell_words(&[
-                        "tm".into(),
-                        "wait".into(),
-                        "--exec".into(),
-                        rerun
-                    ])
-                );
-                eprintln!("{}", timeout_phase_line(kind, started.elapsed()));
+                not_admitted();
                 return Ok(EXIT_TIMED_OUT);
             }
-            Decision::Wait(reason) | Decision::Drain(reason) => {
+            Decision::Wait(reason) => {
                 // held and waiting ages tick every poll; only a new blocker
                 // is news to the log.
                 let blocker: String = reason.chars().filter(|c| !c.is_ascii_digit()).collect();
                 if blocker != last_reason {
                     eprintln!("[tm window] waiting for {}: {reason}", kind.as_str());
-                    offer_shell();
+                    report_queue();
                     last_reason = blocker;
                     last_wait_line = Instant::now();
                 } else if last_wait_line.elapsed() >= WAIT_HEARTBEAT {
@@ -1626,6 +1872,9 @@ fn run_in_window_terms(
                     );
                     last_wait_line = Instant::now();
                 }
+                if answer.is_some() && !confirming {
+                    std::thread::sleep(poll_wait());
+                }
                 if timed_out() {
                     // a request left behind by a busy gate is pruned once
                     // this process exits, so leaving never waits on the gate.
@@ -1636,17 +1885,13 @@ fn run_in_window_terms(
                     }
                     let queued_for = started.elapsed();
                     eprintln!(
-                        "[tm window] gave up waiting for {} after {}s",
+                        "[tm window] gave up waiting for {} on {} after {}s",
                         kind.as_str(),
+                        machine.label,
                         queued_for.as_secs()
                     );
-                    eprintln!("{}", timeout_phase_line(kind, queued_for));
+                    not_admitted();
                     return Ok(EXIT_TIMED_OUT);
-                }
-                // a busy gate already spent this poll waiting for the lock,
-                // and a confirmed cpu sample already spent its window.
-                if answer.is_some() && !confirming {
-                    std::thread::sleep(POLL);
                 }
             }
         }
@@ -1720,21 +1965,17 @@ fn run_in_window_terms(
             }
         }
     }
-    if queued_for >= Duration::from_secs(1) {
-        eprintln!(
-            "[tm window] {} granted after {}s; the command is running now",
-            kind.as_str(),
-            queued_for.as_secs()
-        );
-    }
-    if kind == WindowKind::Heavy
-        && me.memory_mib == 0
-        && !me.memory_exempt
-        && let Some(budget) = policy.heavy_memory_mib
-    {
-        eprintln!(
-            "[tm window] default memory reservation: {budget} MiB; use --memory-mib to specify the job's reservation"
-        );
+    if let Some(budget) = policy.heavy_memory_mib {
+        let booked = windows::memory_reservation(&me, budget, &policy);
+        if booked > 0 && me.expected_memory_mib == Some(booked) && booked != me.memory_mib {
+            eprintln!(
+                "[tm window] books {booked} MiB of memory, from what earlier runs of this job needed"
+            );
+        } else if booked > 0 && me.memory_mib == 0 {
+            eprintln!(
+                "[tm window] default memory reservation: {booked} MiB; set the job's reservation with tm run --param memory_mib=MIB"
+            );
+        }
     }
     if beside_idle {
         eprintln!(
@@ -1772,6 +2013,7 @@ fn run_in_window_terms(
             launcher,
             handoff.is_some(),
             wait_deadline,
+            signals,
         )
     })();
     // the command's own outcome stands: a gate starved past its wait leaves this grant to the next
@@ -1785,26 +2027,37 @@ fn run_in_window_terms(
     result
 }
 
-/// terminal evidence for a request that timed out before admission: the queue
-/// wait is real time, but nothing was admitted and nothing executed, so a
-/// detached reader must not attribute the elapsed to the command.
-fn timeout_phase_line(kind: WindowKind, queued: Duration) -> String {
-    format!(
-        "[tm window] {} not admitted: queued {}s, command never started",
-        kind.as_str(),
-        queued.as_secs()
-    )
-}
+const RED_QUEUE: Duration = Duration::from_secs(5 * 60);
+const RED_WALL: Duration = Duration::from_secs(20 * 60);
 
-/// terminal evidence for a granted window: the queue wait and the command's
-/// own run as separate whole seconds, never one mixed elapsed.
-fn release_phase_line(kind: WindowKind, queued: Duration, ran: Duration) -> String {
-    format!(
-        "[tm window] {} window released: queued {}s, command ran {}s",
-        kind.as_str(),
-        queued.as_secs(),
-        ran.as_secs()
-    )
+fn report_window_timing(kind: WindowKind, queued: Duration, ran: Option<Duration>) {
+    let wall = queued + ran.unwrap_or_default();
+    let over = match (queued > RED_QUEUE, wall > RED_WALL) {
+        (true, true) => " (queue over 5m, wall over 20m)",
+        (true, false) => " (queue over 5m)",
+        (false, true) => " (wall over 20m)",
+        (false, false) => "",
+    };
+    let kind = kind.as_str();
+    match ran {
+        Some(ran) => eprintln!(
+            "[tm window] {kind} window released: queued {}s, command ran {}s, wall {}s{over}",
+            queued.as_secs(),
+            ran.as_secs(),
+            wall.as_secs(),
+        ),
+        None => eprintln!(
+            "[tm window] {kind} not admitted: queued {}s, command never started{over}",
+            queued.as_secs()
+        ),
+    }
+    if !over.is_empty() && std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
+        eprintln!(
+            "::warning::[iteration] tm {kind} window wall {}ms, queue {}ms{over}",
+            wall.as_millis(),
+            queued.as_millis(),
+        );
+    }
 }
 
 /// terminal evidence for a grant whose child never spawned: admitted, but the
@@ -2110,34 +2363,91 @@ fn mac_route(
     Ok(Ok(routed))
 }
 
-/// a JOBS equal to the inherited cpu budget came from that budget, not the caller.
-fn caller_jobs() -> bool {
-    std::env::var_os("JOBS")
-        .is_some_and(|jobs| Some(&jobs) != std::env::var_os("TM_EXEC_CPU_CORES").as_ref())
+const RUNTIME_THREAD_BUDGET_VARS: &[&str] = &[
+    "JOBS",
+    "GOMAXPROCS",
+    "RAYON_NUM_THREADS",
+    "TOKIO_WORKER_THREADS",
+];
+
+/// a budget variable equal to the inherited cpu budget came from that budget, not the caller.
+fn caller_budget_var(name: &str) -> bool {
+    std::env::var_os(name)
+        .is_some_and(|val| Some(&val) != std::env::var_os("TM_EXEC_CPU_CORES").as_ref())
 }
 
-/// an agent shell's scope holds a plain command to the shell's default budget;
-/// a heavy grant runs in its own scope in the same slice, held to its cores.
 #[cfg(not(target_os = "macos"))]
-fn agent_shell_quota(kind: WindowKind, cores: u32) -> Option<Vec<String>> {
-    let cgroup = std::fs::read_to_string("/proc/self/cgroup").ok()?;
-    (kind == WindowKind::Heavy && cores > 0 && cgroup.contains("/app-tmremote.slice/")).then(|| {
-        [
-            "--user",
-            "--scope",
-            "--quiet",
-            "--collect",
-            "--expand-environment=no",
-            "--slice=app-tmremote.slice",
-            "-p",
-            "MemorySwapMax=0",
-            "-p",
-        ]
-        .iter()
-        .map(|arg| arg.to_string())
-        .chain([format!("CPUQuota={}%", u64::from(cores) * 100)])
-        .collect()
-    })
+fn agent_scope(pid: u32) -> Option<PathBuf> {
+    let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    let path = cgroup.lines().find_map(|line| line.strip_prefix("0::/"))?;
+    let (parent, scope) = path.split_once("/app-tmremote.slice/")?;
+    let unit = scope.split('/').next()?;
+    Some(format!("/sys/fs/cgroup/{parent}/app-tmremote.slice/{unit}").into())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn agent_slice_wait(
+    state: &windows::WindowState,
+    me: &WindowEntry,
+    policy: &crate::config_engine::MachinePolicy,
+) -> Option<String> {
+    let budget = policy.heavy_memory_mib.unwrap_or_default();
+    let requested = windows::memory_reservation(me, budget, policy);
+    if requested == 0 {
+        return None;
+    }
+    let scope = agent_scope(me.holder_pid)?;
+    let slice = scope.parent()?;
+    let bytes = |path: PathBuf| {
+        std::fs::read_to_string(path)
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()
+    };
+    let limit = ["memory.high", "memory.max"]
+        .into_iter()
+        .filter_map(|file| bytes(slice.join(file)))
+        .min()?;
+    // reserve each grant's full peak until it moves to its own scope,
+    // then only the part not already charged to memory.current.
+    let mut reserved = 0u64;
+    for grant in &state.grants {
+        if grant.id == me.id || me.successor_of.as_ref() == Some(&grant.id) {
+            continue;
+        }
+        let peak = windows::memory_reservation(grant, budget, policy);
+        if peak == 0 {
+            continue;
+        }
+        let Some(holder) =
+            agent_scope(grant.holder_pid).filter(|path| path.parent() == Some(slice))
+        else {
+            continue;
+        };
+        let used = grant
+            .pgid
+            .and_then(agent_scope)
+            .filter(|path| path != &holder && path.parent() == Some(slice))
+            .and_then(|path| bytes(path.join("memory.current")))
+            .unwrap_or_default();
+        reserved = reserved.saturating_add(peak.saturating_sub(used >> 20));
+    }
+    let current = bytes(slice.join("memory.current"))?;
+    let free = (limit.saturating_sub(current) >> 20).saturating_sub(reserved);
+    (requested > free).then(|| format!(
+        "agent slice has {free} MiB free after {reserved} MiB outstanding, under the {requested} MiB requested"
+    ))
+}
+
+/// oom kills in the agent shell slice, which counts every scope inside it; a
+/// grant's own scope is gone by the time its command has exited.
+#[cfg(not(target_os = "macos"))]
+fn agent_slice_oom_kills(slice: &Path) -> Option<u64> {
+    std::fs::read_to_string(slice.join("memory.events"))
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("oom_kill ")?.trim().parse().ok())
 }
 
 /// a heavy grant inside a delegated ci runner service runs in its own leaf beside the
@@ -2159,12 +2469,14 @@ fn runner_grant_leaf(kind: WindowKind, cores: u32, id: &str) -> Result<Option<Ru
     }
     let cgroup = std::fs::read_to_string("/proc/self/cgroup")?;
     let Some(service) = cgroup.lines().find_map(|line| {
-        let path = line.strip_prefix("0::/system.slice/actions.runner.")?;
-        let end = path.find(".service/")? + ".service".len();
-        Some(format!(
-            "/sys/fs/cgroup/system.slice/actions.runner.{}",
-            &path[..end]
-        ))
+        let (slice, unit) = line.strip_prefix("0::/")?.split_once('/')?;
+        // never move a job out of a memory-bounded child scope.
+        let service = unit.strip_suffix("/runner")?;
+        (matches!(slice, "system.slice" | "runners.slice")
+            && !service.contains('/')
+            && service.starts_with("actions.runner.")
+            && service.ends_with(".service"))
+        .then(|| format!("/sys/fs/cgroup/{slice}/{service}"))
     }) else {
         return Ok(None);
     };
@@ -2172,6 +2484,16 @@ fn runner_grant_leaf(kind: WindowKind, cores: u32, id: &str) -> Result<Option<Ru
     let controllers = std::fs::read_to_string(format!("{service}/cgroup.subtree_control"))?;
     if !controllers.split_whitespace().any(|name| name == "cpu") {
         return Ok(None);
+    }
+    // a killed holder, or one whose command outlived it, never removed its leaf.
+    for entry in std::fs::read_dir(&service).into_iter().flatten().flatten() {
+        let holder = entry.file_name().to_str().and_then(|name| {
+            let (pid, _) = name.strip_prefix("tm-window-")?.split_once('-')?;
+            pid.parse().ok()
+        });
+        if holder.is_some_and(|pid| !crate::governor::pid_alive(pid)) {
+            let _ = std::fs::remove_dir(entry.path());
+        }
     }
     let leaf = RunnerLeaf(format!("{service}/tm-window-{id}").into());
     std::fs::create_dir(&leaf.0)?;
@@ -2369,7 +2691,8 @@ fn local_heavy_environment(
     if kind == WindowKind::Heavy && local {
         Ok(crate::config_engine::runtime_global_engine()?
             .windows
-            .local_heavy_environment)
+            .local_heavy_environment
+            .clone())
     } else {
         Ok(Default::default())
     }
@@ -2405,6 +2728,7 @@ fn run_command(
     launcher: Option<libc::pid_t>,
     handed_off: bool,
     wait_deadline: Option<u64>,
+    mut signals: signal_hook::iterator::Signals,
 ) -> Result<i32> {
     let mut deadline = max
         .map(|lease| {
@@ -2428,7 +2752,7 @@ fn run_command(
         }
         None => command,
     };
-    let mut release = (kind == WindowKind::Heavy && !me.borrowed_quiet)
+    let mut release = (!me.borrowed_quiet)
         .then(|| phase_release::Listener::bind(me))
         .transpose()?;
     let mut phase_released = false;
@@ -2440,6 +2764,9 @@ fn run_command(
         );
         return Ok(124);
     }
+    if let Some(signal) = signals.pending().next() {
+        return Ok(128 + signal);
+    }
     // the shell execs and then waits. a blocking pre_exec never reaches exec,
     // so Command::spawn waits forever and the parent never releases the pipe.
     // the fork watch arms on the shell pid before the real command runs.
@@ -2450,17 +2777,42 @@ fn run_command(
         terminal.restore.is_some(),
     );
     #[cfg(not(target_os = "macos"))]
-    let mut child = match agent_shell_quota(kind, me.cores) {
-        Some(quota) => {
-            let mut child = std::process::Command::new("systemd-run");
-            child.args(quota).arg("--").args(command);
-            child
+    let memory_max_mib = profile_of(me)
+        .and_then(|profile| profile.narrow_memory_max_mib)
+        .filter(|_| me.memory_mib == 0 && windows::light_heavy(me))
+        .map(std::num::NonZeroU64::get);
+    #[cfg(not(target_os = "macos"))]
+    let agent = agent_scope(me.holder_pid);
+    #[cfg(not(target_os = "macos"))]
+    let oom_kills = || agent.as_deref()?.parent().and_then(agent_slice_oom_kills);
+    #[cfg(not(target_os = "macos"))]
+    let oom_kills_before = memory_max_mib.and_then(|_| oom_kills());
+    // a heavy agent grant runs beside the original shell, with its own CPU budget.
+    #[cfg(not(target_os = "macos"))]
+    let mut child = if kind == WindowKind::Heavy && me.cores > 0 && agent.is_some() {
+        let mut child = std::process::Command::new("systemd-run");
+        child
+            .args([
+                "--user",
+                "--scope",
+                "--quiet",
+                "--collect",
+                "--expand-environment=no",
+                "--slice=app-tmremote.slice",
+                "-p",
+                "MemorySwapMax=0",
+                "-p",
+            ])
+            .arg(format!("CPUQuota={}%", u64::from(me.cores) * 100));
+        if let Some(mib) = memory_max_mib {
+            child.arg("-p").arg(format!("MemoryMax={mib}M"));
         }
-        None => {
-            let mut child = std::process::Command::new(&command[0]);
-            child.args(&command[1..]);
-            child
-        }
+        child.arg("--").args(command);
+        child
+    } else {
+        let mut child = std::process::Command::new(&command[0]);
+        child.args(&command[1..]);
+        child
     };
     #[cfg(not(target_os = "macos"))]
     let _runner_leaf = match runner_grant_leaf(kind, me.cores, &me.id)? {
@@ -2499,8 +2851,9 @@ fn run_command(
             }
         }
     }
+    // landing and release work keeps the default: niced, its granted cores go to any plain command.
     #[cfg(target_os = "macos")]
-    if kind == WindowKind::Heavy {
+    if kind == WindowKind::Heavy && me.priority < UNNICED_PRIORITY {
         // lower scheduling priority is inherited; excess CPU reserves later capacity.
         unsafe {
             child.pre_exec(|| {
@@ -2544,12 +2897,14 @@ fn run_command(
     });
     apply_window_env(&mut child, kind, data_dir, &environment);
     if kind == WindowKind::Heavy {
-        child.env("TM_EXEC_CPU_CORES", me.cores.to_string());
-        // builds that read only JOBS take the grant, as tm exec and mac admission export it;
-        // a caller that set its own JOBS keeps it
-        if !caller_jobs() {
-            child.env("JOBS", me.cores.to_string());
+        let cores = me.cores.to_string();
+        // builds and Go/Rust runtimes inherit the grant unless the caller set its own value
+        for var in RUNTIME_THREAD_BUDGET_VARS {
+            if !caller_budget_var(var) {
+                child.env(var, &cores);
+            }
         }
+        child.env("TM_EXEC_CPU_CORES", cores);
     }
     child.env("TM_WINDOW_GRANT", &me.id);
     if me.independent.is_some() {
@@ -2568,7 +2923,10 @@ fn run_command(
             .granted_ms
             .expect("admitted window")
             .saturating_add(lease_ms);
-        let deadline = if me.independent.is_some() || handed_off {
+        let deadline = if me.independent.is_some()
+            || handed_off
+            || windows::ancestor_released_quiet(std::process::id())?
+        {
             deadline
         } else {
             std::env::var("TM_WINDOW_DEADLINE_MS")
@@ -2641,8 +2999,7 @@ fn run_command(
     } else {
         crate::pty::PROCESS_GROUP_GRACE
     };
-    let mut signal_watch = None;
-    let stop_signal = Arc::new(std::sync::atomic::AtomicI32::new(0));
+    let mut stop_signal = libc::SIGTERM;
     #[cfg(target_os = "macos")]
     let mut budget = None;
     let mut deadline_exhausted = false;
@@ -2661,7 +3018,6 @@ fn run_command(
             Ok(())
         })??;
 
-        signal_watch = Some(watch_stop_signal(Arc::clone(&stop_signal))?);
         if me.independent.is_some() {
             let started =
                 child_start_ms.context("independent command kernel identity unreadable")?;
@@ -2684,12 +3040,23 @@ fn run_command(
             // safety: closing the write end lets the enrolled shell exec the command.
             unsafe { libc::close(writer) };
         }
+        if queued >= Duration::from_secs(1) {
+            eprintln!(
+                "[tm window] {} granted after {}s; the command is running now",
+                kind.as_str(),
+                queued.as_secs()
+            );
+        }
         #[cfg(target_os = "macos")]
         {
             budget = (kind == WindowKind::Heavy)
                 .then(|| cpu::Budget::new(pgid, me.cores.max(1), Arc::clone(&anchored)));
         }
+        #[cfg(target_os = "macos")]
+        let (mut members, mut members_published) = (Vec::new(), None);
         let mut forks_seen = 0;
+        let mut exit_event = crate::process_exit::subscribe(child.id()).ok().flatten();
+        let mut exited = false;
         #[cfg(not(target_os = "macos"))]
         let mut last_census = Instant::now()
             .checked_sub(Duration::from_secs(1))
@@ -2736,7 +3103,14 @@ fn run_command(
                 if let Some(handoff) = released {
                     #[cfg(target_os = "macos")]
                     budget.take();
+                    // the measurement is over: stop sampling noise and return other jobs their priority.
+                    quiet_monitor = None;
+                    // --max bounds the exclusive hold, which ends here.
+                    if kind == WindowKind::Quiet {
+                        deadline = None;
+                    }
                     phase_released = true;
+                    report_window_timing(kind, queued, Some(command_started.elapsed()));
                     if handoff {
                         deadline = None;
                         eprintln!(
@@ -2744,7 +3118,8 @@ fn run_command(
                         );
                     } else {
                         eprintln!(
-                            "[tm window] heavy phase released; command and descendant cleanup continue"
+                            "[tm window] {} phase released; command and descendant cleanup continue",
+                            kind.as_str()
                         );
                     }
                     let _ = reply.write_all(if handoff {
@@ -2757,7 +3132,8 @@ fn run_command(
                     let _ = reply.write_all(b"refused\n");
                 }
             }
-            if stop_signal.load(std::sync::atomic::Ordering::Acquire) != 0 {
+            if let Some(signal) = signals.pending().next() {
+                stop_signal = signal;
                 eprintln!("[tm window] stop signal received; ending the command");
                 break Ok(None);
             }
@@ -2816,6 +3192,22 @@ fn run_command(
             if let Some(budget) = budget.as_mut() {
                 // accounting failures take the same teardown as every other error.
                 budget.tick(watch.is_running())?;
+                // other jobs' samples follow the holder and its group, so name each new descendant that left both. a busy gate is tried again next tick.
+                if !me.borrowed_quiet
+                    && members_published
+                        .is_none_or(|at: Instant| at.elapsed() >= cpu::MEMBERS_INTERVAL)
+                    && budget.detached.iter().any(|key| !members.contains(key))
+                    && windows::try_gate(Duration::ZERO, |state| {
+                        if let Some(grant) = state.grants.iter_mut().find(|grant| grant.id == me.id)
+                        {
+                            grant.members.clone_from(&budget.detached);
+                        }
+                    })?
+                    .is_some()
+                {
+                    members.clone_from(&budget.detached);
+                    members_published = Some(Instant::now());
+                }
             }
             // macOS records forks from kevent. this census is the linux backstop;
             // on macOS it can block in a vnode read and never reach the timeout.
@@ -2824,7 +3216,15 @@ fn run_command(
                 sample(&anchored);
                 last_census = Instant::now();
             }
-            std::thread::sleep(Duration::from_millis(100));
+            // the exit event ends a tick early; macos can deliver it before waitpid can reap the child.
+            let tick = Duration::from_millis(if exited { 1 } else { 100 });
+            match exit_event.as_ref().filter(|_| !exited) {
+                Some(event) => match crate::process_exit::wait_event(event, Some(tick)) {
+                    Ok(fired) => exited = fired,
+                    Err(_) => exit_event = None,
+                },
+                None => std::thread::sleep(tick),
+            }
         }
     })();
     #[cfg(target_os = "macos")]
@@ -2847,15 +3247,11 @@ fn run_command(
         .iter()
         .map(|(&pid, &start)| (pid, start))
         .collect();
-    let signal = match stop_signal.load(std::sync::atomic::Ordering::Acquire) {
-        0 => libc::SIGTERM,
-        signal => signal,
-    };
     let descendants_settled = crate::pty::end_window_descendants(
         std::process::id(),
         pgid,
         &starts,
-        signal,
+        stop_signal,
         cleanup_grace,
     );
     let status = child.wait();
@@ -2867,14 +3263,11 @@ fn run_command(
         unsafe { libc::close(writer) };
     }
     let ran = command_started.elapsed();
-    if let Some(watch) = signal_watch {
-        watch.close();
-    }
     drop(terminal);
     if phase_released {
         eprintln!("[tm window] command ended after phase release");
     } else {
-        eprintln!("{}", release_phase_line(kind, queued, ran));
+        report_window_timing(kind, queued, Some(ran));
     }
     #[cfg(not(target_os = "macos"))]
     let debt: Option<f64> = None;
@@ -2895,6 +3288,16 @@ fn run_command(
     let code = status
         .code()
         .unwrap_or_else(|| 128 + status.signal().unwrap_or(0));
+    #[cfg(not(target_os = "macos"))]
+    // systemd stops the rest of a scope with SIGTERM once the kernel kills one of its processes.
+    if matches!(code - 128, libc::SIGKILL | libc::SIGTERM)
+        && let (Some(limit), Some(before)) = (memory_max_mib, oom_kills_before)
+        && oom_kills().is_some_and(|kills| kills > before)
+    {
+        eprintln!(
+            "[tm window] the command was killed at the {limit} MiB memory limit of a narrow window that names no memory; reserve what it needs with tm run --param memory_mib=MIB"
+        );
+    }
     // a successful TERM handler still ran past the window's execution limit.
     // preserve existing nonzero child and signal outcomes after teardown.
     let code = if deadline_exhausted && code == 0 {
@@ -2907,27 +3310,6 @@ fn run_command(
         code
     };
     Ok(code)
-}
-
-/// let the shared teardown deliver the signal once to each owned process.
-fn watch_stop_signal(
-    stop_signal: Arc<std::sync::atomic::AtomicI32>,
-) -> Result<signal_hook::iterator::Handle> {
-    use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGTERM};
-    let mut signals = signal_hook::iterator::Signals::new([SIGINT, SIGTERM, SIGHUP])
-        .context("watching window termination signals")?;
-    let handle = signals.handle();
-    std::thread::spawn(move || {
-        for signal in signals.forever() {
-            let _ = stop_signal.compare_exchange(
-                0,
-                signal,
-                std::sync::atomic::Ordering::Release,
-                std::sync::atomic::Ordering::Relaxed,
-            );
-        }
-    });
-    Ok(handle)
 }
 
 /// A command in a background process group that reads the terminal is
@@ -2990,6 +3372,9 @@ struct WindowVerdict {
     tier: u32,
     minimum_free_disk_gib: f64,
     minimum_home_free_disk_gib: f64,
+    /// free space on HOME's volume in the load sample admission reads; absent when the host reported none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    home_free_disk_gib: Option<f64>,
     /// cores a heavy window here would grant now; admitted local work ranks first.
     score: Option<f64>,
     reason: String,
@@ -3000,10 +3385,64 @@ struct WindowVerdict {
     #[serde(skip_serializing_if = "Option::is_none")]
     queued_priority: Option<i64>,
     /// healthy busy quiet host eligible for `--pool ... --window quiet --wait`
-    /// FIFO queueing when no host in the pool is immediately free: `(queue_tier, cpu_idle)`
-    /// where tier 0 has a running quiet window with no waiter yet and tier 1 already has a waiter.
+    /// FIFO queueing when no host in the pool is immediately free: `(waiting quiet requests, cpu_idle)`.
     #[serde(skip)]
-    quiet_queue_rank: Option<(u8, f64)>,
+    quiet_queue_rank: Option<(u32, f64)>,
+}
+
+fn check_queue(
+    load: &crate::machine::MachineLoad,
+    decision: &crate::window_policy::Decision,
+    policy: &crate::config_engine::MachinePolicy,
+    settings: &crate::config_engine::WindowsSettings,
+    need: &PlaceNeed,
+    requested: u32,
+    now_ms: u64,
+) -> Result<crate::window_policy::AdmitHeavyDecision> {
+    let windows = load.windows.as_ref().context("missing window summary")?;
+    let queue = windows
+        .heavy_queue
+        .as_ref()
+        .context("missing heavy queue")?;
+    let reading = crate::admission::Reading::of(load);
+    use crate::window_policy::{AdmitHeavyEntry, AdmitHeavyMeasured, AdmitHeavyState};
+    let state = AdmitHeavyState {
+        queue,
+        policy: windows::admission_policy(
+            policy,
+            settings.idle_heavy_lend_ms,
+            settings.idle_heavy_sample_ms,
+            windows.heavy_admission_counts.map(|c| c.live_agents),
+        ),
+        measured: AdmitHeavyMeasured {
+            now_ms,
+            cores: load.cores,
+            governor_paused_jobs: windows.governor_paused_jobs,
+            recovery_idle_percent: decision.governor_recovery_idle_percent.unwrap_or_default(),
+            cpu_idle_percent: reading.cpu_idle_percent,
+            free_disk_gib: reading.free_disk_gib,
+            free_disk_volume: None,
+            home_free_disk_gib: reading.home_free_disk_gib,
+            home_free_disk_volume: None,
+            external_disk_used_percent: reading.external_disk_used_percent,
+            memory_pressure: reading.memory_pressure,
+            memory_available_bytes: reading.memory_available_bytes,
+            console_aqua: None,
+            host_admission: decision.host_admission(),
+        },
+    };
+    let probe = AdmitHeavyEntry {
+        cores: requested,
+        narrow: need.narrow,
+        movable: true,
+        since_ms: now_ms,
+        priority: need
+            .priority
+            .unwrap_or_else(|| default_heavy_priority(requested, policy)),
+        memory_mib: need.memory_mib,
+        ..AdmitHeavyEntry::probe()
+    };
+    crate::window_policy::admit_heavy(&state, probe)
 }
 
 /// rank fresh fleet observations using the same resource floors as the local gate.
@@ -3019,31 +3458,52 @@ fn rank_windows<'a>(
         &'a crate::window_policy::Decision,
     ),
     now_ms: u64,
-    quiet_ceiling_ms: u64,
+    settings: &crate::config_engine::WindowsSettings,
 ) -> Vec<WindowVerdict> {
     let heavy = kind == WindowKind::Heavy;
-    let requested = (need.cores.ceil() as u32).max(1);
     let mut verdicts: Vec<_> = machines
         .iter()
         .map(|machine| {
             let local = machine.machine_id == local_id;
             let (policy, decision) = machine_terms(machine);
-            let minimum_free_disk_gib = policy.minimum_free_disk_gib.max(need.min_free_disk_gib);
+            let requested = if need.cores > 0.0 {
+                (need.cores.ceil() as u32).max(1)
+            } else {
+                decision.default_cores(need.narrow)
+            };
+            let minimum_free_disk_gib = if heavy {
+                policy.heavy_start_free_disk_gib()
+            } else {
+                policy.minimum_free_disk_gib
+            }
+            .max(need.min_free_disk_gib);
             let minimum_home_free_disk_gib = policy
                 .minimum_home_free_disk_gib
                 .max(need.min_home_free_disk_gib);
             let load = machine.load.as_ref();
-            let windows = load.and_then(|load| load.windows);
+            let windows = load.and_then(|load| load.windows.as_ref());
+            let home_free_disk_gib =
+                load.and_then(|load| crate::admission::Reading::of(load).home_free_disk_gib);
             let queued_priority = windows
                 .filter(|windows| heavy && windows.heavy_waiting > 0)
                 .map(|windows| windows.heavy_waiting_priority.unwrap_or(i64::MAX));
+            // the profiling pool keeps a dedicated clock and lends its recording Mac between takes.
+            let quiet_tier = u32::from(
+                !heavy && need.pooled && policy.pool.as_deref() == Some("profiling")
+                    && policy.measures_only() == need.needs_agent_screen_recording,
+            );
             let verdict = |disposition, score, reason| WindowVerdict {
                 disposition,
                 label: machine.label.clone(),
                 local,
-                tier: if heavy { policy.heavy_tier } else { 1 },
+                tier: if heavy {
+                    policy.heavy_tier.saturating_add(decision.heavy_tier)
+                } else {
+                    1 + quiet_tier
+                },
                 minimum_free_disk_gib,
                 minimum_home_free_disk_gib,
+                home_free_disk_gib,
                 score,
                 reason,
                 queued_priority,
@@ -3062,6 +3522,12 @@ fn rank_windows<'a>(
             }
             let mut lending_ms = None;
             if heavy {
+                // a restarting daemon reports no windows, so its settings answer too
+                if policy.heavy_windows == 0
+                    || windows.is_some_and(|windows| windows.heavy_slots == Some(0))
+                {
+                    return never("this machine takes no heavy windows".into());
+                }
                 if let Some(lending) = policy.quiet_lending {
                     let Some(lease) = need.max_ms else {
                         return never("this timing host lends only to jobs with --max".into());
@@ -3097,7 +3563,7 @@ fn rank_windows<'a>(
                 && let Some(requested_ms) = need.max_ms
                 && let Some(limit_ms) = windows::exclusive_limit(
                     need.quiet_profile_max_ms.or(policy.quiet_max_ms),
-                    quiet_ceiling_ms,
+                    settings.quiet_max_ms,
                 )
                 && requested_ms > limit_ms
             {
@@ -3118,11 +3584,10 @@ fn rank_windows<'a>(
                 }
             }
             if heavy {
-                if u64::from(requested) > load.cores {
-                    return never(format!("{requested} cores requested, over the machine's {}", load.cores));
-                }
-                if windows.is_some_and(|windows| windows.heavy_slots == Some(0)) {
-                    return never("this machine takes no heavy windows".into());
+                let idle_floor = decision.idle_floor(need.narrow);
+                let limit = crate::admission::max_request_cores(load.cores, idle_floor);
+                if u64::from(requested) > limit {
+                    return never(format!("{requested} cores requested, over the {limit} this machine can schedule with its {idle_floor:.0}% idle floor (of {} cores)", load.cores));
                 }
             }
             if load
@@ -3152,9 +3617,13 @@ fn rank_windows<'a>(
             let reading = crate::admission::Reading::of(load);
             let idle = load.cpu_idle_percent.filter(|idle| idle.is_finite());
             if heavy {
-                if let Some(reason) =
-                    windows::heavy_limit_blocker(policy, windows.heavy_admission_counts, need.narrow)
-                        .or_else(|| windows.heavy_blocker_at(now_ms))
+                if let Some(reason) = windows::heavy_limit_blocker(
+                    policy,
+                    windows.heavy_admission_counts,
+                    need.narrow,
+                    false,
+                )
+                .or_else(|| windows.heavy_blocker_at(now_ms))
                 {
                     return wait(reason);
                 }
@@ -3163,30 +3632,79 @@ fn rank_windows<'a>(
                 {
                     return wait("the quiet queue has not been idle long enough to lend this host".into());
                 }
-                if windows.heavy_memory_full {
+                if windows.heavy_queue.is_none() && windows.heavy_memory_full {
                     return wait("held heavy windows reserve its heavy memory budget".into());
+                }
+                if windows.heavy_queue.is_none() && let Some(free) = windows.heavy_free_memory_mib
+                    && need.memory_mib > free
+                {
+                    return wait(format!(
+                        "{free} MiB of its heavy memory budget left after held and queued requests, under the {} MiB requested",
+                        need.memory_mib
+                    ));
                 }
                 let Some(idle) = idle else {
                     return wait("CPU idle sample is missing".into());
                 };
+                let base = crate::placement::machine_floors(policy, "heavy-work");
                 let floors = crate::admission::Floors {
                     idle_percent: decision.idle_floor(need.narrow),
                     free_disk_gib: minimum_free_disk_gib,
                     home_free_disk_gib: minimum_home_free_disk_gib,
-                    ..crate::placement::machine_floors(policy, "heavy-work")
+                    available_memory_mib: if base.available_memory_mib == 0 {
+                        0
+                    } else {
+                        base.available_memory_mib.saturating_add(need.memory_mib)
+                    },
+                    ..base
                 };
-                let capacity = crate::admission::Capacity {
+                let mut capacity = crate::admission::Capacity {
                     total_cores: load.cores,
-                    held_cores: windows.heavy_reserved_cores.saturating_add(windows.heavy_waiting_cores),
+                    held_cores: windows.heavy_reserved_cores,
                     requested_cores: requested,
                 };
+                if windows.heavy_queue.is_none() {
+                    capacity.held_cores = capacity.held_cores.saturating_add(windows.heavy_waiting_cores);
+                }
                 if let Some(reason) = crate::admission::heavy_blocker(reading, floors, capacity) {
                     return wait(reason);
                 }
-                if let Some(reason) = decision.wait() {
-                    return wait(reason.to_owned());
+                let mut cores = crate::admission::available_cores(idle, floors, capacity);
+                if windows.heavy_queue.is_some() {
+                    use crate::window_policy::AdmitHeavyVerdict;
+                    match check_queue(load, decision, policy, settings, need, requested, now_ms) {
+                        Ok(reply) if reply.decision == AdmitHeavyVerdict::Allow => {
+                            // a wider job may lose its priority or block a waiting job's next turn.
+                            cores = cores.min(f64::from(requested));
+                        }
+                        Ok(reply) if reply.decision == AdmitHeavyVerdict::Refuse => return never(reply.reason),
+                        Ok(reply) => return wait(reply.reason),
+                        Err(error) => return wait(format!("could not check the heavy queue: {error}")),
+                    }
                 }
-                let cores = crate::admission::available_cores(idle, floors, capacity);
+                if !need.narrow {
+                    let reported = windows.heavy_hold.as_ref().filter(|_| !local);
+                    for hold in reported.into_iter().chain(decision.heavy_hold().as_ref()) {
+                        // callers size the actual build from the score. a small probe's
+                        // default priority does not carry over to a wider build.
+                        let mut limit = hold.pass_cores.unwrap_or(0);
+                        if let Some(min) = hold.pass_priority {
+                            if need.priority.unwrap_or(HEAVY_PRIORITY) >= min {
+                                continue;
+                            }
+                            if need.priority.is_none()
+                                && let Some(narrow) = policy.exec_narrow_cores
+                                && default_heavy_priority(narrow.get(), policy) >= min
+                            {
+                                limit = limit.max(narrow.get());
+                            }
+                        }
+                        if requested > limit {
+                            return wait(hold.reason.clone());
+                        }
+                        cores = cores.min(f64::from(limit));
+                    }
+                }
                 return verdict(
                     Disposition::Admit,
                     Some(cores),
@@ -3202,6 +3720,7 @@ fn rank_windows<'a>(
             let floors = crate::admission::Floors {
                 free_disk_gib: 0.0,
                 home_free_disk_gib: minimum_home_free_disk_gib,
+                max_external_disk_used_percent: 0.0,
                 ..crate::placement::machine_floors(policy, "quiet-work")
             };
             if let Some(reason) = crate::admission::blocker(reading, floors) {
@@ -3209,19 +3728,20 @@ fn rank_windows<'a>(
             }
             let idle = idle.unwrap_or(0.0);
             if windows.quiet || windows.quiet_waiting {
-                let (tier, reason) = if windows.quiet_waiting {
-                    (1, "a quiet request is already waiting")
-                } else {
-                    (0, "a quiet window is running")
-                };
+                // an older binary reports that requests wait but not how many.
+                let queued = windows.quiet_queued.max(u32::from(windows.quiet_waiting));
                 return WindowVerdict {
-                    quiet_queue_rank: Some((tier, idle)),
-                    ..wait(reason.into())
+                    quiet_queue_rank: Some((queued, idle)),
+                    ..wait(if queued > 0 {
+                        format!("{queued} quiet request(s) already waiting")
+                    } else {
+                        "a quiet window is running".into()
+                    })
                 };
             }
             if windows.heavy_held == 0 && windows.heavy_waiting == 0 {
                 WindowVerdict {
-                    tier: 0,
+                    tier: quiet_tier,
                     ..verdict(Disposition::Admit, Some(idle), format!("free for quiet work now ({idle:.0}% CPU idle)"))
                 }
             } else {
@@ -3258,6 +3778,102 @@ fn rank_windows<'a>(
     verdicts
 }
 
+// only after the request has left the queue. a capacity sample cannot tell us
+// whether another checkout has the caller's inputs or warm caches.
+fn suggest_capacity(
+    local_id: &str,
+    placement: tm_policy::WindowCommandPlacement,
+    me: &WindowEntry,
+    priority: Option<i32>,
+) {
+    let mac = match placement {
+        tm_policy::WindowCommandPlacement::Portable => false,
+        tm_policy::WindowCommandPlacement::Mac => true,
+        _ => return,
+    };
+    let need = PlaceNeed {
+        cores: f64::from(me.cores),
+        priority,
+        memory_mib: me.memory_mib,
+        max_ms: me.lease_ms,
+        narrow: windows::light_heavy(me),
+        gpu: mac,
+        ..Default::default()
+    };
+    let ranked = crate::commands::network::daemon_fleet_state_with_timeout(Some(POLL)).and_then(
+        |snapshot| {
+            let verdicts = rank_window(&snapshot, WindowKind::Heavy, local_id, &need)?;
+            Ok((snapshot, verdicts))
+        },
+    );
+    let Ok((snapshot, verdicts)) = ranked else {
+        eprintln!("[tm window] could not verify capacity on other hosts");
+        return;
+    };
+    // another builder may have no memory history for this job.
+    let request = WindowEntry {
+        expected_memory_mib: None,
+        ..me.clone()
+    };
+    let hosts = verdicts
+        .into_iter()
+        .filter(|v| !v.local && v.disposition == Disposition::Admit && v.queued_priority.is_none())
+        .filter_map(|verdict| {
+            let host = snapshot
+                .machines
+                .iter()
+                .find(|m| m.label == verdict.label)?;
+            let load = host.load.as_ref()?;
+            let windows = load.windows.as_ref()?;
+            let policy = &snapshot.policies[&host.machine_id].machine;
+            if windows.quiet_waiting || (mac && load.operating_system.as_deref() != Some("macos")) {
+                return None;
+            }
+            if let Some(budget) = policy.heavy_memory_mib
+                && windows::memory_reservation(&request, budget, policy)
+                    > windows.heavy_free_memory_mib?
+            {
+                return None;
+            }
+            Some(verdict.label)
+        })
+        .take(3)
+        .collect::<Vec<_>>();
+    if hosts.is_empty() {
+        eprintln!("[tm window] no other host reports enough unqueued capacity for this request");
+    } else {
+        eprintln!(
+            "[tm window] {}-core capacity without a queue on {}. Choose another host only if its checkout has the inputs and setup costs less than waiting.",
+            me.cores,
+            hosts.join(", ")
+        );
+    }
+}
+
+/// the Mac other than this one where heavy work starts soonest, ranked exactly as `tm machine
+/// place` ranks it: its label and the cores it admits now.
+pub(crate) fn best_heavy_mac(
+    snapshot: &crate::fleet_state::FleetState,
+    local_id: &str,
+) -> Result<Option<(String, f64)>> {
+    Ok(
+        rank_window(snapshot, WindowKind::Heavy, local_id, &PlaceNeed::default())?
+            .into_iter()
+            .filter(|verdict| !verdict.local && verdict.disposition == Disposition::Admit)
+            .find(|verdict| {
+                snapshot.machines.iter().any(|machine| {
+                    machine.label == verdict.label
+                        && machine
+                            .load
+                            .as_ref()
+                            .and_then(|load| load.operating_system.as_deref())
+                            == Some("macos")
+                })
+            })
+            .and_then(|verdict| Some((verdict.label, verdict.score?))),
+    )
+}
+
 fn rank_window(
     snapshot: &crate::fleet_state::FleetState,
     window: WindowKind,
@@ -3283,7 +3899,7 @@ fn rank_window(
             (&snapshot.policies[id].machine, &decisions[id])
         },
         snapshot.observed_at_ms,
-        engine.windows.quiet_max_ms,
+        &engine.windows,
     ))
 }
 
@@ -3292,6 +3908,12 @@ pub(crate) struct PoolSelection {
     pub label: String,
     pub local: bool,
     pub reason: String,
+}
+
+fn placement_can_change(verdicts: &[WindowVerdict]) -> bool {
+    verdicts
+        .iter()
+        .any(|v| matches!(v.disposition, Disposition::Wait | Disposition::Skip))
 }
 
 fn pick_pool_verdict(
@@ -3307,7 +3929,7 @@ fn pick_pool_verdict(
         });
     }
     // when every host in a quiet pool is already running healthy quiet work,
-    // join the least-loaded host's FIFO quiet queue instead of spinning outside
+    // join the shortest FIFO quiet queue, then the least-loaded host, instead of spinning outside
     // all queues where direct --machine callers cut ahead indefinitely.
     if window == WindowKind::Quiet && wait {
         let best = verdicts
@@ -3315,6 +3937,7 @@ fn pick_pool_verdict(
             .filter_map(|verdict| verdict.quiet_queue_rank.map(|rank| (rank, verdict)))
             .min_by(|((ta, ia), a), ((tb, ib), b)| {
                 ta.cmp(tb)
+                    .then_with(|| a.tier.cmp(&b.tier))
                     .then_with(|| ib.total_cmp(ia))
                     .then_with(|| a.label.cmp(&b.label))
             })
@@ -3360,19 +3983,27 @@ pub(crate) fn select_pool_machine(
             .map(|verdict| format!("{}: {}", verdict.label, verdict.reason))
             .collect::<Vec<_>>()
             .join("; ");
-        let can_retry = verdicts
-            .iter()
-            .any(|verdict| matches!(verdict.disposition, Disposition::Wait | Disposition::Skip));
-        if can_retry && deadline.is_some_and(|end| Instant::now() < end) {
+        let can_retry = placement_can_change(&verdicts);
+        if can_retry
+            && let Some(left) = deadline.and_then(|end| end.checked_duration_since(Instant::now()))
+        {
             if !announced_wait {
                 eprintln!("[tm exec] pool {pool}: waiting for a free host ({summary})");
                 announced_wait = true;
             }
-            std::thread::sleep(Duration::from_millis(500));
-            continue;
+            let interval = Duration::from_millis(500);
+            std::thread::sleep(interval.min(left));
+            if left > interval {
+                continue;
+            }
         }
+        let hint = if can_retry && deadline.is_none() {
+            " To wait for this pool add --wait before --, removing --param wait=false if set. Limit admission with --wait-timeout."
+        } else {
+            ""
+        };
         bail!(
-            "no host in pool `{pool}` admits {} work now ({summary})",
+            "no host in pool `{pool}` admits {} work now ({summary}). Command never started.{hint}",
             window.as_str()
         );
     }
@@ -3416,9 +4047,12 @@ fn place(
         (false, _) => None,
     };
     let local = crate::machine::Machine::load_or_init().context("loading machine identity")?;
+    let mut pinned: Option<(String, WindowVerdict)> = None;
     loop {
         let mut snapshot = crate::commands::network::daemon_fleet_state()?;
-        if let Some(name) = machine {
+        if let Some((id, _)) = &pinned {
+            snapshot.machines.retain(|m| m.machine_id == *id);
+        } else if let Some(name) = machine {
             snapshot
                 .machines
                 .retain(|m| m.label.eq_ignore_ascii_case(name) || m.machine_id == name);
@@ -3429,10 +4063,33 @@ fn place(
         } else if let Some(pool) = pool {
             snapshot.restrict_to_pool(pool)?;
         }
-        let verdicts = rank_window(&snapshot, window, local.id(), &need)?;
+        let verdicts = if let Some((_, missing)) = &pinned
+            && snapshot.machines.is_empty()
+        {
+            vec![missing.clone()]
+        } else {
+            rank_window(&snapshot, window, local.id(), &need)?
+        };
         let best = verdicts.first().filter(|verdict| verdict.score.is_some());
-        if best.is_none() && deadline.is_some_and(|end| Instant::now() < end) {
-            std::thread::sleep(Duration::from_secs(1));
+        if best.is_none()
+            && placement_can_change(&verdicts)
+            && let Some(left) = deadline.and_then(|end| end.checked_duration_since(Instant::now()))
+        {
+            // a partial snapshot can omit a previously resolved host. never borrow
+            // its old capacity or follow its label to a different machine.
+            if machine.is_some()
+                && pinned.is_none()
+                && let [target] = snapshot.machines.as_slice()
+                && let [verdict] = verdicts.as_slice()
+            {
+                let mut missing = verdict.clone();
+                missing.disposition = Disposition::Skip;
+                missing.reason = "machine absent from latest fleet snapshot".into();
+                missing.queued_priority = None;
+                missing.quiet_queue_rank = None;
+                pinned = Some((target.machine_id.clone(), missing));
+            }
+            std::thread::sleep(Duration::from_secs(1).min(left));
             continue;
         }
         if json {
@@ -3474,11 +4131,13 @@ fn status_json(state: &windows::WindowState) -> Result<serde_json::Value> {
             row["simulator_owner"] = owner.into();
         }
     }
-    for (entry, row) in state
+    for (index, (entry, row)) in state
         .pending
         .iter()
         .zip(value["pending"].as_array_mut().unwrap())
+        .enumerate()
     {
+        row["queue_arrival_position"] = (index + 1).into();
         // the admission reason a pending quiet request is waiting on, always present.
         row["noise_wait"] = entry.noise_wait.into();
         row["yielded"] = entry.yielded.into();
@@ -3496,7 +4155,7 @@ fn status(all: bool, json: bool) -> Result<i32> {
                 (
                     machine.label,
                     machine.online,
-                    machine.load.as_ref().and_then(|load| load.windows),
+                    machine.load.and_then(|load| load.windows),
                 )
             })
             .collect();
@@ -3511,25 +4170,59 @@ fn status(all: bool, json: bool) -> Result<i32> {
             return Ok(0);
         }
         println!(
-            "{:<12} {:>10} {:>13}  quiet",
-            "machine", "heavy held", "heavy waiting"
+            "{:<12} {:>10} {:>13}  {:<7}  {:<17}  oldest active (queue + run)",
+            "machine", "heavy held", "heavy waiting", "quiet", "oldest wait"
         );
+        let now_ms = crate::events::now_ms();
+        let age_since = |since: Option<u64>, limit, over, has_work| {
+            since.map_or_else(
+                || {
+                    if has_work {
+                        "unknown".into()
+                    } else {
+                        "-".into()
+                    }
+                },
+                |since_ms| {
+                    let age_ms = now_ms.saturating_sub(since_ms);
+                    let age = crate::commands::wait::format_duration_ms(age_ms);
+                    if Duration::from_millis(age_ms) > limit {
+                        format!("{age} ({over})")
+                    } else {
+                        age
+                    }
+                },
+            )
+        };
         for (label, online, windows) in rows {
-            match windows {
-                Some(windows) => println!(
-                    "{label:<12} {:>10} {:>13}  {}",
-                    windows.heavy_held,
-                    windows.heavy_waiting,
-                    if windows.quiet {
+            match (online, windows) {
+                (false, _) => println!("{label:<12} offline"),
+                (true, Some(windows)) => {
+                    let quiet = if windows.quiet {
                         "held"
                     } else if windows.quiet_waiting {
                         "waiting"
                     } else {
                         "no"
-                    }
-                ),
-                None if online => println!("{label:<12} unknown (not reported)"),
-                None => println!("{label:<12} offline"),
+                    };
+                    let waiting = age_since(
+                        windows.oldest_waiting_since_ms,
+                        RED_QUEUE,
+                        "over 5m",
+                        windows.heavy_waiting > 0 || windows.quiet_waiting,
+                    );
+                    let active = age_since(
+                        windows.oldest_active_since_ms,
+                        RED_WALL,
+                        "over 20m",
+                        windows.heavy_held > 0 || windows.quiet,
+                    );
+                    println!(
+                        "{label:<12} {:>10} {:>13}  {quiet:<7}  {waiting:<17}  {active}",
+                        windows.heavy_held, windows.heavy_waiting,
+                    );
+                }
+                (true, None) => println!("{label:<12} unknown (not reported)"),
             }
         }
         return Ok(0);
@@ -3545,7 +4238,7 @@ fn status(all: bool, json: bool) -> Result<i32> {
         println!("no windows held or waiting");
     }
     for (label, entries) in [("held", &state.grants), ("waiting", &state.pending)] {
-        for entry in entries {
+        for (index, entry) in entries.iter().enumerate() {
             // held entries report the grant's own age, never the queue wait;
             // waiting entries report the request age. legacy grants have
             // no known held age.
@@ -3563,10 +4256,14 @@ fn status(all: bool, json: bool) -> Result<i32> {
                 age,
                 entry.holder_pid,
                 entry.session.as_deref().unwrap_or("-"),
-                entry.command
+                entry.command_preview()
             );
             if let Some(reason) = &entry.waiting_for {
-                println!("         waiting for: {reason}");
+                println!(
+                    "         queue arrival {} of {}: {reason}",
+                    index + 1,
+                    entries.len()
+                );
             }
             if entry.noise_wait || entry.yielded > 0 {
                 println!(
@@ -3587,6 +4284,55 @@ fn status(all: bool, json: bool) -> Result<i32> {
         }
     }
     Ok(0)
+}
+
+fn quiet_queue_facts(
+    state: &windows::WindowState,
+    me: &WindowEntry,
+    policy: &crate::config_engine::MachinePolicy,
+    local_active_sessions: u32,
+    admission_timeout_ms: Option<u64>,
+) -> crate::window_policy::QuietQueueFacts {
+    let held = state
+        .grants
+        .iter()
+        .any(|grant| grant.kind == WindowKind::Quiet);
+    let mut pending = 0u32;
+    let mut oldest_pending_ms: Option<u64> = None;
+    let mut saw_me = false;
+    for entry in state
+        .pending
+        .iter()
+        .filter(|entry| entry.kind == WindowKind::Quiet && !entry.unavailable)
+    {
+        pending = pending.saturating_add(1);
+        oldest_pending_ms =
+            Some(oldest_pending_ms.map_or(entry.since_ms, |oldest| oldest.min(entry.since_ms)));
+        if entry.id == me.id {
+            saw_me = true;
+        }
+    }
+    if !saw_me {
+        pending = pending.saturating_add(1);
+        oldest_pending_ms =
+            Some(oldest_pending_ms.map_or(me.since_ms, |oldest| oldest.min(me.since_ms)));
+    }
+    let heavy_held = state
+        .grants
+        .iter()
+        .filter(|grant| grant.kind == WindowKind::Heavy && !grant.service)
+        .count() as u32;
+    crate::window_policy::QuietQueueFacts {
+        held,
+        pending,
+        background_heavy: windows::quiet_requests_background_heavy(me, policy),
+        oldest_pending_ms,
+        last_ended_ms: state.recent_quiet_runs.last().map(|run| run.ended_ms),
+        recent_runs: state.recent_quiet_runs.clone(),
+        heavy_held,
+        local_active_sessions,
+        admission_timeout_ms,
+    }
 }
 
 #[cfg(test)]
@@ -3631,18 +4377,26 @@ mod tests {
         info.load.as_mut().unwrap().windows = Some(crate::machine::WindowSummary {
             governor_paused_jobs: 0,
             heavy_held,
+            heavy_hold: None,
             heavy_reserved_cores: heavy_held,
             heavy_waiting,
+            heavy_wait_reasons: Default::default(),
             heavy_waiting_cores: heavy_waiting,
+            heavy_queue: None,
             heavy_waiting_priority: None,
             quiet,
             quiet_waiting,
+            quiet_queued: u32::from(quiet_waiting),
+            oldest_waiting_since_ms: None,
+            oldest_active_since_ms: None,
             quiet_blocks_heavy: Some(quiet_waiting),
             heavy_slots: Some(1),
             heavy_admission_counts: None,
             heavy_memory_full: false,
+            heavy_free_memory_mib: None,
             quiet_granted_ms: quiet.then_some(500),
             quiet_lease_ms: quiet.then_some(60_000),
+            quiet_loan_until_ms: None,
             quiet_lend_max_ms: None,
         });
         info
@@ -3656,27 +4410,25 @@ mod tests {
             "fixture",
             "fixture",
         );
-        let rank_quiet = |machines: &[crate::commands::network::MachineInfo],
-                          decisions: &std::collections::BTreeMap<
-            String,
-            crate::window_policy::Decision,
-        >,
-                          now_ms,
-                          command| {
-            rank_windows(
-                machines,
-                WindowKind::Quiet,
-                "mc-pro",
-                &PlaceNeed {
-                    pooled: true,
-                    needs_agent_screen_recording: tm_policy::needs_agent_screen_recording(command),
-                    ..Default::default()
-                },
-                |machine| (&policy, &decisions[&machine.machine_id]),
-                now_ms,
-                crate::config_engine::WindowsSettings::default().quiet_max_ms,
-            )
-        };
+        let rank_quiet =
+            |machines: &[crate::commands::network::MachineInfo],
+             decisions: &std::collections::BTreeMap<String, crate::window_policy::Decision>,
+             now_ms,
+             needs_agent_screen_recording| {
+                rank_windows(
+                    machines,
+                    WindowKind::Quiet,
+                    "mc-pro",
+                    &PlaceNeed {
+                        pooled: true,
+                        needs_agent_screen_recording,
+                        ..Default::default()
+                    },
+                    |machine| (&policy, &decisions[&machine.machine_id]),
+                    now_ms,
+                    &Default::default(),
+                )
+            };
         {
             let mut machines = vec![
                 machine("mac-6", 95.0, 0, 0, true, false),
@@ -3702,7 +4454,7 @@ mod tests {
                     (machine.machine_id.clone(), decision)
                 })
                 .collect();
-            let verdicts = rank_quiet(&machines, &decisions, 2_000, "xcrun xctrace record");
+            let verdicts = rank_quiet(&machines, &decisions, 2_000, false);
             assert_eq!(verdicts[0].label, "mac-5");
             assert_eq!(verdicts[0].disposition, Disposition::Admit);
             assert_eq!(verdicts[0].tier, 0);
@@ -3714,12 +4466,7 @@ mod tests {
             assert_eq!(verdicts[3].label, "mac-8");
             assert_eq!(verdicts[3].disposition, Disposition::Never);
 
-            let captures = rank_quiet(
-                &machines,
-                &decisions,
-                2_000,
-                "sh -c '/usr/sbin/screencapture -x capture.png'",
-            );
+            let captures = rank_quiet(&machines, &decisions, 2_000, true);
             assert_eq!(captures[0].label, "mac-4");
             assert_eq!(captures[0].disposition, Disposition::Admit);
             let denied = captures.iter().find(|v| v.label == "mac-5").unwrap();
@@ -3752,12 +4499,7 @@ mod tests {
                     )
                 })
                 .collect();
-            let verdicts = rank_quiet(
-                &machines,
-                &decisions,
-                5_000,
-                "cua-driver call get_window_state",
-            );
+            let verdicts = rank_quiet(&machines, &decisions, 5_000, false);
             // without --wait, all busy hosts refuse immediate admission
             assert!(pick_pool_verdict(&verdicts, WindowKind::Quiet, false).is_none());
             // with --wait, skip the wedged host (mac-9) and the already-waiting host (mac-1),
@@ -3766,6 +4508,20 @@ mod tests {
                 pick_pool_verdict(&verdicts, WindowKind::Quiet, true).expect("queued host");
             assert_eq!(picked.label, "mac-3");
             assert!(picked.reason.contains("joining quiet queue"));
+            // once all have waiters the shorter queue wins over the idler host
+            let mut long = machine("mac-1", 90.0, 0, 0, true, true);
+            long.load
+                .as_mut()
+                .unwrap()
+                .windows
+                .as_mut()
+                .unwrap()
+                .quiet_queued = 5;
+            let machines = vec![long, machine("mac-2", 70.0, 0, 0, true, true)];
+            let verdicts = rank_quiet(&machines, &decisions, 1_000, false);
+            let picked =
+                pick_pool_verdict(&verdicts, WindowKind::Quiet, true).expect("queued host");
+            assert_eq!(picked.label, "mac-2");
         }
 
         {
@@ -3783,16 +4539,54 @@ mod tests {
             let machines = vec![host];
             let decisions = std::collections::BTreeMap::from([(
                 machines[0].machine_id.clone(),
-                crate::window_policy::Decision::default(),
+                serde_json::from_value(serde_json::json!({
+                    "decision": "allow", "reason": "healthy",
+                    "heavy_idle_percent": 25.0, "narrow_idle_percent": 0.0
+                }))
+                .unwrap(),
             )]);
             let policy = crate::config_engine::MachinePolicy {
                 heavy_limits: Some(crate::config_engine::HeavyLimits {
                     max_jobs: 1,
                     max_live_agents: 5,
                 }),
-                ..policy
+                ..policy.clone()
             };
-            let rank_heavy = |narrow| {
+            let rank_heavy = |narrow, cores| {
+                rank_windows(
+                    &machines,
+                    WindowKind::Heavy,
+                    "mc-other",
+                    &PlaceNeed {
+                        named: true,
+                        narrow,
+                        cores,
+                        ..Default::default()
+                    },
+                    |machine| (&policy, &decisions[&machine.machine_id]),
+                    2_000,
+                    &Default::default(),
+                )
+            };
+            let heavy = rank_heavy(false, 2.0);
+            assert_eq!(heavy[0].disposition, Disposition::Wait);
+            assert!(
+                heavy[0]
+                    .reason
+                    .contains("10 live agents, over the 5-agent limit for heavy work")
+            );
+            let impossible = rank_heavy(false, 7.0);
+            assert_eq!(impossible[0].disposition, Disposition::Never);
+            assert!(impossible[0].reason.contains("over the 6"));
+            let narrow = rank_heavy(true, 7.0);
+            assert_eq!(narrow[0].disposition, Disposition::Admit);
+
+            let sized: crate::window_policy::Decision = serde_json::from_value(serde_json::json!({
+                "decision": "allow", "reason": "healthy",
+                "heavy_idle_percent": 25.0, "narrow_idle_percent": 0.0, "heavy_cores": 7
+            }))
+            .unwrap();
+            let rank_default = |narrow| {
                 rank_windows(
                     &machines,
                     WindowKind::Heavy,
@@ -3802,20 +4596,152 @@ mod tests {
                         narrow,
                         ..Default::default()
                     },
+                    |_| (&policy, &sized),
+                    2_000,
+                    &Default::default(),
+                )
+                .remove(0)
+            };
+            assert!(rank_default(false).reason.contains("7 cores requested"));
+            assert_eq!(rank_default(true).disposition, Disposition::Admit);
+        }
+
+        {
+            let mut host = machine("air-24", 90.0, 0, 0, false, false);
+            let load = host.load.as_mut().unwrap();
+            load.work_disk_is_home = Some(false);
+            load.disk_free_bytes = Some(150 << 30);
+            load.external_disk_total_bytes = Some(1_000 << 30);
+            let machines = vec![host];
+            let decisions = std::collections::BTreeMap::from([(
+                machines[0].machine_id.clone(),
+                serde_json::from_value(serde_json::json!({
+                    "decision": "allow", "reason": "healthy",
+                    "heavy_idle_percent": 0.0, "narrow_idle_percent": 0.0
+                }))
+                .unwrap(),
+            )]);
+            let rank = |cap, narrow| {
+                let policy = crate::config_engine::MachinePolicy {
+                    maximum_external_disk_used_percent: cap,
+                    ..policy.clone()
+                };
+                rank_windows(
+                    &machines,
+                    WindowKind::Heavy,
+                    "mc-other",
+                    &PlaceNeed {
+                        named: true,
+                        narrow,
+                        cores: 2.0,
+                        ..Default::default()
+                    },
                     |machine| (&policy, &decisions[&machine.machine_id]),
                     2_000,
-                    0,
+                    &Default::default(),
                 )
+                .remove(0)
             };
-            let heavy = rank_heavy(false);
-            assert_eq!(heavy[0].disposition, Disposition::Wait);
-            assert!(
-                heavy[0]
-                    .reason
-                    .contains("10 live agents, over the 5-agent limit for heavy work")
-            );
-            let narrow = rank_heavy(true);
-            assert_eq!(narrow[0].disposition, Disposition::Admit);
+            for narrow in [false, true] {
+                let full = rank(80.0, narrow);
+                assert_eq!(full.disposition, Disposition::Wait);
+                assert_eq!(
+                    full.reason,
+                    "external volume is 85.0% used, at or over the 80% cap"
+                );
+                assert_eq!(rank(0.0, narrow).disposition, Disposition::Admit);
+            }
         }
+
+        {
+            let mut host = machine("air-16", 90.0, 0, 0, false, false);
+            host.load.as_mut().unwrap().memory_available_bytes = Some(4_855 << 20);
+            let machines = vec![host];
+            let decisions = std::collections::BTreeMap::from([(
+                machines[0].machine_id.clone(),
+                serde_json::from_value(serde_json::json!({
+                    "decision": "allow", "reason": "healthy",
+                    "heavy_idle_percent": 0.0, "narrow_idle_percent": 0.0
+                }))
+                .unwrap(),
+            )]);
+            let mut mem_policy = policy.clone();
+            mem_policy.minimum_available_memory_mib = 2_048;
+            let verdict = rank_windows(
+                &machines,
+                WindowKind::Heavy,
+                "mc-other",
+                &PlaceNeed {
+                    named: true,
+                    cores: 2.0,
+                    memory_mib: 4_096,
+                    ..Default::default()
+                },
+                |machine| (&mem_policy, &decisions[&machine.machine_id]),
+                2_000,
+                &Default::default(),
+            )
+            .remove(0);
+            assert_eq!(verdict.disposition, Disposition::Wait);
+            assert!(
+                verdict.reason.contains("6144 MiB"),
+                "unexpected reason: {}",
+                verdict.reason
+            );
+            // a waiting host still says how much disk it has
+            assert_eq!(verdict.home_free_disk_gib, Some(100.0));
+
+            // a restarting daemon has reported nothing yet; its settings still rule it out
+            let mut restarting = machines;
+            restarting[0].load = None;
+            mem_policy.heavy_windows = 0;
+            let verdict = rank_windows(
+                &restarting,
+                WindowKind::Heavy,
+                "mc-other",
+                &PlaceNeed::default(),
+                |machine| (&mem_policy, &decisions[&machine.machine_id]),
+                2_000,
+                &Default::default(),
+            )
+            .remove(0);
+            assert_eq!(verdict.disposition, Disposition::Never);
+        }
+    }
+
+    #[test]
+    fn default_heavy_priority_lets_aged_wide_jobs_overtake_fresh_narrow_ones() {
+        let mut policy = crate::config_engine::machine_policy(
+            &Default::default(),
+            &Default::default(),
+            "fixture",
+            "fixture",
+        );
+        policy.exec_narrow_cores = std::num::NonZeroU32::new(4);
+        policy.priority_aging_secs = 600;
+        policy.priority_aging_step = 10;
+        policy.priority_aging_ceiling = Some(20);
+
+        let narrow = default_heavy_priority(4, &policy);
+        let wide = default_heavy_priority(8, &policy);
+        assert_eq!(narrow, 15);
+        assert_eq!(wide, HEAVY_PRIORITY);
+
+        let entry = |priority, since_ms| -> crate::windows::WindowEntry {
+            serde_json::from_value(serde_json::json!({
+                "id": "w1",
+                "kind": "heavy",
+                "holder_pid": 1,
+                "holder_started_ms": 0,
+                "command": "build",
+                "since_ms": since_ms,
+                "priority": priority,
+            }))
+            .unwrap()
+        };
+        let fresh_narrow =
+            crate::windows::effective_priority(&entry(narrow, 600_000), &policy, 600_000);
+        let aged_wide = crate::windows::effective_priority(&entry(wide, 0), &policy, 600_000);
+        assert!(aged_wide > fresh_narrow);
     }
 }

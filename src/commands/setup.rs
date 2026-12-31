@@ -1,5 +1,6 @@
 use std::io::{self, IsTerminal, Write};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::process::Command;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -7,7 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 use crate::accounts::{AccountAdapter, AccountProvider};
 use crate::serve::ServeInfo;
 
-pub(super) const BUN_INSTALL: &str = "curl -fsSL https://bun.sh/install | bash -s -- bun-v1.4.4";
+pub(super) const BUN_INSTALL: &str = "curl -fsSL https://bun.sh/install | bash -s -- bun-v1.5.0";
 
 pub(super) fn check_bun() -> Result<String> {
     let program = super::cloud_writer::bun_program();
@@ -42,10 +43,18 @@ fn inspect_provider(name: &str) -> ProviderStatus {
                 .then(|| v.version.unwrap_or_else(|| "version unavailable".into()))
         });
     let sign_in = version.as_ref().and_then(|_| {
-        crate::scripts::harness_signed_in(name, None, None, true, None)
-            .ok()
-            .flatten()
-            .and_then(|s| s.signed_in)
+        let cfg = super::account::load_account_config(None).ok()?;
+        let home = crate::accounts::active_account_home(cfg.as_ref(), &provider).ok()?;
+        crate::scripts::harness_signed_in(
+            name,
+            home.as_deref().map(std::path::Path::new),
+            None,
+            true,
+            None,
+        )
+        .ok()
+        .flatten()
+        .and_then(|s| s.signed_in)
     });
     ProviderStatus {
         provider,
@@ -78,16 +87,6 @@ pub(crate) fn display_label(provider: AccountAdapter) -> &'static str {
     }
 }
 
-pub(crate) fn install_command(provider: AccountAdapter) -> Option<&'static str> {
-    match provider {
-        AccountAdapter::Claude => Some("npm install -g @anthropic-ai/claude-code"),
-        AccountAdapter::Codex => Some("npm install -g @openai/codex"),
-        AccountAdapter::Opencode => Some("curl -fsSL https://opencode.ai/install | bash"),
-        AccountAdapter::Grok | AccountAdapter::Agy | AccountAdapter::Muse => None,
-        AccountAdapter::Unsupported => unreachable!("built-in providers only"),
-    }
-}
-
 fn setup_owns_principals() -> Result<bool> {
     Ok(crate::federation::Network::load()?.is_none()
         && crate::federation::PeerRecord::load_all()?.is_empty()
@@ -102,7 +101,9 @@ pub(super) fn needs_setup() -> Result<bool> {
         && setup_owns_principals()?)
 }
 
-fn install_principals() -> Result<()> {
+/// a standalone machine's owner grants for its CLI and app; setup and daemon start both write them,
+/// so a daemon installed without `tm setup` still lets its own app in.
+pub(crate) fn install_principals() -> Result<()> {
     let root = crate::paths::state_dir()?;
     let _lock = crate::session_id::FileLock::acquire(&root.join("setup-authority.lock"))?;
     if !setup_owns_principals()? {
@@ -249,6 +250,15 @@ pub fn run(yes: bool) -> Result<i32> {
         }
     }
 
+    if let Some(repo) = crate::git::toplevel(&cwd)
+        && !crate::config_engine::runtime_global_project_roots()?
+            .iter()
+            .any(|root| std::fs::canonicalize(root).ok().as_deref() == Some(repo.as_path()))
+        && (yes || confirm(&format!("Add {} as a workspace?", repo.display()), true)?)
+    {
+        workspace(Some(repo), false)?;
+    }
+
     if !yes && let Some(repo) = crate::git::toplevel(&cwd) {
         println!(
             "Git hooks in {} link commits to sessions. Undo with `tm setup git --uninstall`.",
@@ -284,6 +294,50 @@ pub fn run(yes: bool) -> Result<i32> {
         println!("Start the daemon when ready with `tm daemon install`.");
     }
     Ok(i32::from(failures))
+}
+
+/// a workspace is a Git project folder listed in `projects.roots`; the apps start new chats only in workspaces.
+pub fn workspace(path: Option<PathBuf>, remove: bool) -> Result<()> {
+    let path = match path {
+        Some(path) => path,
+        None => std::env::current_dir()?,
+    };
+    let path = std::fs::canonicalize(crate::paths::expand_home(&path.to_string_lossy()))
+        .with_context(|| format!("{} does not exist", path.display()))?;
+    let root = if remove {
+        path
+    } else {
+        crate::git::toplevel(&path).with_context(|| {
+            format!(
+                "{} is not a Git project. Run `git init` there first, or pick your project's folder",
+                path.display()
+            )
+        })?
+    };
+    let changed = crate::config_engine::update_projects(|projects| {
+        let same = |entry: &PathBuf| {
+            std::fs::canonicalize(crate::paths::expand_home(&entry.to_string_lossy()))
+                .is_ok_and(|entry| entry == root)
+                || *entry == root
+        };
+        let had = projects.roots.iter().any(same);
+        if remove {
+            projects.roots.retain(|entry| !same(entry));
+        } else if !had {
+            projects.roots.push(root.clone());
+        }
+        Ok(had == remove)
+    })?;
+    let name = root.display();
+    match (remove, changed) {
+        (false, true) => {
+            println!("Added {name} as a workspace. New chats can start there from any app.")
+        }
+        (false, false) => println!("{name} is already a workspace."),
+        (true, true) => println!("Removed the workspace {name}."),
+        (true, false) => bail!("{name} is not a workspace"),
+    }
+    Ok(())
 }
 
 fn run_step(args: &[&str]) -> bool {

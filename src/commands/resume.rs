@@ -573,7 +573,14 @@ fn wait_for_remote_ready_using(
                          inspect `tm show tail --machine {machine} --full {session_id}`."
                     );
                 }
-                if candidate.record.state == crate::state::State::Idle {
+                // a resume that continues interrupted work is idle only for a moment, so a poll
+                // that sees it working relies on the recorded first readiness of this launch.
+                let record = &candidate.record;
+                if record.state == crate::state::State::Idle
+                    || record
+                        .input_ready_at_ms
+                        .is_some_and(|ready| ready >= record.started_at_ms)
+                {
                     return Ok(());
                 }
             }
@@ -1803,7 +1810,7 @@ pub(crate) fn interrupted_work_prompt(record: &SessionRecord) -> Option<String> 
         State::Running | State::Thinking | State::ToolCall
     );
     let mut prompt = String::from(
-        "[team-machine] this session's process was interrupted (reboot or crash) and resumed with its conversation; continue the work that was in progress.",
+        "[team-machine] this session's process was interrupted (reboot, crash or move) and resumed with its conversation; continue the work that was in progress.",
     );
     let turn_open = working
         || crate::events::read_all(&record.events_path).is_ok_and(|rows| {
@@ -2652,7 +2659,9 @@ mod tests {
                     crate::config_engine::AccountSettings {
                         home: dir.join(format!("claude-{name}")),
                         display_email: None,
+                        api_key: false,
                         sign_in: None,
+                        unsupported_models: Vec::new(),
                     },
                 )
             };
@@ -2736,6 +2745,28 @@ mod tests {
                     .reason
                     .is_some()
             );
+            std::fs::write(
+                dir.join("config/config.yaml"),
+                r#"{"resume":{"confirm_after_secs":3600,"confirm_after_secs_by_provider":{"claude":null}}}"#,
+            )
+            .unwrap();
+            assert!(
+                crate::commands::respawn::check_resume(&old, None)
+                    .unwrap()
+                    .reason
+                    .is_none()
+            );
+            let mut finished = old.clone();
+            finished.finished_at_ms = Some(session::now_ms() - 60_000);
+            crate::authorization::refuse_finished_relaunch(&finished, false).unwrap();
+            std::fs::write(
+                dir.join("config/config.yaml"),
+                r#"{"resume":{"refuse_finished_relaunch":true}}"#,
+            )
+            .unwrap();
+            assert!(crate::authorization::refuse_finished_relaunch(&finished, false).is_err());
+            crate::authorization::refuse_finished_relaunch(&finished, true).unwrap();
+            std::fs::write(dir.join("config/config.yaml"), r#"{}"#).unwrap();
             let error = validate_resume_account_health(&record, Some("other")).unwrap_err();
             assert!(error.to_string().contains("paused"), "{error:#}");
             set("oss", crate::accounts::AccountStatus::Unknown);
@@ -2803,7 +2834,9 @@ mod tests {
                         crate::config_engine::AccountSettings {
                             home: muse_home,
                             display_email: None,
+                            api_key: false,
                             sign_in: None,
+                            unsupported_models: Vec::new(),
                         },
                     )]),
                 },

@@ -442,7 +442,7 @@ aside:has(#workspace-sidebar) {
   --codeRule: light-dark(#cacaca, rgba(255,255,255,0.12));
   --activityBg: light-dark(rgba(0,0,0,0.03), rgba(255,255,255,0.03));
   --activityRule: light-dark(rgba(0,0,0,0.10), rgba(255,255,255,0.07));
-  --stageTileBg: light-dark(rgba(0,0,0,0.06), rgba(255,255,255,0.06));
+  --stageTileBg: light-dark(rgba(0,0,0,0.04), rgba(255,255,255,0.06));
   --stageGlyphBg: light-dark(rgba(0,0,0,0.08), rgba(255,255,255,0.08));
   --fileChipBg: light-dark(rgba(127,34,254,0.10), rgba(166,132,255,0.12));
   --fileChipText: light-dark(#7008e7, #c4b4ff);

@@ -40,8 +40,12 @@ pub(crate) const REGISTRY_SOURCE: &str = "fleet.json";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct AccountRegistration {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_email: Option<String>,
     pub home: String,
     pub make_default: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub api_key: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -52,6 +56,10 @@ pub(crate) enum CredentialChange {
         envelope: CredentialFile,
     },
     Save(CredentialFile),
+    Select {
+        provider: String,
+        default_account: String,
+    },
     Remove {
         provider: String,
         account: String,
@@ -75,7 +83,11 @@ struct RegistryProvider {
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RegistryProfile {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_email: Option<String>,
     home: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    api_key: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -195,6 +207,32 @@ pub(crate) fn read_setup_token(
     crate::paths::atomic_write_private(&home.join(".oauth-token"), token)
 }
 
+/// signs `home` in with an API key once its provider accepts the key.
+pub(crate) fn write_key(provider: &AccountProvider, home: &Path, key: &str) -> Result<()> {
+    let provider = supported_provider(provider.as_str())?;
+    let encoded = Zeroizing::new(BASE64.encode(key.trim()));
+    let result = crate::scripts::harness_credentials(
+        provider.as_str(),
+        &crate::scripts::HarnessCredentialsRequest {
+            action: Some(crate::scripts::HarnessCredentialsAction::FromKey),
+            content_base64: Some(&encoded),
+            ..Default::default()
+        },
+    )?
+    .unwrap_or_default();
+    if let Some(error) = result.error {
+        bail!("{error}");
+    }
+    let primary = result
+        .primary
+        .with_context(|| format!("{} accounts cannot use an API key", provider.as_str()))?;
+    for file in std::iter::once(primary).chain(result.companions) {
+        let bytes = Zeroizing::new(BASE64.decode(&file.content_base64)?);
+        crate::paths::atomic_write_private(&home.join(file.path), &bytes)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn save(
     provider: &AccountProvider,
     account: &str,
@@ -293,12 +331,14 @@ pub(crate) fn apply_change(change: CredentialChange) -> Result<String> {
                     envelope.account.clone(),
                     Some(RegistryProfile {
                         home: registration.home,
+                        display_email: registration.display_email,
+                        api_key: registration.api_key,
                     }),
                 );
                 if registration.make_default {
                     settings.default_account = Some(envelope.account.clone());
                 }
-                crate::global_context::publish_account_change_locked(&[
+                crate::global_context::publish_registry_change_locked(&[
                     (registry, Some(write_registry(document, &config)?)),
                     (
                         repository_credential(&repo, &envelope.provider, &envelope.account),
@@ -306,6 +346,26 @@ pub(crate) fn apply_change(change: CredentialChange) -> Result<String> {
                     ),
                 ])
             })
+        }
+        CredentialChange::Select {
+            provider,
+            default_account,
+        } => {
+            let provider = AccountProvider::parse(&provider)?;
+            let _git = crate::global_context::ContextLock::acquire("git")?;
+            let cfg = crate::config_engine::refresh_runtime_global_snapshot()?;
+            let selected =
+                crate::accounts::configured_account(cfg.as_ref(), &provider, &default_account)?;
+            let (document, mut config) = read_registry(&registry)?;
+            config
+                .providers
+                .entry(provider.as_str().into())
+                .or_default()
+                .default_account = Some(selected);
+            crate::global_context::publish_registry_change_locked(&[(
+                registry,
+                Some(write_registry(document, &config)?),
+            )])
         }
         CredentialChange::Remove { provider, account } => {
             let provider = crate::accounts::AccountProvider::parse(&provider)?;
@@ -316,11 +376,29 @@ pub(crate) fn apply_change(change: CredentialChange) -> Result<String> {
                 .providers
                 .entry(provider.as_str().to_string())
                 .or_default();
-            if settings.default_account.as_deref() == Some(account.as_str()) {
-                settings.default_account = None;
+            let cfg = crate::config_engine::refresh_runtime_global_snapshot()?;
+            crate::accounts::configured_account(cfg.as_ref(), &provider, &account)?;
+            let configured = &cfg
+                .engine
+                .as_ref()
+                .context("missing configuration")?
+                .value
+                .accounts
+                .providers[provider.as_str()];
+            if settings
+                .default_account
+                .as_ref()
+                .or(configured.default_account.as_ref())
+                .is_none_or(|active| active == &account)
+            {
+                settings.default_account = configured
+                    .accounts
+                    .keys()
+                    .find(|name| *name != &account)
+                    .cloned();
             }
             settings.accounts.insert(account.clone(), None);
-            crate::global_context::publish_account_change_locked(&[
+            crate::global_context::publish_registry_change_locked(&[
                 (registry, Some(write_registry(document, &config)?)),
                 (
                     repository_credential(&repo, provider.as_str(), &account),
@@ -382,6 +460,14 @@ fn store_snapshot(envelope: &CredentialFile) -> Result<()> {
     })
 }
 
+/// an API key has no refresh token, so it never starts a refresh chain.
+fn codex_uses_key(envelope: &CredentialFile) -> Result<bool> {
+    let auth = open_codex_snapshot(envelope, &envelope.account)?;
+    let auth: serde_json::Value =
+        serde_json::from_slice(&auth).map_err(|_| anyhow!("parse codex auth.json"))?;
+    Ok(auth["auth_mode"] == "apikey")
+}
+
 fn store_snapshot_with<T>(
     envelope: &CredentialFile,
     write: impl FnOnce(&CredentialFile) -> Result<T>,
@@ -403,7 +489,7 @@ fn store_snapshot_with<T>(
             &file.credential_file,
         )?;
     }
-    if provider.adapter() == AccountAdapter::Codex {
+    if provider.adapter() == AccountAdapter::Codex && !codex_uses_key(envelope)? {
         return crate::codex_refresh::adopt_saved_login_with(envelope, write);
     }
     write(envelope)
@@ -657,12 +743,45 @@ fn restore_snapshot(
     quiet: bool,
 ) -> Result<Option<bool>> {
     validate_credential_file(envelope, provider.as_str(), account)?;
+    let files = std::iter::once(envelope)
+        .chain(&envelope.companions)
+        .map(|file| {
+            Ok((
+                file.credential_file.clone(),
+                open_credential(file, provider, account, vault_key)?,
+            ))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    install_files(provider, account, home, files, force, quiet)
+}
+
+pub(crate) fn install_login(
+    provider: &AccountProvider,
+    account: &str,
+    source: &Path,
+    home: &Path,
+) -> Result<()> {
+    let (name, primary, mut files) = read_provider_credentials(provider, source)?;
+    files.insert(0, (name, primary));
+    install_files(provider, account, home, files, true, true)?
+        .context("sign-in was not installed")?;
+    Ok(())
+}
+
+fn install_files(
+    provider: &AccountProvider,
+    account: &str,
+    home: &Path,
+    credentials: Vec<(String, Zeroizing<Vec<u8>>)>,
+    force: bool,
+    quiet: bool,
+) -> Result<Option<bool>> {
+    let primary = credentials[0].0.clone();
     let mut files = Vec::new();
-    for file in std::iter::once(envelope).chain(&envelope.companions) {
-        let plaintext = open_credential(file, provider, account, vault_key)?;
-        validate_credential_plaintext(&plaintext, provider, account, &file.credential_file)?;
-        let destination = home.join(&file.credential_file);
-        let existing = read_home_credential(home, &file.credential_file)?;
+    for (name, plaintext) in credentials {
+        validate_credential_plaintext(&plaintext, provider, account, &name)?;
+        let destination = home.join(&name);
+        let existing = read_home_credential(home, &name)?;
         if existing
             .as_deref()
             .is_some_and(|bytes| bytes != plaintext.as_slice())
@@ -683,7 +802,7 @@ fn restore_snapshot(
             action: Some(crate::scripts::HarnessCredentialsAction::CheckRestore),
             account: Some(account),
             home: Some(home),
-            primary_file: Some(&envelope.credential_file),
+            primary_file: Some(&primary),
             content_base64: Some(&primary_b64),
             force,
             ..Default::default()
@@ -720,7 +839,7 @@ fn restore_snapshot(
                 action: Some(crate::scripts::HarnessCredentialsAction::AfterRestore),
                 account: Some(account),
                 home: Some(home),
-                primary_file: Some(&envelope.credential_file),
+                primary_file: Some(&primary),
                 ..Default::default()
             },
         )
@@ -1089,6 +1208,19 @@ fn local_key_path() -> Result<PathBuf> {
     Ok(crate::global_context::context_state()?
         .join("account-credentials")
         .join("vault-key"))
+}
+
+/// when the account's saved credential last changed; `None` without one.
+pub(crate) fn credential_updated_at_ms(provider: &AccountProvider, account: &str) -> Option<u64> {
+    #[derive(Deserialize)]
+    struct Stamp {
+        updated_at_ms: u64,
+    }
+    let path = credential_path(provider, account).ok()?;
+    crate::paths::read_json_opt::<Stamp>(&path)
+        .ok()
+        .flatten()
+        .map(|stamp| stamp.updated_at_ms)
 }
 
 fn credential_path(provider: &AccountProvider, account: &str) -> Result<PathBuf> {

@@ -1,5 +1,16 @@
-import { writeAtomicPrivate } from './lib/claude-home'
-import { spawnSync } from 'node:child_process'
+import {
+  checkApiKey,
+  collectConversationFiles,
+  filesFromKey,
+  isObject,
+  normalizeHome,
+  trustKey,
+  validateConversationId,
+  withConfigLock,
+  writeAtomicPrivate,
+} from './lib/credentials'
+import { askCli } from './lib/native'
+import { spawn, spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
   accessSync,
@@ -12,7 +23,6 @@ import {
   openSync,
   readFileSync,
   realpathSync,
-  rmdirSync,
   rmSync,
   statSync,
 } from 'node:fs'
@@ -20,6 +30,10 @@ import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:pa
 import {
   defineHarness,
   type HarnessAccountIdentity,
+  type HarnessAskInput,
+  type HarnessConversationForkBefore,
+  type HarnessConversationInput,
+  type HarnessConversationResult,
   type HarnessCredentialsInput,
   type HarnessCredentialsResult,
   type HarnessInstallInput,
@@ -40,10 +54,12 @@ import {
 } from 'team-machine'
 
 const OAUTH_TOKEN_FILE = '.oauth-token'
+const API_KEY_FILE = '.api-key'
+// claude reads the key from its file: a variable would reach the agent's shell and its session record
+const API_KEY_HELPER = `cat "$CLAUDE_CONFIG_DIR/${API_KEY_FILE}"`
 const CREDENTIALS_FILE = '.credentials.json'
 const KEYCHAIN_BASE = 'Claude Code-credentials'
 const MAX_CREDENTIAL_BYTES = 1024 * 1024
-const CONFIG_LOCK_STALE_MS = 10_000
 
 function isExecutable(path: string): boolean {
   try {
@@ -69,46 +85,78 @@ function resolveClaudeBinary(ctx: ScriptContext): string | null {
   return isExecutable(fallback) ? fallback : null
 }
 
-function runProcess(
+// a timed-out probe (for example claude auth status blocked on a locked keychain) must reap its whole
+// process group so child security helpers do not survive reparented to pid 1.
+export async function runProcess(
   bin: string,
   args: string[],
   env: Record<string, string | undefined> = {},
   cwd?: string,
   timeout = 60_000,
-) {
-  const result = spawnSync(bin, args, {
-    encoding: 'utf8',
-    cwd,
-    timeout,
-    env: { ...process.env, TM_NO_WRAP: '1', ...env },
-    stdio: ['ignore', 'pipe', 'pipe'],
+): Promise<{ ok: boolean; status: number | null; out: string; err: string; error?: string }> {
+  return await new Promise((resolvePromise) => {
+    const child = spawn(bin, args, {
+      cwd,
+      detached: process.platform !== 'win32',
+      env: { ...process.env, TM_NO_WRAP: '1', ...env },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+    let out = ''
+    let err = ''
+    let error: string | undefined
+    let settled = false
+    let killGrace: ReturnType<typeof setTimeout> | undefined
+    const killGroup = (signal: NodeJS.Signals) => {
+      if (child.pid === undefined) return
+      if (process.platform !== 'win32') {
+        try {
+          process.kill(-child.pid, signal)
+          return
+        } catch {}
+      }
+      try {
+        child.kill(signal)
+      } catch {}
+    }
+    const timer = setTimeout(() => {
+      error = `timed out after ${timeout}ms`
+      killGroup('SIGTERM')
+      killGrace = setTimeout(() => killGroup('SIGKILL'), 1_000)
+    }, timeout)
+    const finish = (status: number | null) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      if (killGrace) clearTimeout(killGrace)
+      resolvePromise({ ok: status === 0 && !error, status, out: out.trim(), err: err.trim(), error })
+    }
+    child.stdout?.setEncoding('utf8')
+    child.stderr?.setEncoding('utf8')
+    child.stdout?.on('data', (chunk) => {
+      out += chunk
+    })
+    child.stderr?.on('data', (chunk) => {
+      err += chunk
+    })
+    child.on('error', (caught) => {
+      error = caught.message
+      finish(null)
+    })
+    child.on('close', (code) => {
+      if (process.platform !== 'win32') killGroup('SIGKILL')
+      finish(code)
+    })
   })
-  return {
-    ok: result.status === 0,
-    status: result.status,
-    out: (result.stdout ?? '').trim(),
-    err: (result.stderr ?? '').trim(),
-    error: result.error?.message,
-  }
 }
 
-function readBinaryVersion(bin: string): string | null {
-  const result = runProcess(bin, ['--version'], {}, undefined, 4_000)
+async function readBinaryVersion(bin: string): Promise<string | null> {
+  const result = await runProcess(bin, ['--version'], {}, undefined, 4_000)
   if (!result.ok) return null
   const first = (result.out || result.err)
     .split('\n')
     .map((line) => line.trim())
     .find(Boolean)
   return first ?? 'version unavailable'
-}
-
-function isObject(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-}
-
-function normalizeHome(home?: string): string | null {
-  const trimmed = home?.trim()
-  return trimmed && trimmed.length > 0 ? trimmed : null
 }
 
 function configPath(home: string | null, ctx: ScriptContext): string {
@@ -196,6 +244,9 @@ function readOauthToken(home: string | null): string | null {
   }
 }
 
+const checkClaudeKey = (key: string) =>
+  checkApiKey('https://api.anthropic.com/v1/models', { 'x-api-key': key, 'anthropic-version': '2023-06-01' })
+
 function decodeClaudeIdentity(path: string): HarnessAccountIdentity | null {
   let parsed: unknown
   try {
@@ -211,56 +262,6 @@ function decodeClaudeIdentity(path: string): HarnessAccountIdentity | null {
     email: typeof account.emailAddress === 'string' ? account.emailAddress : undefined,
     accountId: typeof account.accountUuid === 'string' ? account.accountUuid : undefined,
     subject: typeof parsed.userID === 'string' ? parsed.userID : undefined,
-  }
-}
-
-async function withConfigLock<T>(path: string, fn: () => T): Promise<T> {
-  let target = path
-  try {
-    target = realpathSync(path)
-  } catch {
-    // file may not exist yet
-  }
-  const lockDir = `${target}.lock`
-  let delay = 20
-  let acquired = false
-  for (let attempt = 0; attempt < 12; attempt++) {
-    try {
-      mkdirSync(lockDir)
-      acquired = true
-      break
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') {
-        throw new Error(`lock ${lockDir}: ${error instanceof Error ? error.message : String(error)}`)
-      }
-      try {
-        const ageMs = Date.now() - statSync(lockDir).mtimeMs
-        if (ageMs > CONFIG_LOCK_STALE_MS) {
-          try {
-            rmdirSync(lockDir)
-          } catch {
-            // raced another process
-          }
-          continue
-        }
-      } catch {
-        continue
-      }
-      await new Promise((done) => setTimeout(done, delay))
-      delay = Math.min(delay * 2, 500)
-    }
-  }
-  if (!acquired) {
-    throw new Error(`config lock ${lockDir} is held by another process`)
-  }
-  try {
-    return fn()
-  } finally {
-    try {
-      rmdirSync(lockDir)
-    } catch {
-      // best effort
-    }
   }
 }
 
@@ -290,14 +291,6 @@ async function updateJson(
     if (!edit(doc)) return
     writeAtomicPrivate(path, Buffer.from(JSON.stringify(doc), 'utf8'))
   })
-}
-
-function trustKey(cwd: string): string {
-  try {
-    return realpathSync(cwd)
-  } catch {
-    return cwd
-  }
 }
 
 function linkedWorktreeMainRoot(cwd: string): string | null {
@@ -393,7 +386,7 @@ async function claudeSignedIn({
   if (home && !probeEnv.CLAUDE_CONFIG_DIR) {
     probeEnv.CLAUDE_CONFIG_DIR = home
   }
-  const result = runProcess(bin, ['auth', 'status', '--json'], probeEnv, ctx.cwd, 15_000)
+  const result = await runProcess(bin, ['auth', 'status', '--json'], probeEnv, ctx.cwd, 15_000)
   let parsed: unknown = null
   try {
     parsed = JSON.parse(result.out)
@@ -572,6 +565,8 @@ async function claudeStatuslineProbe(ctx: ScriptContext, env: Record<string, str
 async function claudeUsage({ ctx, env }: HarnessUsageInput): Promise<HarnessUsageResult> {
   const home = env.CLAUDE_CONFIG_DIR
   if (!home) throw new Error('Claude account probe has no CLAUDE_CONFIG_DIR')
+  const key = readRegularFile(join(home, API_KEY_FILE))
+  if (key) return checkClaudeKey(key.toString('utf8'))
   // a stable per-account workspace keeps the account's project history to one entry.
   const digest = createHash('sha256').update(home).digest('hex').slice(0, 12)
   const cwd = join(ctx.stateDir, 'sidecar-homes', `claude-account-probe-${digest}`, 'workspace')
@@ -597,7 +592,7 @@ export default defineHarness({
   async version({ ctx }: HarnessVersionInput): Promise<HarnessVersionResult> {
     const bin = resolveClaudeBinary(ctx)
     if (!bin) return { installed: false, version: null, path: null }
-    return { installed: true, version: readBinaryVersion(bin), path: bin }
+    return { installed: true, version: await readBinaryVersion(bin), path: bin }
   },
 
   async install({ ctx }: HarnessInstallInput): Promise<HarnessInstallResult> {
@@ -606,11 +601,11 @@ export default defineHarness({
       return {
         installed: true,
         changed: false,
-        version: readBinaryVersion(existing),
+        version: await readBinaryVersion(existing),
         path: existing,
       }
     }
-    const result = runProcess(
+    const result = await runProcess(
       'bash',
       ['-o', 'pipefail', '-c', 'curl -fsSL https://claude.ai/install.sh | bash'],
       { HOME: ctx.loginHome },
@@ -626,7 +621,7 @@ export default defineHarness({
     return {
       installed: installed !== null,
       changed: installed !== null,
-      version: installed ? readBinaryVersion(installed) : null,
+      version: installed ? await readBinaryVersion(installed) : null,
       path: installed,
     }
   },
@@ -636,9 +631,9 @@ export default defineHarness({
     if (!bin) {
       return { updated: false, before: null, after: null, message: 'not installed' }
     }
-    const before = readBinaryVersion(bin)
-    const result = runProcess(bin, ['update'], {}, undefined, 600_000)
-    const after = readBinaryVersion(bin)
+    const before = await readBinaryVersion(bin)
+    const result = await runProcess(bin, ['update'], {}, undefined, 600_000)
+    const after = await readBinaryVersion(bin)
     if (!result.ok || !after) {
       const detail = (result.error || result.err || result.out)
         .slice(-300)
@@ -649,6 +644,9 @@ export default defineHarness({
   },
 
   async login({ home }: HarnessLoginInput): Promise<HarnessLoginResult> {
+    if (existsSync(join(home, API_KEY_FILE))) {
+      throw new Error('this Claude profile uses an API key; replace it with `tm account login claude <account> --api-key-stdin`')
+    }
     const tokenPath = join(home, OAUTH_TOKEN_FILE)
     let hasSetupToken = false
     try {
@@ -665,6 +663,7 @@ export default defineHarness({
       )
     }
     return {
+      browserOrigin: 'https://claude.com',
       command: 'claude',
       args: ['auth', 'login'],
       envRemove: ['CLAUDE_CODE_OAUTH_TOKEN'],
@@ -684,7 +683,7 @@ export default defineHarness({
     switch (action) {
       case 'describe':
         return {
-          primaryFiles: [CREDENTIALS_FILE, OAUTH_TOKEN_FILE],
+          primaryFiles: [CREDENTIALS_FILE, OAUTH_TOKEN_FILE, API_KEY_FILE],
           companionFiles: [],
           keychainItems: [{ service: keychainService(home) }],
         }
@@ -698,11 +697,9 @@ export default defineHarness({
           }
         }
         if (!home) throw new Error('claude credential read requires an account home')
-        const token = readRegularFile(join(home, OAUTH_TOKEN_FILE))
-        if (token) {
-          return {
-            primary: { path: OAUTH_TOKEN_FILE, contentBase64: token.toString('base64') },
-          }
+        for (const path of [API_KEY_FILE, OAUTH_TOKEN_FILE]) {
+          const bytes = readRegularFile(join(home, path))
+          if (bytes) return { primary: { path, contentBase64: bytes.toString('base64') } }
         }
         const credPath = join(home, CREDENTIALS_FILE)
         const fromFile = readRegularFile(credPath)
@@ -722,8 +719,13 @@ export default defineHarness({
           primary: { path: CREDENTIALS_FILE, contentBase64: chosen.toString('base64') },
         }
       }
+      case 'fromKey':
+        return filesFromKey(contentBase64, checkClaudeKey, (key) => [[API_KEY_FILE, key]])
       case 'validate': {
         const raw = Buffer.from(contentBase64 ?? '', 'base64')
+        if (file === API_KEY_FILE) {
+          return /^sk-ant-[\w-]+$/.test(raw.toString('utf8')) ? { valid: true } : { valid: false, error: 'API key must start with sk-ant-' }
+        }
         if (file === OAUTH_TOKEN_FILE) {
           const token = raw.toString('utf8')
           const valid =
@@ -798,6 +800,10 @@ export default defineHarness({
       return { env, cacheFiles }
     }
 
+    if (home && existsSync(join(home, API_KEY_FILE))) {
+      await updateJson(settingsPath(home, ctx), (doc) => seedKeys(doc, [['apiKeyHelper', API_KEY_HELPER]], false))
+    }
+
     if (purpose === 'add' && home) {
       const sharedPath = join(ctx.home, '.ccs/shared/settings.json')
       if (existsSync(sharedPath)) {
@@ -855,5 +861,177 @@ export default defineHarness({
 
     return { env, cacheFiles }
   },
+  conversation({
+    ctx,
+    sessionId,
+    id: rawId,
+    home: rawHome,
+    cwd,
+    source,
+    targetCwd,
+    rewritePaths,
+    forkBefore,
+  }: HarnessConversationInput): HarnessConversationResult {
+    const projectKey = (dir: string) => dir.replace(/[^A-Za-z0-9]/g, '-')
+    const fromKey = projectKey(cwd)
+    const toKey = targetCwd ? projectKey(targetCwd) : fromKey
+    if (rewritePaths) {
+      return {
+        home: normalizeHome(rawHome) ?? join(ctx.loginHome, '.claude'),
+        canSwitchAccount: true,
+        cwdScoped: true,
+        files: [],
+        rewrittenPaths: rewritePaths.map((p) => p.replace(`/projects/${fromKey}/`, `/projects/${toKey}/`)),
+      }
+    }
+    const home = normalizeHome(rawHome) ?? join(ctx.loginHome, '.claude')
+    const projectDir = join(home, 'projects', fromKey)
+    if (forkBefore) {
+      if (!rawId.trim()) {
+        throw new Error("Claude's saved conversation is missing")
+      }
+      const id = validateConversationId(rawId)
+      const targetId = validateConversationId(forkBefore.targetId)
+      const sourceTranscript = join(projectDir, `${id}.jsonl`)
+      if (!existsSync(sourceTranscript)) {
+        throw new Error("Claude's saved conversation is missing")
+      }
+      const targetTranscript = join(projectDir, `${targetId}.jsonl`)
+      forkClaudeTranscript(sourceTranscript, targetTranscript, { ...forkBefore, targetId })
+      return {
+        home,
+        canSwitchAccount: true,
+        cwdScoped: true,
+        forked: true,
+        files: [{ path: targetTranscript, relativePath: `projects/${fromKey}/${targetId}.jsonl` }],
+      }
+    }
+    const id = validateConversationId(rawId)
+    const fromPrefix = `projects/${fromKey}/`
+    const toPrefix = `projects/${toKey}/`
+    const files = collectConversationFiles({
+      provider: 'claude',
+      sessionId,
+      home,
+      source,
+      required: [join(projectDir, `${id}.jsonl`)],
+      optional: [join(projectDir, id), join(home, 'file-history', id)],
+      rekey: (rel) => (fromKey !== toKey && rel.startsWith(fromPrefix) ? `${toPrefix}${rel.slice(fromPrefix.length)}` : rel),
+    })
+    return { home, canSwitchAccount: true, cwdScoped: true, files }
+  },
   usage: claudeUsage,
+  ask({ ctx, env, model, system, text }: HarnessAskInput): Promise<string> {
+    const identity = Object.fromEntries(CLAUDE_PARENT_IDENTITY_ENV.map((key) => [key, undefined]))
+    return askCli(ctx, [
+      resolveClaudeBinary(ctx) ?? 'claude', '-p', '--model', model, '--system-prompt', system, '--tools', '',
+      '--setting-sources', '', '--strict-mcp-config', '--disable-slash-commands', '--no-session-persistence',
+    ], { ...identity, ...env }, text)
+  },
 })
+
+const CLAUDE_SYSTEM_WRAPPERS = [
+  '<command-',
+  '<local-command-',
+  '<local-command-caveat>',
+  '<task-notification',
+  '<system-reminder',
+  '[Request interrupted',
+]
+
+function isClaudeSystemWrapper(text: string): boolean {
+  return CLAUDE_SYSTEM_WRAPPERS.some((prefix) => text.startsWith(prefix))
+}
+
+function claudeUserMessageText(message: unknown): string | null {
+  if (!isObject(message)) return null
+  const content = message.content
+  if (typeof content === 'string') return content.trim()
+  if (!Array.isArray(content)) return null
+  if (content.some((block) => isObject(block) && block.type === 'tool_result')) {
+    return null
+  }
+  return content
+    .filter((block): block is Record<string, unknown> => isObject(block) && block.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text as string)
+    .join('\n')
+    .trim()
+}
+
+export function extractClaudeUserMessage(row: unknown): string | null {
+  if (!isObject(row)) return null
+  // a subagent's rows are not the person's messages
+  if (row.isSidechain === true || row.agentId != null) return null
+  if (row.type === 'user') {
+    if (Object.prototype.hasOwnProperty.call(row, 'toolUseResult')) return null
+    if (row.isMeta === true) return null
+    const text = claudeUserMessageText(row.message)
+    if (!text || isClaudeSystemWrapper(text)) return null
+    return text
+  }
+  if (row.type === 'attachment') {
+    const attachment = isObject(row.attachment) ? row.attachment : null
+    if (!attachment || attachment.type !== 'queued_command') return null
+    const text = typeof attachment.prompt === 'string' ? attachment.prompt.trim() : ''
+    if (!text || isClaudeSystemWrapper(text)) return null
+    return text
+  }
+  return null
+}
+
+function forkClaudeTranscript(
+  sourcePath: string,
+  targetPath: string,
+  fork: HarnessConversationForkBefore,
+): void {
+  const raw = readFileSync(sourcePath, 'utf8')
+  const lines = raw.split(/\r?\n/)
+  if (lines.length > 0 && lines[lines.length - 1] === '') {
+    lines.pop()
+  }
+  let bestDistance = Infinity
+  let bestIndex: number | null = null
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index]!
+    if (!line.includes('"user"') && !line.includes('"attachment"')) continue
+    let row: unknown
+    try {
+      row = JSON.parse(line)
+    } catch {
+      throw new Error("read Claude's saved conversation")
+    }
+    if (extractClaudeUserMessage(row) !== fork.text) continue
+    const tsRaw = isObject(row) && typeof row.timestamp === 'string' ? Date.parse(row.timestamp) : NaN
+    const at = Number.isFinite(tsRaw) ? Math.max(0, Math.trunc(tsRaw)) : 0
+    const distance = Math.abs(at - fork.tsMs)
+    if (distance < bestDistance) {
+      bestDistance = distance
+      bestIndex = index
+    }
+  }
+  if (bestIndex === null) {
+    throw new Error('Claude no longer has that message in its saved conversation')
+  }
+  const outLines: string[] = []
+  let answered = false
+  for (let index = 0; index < bestIndex; index++) {
+    let row: unknown
+    try {
+      row = JSON.parse(lines[index]!)
+    } catch {
+      throw new Error("read Claude's saved conversation")
+    }
+    if (!isObject(row)) {
+      throw new Error("read Claude's saved conversation")
+    }
+    if (row.type === 'assistant') answered = true
+    if (Object.prototype.hasOwnProperty.call(row, 'sessionId')) {
+      row.sessionId = fork.targetId
+    }
+    outLines.push(JSON.stringify(row))
+  }
+  if (!answered) {
+    throw new Error('nothing comes before that message; start a new chat instead')
+  }
+  writeAtomicPrivate(targetPath, Buffer.from(`${outLines.join('\n')}\n`, 'utf8'))
+}

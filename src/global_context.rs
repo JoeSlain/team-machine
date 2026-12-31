@@ -106,21 +106,10 @@ pub struct ContextManifest {
     pub git: GitConfig,
     #[serde(default)]
     pub targets: Vec<ContextTarget>,
-    #[serde(default)]
-    pub dependencies: Vec<ContextDependency>,
 }
 
 fn default_manifest_version() -> u32 {
     1
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ContextDependency {
-    #[serde(alias = "repo")]
-    pub repository: String,
-    pub revision: String,
-    #[serde(default)]
-    pub subdirectory: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -159,23 +148,7 @@ pub struct AppliedState {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-struct PreflightEntry {
-    path: String,
-    sha256: String,
-    metadata: String,
-    #[serde(default)]
-    executable: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct PreflightCache {
-    state: String,
-    source_head: String,
-    source_dirty: bool,
-    desired: Option<String>,
-    applied: Option<String>,
-    entries: Vec<PreflightEntry>,
-    #[serde(default)]
     status: Option<ContextStatus>,
 }
 
@@ -583,11 +556,6 @@ pub fn validate_manifest(manifest: &ContextManifest) -> Result<()> {
         bail!("unsupported context manifest version {}", manifest.version);
     }
     validate_target_declarations(&manifest.targets)?;
-    if !manifest.dependencies.is_empty() {
-        bail!(
-            "context dependencies are not supported yet; vendor dependency files into the context repository"
-        );
-    }
     if !manifest.git.remote.trim().is_empty() && manifest.git.branch.trim().is_empty() {
         bail!("context git branch must not be empty");
     }
@@ -1541,11 +1509,12 @@ fn validate_snapshot_engine(snapshot: &Snapshot, old: Option<&AppliedState>) -> 
     for (path, bytes) in &snapshot.files {
         if let Ok(relative) = Path::new(path).strip_prefix(&state_dir) {
             let staged = candidate.path().join(relative);
-            ensure_parent_dirs(&staged)?;
+            fs::create_dir_all(staged.parent().context("config path has no parent")?)?;
             fs::write(staged, bytes)?;
         }
     }
     let mut report = crate::config_engine::load_from_roots(candidate.path(), None);
+    crate::tree::discard_candidate(&candidate);
     // broken agents are isolated at runtime but must still block context delivery
     let broken_agents: Vec<_> = report
         .snapshot
@@ -2080,55 +2049,8 @@ fn preflight_cache_path(machine: &str) -> Result<PathBuf> {
     machine_state_file("preflight", machine)
 }
 
-fn metadata_fingerprint(path: &Path) -> Result<String> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => Ok("symlink".to_string()),
-        Ok(metadata) if metadata.is_file() => {
-            let modified = metadata
-                .modified()
-                .ok()
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|duration| duration.as_nanos())
-                .unwrap_or_default();
-            #[cfg(unix)]
-            let mode = metadata.permissions().mode() & 0o777;
-            #[cfg(not(unix))]
-            let mode = 0;
-            Ok(format!("file:{}:{modified}:{mode:o}", metadata.len()))
-        }
-        Ok(_) => Ok("non-file".to_string()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok("missing".to_string()),
-        Err(error) => Err(error).with_context(|| format!("inspect metadata {}", path.display())),
-    }
-}
-
 fn write_preflight_cache(status: &ContextStatus) -> Result<()> {
-    let entries = load_applied_for(&status.machine_id)?
-        .map(|applied| {
-            applied
-                .entries
-                .into_iter()
-                .map(|entry| {
-                    Ok(PreflightEntry {
-                        metadata: metadata_fingerprint(Path::new(&entry.path))?,
-                        path: entry.path,
-                        sha256: entry.sha256,
-                        executable: entry.executable,
-                    })
-                })
-                .collect::<Result<Vec<_>>>()
-        })
-        .transpose()?
-        .unwrap_or_default();
-    let repo = context_repo()?;
-    let source_head = git_head(&repo).unwrap_or_default();
     let cache = PreflightCache {
-        state: status.state.clone(),
-        source_head,
-        source_dirty: source_dirty(&repo).unwrap_or(true),
-        desired: status.desired.clone(),
-        applied: status.applied.clone(),
-        entries,
         status: Some(status.clone()),
     };
     write_json(&preflight_cache_path(&status.machine_id)?, &cache)
@@ -2337,7 +2259,7 @@ fn drifted_paths(applied: &AppliedState, desired: Option<&DesiredState>) -> Resu
 }
 
 pub(crate) fn source_dirty(repo: &Path) -> Result<bool> {
-    Ok(!git(repo, &["status", "--porcelain", "--untracked-files=all"])?.is_empty())
+    Ok(!git(repo, &["status", "--porcelain", "--untracked-files=normal"])?.is_empty())
 }
 
 pub fn is_source_dirty() -> Result<bool> {
@@ -2433,10 +2355,10 @@ pub fn status(machine: Option<&str>) -> Result<ContextStatus> {
         .as_ref()
         .map(|state| state.selected_sets.clone())
         .unwrap_or_default();
-    let source_dirty =
-        repo.is_dir() && repo.join(".git").exists() && source_dirty(&repo).unwrap_or(true);
+    let checkout = repo.join(".git").exists();
+    let source_dirty = checkout && source_dirty(&repo).unwrap_or(true);
     let manifest = load_manifest().ok();
-    let source_head = repo.is_dir().then(|| git_head(&repo).ok()).flatten();
+    let source_head = checkout.then(|| git_head(&repo).ok()).flatten();
     let local_source_mismatch = id == local_machine
         && source_head.as_deref() != desired.as_ref().map(|state| state.commit.as_str());
     let local_is_writer = manifest.as_ref().is_none_or(|manifest| {
@@ -2726,26 +2648,20 @@ fn ensure_not_conflicting(
 
 fn ensure_parent_dirs(path: &Path) -> Result<()> {
     let parent = path.parent().context("destination has no parent")?;
-    let protected_root = load_manifest().ok().and_then(|manifest| {
-        resolved_targets(&manifest)
-            .ok()?
-            .into_iter()
-            .map(|target| target.home)
-            .find(|home| path.starts_with(home))
-    });
     let mut current = PathBuf::new();
     for component in parent.components() {
         current.push(component.as_os_str());
         if current.exists() {
-            if protected_root
-                .as_ref()
-                .is_some_and(|root| current.starts_with(root))
-                && fs::symlink_metadata(&current)?.file_type().is_symlink()
+            let metadata = fs::symlink_metadata(&current)?;
+            if metadata.is_symlink()
+                && load_manifest()
+                    .ok()
+                    .and_then(|manifest| resolved_targets(&manifest).ok())
+                    .is_some_and(|targets| targets.iter().any(|t| current.starts_with(&t.home)))
             {
                 bail!("destination parent is a symlink: {}", current.display());
             }
-            let metadata = fs::symlink_metadata(&current)?;
-            if !metadata.is_dir() && !metadata.file_type().is_symlink() {
+            if !metadata.is_dir() && !metadata.is_symlink() {
                 bail!(
                     "destination parent is not a directory: {}",
                     current.display()
@@ -3068,8 +2984,12 @@ fn link_managed_skills(homes: &[PathBuf]) -> Result<Vec<String>> {
     // apply removes the managed directory once its last skill is dropped.
     let names: Vec<std::ffi::OsString> = match fs::read_dir(&managed) {
         Ok(entries) => entries
-            .filter_map(|entry| entry.ok().map(|entry| entry.file_name()))
-            .filter(|name| !name.to_string_lossy().starts_with('.'))
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                let name = entry.file_name();
+                !name.to_string_lossy().starts_with('.') && entry.path().exists()
+            })
+            .map(|entry| entry.file_name())
             .collect(),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(error) => return Err(error).with_context(|| format!("read {}", managed.display())),
@@ -4111,28 +4031,18 @@ fn store_bundle(bundle: &ContextBundle) -> Result<PathBuf> {
 /// applied, desired or pending state still names its machine and commit.
 const BUNDLE_RETENTION: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
 
+#[derive(Deserialize, PartialEq, Eq)]
+struct BundleIdentity {
+    machine_id: String,
+    commit: String,
+}
+
 fn prune_bundles(directory: &Path, now: std::time::SystemTime) -> Result<()> {
     let state = directory
         .parent()
         .context("context bundle directory has no parent")?;
-    let mut named = BTreeSet::new();
-    for kind in ["applied", "desired", "pending"] {
-        let records = state.join(kind);
-        if !records.is_dir() {
-            continue;
-        }
-        for entry in fs::read_dir(&records)? {
-            let path = entry?.path();
-            if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
-                continue;
-            }
-            // an unreadable record could name any bundle, so nothing is pruned.
-            let value: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)
-                .with_context(|| format!("parse context record {}", path.display()))?;
-            named.insert(bundle_identity(&value));
-        }
-    }
     let cutoff = now - BUNDLE_RETENTION;
+    let mut expired = Vec::new();
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
         let path = entry.path();
@@ -4141,31 +4051,40 @@ fn prune_bundles(directory: &Path, now: std::time::SystemTime) -> Result<()> {
         {
             continue;
         }
-        let Ok(value) = serde_json::from_slice::<serde_json::Value>(&fs::read(&path)?) else {
-            continue;
-        };
-        let identity = bundle_identity(&value);
-        if identity.0.is_none() || identity.1.is_none() || named.contains(&identity) {
+        let bytes = fs::read(&path)?;
+        if bytes.trim_ascii_start().starts_with(b"{")
+            && let Ok(identity) = serde_json::from_slice::<BundleIdentity>(&bytes)
+        {
+            expired.push((path, identity));
+        }
+    }
+    // a single applied record often accounts for the entire expired set.
+    for kind in ["applied", "desired", "pending"] {
+        let records = state.join(kind);
+        if expired.is_empty() || !records.is_dir() {
             continue;
         }
-        match fs::remove_file(&path) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                return Err(error).with_context(|| format!("remove {}", path.display()));
+        for entry in fs::read_dir(&records)? {
+            let path = entry?.path();
+            if path.extension().and_then(|extension| extension.to_str()) != Some("json") {
+                continue;
             }
-            _ => {}
+            let named: BundleIdentity = serde_json::from_slice(&fs::read(&path)?)
+                .with_context(|| format!("parse context record {}", path.display()))?;
+            expired.retain(|(_, identity)| *identity != named);
+            if expired.is_empty() {
+                return Ok(());
+            }
+        }
+    }
+    for (path, _) in expired {
+        if let Err(error) = fs::remove_file(&path)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(error).with_context(|| format!("remove {}", path.display()));
         }
     }
     Ok(())
-}
-
-fn bundle_identity(value: &serde_json::Value) -> (Option<String>, Option<String>) {
-    let field = |name: &str| {
-        value
-            .get(name)
-            .and_then(|field| field.as_str())
-            .map(str::to_owned)
-    };
-    (field("machine_id"), field("commit"))
 }
 
 pub fn stored_bundle_for(machine: &str, commit: &str) -> Result<ContextBundle> {
@@ -5242,19 +5161,17 @@ pub(crate) fn plan_selected(machine: Option<&str>, sets: Option<&[String]>) -> R
 
 pub(crate) fn publish_account_change(files: &[(PathBuf, Option<Vec<u8>>)]) -> Result<String> {
     let _git = ContextLock::acquire("git")?;
-    publish_account_change_locked(files)
+    publish_registry_change_locked(files)
 }
 
-pub(crate) fn publish_account_change_locked(
-    files: &[(PathBuf, Option<Vec<u8>>)],
-) -> Result<String> {
-    let repo = context_repo()?;
+/// whether someone else's edits would go out with a registry change published now.
+pub(crate) fn other_unpublished_edits() -> Result<bool> {
     let registry = format!(
         ":(exclude,literal){}",
         crate::account_credentials::REGISTRY_SOURCE
     );
-    if !git(
-        &repo,
+    let status = git(
+        &context_repo()?,
         &[
             "status",
             "--porcelain",
@@ -5264,17 +5181,24 @@ pub(crate) fn publish_account_change_locked(
             ":(exclude)accounts",
             &registry,
         ],
-    )?
-    .trim()
-    .is_empty()
-    {
-        bail!("context has other unpublished edits; publish them before changing fleet accounts");
+    )?;
+    Ok(!status.trim().is_empty())
+}
+
+pub(crate) fn publish_registry_change_locked(
+    files: &[(PathBuf, Option<Vec<u8>>)],
+) -> Result<String> {
+    let repo = context_repo()?;
+    if other_unpublished_edits()? {
+        bail!(
+            "context has other unpublished edits; publish them before changing the fleet registry"
+        );
     }
     let mut backups = Vec::new();
     let result = (|| -> Result<()> {
         for (path, bytes) in files {
             if let Some(issue) = destination_parent_issue(path, std::slice::from_ref(&repo))? {
-                bail!("unsafe context account path: {issue}");
+                bail!("unsafe context registry path: {issue}");
             }
             if let Some(bytes) = bytes {
                 backup_file(path, &mut backups)?;
@@ -5287,10 +5211,10 @@ pub(crate) fn publish_account_change_locked(
         Ok(())
     })();
     if let Err(error) = result {
-        rollback_files(&backups).context("roll back unpublished account changes")?;
+        rollback_files(&backups).context("roll back unpublished registry changes")?;
         return Err(error);
     }
-    publish_with_options_locked(true, None, false).context("publish staged account changes")
+    publish_with_options_locked(true, None, false).context("publish staged registry changes")
 }
 
 const DEFAULT_PUBLISH_MESSAGE: &str = "chore(context): publish desired context";
@@ -6329,5 +6253,34 @@ mod tests {
         assert_eq!(git_output(&repo, &["rev-parse", "HEAD"]), author);
         assert_eq!(fs::read(repo.join(".git/index")).unwrap(), index);
         assert_eq!(fs::read(&prompt).unwrap(), b"held after divergence\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_managed_skills_prunes_broken_symlink_without_recreating_it() {
+        let f = fixture();
+        let home = f.home.path();
+        let managed = home.join(".claude/skills");
+        fs::create_dir_all(managed.join("live-skill")).unwrap();
+        std::os::unix::fs::symlink(home.join("missing-target"), managed.join("broken-skill"))
+            .unwrap();
+        let instance = home.join(".ccs/instances/work");
+        fs::create_dir_all(instance.join("skills")).unwrap();
+        std::os::unix::fs::symlink(
+            managed.join("broken-skill"),
+            instance.join("skills/broken-skill"),
+        )
+        .unwrap();
+
+        let first = link_managed_skills(&[instance.clone()]).unwrap();
+        assert_eq!(first.len(), 2);
+        assert!(instance.join("skills/live-skill").exists());
+        assert!(fs::symlink_metadata(instance.join("skills/broken-skill")).is_err());
+
+        let second = link_managed_skills(&[instance]).unwrap();
+        assert!(
+            second.is_empty(),
+            "second sync should be a no-op: {second:?}"
+        );
     }
 }

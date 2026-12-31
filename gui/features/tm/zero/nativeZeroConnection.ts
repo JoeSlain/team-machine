@@ -54,7 +54,7 @@ export function manageNativeZeroConnection(
     reconnect(auth?: string) {
       // a reachable daemon can still have a half-open wake socket on the old path.
       if (foreground) client.setActive(false)
-      const connected = connection.connect(auth ? { auth } : undefined)
+      const connected = connection.connect(auth === undefined ? undefined : { auth })
       if (foreground) client.setActive(true)
       return connected
     },

@@ -1,10 +1,10 @@
-import { One } from 'one'
+import { One, useKeyboardValues } from 'one'
 import { useLatestRef, useStableCallback } from './useStableCallback'
 import { createContext, memo, startTransition, useCallback, useContext, useEffect, useId, useInsertionEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from 'react'
-import { dismissKeyboard, onMobileKeyboardEvent } from '~/interface/tm/mobile/keyboardControl'
+import { dismissKeyboard, onMobileKeyboardEvent, useKeyboardOpen } from '~/interface/tm/mobile/keyboardControl'
 import './floating-pip.css'
 import { style, useSafeAreaInsets, useWindowSize } from 'one'
-import { Values, useKeyboardValues, useValue } from 'one/values'
+import { Values, useValue } from 'one/values'
 import { column, fill, textSize } from '~/interface/layout'
 import { Portal } from '~/interface/platform/overlayPortals'
 import type { Site, ChangedFile, ShareItem } from '~/features/tm/types'
@@ -13,9 +13,12 @@ import { recordDiagnosticEvent } from '~/features/tm/diagnostics'
 import { useSites } from '~/features/site/useSite'
 import { SliceStore } from '~/features/tm/sliceStore'
 import { useTeamMachineConnectionValue } from '~/features/tm/store'
+import { useCoverDisplay, useFoldable } from './mobile/coverDisplay'
+import { useFeedPanel } from './mobile/next/feedPanelState'
+import { setSidePane, useSidePane } from './mobile/next/sidePane'
 import { registerPipDismiss } from './mobile/pipDismiss'
 import { FloatingFileCard } from './FloatingFileCard'
-import { FloatingFeedCard, ShareCaption } from './FloatingFeedCard.native'
+import { FloatingFeedCard } from './FloatingFeedCard.native'
 import { FloatingPipCard } from './FloatingPipCard.native'
 import { clearFeedEntry, saveFeedEntry, useFeedEntry, useFeedState } from '~/features/tm/feed/useFeed'
 import { markInboxRead } from '~/features/tm/inbox/inboxActions'
@@ -46,8 +49,14 @@ import {
   PULL_DETACH_DISTANCE,
   RETURNING_PEEK_HANDOFF_MS,
   computeTuckedSlotTarget,
+  deckActionsCompact,
+  deckExpandedFrame,
+  deckHeaderHeight,
   resetPipRowMotion,
+  sidePaneLeft,
+  type CardSide,
   type FloatingDeckSlot,
+  type FloatingPipPeerPosition,
   type FloatingPipStackPosition,
   type FloatingPipStackProps,
   placeFeedCards,
@@ -55,16 +64,20 @@ import {
   type PipOrigin,
   type SessionPipDescriptor,
 } from './floatingPipStack'
+import { PipCardFaceContext } from './PipCardFace.native'
+import { feedShareCaption } from './feedPipFace.native'
 import {
   HIDDEN_LEFT,
   HIDDEN_NONE,
   HIDDEN_RIGHT,
   SIDE_SLOT_GAP,
+  isLeftCorner,
   type Rect,
   bottomDockLift,
   cornerOrigin,
 } from './floatingCardGeometry'
 import {
+  panePlacement,
   sharePlacement,
   savedPlacement,
   sessionPlacement,
@@ -174,8 +187,17 @@ type FloatingPipItem =
       initiallyMinimized?: false
     }
 
+// the system stacks a page's bar buttons in the Duo's side column, under its status icons
+const RAIL_TOP_COVER = 174
+const RAIL_TOP_OPEN = 124
+const RAIL_BUTTON = 52
+// under every docked and open card
+const PANE_Z = 5
+const WINDOW_SETTLE_MS = 700
+const NO_PEERS: readonly FloatingPipPeerPosition[] = []
+
 const FloatingPipContext = createContext<FloatingPipApi | null>(null)
-type PipAvoidance = { edge: 'top'; height: number; left: number; right: number } | { edge: 'bottom'; height: number; includeSafeArea: boolean } | { edge: 'left'; width: number } | { edge: 'region'; rect: Rect } | { edge: 'sheet'; height: number } | { edge: 'hide' }
+type PipAvoidance = { edge: 'top'; height: number; left: number; right: number } | { edge: 'bottom'; height: number; includeSafeArea: boolean; ridesKeyboard: boolean } | { edge: 'left'; width: number } | { edge: 'region'; rect: Rect } | { edge: 'sheet'; height: number } | { edge: 'rail'; buttons: number } | { edge: 'hide' }
 const PipAvoidanceContext = createContext<((id: string, avoidance: PipAvoidance | null) => void) | null>(null)
 
 function samePipAvoidance(current: PipAvoidance | undefined, next: PipAvoidance) {
@@ -184,16 +206,27 @@ function samePipAvoidance(current: PipAvoidance | undefined, next: PipAvoidance)
     case 'hide': return true
     case 'left': return current.edge === 'left' && current.width === next.width
     case 'sheet': return current.edge === 'sheet' && current.height === next.height
+    case 'rail': return current.edge === 'rail' && current.buttons === next.buttons
     case 'top':
       return current.edge === 'top' && current.height === next.height && current.left === next.left && current.right === next.right
     case 'bottom':
-      return current.edge === 'bottom' && current.height === next.height && current.includeSafeArea === next.includeSafeArea
+      return current.edge === 'bottom' && current.height === next.height && current.includeSafeArea === next.includeSafeArea && current.ridesKeyboard === next.ridesKeyboard
     case 'region': {
       if (current.edge !== 'region') return false
       const a = current.rect
       const b = next.rect
       return a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h
     }
+  }
+}
+
+function cardCoverage(id: string, expanded: boolean) {
+  return (prev: Set<string>) => {
+    if (prev.has(id) === expanded) return prev
+    const next = new Set(prev)
+    if (expanded) next.add(id)
+    else next.delete(id)
+    return next
   }
 }
 
@@ -244,8 +277,12 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
     arrival: savedArrival,
   } = savedDeckState
   const savedDeckActive = savedPipOn && savedItems.length > 0
+  // the card whose content fills the window's half beside the chat has a deck of its own,
+  // so it keeps its view while other cards open, dock and close.
+  const [pane, setPane] = useState<{ item: FloatingPipItem; nonce: number } | null>(null)
   const hasUrlShare =
     items.some((item) => item.kind === 'share' && shareFloatingSurface(item.entry.share) === 'web') ||
+    pane?.item.kind === 'share' ||
     (savedDeckActive && savedItems.some((item) => item.kind === 'share' && shareFloatingSurface(item.entry.share) === 'web'))
   const { sites, result: sitesResult } = useSites(hasUrlShare)
   // saved feed cards, so the band's save toggles a card's pin.
@@ -321,13 +358,7 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
       collapseOtherExpandedDecks('share')
       markInboxRead(feedRef.current.get(id)?.unreadInboxIds ?? [])
     }
-    setExpandedCardIds((prev) => {
-      if (expanded === prev.has(id)) return prev
-      const next = new Set(prev)
-      if (expanded) next.add(id)
-      else next.delete(id)
-      return next
-    })
+    setExpandedCardIds(cardCoverage(id, expanded))
   }, [collapseOtherExpandedDecks, raiseDeck])
 
   const setSavedCardExpanded = useCallback((id: string, expanded: boolean) => {
@@ -336,13 +367,7 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
       collapseOtherExpandedDecks('saved')
       markInboxRead(feedRef.current.get(id)?.unreadInboxIds ?? [])
     }
-    setSavedExpandedIds((prev) => {
-      if (expanded === prev.has(id)) return prev
-      const next = new Set(prev)
-      if (expanded) next.add(id)
-      else next.delete(id)
-      return next
-    })
+    setSavedExpandedIds(cardCoverage(id, expanded))
   }, [collapseOtherExpandedDecks, raiseDeck])
 
   const { width, height } = useWindowSize()
@@ -358,6 +383,7 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
     composerFrameRightInset,
   } = useSharedMobileComposerDockMetrics()
   const screen = useMemo(() => ({ w: width, h: height }), [width, height])
+  const { open: feedPanelOpen, cardsBeside: openDuo } = useFeedPanel()
   // keep the dock coordinates on the safe-area floor. active screens declare
   // their bottom controls separately, so an absent row cannot leave a gap.
   const dockFloor = insets.bottom
@@ -369,11 +395,21 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
   const declaredRegions = useMemo(() => Object.values(avoidances).filter((avoidance) => avoidance.edge === 'region').map(({ rect }) => rect), [avoidances])
   const dockLeft = Math.max(insets.left, ...declaredLefts.map(({ width }) => width))
   const topClearance = insets.top + DOCK_TOP_EXTRA
+  // the Duo's side column is empty below its buttons, so a small card docks under them at the
+  // window's edge. the keyboard lifts a card back up beside them, so it keeps off the column then.
+  const cover = useCoverDisplay()
+  const sideColumn = useFoldable() && insets.right > 0
+  const { height: keyboardHeight, visible: keyboardVisible } = useKeyboardValues()
+  const keyboardOpen = useKeyboardOpen()
+  const dockRight = sideColumn && !keyboardOpen ? 0 : insets.right
+  const railButtons = Math.min(cover ? 4 : 3, ...Object.values(avoidances).map((avoidance) => avoidance.edge === 'rail' ? avoidance.buttons : Infinity))
+  const railBottom = sideColumn && !keyboardOpen ? (cover ? RAIL_TOP_COVER : RAIL_TOP_OPEN) + railButtons * RAIL_BUTTON : 0
   const leftX = dockLeft + MINI_MARGIN
-  const rightX = width - insets.right - MINI_MARGIN - MINI_W
+  const rightX = width - dockRight - MINI_MARGIN - MINI_W
   const leftTop = Math.max(topClearance, ...declaredTops.filter(({ left, right }) => left < leftX + MINI_W && right > leftX).map(({ height }) => height))
-  const rightTop = Math.max(topClearance, ...declaredTops.filter(({ left, right }) => left < rightX + MINI_W && right > rightX).map(({ height }) => height))
+  const rightTop = Math.max(topClearance, railBottom, ...declaredTops.filter(({ left, right }) => left < rightX + MINI_W && right > rightX).map(({ height }) => height))
   const bottomClearance = Math.max(sheetBottom, ...declaredBottoms.map(({ height, includeSafeArea }) => height + (includeSafeArea ? dockFloor : 0)))
+  const keyboardControls = Math.max(0, ...declaredBottoms.map(({ height, ridesKeyboard }) => ridesKeyboard ? height : 0))
   const dockInsets = useMemo(
     () => ({
       top: topClearance,
@@ -382,14 +418,22 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
       bottom: dockFloor,
       left: dockLeft,
       right: insets.right,
+      dockRight,
       safeTop: insets.top,
       safeBottom: sheetBottom,
       regions: declaredRegions,
     }),
-    [insets.top, insets.right, sheetBottom, dockFloor, dockLeft, topClearance, leftTop, rightTop, declaredRegions]
+    [insets.top, insets.right, dockRight, sheetBottom, dockFloor, dockLeft, topClearance, leftTop, rightTop, declaredRegions]
   )
   const screenRef = useLatestRef(screen)
   const dockInsetsRef = useLatestRef(dockInsets)
+  const faceFrame = deckExpandedFrame(screen, dockInsets, openDuo ? 'right' : undefined)
+  const faceHeaderH = deckHeaderHeight(screen)
+  const faceCompact = deckActionsCompact(screen)
+  const cardFace = useMemo(
+    () => ({ width: faceFrame.w, headerH: faceHeaderH, bodyH: faceFrame.h, compact: faceCompact }),
+    [faceCompact, faceFrame.h, faceFrame.w, faceHeaderH]
+  )
 
   // composer follower: a bottom-docked deck clears the composer when their
   // horizontal frames overlap, including the corner glass above it. the composer rests at
@@ -401,7 +445,6 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
   // re-frames with bogus tall frames (observed screenY=347 -> a 527px "inset")
   // which threw the deck to the top of the screen. cards apply the lift as a
   // visual translateY only when docked at a bottom corner. both decks ride it.
-  const { height: keyboardHeight, visible: keyboardVisible } = useKeyboardValues()
   const composerRight = screen.w - composerFrameRightInset
   const leftOverlaps = leftX < composerRight && leftX + MINI_W > composerFrameLeftInset
   const rightOverlaps = rightX < composerRight && rightX + MINI_W > composerFrameLeftInset
@@ -411,6 +454,7 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
   )
   const restingLiftV = useValue(restingLift)
   const bottomClearanceV = useValue(bottomClearance)
+  const keyboardControlsV = useValue(keyboardControls)
   const dockFloorV = useValue(dockFloor)
   const leftOverlapsV = useValue(leftOverlaps ? 1 : 0)
   const rightOverlapsV = useValue(rightOverlaps ? 1 : 0)
@@ -418,6 +462,7 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
     Values.batch(() => {
       restingLiftV.set(restingLift)
       bottomClearanceV.set(bottomClearance)
+      keyboardControlsV.set(keyboardControls)
       dockFloorV.set(dockFloor)
       leftOverlapsV.set(leftOverlaps ? 1 : 0)
       rightOverlapsV.set(rightOverlaps ? 1 : 0)
@@ -427,6 +472,8 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
     bottomClearanceV,
     dockFloor,
     dockFloorV,
+    keyboardControls,
+    keyboardControlsV,
     leftOverlaps,
     leftOverlapsV,
     restingLift,
@@ -439,7 +486,7 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
     const keyboardBottom = multiply(add(keyboardHeight, KEYBOARD_GAP), keyboardVisible)
     const composerBottom = max(restingLiftV, keyboardBottom)
     const composerClearance = add(composerClearanceBaseV, composerBottom)
-    const base = max(bottomClearanceV, keyboardBottom)
+    const base = max(bottomClearanceV, add(keyboardBottom, multiply(keyboardControlsV, keyboardVisible)))
     const left = subtract(max(base, multiply(leftOverlapsV, composerClearance)), dockFloorV)
     const right = subtract(max(base, multiply(rightOverlapsV, composerClearance)), dockFloorV)
     return {
@@ -451,6 +498,7 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
     bottomClearanceV,
     composerClearanceBaseV,
     dockFloorV,
+    keyboardControlsV,
     keyboardHeight,
     keyboardVisible,
     leftOverlapsV,
@@ -503,6 +551,12 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
     composerLift,
     peers: sessionPeers,
   })
+  const { room: paneRoom, covered: paneCovered } = useSidePane()
+  const [paneActions, setPaneActions] = useState<PipDeckActions | null>(null)
+  const paneCore = useDeckCore(panePlacement, !!pane)
+  const panePos = useDeckPosition({ core: paneCore, placement: panePlacement, active: !!pane, screen, dockInsets, composerLift, peers: NO_PEERS })
+  const beside = useCardSide(pos, openDuo)
+  const savedBeside = useCardSide(savedPos, openDuo)
 
   // if keyboard open/close pushes a bottom-tucked deck vertically onto another
   // deck tucked on the same side, slide the colliding deck into an open slot.
@@ -713,14 +767,7 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
       if (snapshot.length < 2) return
       const nextIdx = ((frontIndexRef.current + direction) % snapshot.length + snapshot.length) % snapshot.length
       const nextCard = snapshot[nextIdx]
-      if (nextCard) {
-        setExpandedCardIds((prev) => {
-          if (prev.has(nextCard.id)) return prev
-          const next = new Set(prev)
-          next.add(nextCard.id)
-          return next
-        })
-      }
+      if (nextCard) setExpandedCardIds(cardCoverage(nextCard.id, true))
       setDeck((current) => {
         if (current.items.length < 2) return current
         const resolved = ((current.frontIndex + direction) % current.items.length + current.items.length) % current.items.length
@@ -767,14 +814,7 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
     if (snapshot.length < 2) return
     const nextIdx = ((savedFrontIndexRef.current + direction) % snapshot.length + snapshot.length) % snapshot.length
     const nextCard = snapshot[nextIdx]
-    if (nextCard) {
-      setSavedExpandedIds((prev) => {
-        if (prev.has(nextCard.id)) return prev
-        const next = new Set(prev)
-        next.add(nextCard.id)
-        return next
-      })
-    }
+    if (nextCard) setSavedExpandedIds(cardCoverage(nextCard.id, true))
     setSavedDeckState((current) => {
       if (current.items.length < 2) return current
       const resolved = ((current.frontIndex + direction) % current.items.length + current.items.length) % current.items.length
@@ -926,12 +966,7 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
       dismissKeyboard()
       raiseSaved()
       collapseOtherExpandedDecks('saved')
-      setSavedExpandedIds((prev) => {
-        if (prev.has(target.id)) return prev
-        const next = new Set(prev)
-        next.add(target.id)
-        return next
-      })
+      setSavedExpandedIds(cardCoverage(target.id, true))
       if (existing && targetIndex === savedFrontIndexRef.current) {
         if (savedPos.frontMorph.get() >= 0.5) {
           setSavedExpandTrigger((n) => n + 1)
@@ -974,17 +1009,16 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
         const snapshot = itemsRef.current
         const curFront = frontIndexRef.current
         const idx = snapshot.findIndex((candidate) => candidate.id === id)
-        if (idx >= 0) {
+        if (idx === curFront) {
           const rest = snapshot.filter((candidate) => candidate.id !== id)
           const removed = snapshot[idx]
-          const presentedTask = idx === curFront && removed?.kind === 'task' ? removed : undefined
+          const presentedTask = removed?.kind === 'task' ? removed : undefined
           const parentIdx = presentedTask?.parentCardId
             ? rest.findIndex((candidate) => candidate.id === presentedTask.parentCardId)
             : -1
           const leavingRootTask = Boolean(presentedTask && !presentedTask.parentCardId)
           if (!leavingRootTask && rest.length > 0) {
-            const slide = idx < curFront ? 1 : 0
-            const nextFront = parentIdx >= 0 ? parentIdx : (curFront - slide) % rest.length
+            const nextFront = parentIdx >= 0 ? parentIdx : curFront % rest.length
             arrivingExpandedId = rest[nextFront]?.id
           }
         }
@@ -1003,6 +1037,9 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
         const presented = parentIndex >= 0
           ? parentIndex
           : next.length > 0 ? (current.frontIndex - slide) % next.length : 0
+        // a card leaving from behind the presented one, as one zooming back while a
+        // newer card opened, leaves that card presented as it is.
+        if (index !== current.frontIndex) return { ...current, items: next, frontIndex: presented }
         const arriving = next[presented]
         return {
           ...current,
@@ -1111,6 +1148,76 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
     },
     [pos]
   )
+
+  const showBeside = useStableCallback((id: string) => {
+    const saved = savedItemsRef.current.find((candidate) => candidate.id === id)
+    const item = itemsRef.current.find((candidate) => candidate.id === id) ?? (saved && { ...saved, key: nextKey.current++ })
+    if (!item) return
+    void One.Haptics.selection()
+    if (pane) returnPane()
+    if (saved) setSavedMinimizeTrigger((n) => n + 1)
+    setDeck((current) => {
+      const index = current.items.findIndex((candidate) => candidate.id === id)
+      if (index < 0) return current
+      const rest = current.items.filter((candidate) => candidate.id !== id)
+      const frontIndex = rest.length === 0 ? 0 : (current.frontIndex - Number(index < current.frontIndex)) % rest.length
+      return { ...current, items: rest, frontIndex }
+    })
+    setExpandedCardIds(cardCoverage(id, false))
+    setDeckActionsState(null)
+    arrivalCount.current += 1
+    // no origin: the tile it grew out of shows again
+    setPane({ item: { ...item, origin: undefined, initiallyMinimized: undefined } as FloatingPipItem, nonce: arrivalCount.current })
+    setSidePane({ open: true })
+  })
+  // back to a small docked card, with the same view.
+  const returnPane = useStableCallback(() => {
+    if (!pane) return
+    const item = { ...pane.item, initiallyMinimized: true } as FloatingPipItem
+    setSidePane({ open: false })
+    setPane(null)
+    setPaneActions(null)
+    setDeck((current) => placeItem(current, item, undefined, nextArrival(item, false)))
+  })
+  const closePane = useStableCallback(() => {
+    if (!pane) return
+    const { item } = pane
+    setSidePane({ open: false })
+    void panePos.pageX.setSource(Values.spring(screen.w - sidePaneLeft(screen), DOCK_SPRING)).then(() => {
+      setPane((current) => current?.item === item ? null : current)
+      setPaneActions(null)
+      recordClosedItems([{ item, durable: false }])
+    })
+  })
+  // folding or turning the window leaves no room, so the content waits as a card until there is.
+  const besideAgain = useRef<string>(undefined)
+  useEffect(() => {
+    if (!paneRoom && pane) {
+      besideAgain.current = pane.item.id
+      returnPane()
+    }
+    if (!paneRoom || !besideAgain.current) return
+    // the system lays its columns out again as the window opens, and would bring the list back.
+    const timer = setTimeout(() => {
+      const id = besideAgain.current
+      besideAgain.current = undefined
+      if (id && itemsRef.current.some((candidate) => candidate.id === id)) showBeside(id)
+    }, WINDOW_SETTLE_MS)
+    return () => clearTimeout(timer)
+  }, [pane, paneRoom, returnPane, showBeside])
+  const paneKey = pane?.item.key
+  useLayoutEffect(() => {
+    if (paneKey === undefined) return
+    Values.batch(() => {
+      panePos.order.set([paneKey])
+      panePos.frontIndex.set(0)
+      panePos.pageX.set(screenRef.current.w - sidePaneLeft(screenRef.current))
+      void panePos.pageX.setSource(Values.spring(0, DOCK_SPRING))
+    })
+  }, [paneKey, panePos, screenRef])
+  useLayoutEffect(() => {
+    setSidePane({ controls: pane ? { close: closePane, showAsCard: returnPane, actions: paneActions } : undefined })
+  }, [closePane, pane, paneActions, returnPane])
 
   const openSite = useCallback((site: Site, options?: FloatingPipOpenOptions & { proxyUrl?: string }) => {
     const minimized = options?.presentation === 'minimized'
@@ -1249,12 +1356,13 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
         dealt.push(next)
       }
       if (dealt.length === 0) return
-      // background mounts yield to active scrolling. the updater keeps the
-      // current card and its position even when several arrivals are queued.
+      if (!minimized) setExpandedCardIds(cardCoverage(dealt[0]!.id, true))
+      // background mounts yield to active scrolling. an open card keeps its place
+      // and arrivals queue behind it; a docked deck shows the newest.
       const apply = () => {
         setDeck((current) => ({
           ...current,
-          ...placeFeedCards(current, dealt, minimized),
+          ...placeFeedCards(current, dealt, minimized && pos.frontMorph.get() < 0.5),
           revealNonce: current.items.length > 0 ? current.revealNonce + 1 : current.revealNonce,
         }))
       }
@@ -1273,6 +1381,8 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
       const card = feedDeckItem(entry, options, nextKey.current++)
       const nonce = ++arrivalCount.current
       if (!minimized) {
+        // transfer coverage with the front card so the shared controls stay mounted.
+        setExpandedCardIds(cardCoverage(card.id, true))
         dismissKeyboard()
         collapseOtherExpandedDecks('share')
       }
@@ -1280,10 +1390,7 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
         raiseShares()
         setDeck((current) => {
           const existing = current.items.find((candidate) => candidate.id === card.id)
-          const parent = options?.parentCardId
-            ? current.items.find((candidate) => candidate.id === options.parentCardId)
-            : undefined
-          const reuse = existing?.kind === card.kind && !card.initiallyMinimized && !parent
+          const reuse = existing?.kind === card.kind && !card.initiallyMinimized
           const origin = card.initiallyMinimized && existing ? undefined : options?.origin
           const next = {
             ...card,
@@ -1315,7 +1422,8 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
   // is presented, and whether it covers the screen.
   const shareExpanded = expandedCardIds.size > 0
   useEffect(() => {
-    const cards = items.flatMap((item): SavedDeckCard[] => {
+    const kept = pane ? [...items, pane.item] : items
+    const cards = kept.flatMap((item): SavedDeckCard[] => {
       switch (item.kind) {
         case 'share':
           return [{ key: item.key, id: item.id, kind: 'share', entry: item.entry }]
@@ -1328,7 +1436,7 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
       }
     })
     savedDeck.set({ cards, front: items[frontIndexState]?.id ?? '', expanded: shareExpanded })
-  }, [frontIndexState, items, shareExpanded])
+  }, [frontIndexState, items, pane, shareExpanded])
 
   // Used by callers outside the deck (a site card's own dismiss) that want the
   // card they are showing to go away. It takes the PRESENTED card, not the first
@@ -1380,6 +1488,7 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
       origin: undefined,
       initiallyMinimized: false,
     }
+    setExpandedCardIds(cardCoverage(restored.id, true))
     setDeck((current) => placeItem(current, restored, undefined, nextArrival(restored, true)))
   })
 
@@ -1479,8 +1588,11 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
 
   const savedExpanded = savedDeckActive && savedExpandedIds.size > 0
   const overlayItems = useMemo(
-    () => windowItemsForDeck(items, frontIndexState, shareExpanded),
-    [frontIndexState, items, shareExpanded]
+    () => {
+      const cards = windowItemsForDeck(items, frontIndexState, shareExpanded)
+      return pane ? [...cards, { item: pane.item, step: 0 }].sort((a, b) => a.item.key - b.item.key) : cards
+    },
+    [frontIndexState, items, pane, shareExpanded]
   )
   const savedOverlayItems = useMemo(
     () => (savedDeckActive ? windowItemsForDeck(savedItems, savedFrontIndexState, savedExpanded) : []),
@@ -1513,8 +1625,9 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
   // AX-modal ONLY when a card actually COVERS the screen: an expanded share/saved
   // card or the session card focused fullscreen. A docked/fanned deck must NOT
   // hide the session behind it from VoiceOver.
-  const hiddenByScreen = Object.values(avoidances).some((avoidance) => avoidance.edge === 'hide')
-  const overlayModal = !hiddenByScreen && (expandedCardIds.size > 0 || savedExpanded || !!sessionDescriptor?.focused)
+  const anyExpanded = expandedCardIds.size > 0 || savedExpanded || !!sessionDescriptor?.focused
+  const hiddenByScreen = Object.values(avoidances).some((avoidance) => avoidance.edge === 'hide') || feedPanelOpen
+  const overlayModal = !hiddenByScreen && anyExpanded
   const isExpanded = useStableCallback(() => overlayModal)
   useEffect(() => registerPipDismiss(minimizeAllExpandedDecks, isExpanded), [isExpanded, minimizeAllExpandedDecks])
   const rankBaseZ = (deck: DeckKind) => (deckOrder.indexOf(deck) + 1) * 10000
@@ -1538,7 +1651,7 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
   // VoiceOver. The overlay itself teleports higher, so it stays reachable. This
   // is the working modal path; the sibling cards are hidden per-card inside
   // FloatingPipCard's own accessibilityViewIsModal.
-  useReportPipOverlayModal(overlayModal)
+  useReportPipOverlayModal(overlayModal && !openDuo)
 
   // a share's urls come from the live connection and the sites it exposes, so a
   // card restored at launch shows its frame at once and its content once they arrive.
@@ -1559,7 +1672,7 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
     const prevEntries =
       prev && prev.connection === connection && prev.sites === sites ? prev.entries : null
     const nextEntries = new Map<string, { item: ShareItem; options: ResolvedSharePipOptions }>()
-    const allItems = savedDeckActive ? [...items, ...savedItems] : items
+    const allItems = [...items, ...(savedDeckActive ? savedItems : []), ...(pane ? [pane.item] : [])]
     for (const item of allItems) {
       const share = item.kind === 'share' ? item.entry.share : undefined
       if (!share || out.has(item.id)) continue
@@ -1570,7 +1683,7 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
     }
     shareOptionsCacheRef.current = { connection, sites, entries: nextEntries }
     return out
-  }, [connection, connectionReady, items, savedDeckActive, savedItems, sites])
+  }, [connection, connectionReady, items, pane, savedDeckActive, savedItems, sites])
   // cards and the action band only branch on single vs multi-card deck, so
   // capping the prop at 2 avoids re-rendering surviving cards and rebuilding
   // band motion bindings on every close in a deeper stack.
@@ -1580,9 +1693,10 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
   return (
     <PipAvoidanceContext.Provider value={setAvoidance}>
     <FloatingPipContext.Provider value={api}>
+    <PipCardFaceContext.Provider value={cardFace}>
       <FeedMirror feedRef={feedRef} onSavedEntriesChange={syncSavedItems} />
       {children}
-      {items.length > 0 || savedDeckActive || sessionDescriptor || trashOverlay.active ? (
+      {items.length > 0 || pane || savedDeckActive || sessionDescriptor || trashOverlay.active ? (
         <Portal hostName="team-machine-pip" name="team-machine-floating-pip">
           {/* one stable child under the root teleport host: native reparenting does
               not honor React child re-ordering reliably enough for card promotion, so
@@ -1592,18 +1706,20 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
               only its peek shows. hidden keeps every card mounted, so the decks
               come back as they were. */}
           <div className="tm-pip-deck-layer" data-hidden={hiddenByScreen || undefined}>
+            {/* android gives a touch on a card to the list, menu button or tab behind it; a scroller takes it first */}
+            {overlayModal && !openDuo && One.platform === 'android' ? <div className="tm-pip-floor"><div /></div> : null}
             {/* keep the backdrop mounted while the next card takes over. */}
-            {items.length > 0 ? (
+            {items.length > 0 && !openDuo ? (
               <div
                 className="tm-pip-backdrop"
-                style={{ left: dockInsets.left, right: dockInsets.right, zIndex: shareBaseZ - 100 }}
+                style={{ zIndex: shareBaseZ - 100 }}
                 motion={backdropMotion}
               />
             ) : null}
-            {savedDeckActive ? (
+            {savedDeckActive && !openDuo ? (
               <div
                 className="tm-pip-backdrop"
-                style={{ left: dockInsets.left, right: dockInsets.right, zIndex: savedBaseZ - 100 }}
+                style={{ zIndex: savedBaseZ - 100 }}
                 motion={savedBackdropMotion}
               />
             ) : null}
@@ -1641,8 +1757,9 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
                 restingZ={sessionRestingZ}
               />
             ) : null}
-            {overlayItems.map(({ item, index: stackIndex, depth: stackDepth }) => {
+            {overlayItems.map(({ item, step }) => {
               const feedKey = feedKeyOf(item)
+              const inPane = item === pane?.item
               const isArriving = item.key === arrival?.key
               return (
                 <FloatingDeckItem
@@ -1650,23 +1767,24 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
                   item={item}
                   screen={screen}
                   dockInsets={dockInsets}
-                  pos={pos}
-                  stackCount={deckStackCount}
-                  stackDepth={stackDepth}
-                  stackActive={stackIndex === frontIndexState}
-                  onInteract={raiseShares}
-                  baseZ={shareBaseZ}
-                  minimizeTrigger={shareMinimizeTrigger}
-                  arrival={isArriving ? arrival.nonce : 0}
-                  arrivalExpanded={isArriving && arrival.expanded}
+                  beside={inPane ? 'pane' : beside}
+                  hidden={inPane && paneCovered}
+                  pos={inPane ? panePos : pos}
+                  stackCount={inPane ? 1 : deckStackCount}
+                  step={step}
+                  onInteract={inPane ? noop : raiseShares}
+                  baseZ={inPane ? PANE_Z : shareBaseZ}
+                  minimizeTrigger={inPane ? undefined : shareMinimizeTrigger}
+                  arrival={inPane ? pane.nonce : isArriving ? arrival.nonce : 0}
+                  arrivalExpanded={inPane || (isArriving && arrival.expanded)}
                   onPage={pageDeck}
                   onArchiveCard={archiveCardLatest}
-                  onExpandedChangeCard={setCardExpandedLatest}
+                  onExpandedChangeCard={inPane ? noop : setCardExpandedLatest}
                   onSaveCard={saveCardLatest}
                   onCloseAll={items.length > 1 ? closeAll : undefined}
                   onPrevious={items.length > 1 ? stepDeck : undefined}
-                  setPresentedActions={setDeckActions}
-                  deckExpanded={shareExpanded}
+                  setPresentedActions={inPane ? setPaneActions : setDeckActions}
+                  deckExpanded={inPane || shareExpanded}
                   hasFeedKey={!!feedKey}
                   saved={!!feedKey && pins.has(feedKey)}
                   shareOption={item.kind === 'share' ? shareOptions.get(item.id) : undefined}
@@ -1680,6 +1798,7 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
               <FloatingDeckBand
                 screen={screen}
                 dockInsets={dockInsets}
+                beside={beside}
                 pos={pos}
                 stackKey={presentedItem.key}
                 stackCount={deckStackCount}
@@ -1688,10 +1807,11 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
                 onArchive={archiveCard}
                 onClearAll={items.length > 1 ? closeAll : undefined}
                 onRestoreLast={canRestoreClosed ? restoreLastClosed : undefined}
+                onBeside={paneRoom ? showBeside : undefined}
                 cardId={presentedItem.id}
               />
             ) : null}
-            {savedOverlayItems.map(({ item, index: stackIndex, depth: stackDepth }) => {
+            {savedOverlayItems.map(({ item, step }) => {
               const feedKey = feedKeyOf(item)
               const isArriving = item.key === savedArrival?.key
               return (
@@ -1700,10 +1820,10 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
                   item={item}
                   screen={screen}
                   dockInsets={dockInsets}
+                  beside={savedBeside}
                   pos={savedPos}
                   stackCount={savedDeckStackCount}
-                  stackDepth={stackDepth}
-                  stackActive={stackIndex === savedFrontIndexState}
+                  step={step}
                   onInteract={raiseSaved}
                   baseZ={savedBaseZ}
                   expandTrigger={savedExpandTrigger}
@@ -1731,6 +1851,7 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
               <FloatingDeckBand
                 screen={screen}
                 dockInsets={dockInsets}
+                beside={savedBeside}
                 pos={savedPos}
                 stackKey={presentedSavedItem.key}
                 stackCount={savedDeckStackCount}
@@ -1738,6 +1859,7 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
                 onPage={pageSavedDeck}
                 onArchive={dismissSavedCardLatest}
                 onClearAll={savedItems.length > 1 ? clearAllSavedCards : undefined}
+                onBeside={paneRoom ? showBeside : undefined}
                 cardId={presentedSavedItem.id}
               />
             ) : null}
@@ -1750,6 +1872,7 @@ export function FloatingPipProvider({ children }: { children: ReactNode }) {
           {trashOverlay.overlay}
         </Portal>
       ) : null}
+    </PipCardFaceContext.Provider>
     </FloatingPipContext.Provider>
     </PipAvoidanceContext.Provider>
   )
@@ -1788,6 +1911,16 @@ const CloseReasonCard = memo(function CloseReasonCard({ reason, onClose, ...stac
     </FloatingPipCard>
   )
 })
+
+// the edge the deck is docked on, read only while its open card sits beside the app.
+function useCardSide(pos: FloatingPipStackPosition, enabled: boolean): CardSide | undefined {
+  const subscribe = useCallback(
+    (listener: () => void) => (enabled ? pos.dockedCorner.subscribe(listener) : noop),
+    [enabled, pos],
+  )
+  const left = useSyncExternalStore(subscribe, () => isLeftCorner(pos.dockedCorner.get()))
+  return enabled ? (left ? 'left' : 'right') : undefined
+}
 
 function createBackdropMotion(pos: FloatingPipStackPosition) {
   const { clamp, derive, min, multiply, subtract } = Values
@@ -1853,20 +1986,20 @@ function commitPipRow(pos: FloatingPipStackPosition, items: readonly FloatingPip
 function windowItemsForDeck(deckItems: readonly FloatingPipItem[], presentedIndex: number, expanded: boolean) {
   const count = deckItems.length
   if (count === 0) return []
-  const window: { item: FloatingPipItem; index: number; depth: number }[] = []
+  const window: { item: FloatingPipItem; step: number }[] = []
   const seen = new Set<number>()
   // keep the next peek ready for a close; expanded cards can also swipe back.
-  const steps = expanded ? [-1, 0, 1, 2] : [0, 1, 2]
+  const steps = expanded ? [0, 1, -1, 2] : [0, 1, 2]
   for (const step of steps) {
     const index = ((presentedIndex + step) % count + count) % count
     if (seen.has(index)) continue
     seen.add(index)
     const item = deckItems[index]
-    if (item) window.push({ item, index, depth: Math.abs(step) })
+    if (item) window.push({ item, step })
   }
   deckItems.forEach((item, index) => {
     if (item.kind === 'screen' && !seen.has(index)) {
-      window.push({ item, index, depth: MAX_VISIBLE_STACK_DEPTH + 1 })
+      window.push({ item, step: MAX_VISIBLE_STACK_DEPTH + 1 })
     }
   })
   // the card's depth controls paint order; keep mounted cards in key order.
@@ -1879,10 +2012,11 @@ const FloatingDeckItem = memo(function FloatingDeckItem({
   item,
   screen,
   dockInsets,
+  beside,
+  hidden,
   pos,
   stackCount,
-  stackDepth,
-  stackActive,
+  step,
   onInteract,
   baseZ,
   expandTrigger,
@@ -1907,14 +2041,15 @@ const FloatingDeckItem = memo(function FloatingDeckItem({
   item: FloatingPipItem
   screen: FloatingDeckSlot['screen']
   dockInsets: FloatingDeckSlot['dockInsets']
+  beside?: CardSide
+  hidden?: boolean
   pos: FloatingPipStackPosition
   stackCount: number
-  stackDepth: number
-  stackActive: boolean
+  step: number
   onInteract: () => void
   baseZ: number
   expandTrigger?: number
-  minimizeTrigger: number
+  minimizeTrigger?: number
   arrival: number
   arrivalExpanded: boolean
   onPage: (direction: 1 | -1) => void
@@ -1940,13 +2075,17 @@ const FloatingDeckItem = memo(function FloatingDeckItem({
   const cardProps: FloatingPipStackProps = {
     screen,
     dockInsets,
+    beside,
+    hidden,
     pos,
     stackCount,
-    stackDepth,
-    stackActive,
+    stackDepth: Math.abs(step),
+    stackActive: step === 0,
     onStackActivate: noop,
     onInteract,
-    baseZ,
+    // in a three-card deck the previous card is also the rear peek during clear.
+    // preload it as a neighbor, but paint it below the advancing next card.
+    baseZ: step === -1 ? baseZ - 1 : baseZ,
     expandTrigger,
     minimizeTrigger,
     stackKey: item.key,
@@ -2058,10 +2197,7 @@ const LiveFeedCard = memo(function LiveFeedCard({
   const entry = useFeedEntry(item.id) ?? item.entry
   const share = item.entry.share ?? entry.share
   const surface = shareFloatingSurface(share)
-  const caption = useMemo(
-    () => (share && surface && (entry.body || entry.imageIds?.length) ? <ShareCaption entry={entry} topInset={entry.question ? 0 : 20} /> : undefined),
-    [entry, share, surface]
-  )
+  const caption = useMemo(() => feedShareCaption(entry, share, surface), [entry, share, surface])
   const webSite = useMemo(
     () => (share && surface === 'web' ? shareOption?.site ?? siteForShareUrl(share) : undefined),
     [share, shareOption?.site, surface]
@@ -2097,18 +2233,30 @@ export function useFloatingPip(): FloatingPipApi {
   return ctx
 }
 
-// bottom controls declare their height above the safe area while visible.
-export function usePipBottomAvoidance(height: number, active: boolean, includeSafeArea = true) {
-  usePipAvoidance('bottom', height, active, includeSafeArea)
+// bottom controls declare their height above the safe area while visible, and
+// whether they rise with the keyboard.
+export function usePipBottomAvoidance(height: number, active: boolean, { includeSafeArea = true, ridesKeyboard = false } = {}) {
+  const avoidance = useMemo<PipAvoidance | null>(
+    () => active ? { edge: 'bottom', height, includeSafeArea, ridesKeyboard } : null,
+    [active, height, includeSafeArea, ridesKeyboard],
+  )
+  useRegisterPipAvoidance(avoidance)
 }
 
 export function usePipTopAvoidance(height: number, active: boolean, left = -Infinity, right = Infinity) {
-  usePipAvoidance('top', height, active, false, left, right)
+  const avoidance = useMemo<PipAvoidance | null>(() => active ? { edge: 'top', height, left, right } : null, [active, height, left, right])
+  useRegisterPipAvoidance(avoidance)
 }
 
 // height is measured from the window bottom and includes the safe area.
 export function usePipSheetAvoidance(height: number, active: boolean) {
   const avoidance = useMemo<PipAvoidance | null>(() => active ? { edge: 'sheet', height } : null, [active, height])
+  useRegisterPipAvoidance(avoidance)
+}
+
+// how many buttons the page keeps in the Duo's side column
+export function usePipRailAvoidance(buttons: number, active: boolean) {
+  const avoidance = useMemo<PipAvoidance | null>(() => active ? { edge: 'rail', buttons } : null, [active, buttons])
   useRegisterPipAvoidance(avoidance)
 }
 
@@ -2128,14 +2276,6 @@ export function usePipRegionAvoidance(rect: Rect, active: boolean) {
   const avoidance = useMemo<PipAvoidance | null>(() => active && w > 0 && h > 0
     ? { edge: 'region', rect: { x, y, w, h } }
     : null, [active, h, w, x, y])
-  useRegisterPipAvoidance(avoidance)
-}
-
-function usePipAvoidance(edge: 'top' | 'bottom', height: number, active: boolean, includeSafeArea: boolean, left = -Infinity, right = Infinity) {
-  const avoidance = useMemo<PipAvoidance | null>(() => {
-    if (!active) return null
-    return edge === 'top' ? { edge, height, left, right } : { edge, height, includeSafeArea }
-  }, [active, edge, height, includeSafeArea, left, right])
   useRegisterPipAvoidance(avoidance)
 }
 

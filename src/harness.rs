@@ -319,8 +319,11 @@ impl Harness {
         }
     }
 
-    /// agy's sign-in splash and bare footer sit silent until the model status marks the composer live, for as long as sign-in and hydration take.
+    /// terminal setup alone can exceed the first-draw byte threshold.
     pub fn is_loading_screen(self, recent_text: &str) -> bool {
+        if recent_text.trim().is_empty() {
+            return true;
+        }
         match self {
             Harness::Agy => {
                 !self.is_prompt_ready(recent_text)
@@ -471,6 +474,10 @@ mod tests {
 
     #[test]
     fn harness_prompt_readiness_uses_the_harness_footer_or_prompt() {
+        let setup = crate::ansi::strip(&"\x1b[?25l\r\n".repeat(36));
+        assert!(Harness::Muse.is_loading_screen(&setup));
+        assert!(!Harness::Muse.is_loading_screen("❯"));
+
         {
             // on agy 1.2.11 the bare hint paints before the composer is live, the model status only once it is.
             assert!(!Harness::Agy.is_prompt_ready(

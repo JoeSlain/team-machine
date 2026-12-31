@@ -705,15 +705,26 @@ pub fn deliver(request: &mut AlertRequest, local: bool) -> AlertOutcome {
         }
     }
 
+    let coordinator_accepted = broadcast
+        .as_ref()
+        .is_ok_and(|response| response.coordinator_accepted);
+    // `listeners` counts this machine's apps, so it is always zero for a forwarded alert.
+    let forwarded =
+        coordinator_accepted && matches!(crate::federation::Network::load(), Ok(Some(_)));
+
     // escalate sound-only subtle alerts to a persistent notification when no app is listening
-    if local && !silent && !notified && listeners == 0 && show_desktop_notification(request) {
+    if local
+        && !silent
+        && !notified
+        && !forwarded
+        && listeners == 0
+        && show_desktop_notification(request)
+    {
         notified = true;
     }
 
     AlertOutcome {
-        coordinator_accepted: broadcast
-            .as_ref()
-            .is_ok_and(|response| response.coordinator_accepted),
+        coordinator_accepted,
         listeners,
         notified,
         sound,
@@ -1057,6 +1068,102 @@ mod tests {
                     .is_empty()
             );
             assert!(crate::inbox::list().is_empty());
+        }
+    }
+
+    // the daemon counts only this machine's apps, so a forwarded alert always answers zero.
+    #[test]
+    fn a_forwarded_alert_shows_no_desktop_notice_once_the_coordinator_has_it() {
+        use std::io::Write as _;
+
+        let (mut guard, temp) = crate::test_env::EnvGuard::temp_state_home();
+        guard.remove_var("TM_SESSION");
+        guard.remove_var("TM_TOKEN");
+        let shown = temp.path().join("shown");
+        let bin = temp.path().join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let notice = format!("echo shown >> '{}'", shown.display());
+        for (name, body) in [
+            ("hey-listen", "exit 0"),
+            ("osascript", notice.as_str()),
+            ("notify-send", notice.as_str()),
+        ] {
+            fs::write(bin.join(name), format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = std::env::var("PATH").unwrap_or_default();
+        guard.set_var("PATH", format!("{}:{path}", bin.display()));
+
+        for (participant, accepted, tier, notices) in [
+            (true, true, AlertTier::Subtle, 0),
+            (true, true, AlertTier::Strong, 1),
+            (true, false, AlertTier::Subtle, 1),
+            (false, true, AlertTier::Subtle, 1),
+        ] {
+            let _ = fs::remove_file(&shown);
+            let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let address = listener.local_addr().unwrap();
+            crate::federation::Network::remove().unwrap();
+            if participant {
+                crate::federation::Network {
+                    network_id: "fixture".into(),
+                    name: "fixture".into(),
+                    coordinator_url: format!("http://{address}"),
+                    machine_token: "fixture-token".to_string().into(),
+                    joined_at_ms: 1,
+                    trust_fingerprint: "fixture".into(),
+                    encryption_enrollment: None,
+                    coordinator_lan_urls: Vec::new(),
+                }
+                .persist()
+                .unwrap();
+            }
+            let info = crate::serve::ServeInfo {
+                pid: std::process::id(),
+                addr: address.to_string(),
+                token: Some("fixture-local-token".into()),
+                isolated: false,
+            };
+            fs::write(
+                crate::paths::serve_info_path().unwrap(),
+                serde_json::to_vec(&info).unwrap(),
+            )
+            .unwrap();
+            let daemon = std::thread::spawn(move || {
+                loop {
+                    let (mut stream, request) = crate::test_loopback::accept_http_request_matching(
+                        &listener,
+                        &["GET /health ", "POST /api/alerts "],
+                    );
+                    let alert = request.starts_with(b"POST ");
+                    let body = serde_json::json!({
+                        "coordinator_accepted": accepted, "delivered": false, "listeners": 0,
+                    })
+                    .to_string();
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                    if alert {
+                        return;
+                    }
+                }
+            });
+            let mut request = probe_alert();
+            request.tier = tier;
+            let outcome = deliver(&mut request, true);
+            assert_eq!(outcome.error, None);
+            daemon.join().unwrap();
+            assert_eq!(outcome.coordinator_accepted, accepted);
+            let shown = fs::read_to_string(&shown).unwrap_or_default();
+            assert_eq!(
+                shown.lines().count(),
+                notices,
+                "participant {participant}, accepted {accepted}, {}",
+                tier_name(tier)
+            );
         }
     }
 }

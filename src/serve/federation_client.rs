@@ -1,5 +1,12 @@
 use super::*;
 
+pub(super) fn server_frame_text(frame: &TungMessage) -> Result<std::borrow::Cow<'_, str>> {
+    if let TungMessage::Binary(bytes) = frame {
+        return Ok(decode_snapshot(bytes)?.into());
+    }
+    Ok(frame.to_text()?.into())
+}
+
 /// drains outbound federation frames to the coordinator socket, bounding each flush by
 /// FED_WRITE_STALL.
 /// a coordinator that stops draining fills the OS send buffer, after which `tx.send` pends forever
@@ -134,7 +141,7 @@ fn participant_load_samples(
             };
             let fresh = tokio::select! {
                 _ = sender.closed() => return,
-                fresh = current_local_windows(&state, stamp) => fresh,
+                fresh = current_local_windows(&state, stamp, &latest) => fresh,
             };
             if fresh != latest.windows {
                 latest.windows = fresh;
@@ -232,6 +239,32 @@ async fn run_participant_session(
     reconnect_backoff: &mut Backoff,
     load_samples: &watch::Receiver<Option<crate::machine::MachineLoad>>,
 ) -> Result<SessionOutcome> {
+    let retained = Arc::clone(&state.retained_peer_shares);
+    let (share_digests, queued, resume) = tokio::task::spawn_blocking(move || {
+        // a retained list with a running grace period may disappear during the handshake.
+        let expires = disconnected_share_retention_ms().is_some();
+        let share_digests = retained
+            .blocking_read()
+            .iter()
+            .filter(|(_, entry)| !expires || entry.disconnected_at_ms.is_none())
+            .map(|(owner, entry)| (owner.clone(), share_digest(entry.shares.values())))
+            .collect::<ShareDigests>();
+        // reading the queue leaves events on disk until the post-handshake ack.
+        let queued = OfflineQueue::drain_all().unwrap_or_default();
+        let live = session::list_stored_live_records(ScopeFilter {
+            scope: None,
+            all_scopes: true,
+            include_exited: false,
+        })?;
+        let resume = live
+            .into_iter()
+            .map(|r| r.id)
+            .chain(queued.iter().map(|ev| ev.session_id.clone()))
+            .map(|id| (id, 0))
+            .collect();
+        Ok::<_, anyhow::Error>((share_digests, queued, resume))
+    })
+    .await??;
     // prefer a cached LAN route with a short dial budget; the tailnet URL is the final fallback.
     let mut candidates: Vec<(String, Duration)> = network
         .coordinator_lan_routes()
@@ -264,10 +297,6 @@ async fn run_participant_session(
     };
     let (mut tx, mut rx) = ws.split();
 
-    // the hello carries this machine's identity, the bearer and local resume cursors, signed over
-    // the
-    // canonical challenge (machine_id:token:signed_at_ms) with this machine's ed25519 key.
-    let resume = participant_resume_cursors().unwrap_or_default();
     let signed_at_ms = events::now_ms();
     let signature = machine
         .keypair
@@ -297,6 +326,7 @@ async fn run_participant_session(
         signature,
         event_seq_mode: FedEventSeqMode::RawEventLine,
         resume_from: resume,
+        share_digests,
     };
     tx.send(TungMessage::Text(serde_json::to_string(&hello)?.into()))
         .await
@@ -308,56 +338,59 @@ async fn run_participant_session(
     let Ok(ack) = tokio::time::timeout(FED_HANDSHAKE_TIMEOUT, rx.next()).await else {
         bail!("no hello_ack from coordinator within {FED_HANDSHAKE_TIMEOUT:?}");
     };
-    let mut resume_from = match ack {
-        Some(Ok(TungMessage::Text(t))) => match serde_json::from_str::<FedServerMsg>(&t) {
-            Ok(FedServerMsg::HelloAck {
-                network_id,
-                protocol_version,
-                protocol_min_supported,
-                resume_from,
-                coordinator_lan,
-            }) => {
-                if !federation::federation_protocols_overlap(
-                    federation::FEDERATION_PROTOCOL_MIN_SUPPORTED,
-                    federation::FEDERATION_PROTOCOL_CURRENT,
-                    protocol_min_supported,
+    let (mut resume_from, coordinator_version) = match ack {
+        Some(Ok(frame)) => {
+            match serde_json::from_str::<FedServerMsg>(&server_frame_text(&frame)?) {
+                Ok(FedServerMsg::HelloAck {
+                    network_id,
                     protocol_version,
-                ) {
-                    tracing::warn!(
-                        "federation client: incompatible protocol: peer supports v{}..=v{}, coordinator supports v{}..=v{}",
+                    protocol_min_supported,
+                    resume_from,
+                    coordinator_lan,
+                }) => {
+                    if !federation::federation_protocols_overlap(
                         federation::FEDERATION_PROTOCOL_MIN_SUPPORTED,
                         federation::FEDERATION_PROTOCOL_CURRENT,
                         protocol_min_supported,
                         protocol_version,
-                    );
+                    ) {
+                        tracing::warn!(
+                            "federation client: incompatible protocol: peer supports v{}..=v{}, coordinator supports v{}..=v{}",
+                            federation::FEDERATION_PROTOCOL_MIN_SUPPORTED,
+                            federation::FEDERATION_PROTOCOL_CURRENT,
+                            protocol_min_supported,
+                            protocol_version,
+                        );
+                        return Ok(SessionOutcome::Kicked);
+                    }
+                    if let Err(error) = federation::note_coordinator_lan_advertisement(
+                        &network.coordinator_url,
+                        &coordinator_lan,
+                    ) {
+                        tracing::warn!(
+                            "federation client: cache coordinator LAN failed: {error:#}"
+                        );
+                    }
+                    tracing::info!("federation client: joined network {network_id}");
+                    state
+                        .coordinator_link
+                        .send_replace((true, crate::commands::federated::coordinator_link_now()));
+                    // reaching hello_ack proves the route and credentials work; forget older failures
+                    // so a transient reset
+                    // reconnects in 1s instead of the stale 60s cap.
+                    reconnect_backoff.reset();
+                    (resume_from, protocol_version)
+                }
+                Ok(FedServerMsg::Kick { reason }) => {
+                    tracing::warn!("federation client: coordinator rejected hello — {reason}");
                     return Ok(SessionOutcome::Kicked);
                 }
-                if let Err(error) = federation::note_coordinator_lan_advertisement(
-                    &network.coordinator_url,
-                    &coordinator_lan,
-                ) {
-                    tracing::warn!("federation client: cache coordinator LAN failed: {error:#}");
-                }
-                tracing::info!("federation client: joined network {network_id}");
-                state
-                    .coordinator_link
-                    .send_replace((true, crate::commands::federated::coordinator_link_now()));
-                // reaching hello_ack proves the route and credentials work; forget older failures
-                // so a transient reset
-                // reconnects in 1s instead of the stale 60s cap.
-                reconnect_backoff.reset();
-                resume_from
+                other => bail!("expected hello_ack, got {other:?}"),
             }
-            Ok(FedServerMsg::Kick { reason }) => {
-                tracing::warn!("federation client: coordinator rejected hello — {reason}");
-                return Ok(SessionOutcome::Kicked);
-            }
-            other => bail!("expected hello_ack, got {other:?}"),
-        },
+        }
         other => bail!("no hello_ack from coordinator: {other:?}"),
     };
 
-    let queued = OfflineQueue::drain_all().unwrap_or_default();
     for ev in queued {
         if ev.seq <= resume_from.get(&ev.session_id).copied().unwrap_or(0) {
             let _ = OfflineQueue::ack(&ev.session_id, ev.seq);
@@ -380,6 +413,20 @@ async fn run_participant_session(
     }
 
     let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<FedClientMsg>(256);
+    let plugin_feed = tokio::spawn({
+        let writer = Arc::clone(&state.sync_writer);
+        let machine = Arc::clone(machine);
+        let link = event_tx.clone();
+        async move {
+            writer
+                .feed_plugins(
+                    link,
+                    |row| row.machine_id == machine.id(),
+                    |row| FedClientMsg::PluginValue { row: Box::new(row) },
+                )
+                .await;
+        }
+    });
     let tailer_machine = Arc::clone(machine);
     let tailer = tokio::spawn(participant_event_tailer(
         tailer_machine,
@@ -462,7 +509,11 @@ async fn run_participant_session(
                     last_inbound = Instant::now();
                 }
                 match msg {
-                    Some(Ok(TungMessage::Text(t))) => {
+                    Some(Ok(frame @ (TungMessage::Text(_) | TungMessage::Binary(_)))) => {
+                        let t = match server_frame_text(&frame) {
+                            Ok(text) => text,
+                            Err(error) => break Err(error),
+                        };
                         let parse_started = Instant::now();
                         if let Ok(server_msg) = serde_json::from_str::<FedServerMsg>(&t) {
                             if let FedServerMsg::AuthorizedDataRequest {
@@ -487,6 +538,7 @@ async fn run_participant_session(
                                 &bulk_tx,
                                 &cmd_tx,
                                 read_limits,
+                                coordinator_version,
                                 server_msg,
                             )
                             .await;
@@ -588,6 +640,7 @@ async fn run_participant_session(
         }
     };
     tailer.abort();
+    plugin_feed.abort();
     event_writer.abort();
     command_worker.abort();
     writer.abort();
@@ -612,6 +665,7 @@ pub(super) fn serialize_fed_client_msg(frame: &FedClientMsg) -> serde_json::Resu
             | FedClientMsg::Event { .. }
             | FedClientMsg::Alert { .. }
             | FedClientMsg::ShareSync { .. }
+            | FedClientMsg::PluginValue { .. }
             | FedClientMsg::InboxItem { .. }
     ) {
         crate::redaction::redact_json_value(&mut value);
@@ -1273,12 +1327,6 @@ pub(crate) async fn read_new_event_rows<T>(
         }
     }
     Some((consumed, line_seq, rows))
-}
-
-/// the coordinator's per-peer cursor file is authoritative, so the participant starts with no local
-/// opinion.
-fn participant_resume_cursors() -> Result<HashMap<String, u64>> {
-    Ok(HashMap::new())
 }
 
 fn federation_ws_url(coordinator_url: &str) -> String {

@@ -12,7 +12,7 @@ import {
   type VoiceCaptureSession,
 } from '../voiceDraftModel'
 import { showMiniToast } from './MiniToast'
-import { NativeFormSheet } from '../NativeFormSheet.ios'
+import { NativeFormSheet } from '../NativeFormSheet.native'
 
 const Swift = iOS
 const OWNER_STATUS_VOICE_ID = 'owner-status-sheet'
@@ -149,13 +149,13 @@ const OwnerStatusSheetBody = memo(function OwnerStatusSheetBody({
   }
 
   const canSave = draftReady && !voice.isBusy
-  const voiceLabel = voice.phase === 'recording'
-    ? 'Stop dictation'
-    : voice.phase === 'stopping'
-      ? 'Transcribing…'
-      : voice.isBusy
-        ? 'Starting mic…'
-        : 'Dictate'
+  const voiceLabel = {
+    idle: 'Dictate',
+    starting: 'Starting mic…',
+    loading: 'Listening · Loading model…',
+    recording: 'Stop dictation',
+    stopping: 'Transcribing…',
+  }[voice.phase]
 
   const handleSaveRef = useRef(handleSave)
   useInsertionEffect(() => {
@@ -258,7 +258,8 @@ const OwnerStatusSheetBody = memo(function OwnerStatusSheetBody({
                     <Swift.Button
                       label="Remove"
                       systemImage="trash"
-                      buttonRole="destructive"
+                      // the destructive role makes ios delete the row itself, which breaks a section losing its last row
+                      swiftStyle={{ tint: systemColor.systemRed }}
                       onPress={() => handleRemove(item)}
                     />
                   </Swift.SwipeActions.Actions>

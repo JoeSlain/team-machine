@@ -225,7 +225,7 @@ export function HomePage({ shell, prompt }: { shell: DocsShell; prompt: string }
                 </span>
               </button>
               <div className="ade-btn-store" role="group" aria-label="Download Team Machine">
-                <a href={MAC_DOWNLOAD_URL} className="ade-btn" aria-label="Download for Mac" title="Apple silicon, macOS 27 or later">
+                <a href={MAC_DOWNLOAD_URL} download className="ade-btn" aria-label="Download for Mac" title="Apple silicon, macOS 27 or later">
                   Mac
                 </a>
                 <a href={APP_STORE_URL} className="ade-btn" aria-label="Download for iOS on the App Store">
@@ -337,9 +337,67 @@ export function HomePage({ shell, prompt }: { shell: DocsShell; prompt: string }
             </div>
           </article>
 
-          <article className="home-tile home-tile-6">
+          <article className="home-tile home-tile-5">
             <div className="home-tile-copy">
-              <h2>Runs on one laptop or a whole fleet</h2>
+              <h2>Run a team of agents on one project</h2>
+              <p>
+                Split a project into dependent tasks and set a slot limit. Workers claim ready work
+                without stepping on each other and record progress on the task instead of chatting.{' '}
+                <code>tm wait</code> wakes the lead when work settles, at zero token cost.
+              </p>
+            </div>
+            <div className="home-ex home-ex-branch" aria-hidden="true">
+              <span className="home-ex-card home-ex-hub">App lane</span>
+              <svg className="home-ex-lines" viewBox="0 0 34 100" preserveAspectRatio="none" fill="none" stroke="currentColor" strokeWidth={1.2} aria-hidden="true">
+                <path d="M0 50 C 18 50, 16 12.5, 34 12.5" />
+                <path d="M0 50 C 18 50, 16 37.5, 34 37.5" />
+                <path d="M0 50 C 18 50, 16 62.5, 34 62.5" />
+                <path d="M0 50 C 18 50, 16 87.5, 34 87.5" />
+              </svg>
+              <div className="home-ex">
+                <div className="home-ex-card home-ex-row"><i className="home-dot home-dot-warm" /><span className="home-ex-label">API sync</span><span className="tok-ok">Running</span></div>
+                <div className="home-ex-card home-ex-row"><i className="home-dot home-dot-warm" /><span className="home-ex-label">iOS feed</span><span className="tok-ok">Running</span></div>
+                <div className="home-ex-card home-ex-row"><i className="home-dot home-dot-cool" /><span className="home-ex-label">Build speed</span><span className="tok-accent">Starts next</span></div>
+                <div className="home-ex-card home-ex-row"><i className="home-dot home-dot-muted" /><span className="home-ex-label">Cache sweep</span><span className="tok-dim">Queued</span></div>
+              </div>
+            </div>
+          </article>
+
+          <article className="home-tile home-tile-7 home-tile-surface">
+            <div className="home-tile-vessel home-tile-vessel-cool" aria-hidden="true" />
+            <div className="home-tile-columns">
+              <div className="home-tile-copy home-tile-copy-spread">
+                <div>
+                  <h2>It all runs on your machines</h2>
+                  <p>
+                    One <code>tm</code> binary runs the daemon, SQLite sync engine and web app on your own machines. There is no hosted server and no sign-up. Away from home,
+                    connect over Tailscale or through your own Cloudflare account.
+                  </p>
+                </div>
+                <div className="home-tile-art" aria-hidden="true">
+                  <img src={tile11CloudflareImg} alt="" width={1200} height={676} decoding="async" />
+                </div>
+              </div>
+              <dl className="home-specs">
+                <div>
+                  <dt>Works with Tailscale</dt>
+                  <dd>Scan one code to pair your phone. It includes your Tailscale address, so the phone connects at home and away.</dd>
+                </div>
+                <div>
+                  <dt>Or your own Cloudflare account</dt>
+                  <dd>Use a tunnel on your domain, or a relay that is end-to-end encrypted, so Cloudflare cannot read your history or commands.</dd>
+                </div>
+                <div>
+                  <dt>Private until you open it</dt>
+                  <dd>Team Machine listens only on this computer until you turn on remote access.</dd>
+                </div>
+              </dl>
+            </div>
+          </article>
+
+          <article className="home-tile home-tile-4">
+            <div className="home-tile-copy">
+              <h2>One laptop or a whole fleet</h2>
               <p>
                 Run two chats on your MacBook, or spread dozens across spare Macs and Linux builders
                 by live CPU, memory and disk. Offline machines catch up on queued events and mail
@@ -351,9 +409,9 @@ export function HomePage({ shell, prompt }: { shell: DocsShell; prompt: string }
             </div>
           </article>
 
-          <article className="home-tile home-tile-6">
+          <article className="home-tile home-tile-4">
             <div className="home-tile-copy">
-              <h2>Switch models or machines mid-task</h2>
+              <h2>Switch models or machines</h2>
               <p>
                 Move an idle session (and its child workers) to another machine with its Git
                 worktree, uncommitted edits and warm prompt cache intact. Or hand a task to another
@@ -367,11 +425,39 @@ export function HomePage({ shell, prompt }: { shell: DocsShell; prompt: string }
 
           <article className="home-tile home-tile-4">
             <div className="home-tile-copy">
-              <h2>Remote shell execution</h2>
+              <h2>Bots that stay on</h2>
               <p>
-                Keep an agent, its login and your editor context on your Mac while compiles and
-                tests run on a fast Linux builder against a synced worktree. Switch a live session's
-                shell host mid-run with <code>tm session shell</code>.
+                Give an agent a standing job, such as watching releases or answering support. Each bot
+                keeps its own model, icon and section at the top of your chats, with the agents it
+                starts underneath.
+              </p>
+            </div>
+            <div className="home-ex home-ex-stack" aria-hidden="true">
+              <div className="home-ex-card home-ex-row">
+                <i className="home-dot home-dot-warm" />
+                <span className="home-ex-label">Release Bot</span>
+                <span className="home-ex-badge">Needs reply</span>
+              </div>
+              <div className="home-ex-card home-ex-row">
+                <i className="home-dot home-dot-cool" />
+                <span className="home-ex-label">Support Bot</span>
+                <span className="tok-ok">Working</span>
+              </div>
+              <div className="home-ex-card home-ex-row">
+                <i className="home-dot home-dot-muted" />
+                <span className="home-ex-label">Docs Bot</span>
+                <span className="tok-sub">3 agents</span>
+              </div>
+            </div>
+          </article>
+
+          <article className="home-tile home-tile-4">
+            <div className="home-tile-copy">
+              <h2>Run builds where there is room</h2>
+              <p>
+                Keep an agent and its login on your Mac while compiles and tests run on a fast Linux
+                builder. Heavy builds queue so your laptop stays responsive, and quiet windows pause
+                them for clean benchmarks.
               </p>
             </div>
             <div className="home-ex" aria-hidden="true">
@@ -389,34 +475,6 @@ export function HomePage({ shell, prompt }: { shell: DocsShell; prompt: string }
 
           <article className="home-tile home-tile-4">
             <div className="home-tile-copy">
-              <h2>Heavy builds and quiet profiling</h2>
-              <p>
-                Heavy windows queue parallel compiles so your laptop stays responsive. Quiet windows
-                drain builds and pause background noise when you need a clean machine for benchmarks
-                or frame captures.
-              </p>
-            </div>
-            <div className="home-ex home-ex-stack" aria-hidden="true">
-              <div className="home-ex-card home-ex-row">
-                <i className="home-dot home-dot-warm" />
-                <span className="home-ex-label">quiet · bench</span>
-                <span className="home-ex-badge">Exclusive, 42s</span>
-              </div>
-              <div className="home-ex-card home-ex-row">
-                <i className="home-dot home-dot-cool" />
-                <span className="home-ex-label">heavy · cargo test</span>
-                <span className="tok-sub">Queued</span>
-              </div>
-              <div className="home-ex-card home-ex-row">
-                <i className="home-dot home-dot-muted" />
-                <span className="home-ex-label">maintenance</span>
-                <span className="tok-dim">Paused</span>
-              </div>
-            </div>
-          </article>
-
-          <article className="home-tile home-tile-4">
-            <div className="home-tile-copy">
               <h2>Stay in your chat on iPhone</h2>
               <p>
                 Another session's update or terminal pops up in a floating PiP card while the docked
@@ -427,18 +485,46 @@ export function HomePage({ shell, prompt }: { shell: DocsShell; prompt: string }
             <div className="home-ex home-ex-stack" aria-hidden="true">
               <div className="home-ex-card home-ex-row">
                 <i className="home-dot home-dot-warm" />
-                <span className="home-ex-label">PiP · api-sync</span>
+                <span className="home-ex-label">PiP, api-sync</span>
                 <span className="home-ex-badge">Needs reply</span>
               </div>
               <div className="home-ex-card home-ex-row">
                 <i className="home-dot home-dot-cool" />
-                <span className="home-ex-label">Sheet · studio-64</span>
+                <span className="home-ex-label">Sheet, studio-64</span>
                 <span className="tok-sub">68% idle</span>
               </div>
               <div className="home-ex-card home-ex-row">
                 <i className="home-dot home-dot-muted" />
-                <span className="home-ex-label">Chat · ios-feed</span>
+                <span className="home-ex-label">Chat, ios-feed</span>
                 <span className="tok-ok">Draft kept</span>
+              </div>
+            </div>
+          </article>
+
+          <article className="home-tile home-tile-4">
+            <div className="home-tile-copy">
+              <h2>Share with your team</h2>
+              <p>
+                Send someone a link, confirm the number on their screen and choose the projects and
+                chats they can open. Agents can also send you screenshots, live previews and
+                approvals to answer in one tap.
+              </p>
+            </div>
+            <div className="home-ex home-ex-stack" aria-hidden="true">
+              <div className="home-ex-card home-ex-row">
+                <i className="home-dot home-dot-warm" />
+                <span className="home-ex-label">web-app</span>
+                <span className="home-ex-badge">Shared with Sam</span>
+              </div>
+              <div className="home-ex-card home-ex-row">
+                <i className="home-dot home-dot-cool" />
+                <span className="home-ex-label">ios-feed</span>
+                <span className="tok-sub">Shared with Alex</span>
+              </div>
+              <div className="home-ex-card home-ex-row">
+                <i className="home-dot home-dot-muted" />
+                <span className="home-ex-label">Everything else</span>
+                <span className="tok-dim">Private</span>
               </div>
             </div>
           </article>
@@ -505,64 +591,6 @@ export function HomePage({ shell, prompt }: { shell: DocsShell; prompt: string }
                   </span>
                 ))}
               </div>
-            </div>
-          </article>
-
-          <article className="home-tile home-tile-5">
-            <div className="home-tile-copy">
-              <h2>Run a team of agents on one project</h2>
-              <p>
-                Split a project into dependent tasks and set a slot limit. Workers claim ready work
-                without stepping on each other and record progress on the task instead of chatting.{' '}
-                <code>tm wait</code> wakes the lead when work settles, at zero token cost.
-              </p>
-            </div>
-            <div className="home-ex home-ex-branch" aria-hidden="true">
-              <span className="home-ex-card home-ex-hub">App lane</span>
-              <svg className="home-ex-lines" viewBox="0 0 34 100" preserveAspectRatio="none" fill="none" stroke="currentColor" strokeWidth={1.2} aria-hidden="true">
-                <path d="M0 50 C 18 50, 16 12.5, 34 12.5" />
-                <path d="M0 50 C 18 50, 16 37.5, 34 37.5" />
-                <path d="M0 50 C 18 50, 16 62.5, 34 62.5" />
-                <path d="M0 50 C 18 50, 16 87.5, 34 87.5" />
-              </svg>
-              <div className="home-ex">
-                <div className="home-ex-card home-ex-row"><i className="home-dot home-dot-warm" /><span className="home-ex-label">API sync</span><span className="tok-ok">Running</span></div>
-                <div className="home-ex-card home-ex-row"><i className="home-dot home-dot-warm" /><span className="home-ex-label">iOS feed</span><span className="tok-ok">Running</span></div>
-                <div className="home-ex-card home-ex-row"><i className="home-dot home-dot-cool" /><span className="home-ex-label">Build speed</span><span className="tok-accent">Starts next</span></div>
-                <div className="home-ex-card home-ex-row"><i className="home-dot home-dot-muted" /><span className="home-ex-label">Cache sweep</span><span className="tok-dim">Queued</span></div>
-              </div>
-            </div>
-          </article>
-
-          <article className="home-tile home-tile-7 home-tile-surface">
-            <div className="home-tile-vessel home-tile-vessel-cool" aria-hidden="true" />
-            <div className="home-tile-columns">
-              <div className="home-tile-copy home-tile-copy-spread">
-                <div>
-                  <h2>It all runs on your machines</h2>
-                  <p>
-                    One <code>tm</code> binary runs the daemon, SQLite sync engine and web app on your own machines. There is no hosted server and no sign-up. Away from home
-                    you reach your fleet over your own Cloudflare account, end-to-end encrypted.
-                  </p>
-                </div>
-                <div className="home-tile-art" aria-hidden="true">
-                  <img src={tile11CloudflareImg} alt="" width={1200} height={676} decoding="async" />
-                </div>
-              </div>
-              <dl className="home-specs">
-                <div>
-                  <dt>One binary runs it all</dt>
-                  <dd>The daemon, live SQLite sync and web app ship inside <code>tm</code>. It is bound to localhost until you turn on remote access.</dd>
-                </div>
-                <div>
-                  <dt>Encrypted remote access</dt>
-                  <dd>History and commands are encrypted end-to-end before leaving your disks, so Cloudflare cannot read them.</dd>
-                </div>
-                <div>
-                  <dt>Interactive shares and approvals</dt>
-                  <dd>Review screenshots, proxied localhost previews and one-tap approval cards on Mac, web or iPhone, plus voice dictation, Face ID secrets and Slack or Telegram bridges.</dd>
-                </div>
-              </dl>
             </div>
           </article>
         </section>

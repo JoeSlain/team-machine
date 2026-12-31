@@ -4,6 +4,7 @@
 // project's .team-machine); a later file at the same path replaces an earlier
 // one, and fleet.ts files merge key by key.
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
+import { pluginDefinition, type PluginSpec } from './plugins.js'
 import { basename, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { KIND, type AgentSpec, type ScriptSpec, type FleetSpec, type MachineSpec, type ModelSpec, type ProviderSpec, type RuleSpec, type ScheduleSpec, type EventSpec, type ChannelSpec } from './index.js'
@@ -39,32 +40,36 @@ function parseArgs(argv: string[]) {
   let machine = ''
   let label = ''
   let project = false
+  let models = ''
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!
     if (arg === '--machine') machine = argv[++i] ?? ''
     else if (arg === '--label') label = argv[++i] ?? ''
     else if (arg === '--project') project = true
+    else if (arg === '--models') models = argv[++i] ?? ''
     else roots.push(arg)
   }
-  return { roots, machine, label, project }
+  return { roots, machine, label, project, models }
 }
 
-/** a repository's tree adds agents, scripts, events and tool-call guards; checked before anything is imported */
+/** a repository's tree adds agents, scripts, schedules, events and tool-call guards; checked before anything is imported */
 export function checkProject(root: string) {
-  const refused = ['fleet.ts', 'models', 'schedules', 'channels'].filter((name) => existsSync(join(root, name)))
+  const refused = ['fleet.ts', 'models', 'channels'].filter((name) => existsSync(join(root, name)))
   refused.push(...tsFiles(join(root, 'rules')).filter((name) => name !== 'tool-call.ts').map((name) => `rules/${name}`))
   if (refused.length) fail(root, `a repository's tree cannot define ${refused.join(', ')}; those belong to the fleet`)
 }
 
 const isObject = (value: unknown): value is Obj => typeof value === 'object' && value !== null && !Array.isArray(value)
 
-/** objects merge key by key, null removes a key, anything else (arrays too) replaces */
-export function merge(base: unknown, over: unknown): any {
-  if (!isObject(base) || !isObject(over)) return over === undefined ? base : over
-  const out: Obj = { ...base }
+/** objects merge key by key, null removes a key, anything else (arrays too) replaces.
+ * settings keep a null no layer below sets (never ask before a resume). `written` is what
+ * tm recorded, where null only ever means removed. */
+export function merge(base: unknown, over: unknown, written = false): any {
+  if (!isObject(over) || (!isObject(base) && !written)) return over === undefined ? base : over
+  const out: Obj = isObject(base) ? { ...base } : {}
   for (const [key, value] of Object.entries(over)) {
     if (value === null) delete out[key]
-    else out[key] = merge(base[key], value)
+    else out[key] = merge(out[key], value, written)
   }
   return out
 }
@@ -114,6 +119,14 @@ function collect(roots: string[]) {
         }
       }
     }
+    for (const id of subdirs(join(root, 'plugins'))) {
+      const dir = join(root, 'plugins', id)
+      const parts = readdirSync(dir).sort()
+      if (!parts.length) fail(dir, 'empty plugin folder')
+      for (const name of parts) {
+        if (name.endsWith('.md') || name === 'preview.json' || name === 'plugin.ts') put(`plugins/${id}/${name}`, join(dir, name))
+      }
+    }
     const agents = join(root, 'agents')
     for (const name of tsFiles(agents)) put(`agents/${basename(name, '.ts')}`, join(agents, name))
     for (const name of subdirs(agents)) {
@@ -151,7 +164,7 @@ function runnerGroups(sizes: FleetSpec['sizes']): Obj {
   return out
 }
 
-function agentDefinition(name: string, file: string, spec: AgentSpec, models: Record<string, ModelSpec>): Obj {
+function agentDefinition(name: string, file: string, spec: AgentSpec, models: Record<string, Pick<ModelSpec, 'provider' | 'id'>>): Obj {
   const start = spec.start ?? (spec.standing ? 'always' : 'manual')
   const workspace = spec.workspace ?? 'project'
   const definition: Obj = {
@@ -212,6 +225,9 @@ const qualify = (id: string) => (id.includes(':') ? id : `global:${id}`)
 
 function hookOptions(spec: Obj) {
   const out: Obj = {}
+  if (spec.title) out.title = spec.title
+  if (spec.description) out.description = spec.description
+  if (spec.modelRuns) out.model_runs = spec.modelRuns
   if (spec.machines) out.machines = spec.machines
   if (spec.env) out.env = spec.env
   if (spec.cwd) out.cwd = spec.cwd
@@ -220,6 +236,7 @@ function hookOptions(spec: Obj) {
   if (spec.timeout) out.timeout = spec.timeout
   if (spec.notify) out.notify = spec.notify
   if (spec.notifySuccess) out.notify_success = true
+  if (spec.messenger) out.messenger = spec.messenger
   if (spec.background) out.background = true
   return out
 }
@@ -261,21 +278,41 @@ function seconds(duration: string): number {
 
 // ---------------------------------------------------------------- compile
 
-export async function compile(roots: string[], machine: { id: string; label: string }) {
+/** `repository` marks a repository's own tree: its agents name the fleet's enabled models, and its schedules stay out of `hooks` for the engine to add to the fleet's */
+export async function compile(roots: string[], machine: { id: string; label: string }, repository?: { models: Record<string, Pick<ModelSpec, 'provider' | 'id'>> }) {
   const { files, fleets, schedules, modelLayers } = collect(roots)
   const sources = new Set<string>()
 
-  let fleet: FleetSpec = {}
+  const fleetLayers: FleetSpec[] = []
   for (const file of fleets) {
     sources.add(file)
-    fleet = merge(fleet, await load(file, 'fleet'))
+    fleetLayers.push(await load(file, 'fleet'))
   }
-  const { [KIND as any]: _, ...plainFleet } = fleet as Obj
+  const plainFleet = fleetLayers.reduce<Obj>((fleet, layer) => merge(fleet, layer), {})
 
   const byFolder = (folder: string) => [...files].filter(([id]) => id.startsWith(`${folder}/`)).map(([id, file]) => ({ id, name: id.slice(folder.length + 1), file }))
 
+  const registries: Obj[] = []
+  let preferences: Obj = {}
+  let agentSettings: Obj = {}
+  for (const root of roots) {
+    const path = join(root, 'fleet.json')
+    if (!existsSync(path)) continue
+    sources.add(path)
+    const { access, model_settings, agent_settings, ...registry } = JSON.parse(readFileSync(path, 'utf8')) ?? {}
+    if (model_settings) preferences = merge(preferences, model_settings, true)
+    if (agent_settings) agentSettings = merge(agentSettings, agent_settings, true)
+    registries.push(registry)
+  }
+
   // every model, and the enabled ones everything else is built from
-  const listed: Record<string, ModelSpec & { enabled: boolean }> = {}
+  type Listing = ModelSpec & {
+    enabled: boolean
+    efforts: { id: string; label: string; offered: boolean }[]
+    starts_at?: string
+    new_chat?: boolean
+  }
+  const listed: Record<string, Listing> = {}
   for (const [name, layers] of modelLayers) {
     let spec: ModelSpec | undefined
     let enabled = true
@@ -292,9 +329,26 @@ export async function compile(roots: string[], machine: { id: string; label: str
       }
       if (override !== undefined) enabled = override
     }
-    listed[name] = { ...spec!, enabled }
+    const model = spec!
+    const settings = preferences.models?.[name]
+    const provider = plainFleet.providers?.[model.provider]
+    const choices = (provider?.options?.effort?.values ?? []) as Obj[]
+    const levels = model.compatibleWith?.effort ?? choices.map(choice => choice.value)
+    const efforts = levels.map(id => ({
+      id, label: choices.find(choice => choice.value === id)?.label ?? id,
+      offered: !settings?.hidden?.includes(id),
+    }))
+    const available = efforts.filter(item => item.offered)
+    if (efforts.length && !available.length) fail(layers.at(-1)!, 'a model needs at least one effort')
+    const starts_at = [settings?.starts_at, model.effort?.standard, provider?.defaults?.effort]
+      .find(value => available.some(item => item.id === value)) ?? available[0]?.id
+    listed[name] = {
+      ...model, enabled: settings?.enabled ?? enabled, efforts, starts_at,
+      ...(efforts.length ? { compatibleWith: { ...model.compatibleWith, effort: available.map(item => item.id) } } : {}),
+    }
   }
-  const models: Record<string, ModelSpec> = Object.fromEntries(Object.entries(listed).filter(([, model]) => model.enabled))
+  if (listed[preferences.start_model]?.enabled) listed[preferences.start_model]!.new_chat = true
+  const models: Record<string, Listing> = Object.fromEntries(Object.entries(listed).filter(([, model]) => model.enabled))
   // a size ladder drops members naming a disabled model (opus, claude-opus, claude-opus-high)
   const disabled = Object.entries(listed).filter(([, model]) => !model.enabled)
   const namesDisabled = (member: string) => disabled.some(([name, model]) => {
@@ -304,13 +358,8 @@ export async function compile(roots: string[], machine: { id: string; label: str
   if (disabled.length && plainFleet.sizes) {
     const keep = (members: string[]) => members.filter((member) => !namesDisabled(member))
     const sizes: Obj = {}
-    for (const [size, ladder] of Object.entries(plainFleet.sizes as Obj)) {
-      if (Array.isArray(ladder)) {
-        if (keep(ladder).length) sizes[size] = keep(ladder)
-        continue
-      }
-      const tiers = (ladder.tiers as string[][]).map(keep).filter((tier) => tier.length)
-      if (tiers.length) sizes[size] = { ...ladder, tiers }
+    for (const [size, members] of Object.entries(plainFleet.sizes as Record<string, string[]>)) {
+      if (keep(members).length) sizes[size] = keep(members)
     }
     plainFleet.sizes = sizes
   }
@@ -340,28 +389,23 @@ export async function compile(roots: string[], machine: { id: string; label: str
     ...(Object.keys(effortLevels).length ? { effort_levels: effortLevels } : {}),
     ...(Object.keys(modelSizes).length ? { model_permission_groups: modelSizes } : {}),
   }
-  const settings = Array.isArray(plainFleet.settings) ? plainFleet.settings : [plainFleet.settings ?? {}]
-  // a settings file with nothing left in it (comments only) imports as null
-  for (const part of settings) engine = merge(engine, part ?? {})
-  // what tm commands write fleet-wide (accounts, the cloud writer default), over fleet.ts
-  for (const root of roots) {
-    const written = join(root, 'fleet.json')
-    if (existsSync(written)) {
-      sources.add(written)
-      const recorded = JSON.parse(readFileSync(written, 'utf8')) ?? {}
-      engine = merge(engine, recorded)
-      // removing an account also removes it as its provider's default
-      for (const [provider, settings] of Object.entries((recorded.accounts?.providers ?? {}) as Record<string, Obj>)) {
-        const current = engine.accounts?.providers?.[provider]
-        const removed = Object.entries((settings?.accounts ?? {}) as Obj).filter(([, value]) => value === null).map(([name]) => name)
-        if (current && removed.includes(current.default_account)) delete current.default_account
-      }
+  // settings lists layer documents in order, even when an earlier fleet used one object.
+  const applySettings = (select: (layer: FleetSpec) => FleetSpec['settings']) => {
+    for (const part of fleetLayers.flatMap(layer => select(layer) ?? [])) {
+      if (part) engine = merge(engine, part)
     }
   }
-  if (machineKey) {
-    const overlay = (plainFleet.machines![machineKey] as MachineSpec).settings ?? {}
-    for (const part of Array.isArray(overlay) ? overlay : [overlay]) engine = merge(engine, part ?? {})
+  applySettings(layer => layer.settings)
+  // what tm commands write fleet-wide (accounts, the cloud writer default), over fleet.ts
+  for (const recorded of registries) {
+    engine = merge(engine, recorded, true)
+    for (const [provider, settings] of Object.entries((recorded.accounts?.providers ?? {}) as Record<string, Obj>)) {
+      const current = engine.accounts?.providers?.[provider]
+      if (current && settings?.default_account) delete current.active_account_file
+      if (current && settings?.accounts?.[current.default_account] === null) delete current.default_account
+    }
   }
+  if (machineKey) applySettings(layer => layer.machines?.[machineKey]?.settings)
 
   // providers become runners, each listing its models
   const runners: Obj = {}
@@ -372,7 +416,19 @@ export async function compile(roots: string[], machine: { id: string; label: str
     if (command) runner.command = command
     if (environment) runner.environment = environment
     runner.options = { ...(options ?? {}) }
+    const definesModels = Object.values(listed).some(model => model.provider === name)
+    if (definesModels && !own.length) continue
     if (own.length) {
+      const effort = runner.options.effort
+      if (effort?.type === 'enum') {
+        const values = new Map(effort.values.map((item: Obj) => [item.value, item]))
+        for (const [, model] of own) {
+          for (const { id, label } of model.efforts) {
+            if (!values.has(id)) values.set(id, { value: id, label })
+          }
+        }
+        runner.options.effort = { ...effort, values: [...values.values()] }
+      }
       runner.options.model = {
         type: 'enum',
         label: 'Model',
@@ -380,8 +436,12 @@ export async function compile(roots: string[], machine: { id: string; label: str
           value: model.id,
           label: model.label ?? short,
           name: short,
+          starts_at: model.starts_at,
+          new_chat: model.new_chat,
           ...(model.compactAt ? { compact_at: model.compactAt } : {}),
           ...(model.tags?.length ? { tags: model.tags } : {}),
+          ...(model.prefer === undefined ? {} : { prefer: model.prefer }),
+          ...(model.good_for?.length ? { good_for: model.good_for } : {}),
           ...(model.compatibleWith ? { compatible_with: model.compatibleWith } : {}),
           ...(model.contributor ? { contributor: true } : {}),
         })),
@@ -399,7 +459,13 @@ export async function compile(roots: string[], machine: { id: string; label: str
       else delete value.compatible_with
     }
     if (!Object.keys(runner.options).length) delete runner.options
-    if (defaults) runner.defaults = defaults
+    const start = own.find(([, model]) => model.new_chat)?.[1]
+      ?? own.find(([, model]) => model.id === defaults?.model)?.[1] ?? own[0]?.[1]
+    if (defaults || start) runner.defaults = {
+      ...defaults,
+      ...(start && { model: start.id }),
+      ...(start?.starts_at && { effort: start.starts_at }),
+    }
     runners[name] = runner
   }
   for (const [name, model] of Object.entries(models)) {
@@ -414,21 +480,71 @@ export async function compile(roots: string[], machine: { id: string; label: str
     if (!id.startsWith('agents/')) continue
     const name = id.slice('agents/'.length)
     sources.add(file)
-    const spec: AgentSpec = await load(file, 'agent')
+    const loaded: AgentSpec = await load(file, 'agent')
+    // what a person set in the app wins over the agent's file
+    const { who, effort_level, always, ...look } = agentSettings[name] ?? {}
+    const spec: AgentSpec = {
+      ...loaded,
+      ...look,
+      ...(who ? { model: who, size: undefined, effort: effort_level } : {}),
+      ...(always === undefined ? {} : always ? { start: 'always', restart: 'always' } : { standing: false, start: 'manual', restart: 'never' }),
+    }
     const instructionsFile = basename(file) === 'agent.ts' ? join(file, '..', 'instructions.md') : null
     const instructions = instructionsFile && existsSync(instructionsFile) ? readFileSync(instructionsFile, 'utf8') : ''
     if (instructionsFile && existsSync(instructionsFile)) sources.add(instructionsFile)
     const skillsDir = basename(file) === 'agent.ts' ? join(file, '..', 'skills') : null
     agents[name] = {
       file,
-      definition: agentDefinition(name, file, spec, models),
+      definition: agentDefinition(name, file, spec, { ...repository?.models, ...models }),
       instructions,
       skills: skillsDir ? subdirs(skillsDir).map((skill) => join(skillsDir, skill)) : [],
     }
   }
 
   const hooks: Obj[] = []
+  const plugins = []
+  const folders = new Map<string, Map<string, string>>()
+  for (const { name, file } of byFolder('plugins')) {
+    sources.add(file)
+    const [id, part] = name.split('/') as [string, string]
+    if (!ID.test(id)) fail(file, 'invalid plugin id')
+    if (!folders.has(id)) folders.set(id, new Map())
+    folders.get(id)!.set(part, file)
+  }
+  const scriptNames = new Set(byFolder('scripts').map(script => script.name))
+  for (const [id, parts] of folders) {
+    const file = parts.get('plugin.ts') ?? fail(id, 'missing plugin.ts')
+    const spec: PluginSpec = await load(file, 'plugin')
+    const files = new Map([...parts].filter(([key]) => key !== 'plugin.ts').map(([key, path]) => [key, readFileSync(path, 'utf8')]))
+    try {
+      const { definition, kinds } = pluginDefinition(id, spec, files, scriptNames)
+      const collect = spec.collect
+      const every = collect && seconds(collect.every)
+      const timeout = seconds(collect?.timeout ?? '1m')
+      const stale = collect?.staleAfter ? seconds(collect.staleAfter) : (every ?? 0) * 2
+      if (collect) {
+        if (!every || !timeout || !stale) fail(file, 'collector durations must be positive')
+        hooks.push({
+          id: `plugin/${id}`, on: 'schedule', run: ['tm', 'plugin', 'run', id, '--publish'],
+          ...hookOptions(collect),
+          // the collector has its own deadline. leave time to publish a timeout heartbeat.
+          timeout: `${timeout + 15}s`,
+        })
+      }
+      plugins.push({
+        file, timeout, kinds, env: collect?.env ?? {},
+        definition: {
+          ...definition, every: collect?.every, staleAfter: collect && `${stale}s`,
+          machines: collect && (collect.machines?.length ? collect.machines : Object.keys(plainFleet.machines ?? {})),
+        },
+      })
+    } catch (error) {
+      fail(file, (error as Error).message)
+    }
+  }
   const automations: Obj = {}
+  // every schedule this tree names, null for one it turns off
+  const scheduled: Record<string, Obj | null> = {}
   for (const [name, layers] of schedules) {
     const shipped = join(roots[0]!, 'schedules', `${name}.ts`) === layers[0] && roots.length > 1
     let spec: (ScheduleSpec & Obj) | undefined
@@ -468,9 +584,10 @@ export async function compile(roots: string[], machine: { id: string; label: str
         always: spec.always === true,
       }
     }
-    if (!enabled) continue
     const operation = spec.command ? { run: spec.command } : { module: source }
-    hooks.push({ id: name, on: spec.always ? 'standing' : 'schedule', ...operation, ...hookOptions(spec) })
+    const hook = { id: name, on: spec.always ? 'standing' : 'schedule', ...operation, ...hookOptions(spec) }
+    scheduled[name] = enabled ? hook : null
+    if (enabled && !repository) hooks.push(hook)
   }
   for (const { name, file } of byFolder('events')) {
     sources.add(file)
@@ -515,8 +632,19 @@ export async function compile(roots: string[], machine: { id: string; label: str
   const channels: Obj = {}
   for (const { name, file } of byFolder('channels')) {
     sources.add(file)
-    const { [KIND as any]: _kind, ...spec } = (await load(file, 'channel')) as ChannelSpec & Obj
-    channels[name] = spec
+    const { [KIND as any]: _kind, routes = {}, route, ...spec } = (await load(file, 'channel')) as ChannelSpec & Obj
+    if (typeof spec.session !== 'string' || !spec.session) fail(file, 'session names the session or agent this channel talks to')
+    if (route && Object.keys(routes).length) fail(file, 'set `route` or `routes`, not both')
+    const session = (id: string) => id in agents ? `global:${id}` : id
+    channels[name] = {
+      ...spec,
+      session: session(spec.session),
+      ...(route ? { route: file } : {}),
+      routes: Object.entries(routes).map(([id, handles]) => {
+        if (typeof handles !== 'string' || !handles.trim()) fail(file, `routes.${id} needs a few words on what it handles`)
+        return { name: id, session: session(id), handles }
+      }),
+    }
   }
 
   const skills: Obj = {}
@@ -540,6 +668,8 @@ export async function compile(roots: string[], machine: { id: string; label: str
     permissions,
     agents,
     automations,
+    schedules: scheduled,
+    plugins,
     hooks,
     rules,
     policy,
@@ -551,10 +681,10 @@ export async function compile(roots: string[], machine: { id: string; label: str
 }
 
 if (import.meta.main) {
-  const { roots, machine, label, project } = parseArgs(process.argv.slice(2))
+  const { roots, machine, label, project, models } = parseArgs(process.argv.slice(2))
   try {
     if (project) roots.forEach(checkProject)
-    const doc = await compile(roots, { id: machine, label })
+    const doc = await compile(roots, { id: machine, label }, project ? { models: JSON.parse(readFileSync(models, 'utf8')) } : undefined)
     process.stdout.write(JSON.stringify(doc))
   } catch (error) {
     if (error instanceof TreeError) {

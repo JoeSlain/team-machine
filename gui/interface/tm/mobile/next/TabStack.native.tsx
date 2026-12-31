@@ -1,4 +1,5 @@
 import { Stack, type StackScreenOptions } from 'one'
+import { BAR_FLOATS } from '~/interface/platform/pageBar'
 import { useMemo, type ReactNode } from 'react'
 import { useAppSkinId } from '~/interface/skins/skinPref'
 import { headerKeyItems } from '../../HeaderKey.native'
@@ -15,7 +16,7 @@ export function TabStack({ title, headerRightItems, children }: {
   const options = useMemo<StackScreenOptions>(() => ({
     headerShown: true,
     title,
-    headerTransparent: true,
+    headerTransparent: BAR_FLOATS,
     headerShadowVisible: false,
     scrollEdgeEffects: { top: 'soft', bottom: 'soft' },
     unstable_headerRightItems: barSkin && headerRightItems ? headerKeyItems(barSkin, headerRightItems) : headerRightItems,

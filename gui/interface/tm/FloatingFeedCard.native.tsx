@@ -1,18 +1,19 @@
 import { memo, useMemo } from 'react'
 import type { FeedEntry } from '~/features/tm/feed/model'
 import { useHoldFeedSession } from '~/features/tm/feed/focus'
-import { useFeedReply } from './feedReply'
-import { FloatingPipCard } from './FloatingPipCard'
+import { feedReplyMode, useFeedReply } from './feedReply'
+import { FloatingPipCard, PipInsetContent } from './FloatingPipCard'
 import type { FloatingPipStackProps } from './floatingPipStack'
 import { AssistantMarkdown } from './mobile/ChatMarkdown'
-import { usePipContentBottomInset } from './PipControlBand'
 import { relativeTime } from './textUtils'
 import { useSharesByIds } from '~/features/share/useShare'
+import { useZeroScrollActivity } from '~/features/tm/zero/scrollUpdates'
 import { AttachmentGallery, AttachmentGroupView } from './AttachmentGroupView'
 import { buildAttachmentFeedGroups } from './sessionAttachments'
 import { shareIsImage } from './shareMedia'
 import { sharedMarkdownIds } from '~/features/tm/feed/sharedMarkdown'
 import { ShareDecision } from './ShareDecision'
+import { SecretReveal } from './secrets/SecretCards'
 import { style } from 'one'
 import { column, fill, quietScroll, scrollY } from '~/interface/layout'
 
@@ -23,12 +24,11 @@ const shareBody = style(column, { paddingInline: MESSAGE_INSET, gap: 8 })
 export const FloatingFeedCard = memo(function FloatingFeedCard({ entry, ...stack }: { entry: FeedEntry } & FloatingPipStackProps) {
   useHoldFeedSession(entry.sessionId)
   const { reply, approvalMessage, question } = useFeedReply(entry)
-  const bottomInset = usePipContentBottomInset()
   const title = entry.title || 'Share'
   const age = relativeTime(entry.timestamp)
   const subtitle = entry.needsReply ? `Needs you, ${age}` : age
   const bandTitle = useMemo(() => ({ title, subtitle }), [title, subtitle])
-  const canReply = !!question || !!entry.sessionId
+  const { canReply } = feedReplyMode(entry.sessionId, question)
   return (
     <FloatingPipCard
       closeLabel="Close share"
@@ -42,7 +42,11 @@ export const FloatingFeedCard = memo(function FloatingFeedCard({ entry, ...stack
       {...stack}
       copyText={entry.body?.trim() || entry.question?.title}
     >
-      {() => <ShareMessage entry={entry} bottomInset={bottomInset} />}
+      {() => (
+        <PipInsetContent>{(bottomInset) => (
+          <ShareMessage entry={entry} bottomInset={bottomInset} />
+        )}</PipInsetContent>
+      )}
     </FloatingPipCard>
   )
 })
@@ -52,8 +56,13 @@ export const ShareMessage = memo(function ShareMessage({ entry, bottomInset, top
   bottomInset: number
   topInset?: number
 }) {
+  const trackScroll = useZeroScrollActivity(true)
   return (
-    <div {...shareScroll} data-testid={`feed-pip:${entry.key}`}>
+    <div
+      {...shareScroll}
+      onScroll={() => trackScroll('scroll')}
+      data-testid={`feed-pip:${entry.key}`}
+    >
       <ShareDecision question={entry.question} />
       <ShareCaption entry={entry} topInset={entry.question ? 0 : topInset} bottomInset={bottomInset} />
     </div>
@@ -84,6 +93,7 @@ export const ShareCaption = memo(function ShareCaption({ entry, topInset = 0, bo
             messageId={entry.messageId}
           />
         ) : null}
+        {entry.secret ? <SecretReveal item={entry.secret} /> : null}
         {groups.map((group) => <AttachmentGroupView key={group.id} group={group} />)}
       </div>
     </AttachmentGallery>

@@ -26,10 +26,8 @@ const card = style(column, {
   marginTop: 'var(--c-space-1)',
   marginBottom: 'var(--c-space-1)',
   overflow: 'hidden',
-  // android draws a filled material card; elsewhere an outlined tile
-  ...(IS_ANDROID
-    ? { borderRadius: 16, backgroundColor: 'var(--color2)' }
-    : { borderRadius: 'var(--c-radius-5)', borderWidth: 1, borderStyle: 'solid', borderColor: 'var(--stageRule)' }),
+  borderRadius: IS_ANDROID ? 16 : 'var(--c-radius-5)',
+  backgroundColor: IS_ANDROID ? 'var(--color2)' : 'var(--stageTileBg)',
 })
 const liveCard = style(card, { height: 340, flexShrink: 0 })
 const wideCard = style(card, { width: '100%', maxWidth: 'none' })
@@ -40,12 +38,6 @@ const header = style(row, {
   gap: 'var(--c-space-2)',
   padding: 'var(--c-space-2-5) var(--c-space-3)',
   backgroundColor: { default: 'transparent', hover: 'var(--stageTileBg)' },
-})
-const ruledHeader = style(header, {
-  borderWidth: 0,
-  borderBottomWidth: 1,
-  borderStyle: 'solid',
-  borderBottomColor: 'var(--stageRule)',
 })
 const title = style(textSize[2], singleLine, fill, { color: 'var(--color12)', fontWeight: '600', minWidth: 0 })
 
@@ -135,7 +127,7 @@ export function SharePreviewCard({ item, onOpen, wide = false }: { item: ShareIt
   const live = showModel || preview === 'page'
   return (
     <div {...(live ? (wide ? wideLiveCard : liveCard) : wide ? wideCard : card)} data-tm-clickable={!live} onClick={live ? undefined : onOpen}>
-      <div {...(live ? ruledHeader : header)} role="button" aria-label={item.title} onClick={live ? onOpen : undefined}>
+      <div {...header} role="button" aria-label={item.title} onClick={live ? onOpen : undefined}>
         <Icon size={14} color="color11" />
         <span {...title}>{item.title}</span>
       </div>

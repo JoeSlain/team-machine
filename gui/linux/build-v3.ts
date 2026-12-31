@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -25,6 +25,7 @@ const linuxCore = join(contrast, 'packages/peach-engine/core-abi/linux')
 if (!existsSync(linuxCore)) {
   throw new Error(`Contrast Linux host not found at ${linuxCore}`)
 }
+await (await import(pathToFileURL(join(contrast, 'scripts/ops/one-v3-release/host-bun.ts')).href)).enterOneBun()
 
 const buildEnv = {
   ...process.env,
@@ -33,33 +34,12 @@ const buildEnv = {
   ...(values.fixture ? { VITE_TM_FIXTURE_ONLY: '1', ONE_PUBLIC_TM_DEMO: '1' } : {}),
 }
 
-if (values['bundle-only']) {
-  Object.assign(process.env, buildEnv)
-  const { nativeBundleOptions } = await import(
-    pathToFileURL(join(contrast, 'packages/peach-engine/core-abi/native/bundle-options.ts')).href
-  )
-  const { bundleLinuxApp } = await import(
-    pathToFileURL(join(linuxCore, 'bundle.ts')).href
-  )
-  mkdirSync(out, { recursive: true })
-  const config = await nativeBundleOptions(configPath, contrast)
-  const { code } = await bundleLinuxApp({
-    root: config.projectRoot,
-    plugins: config.plugins,
-    routes: 'app',
-    reactNative: config.reactNative,
-    output: out,
-    dependencyRoot: contrast,
-  })
-  writeFileSync(join(out, 'app.js'), code)
-  console.log(`Bundled Linux app to ${join(out, 'app.js')} (${(code.length / 1024).toFixed(0)} KiB)`)
-} else {
-  const proc = Bun.spawnSync([
-    process.execPath,
-    join(linuxCore, 'build.ts'),
-    '--config', configPath,
-    '--routes', 'app',
-    '--out', out,
-  ], { cwd: contrast, env: buildEnv, stdio: ['inherit', 'inherit', 'inherit'] })
-  process.exit(proc.exitCode ?? 1)
-}
+const proc = Bun.spawnSync([
+  process.execPath,
+  join(linuxCore, 'build.ts'),
+  '--config', configPath,
+  '--routes', 'app',
+  '--out', out,
+  ...(values['bundle-only'] ? ['--bundle-only'] : []),
+], { cwd: contrast, env: buildEnv, stdio: ['inherit', 'inherit', 'inherit'] })
+process.exit(proc.exitCode ?? 1)

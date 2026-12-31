@@ -33,6 +33,12 @@ const WRITER_SOURCE: &str = "server/src/service-runtime.ts";
 const WRITER_BUNDLE_PREFIX: &str = "cloud-writer-";
 
 pub(crate) fn bun_program() -> PathBuf {
+    #[cfg(target_os = "macos")]
+    if let Ok(executable) = std::env::current_exe().and_then(fs::canonicalize)
+        && crate::paths::mac_app_for_binary(&executable).is_some()
+    {
+        return executable.with_file_name("bun");
+    }
     if let Some(path) = std::env::var_os("BUN") {
         return PathBuf::from(path);
     }
@@ -77,26 +83,29 @@ fn writer_runtime_in(dir: &Path) -> Result<PathBuf> {
     Ok(dir.join(writer_bundle_name(&crate::build_info::current().git_sha)?))
 }
 
-pub(crate) fn writer_runtime_for_build(executable: &Path, git_sha: &str) -> Result<PathBuf> {
+fn writer_runtime_dir(executable: &Path) -> Result<PathBuf> {
     let executable = executable.canonicalize().with_context(|| {
         format!(
             "canonicalize Team Machine executable {}",
             executable.display()
         )
     })?;
-    let dir = executable
+    #[cfg(target_os = "macos")]
+    if crate::paths::mac_app_for_binary(&executable).is_some() {
+        return Ok(crate::paths::state_dir()?.join("cloud-writer/runtime"));
+    }
+    Ok(executable
         .parent()
-        .context("Team Machine executable has no parent directory")?;
-    Ok(dir.join(writer_bundle_name(git_sha)?))
+        .context("Team Machine executable has no parent directory")?
+        .to_path_buf())
+}
+
+pub(crate) fn writer_runtime_for_build(executable: &Path, git_sha: &str) -> Result<PathBuf> {
+    Ok(writer_runtime_dir(executable)?.join(writer_bundle_name(git_sha)?))
 }
 
 fn selected_writer_runtime(executable: &Path, git_sha: &str) -> Result<PathBuf> {
-    let executable = executable
-        .canonicalize()
-        .context("canonicalize writer executable")?;
-    let dir = executable
-        .parent()
-        .context("writer executable has no parent")?;
+    let dir = writer_runtime_dir(executable)?;
     let source = match fs::read_to_string(dir.join("writer-runtime")) {
         Ok(source) => source,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => git_sha.to_string(),
@@ -122,11 +131,10 @@ pub(crate) fn check_runtime_for_build(executable: &Path, git_sha: &str) -> Resul
 }
 
 pub fn check_runtime() -> Result<()> {
-    let executable = std::env::current_exe()
-        .context("resolve current Team Machine executable")?
-        .canonicalize()
-        .context("canonicalize current Team Machine executable")?;
-    check_runtime_for_build(&executable, &crate::build_info::current().git_sha)
+    check_runtime_for_build(
+        &crate::paths::running_binary()?,
+        &crate::build_info::current().git_sha,
+    )
 }
 
 pub fn require_runtime_if_configured() -> Result<()> {
@@ -137,10 +145,7 @@ pub fn require_runtime_if_configured() -> Result<()> {
 }
 
 pub(crate) fn installed_runtime() -> Result<PathBuf> {
-    let executable = std::env::current_exe()
-        .context("resolve current Team Machine executable")?
-        .canonicalize()
-        .context("canonicalize current Team Machine executable")?;
+    let executable = crate::paths::running_binary()?;
     let runtime = selected_writer_runtime(&executable, &crate::build_info::current().git_sha)?;
     if !valid_writer_runtime(&runtime) {
         bail!(
@@ -248,7 +253,7 @@ pub fn build_runtime(source_root: &Path, target_dir: &Path) -> Result<i32> {
     Ok(0)
 }
 
-pub(crate) const RELEASE_RUNTIME: Option<&[u8]> = match option_env!("TM_RELAY_RUNTIME") {
+pub(crate) static RELEASE_RUNTIME: Option<&[u8]> = match option_env!("TM_RELAY_RUNTIME") {
     Some(_) => Some(include_bytes!(concat!(
         env!("OUT_DIR"),
         "/release-writer.js"
@@ -273,10 +278,15 @@ pub fn prepare_installed_runtime(running: &Path, installed: &Path) -> Result<()>
         }
     }
     let source_root = PathBuf::from(crate::build_info::current().source_cwd);
-    let target_dir = installed
-        .parent()
-        .context("installed Team Machine binary has no parent directory")?;
-    build_runtime(&source_root, target_dir)?;
+    let target_dir = if running == installed {
+        writer_runtime_dir(installed)?
+    } else {
+        installed
+            .parent()
+            .context("installed Team Machine binary has no parent directory")?
+            .to_path_buf()
+    };
+    build_runtime(&source_root, &target_dir)?;
     Ok(())
 }
 
@@ -315,6 +325,7 @@ pub(crate) fn install_transferred_runtime(
     let parent = runtime
         .parent()
         .context("cloud writer runtime has no parent directory")?;
+    fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     let staged = parent.join(format!(
         ".{}.{}.next",
         runtime
@@ -726,10 +737,25 @@ fn retained_credentials(paths: &WriterPaths) -> Result<Option<PathBuf>> {
 /// outbound transport accepts the route-only credentials, so replication
 /// stays off.
 pub(crate) fn command_transport_available() -> bool {
-    crate::cloud_outbox::is_configured()
-        || WriterPaths::load()
-            .and_then(|paths| route_credentials(&paths))
-            .is_ok_and(|credentials| credentials.is_some())
+    command_transport_path().is_ok_and(|path| path.is_some())
+}
+
+fn command_transport_path() -> Result<Option<PathBuf>> {
+    if crate::cloud_outbox::is_configured() {
+        return Ok(Some(crate::cloud_outbox::config_path()?));
+    }
+    route_credentials(&WriterPaths::load()?)
+}
+
+pub(crate) fn own_relay_origin() -> Result<Option<String>> {
+    let Some(path) = command_transport_path()? else {
+        return Ok(None);
+    };
+    Ok(Some(
+        crate::cloud_outbox::CloudWriterConfig::load_at(&path)?
+            .context("relay configuration unavailable")?
+            .tunnel_origin,
+    ))
 }
 
 pub fn ensure_running() -> Result<bool> {
@@ -805,11 +831,7 @@ pub fn start(foreground: bool, build_sha: &str) -> Result<i32> {
     crate::cloud_outbox::CloudWriterConfig::load_installed()?
         .context("cloud writer is not configured")?;
     crate::supervisor::clear_failure(&paths.state_dir, "cloud-writer")?;
-    let executable = std::env::current_exe()
-        .context("resolve current Team Machine executable")?
-        .canonicalize()
-        .context("canonicalize current Team Machine executable")?;
-    let runtime = selected_writer_runtime(&executable, build_sha)?;
+    let runtime = selected_writer_runtime(&crate::paths::running_binary()?, build_sha)?;
     if !valid_writer_runtime(&runtime) {
         bail!(
             "cloud writer runtime not installed at {}",
@@ -1089,6 +1111,7 @@ pub fn set_fleet_cloud(enabled: bool) -> Result<i32> {
     crate::tree::merge(
         &mut document,
         serde_json::json!({ "machines": { "defaults": { "cloud_writer": enabled } } }),
+        true,
     );
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
@@ -1368,7 +1391,7 @@ fn reap_supervisor(
 }
 
 fn spawn_detached(paths: &WriterPaths, runtime: &Path) -> Result<()> {
-    let executable = std::env::current_exe()
+    let executable = crate::paths::running_binary()
         .context("resolve current Team Machine executable")?
         .canonicalize()
         .context("canonicalize current Team Machine executable")?;

@@ -84,7 +84,7 @@ fn paused_dir(scope: &str, agent_id: &str) -> Result<PathBuf> {
     Ok(mailbox_dir(scope, agent_id)?.join("paused"))
 }
 
-fn consumed_dir(scope: &str, agent_id: &str) -> Result<PathBuf> {
+pub(crate) fn consumed_dir(scope: &str, agent_id: &str) -> Result<PathBuf> {
     Ok(mailbox_dir(scope, agent_id)?.join("consumed"))
 }
 
@@ -765,74 +765,30 @@ pub fn unread_empty_or_stale(
         .all(|message| now_ms.saturating_sub(message.ts_ms) >= stale_after_ms))
 }
 
-/// leading-edge debounce deadline over already-read pending mail; joins the open window if within interval_ms.
-pub fn window_deadline(
+pub(crate) fn window_deadline(
+    scope: &str,
+    agent_id: &str,
     pending: &[Message],
     now_ms: u64,
     interval_ms: u64,
-    last_delivery_ms: Option<u64>,
-) -> Option<u64> {
-    let scheduled = || {
-        pending
-            .iter()
-            .filter_map(|message| message.deliver_after_ms)
-            .filter(|deadline| *deadline != NEXT_WAKE)
-    };
-    scheduled()
-        .filter(|deadline| *deadline > now_ms)
+    matches_sender: fn(&str) -> bool,
+) -> Result<Option<u64>> {
+    // even an expired deadline joins the pending batch so mail drains in sequence.
+    if let Some(deadline) = pending
+        .iter()
+        .filter_map(|message| message.deliver_after_ms)
+        .filter(|deadline| *deadline != NEXT_WAKE)
         .max()
-        // join an expired-but-unconsumed earlier deadline so messages drain in seq order.
-        .or_else(|| scheduled().max())
-        .or_else(|| {
-            last_delivery_ms
-                .map(|last| last.saturating_add(interval_ms))
-                .filter(|deadline| *deadline > now_ms)
-        })
-}
-
-/// consume mtime of the newest agent row within horizon_ms (stats first, json read only inside horizon).
-pub fn last_agent_delivery_ms(
-    scope: &str,
-    agent_id: &str,
-    now_ms: u64,
-    horizon_ms: u64,
-) -> Result<Option<u64>> {
-    last_matching_delivery_ms(
-        scope,
-        agent_id,
-        now_ms,
-        horizon_ms,
-        crate::delivery::is_agent_mail_sender,
-    )
-}
-
-/// Like [`last_agent_delivery_ms`], but also includes non-agent automated
-/// senders (`cli@`, `team-machine`, service wakes) for explicit chat throttles.
-pub fn last_automated_delivery_ms(
-    scope: &str,
-    agent_id: &str,
-    now_ms: u64,
-    horizon_ms: u64,
-) -> Result<Option<u64>> {
-    last_matching_delivery_ms(
-        scope,
-        agent_id,
-        now_ms,
-        horizon_ms,
-        crate::delivery::is_automated_mail_sender,
-    )
-}
-
-fn last_matching_delivery_ms(
-    scope: &str,
-    agent_id: &str,
-    now_ms: u64,
-    horizon_ms: u64,
-    matches_sender: impl Fn(&str) -> bool,
-) -> Result<Option<u64>> {
-    let mut recent = consumed_paths_since(scope, agent_id, now_ms.saturating_sub(horizon_ms))?;
+    {
+        return Ok(Some(deadline));
+    }
+    let mut recent = consumed_paths_since(scope, agent_id, now_ms.saturating_sub(interval_ms))?;
     recent.sort_by_key(|(consumed_at, _)| std::cmp::Reverse(*consumed_at));
     for (consumed_at, path) in recent {
+        let deadline = consumed_at.saturating_add(interval_ms);
+        if deadline <= now_ms {
+            break;
+        }
         let Ok(bytes) = fs::read(&path) else {
             continue;
         };
@@ -840,7 +796,7 @@ fn last_matching_delivery_ms(
             continue;
         };
         if matches_sender(&message.from) {
-            return Ok(Some(consumed_at));
+            return Ok(Some(deadline));
         }
     }
     Ok(None)
@@ -931,7 +887,7 @@ pub fn release_pending(scope: &str, agent_id: &str) -> Result<usize> {
     reschedule_pending(scope, agent_id, None)
 }
 
-/// move a retired session's pending mail to its successor, deriving missing ids to prevent duplicate replay.
+/// move a retired session's pending mail to its successor, deriving missing ids to prevent duplicate replay. a wake about the retired run itself ends here.
 pub(crate) fn transfer_pending(
     from_scope: &str,
     from: &str,
@@ -1010,7 +966,10 @@ pub(crate) fn transfer_pending_with(
         outgoing
             .client_message_id
             .get_or_insert_with(|| format!("succession:{from}:{}", message.seq));
-        deliver(&outgoing)?;
+        let follows = !crate::pause::is_run_wake(message.client_message_id.as_deref());
+        if follows {
+            deliver(&outgoing)?;
+        }
         consume_seqs(from_scope, from, &[message.seq])?;
         if was_paused {
             // retire the matching held row too so a later resume cannot resend it.
@@ -1025,7 +984,7 @@ pub(crate) fn transfer_pending_with(
         }
         moved.push(message.seq);
         crate::paths::atomic_write_private(&marker, &serde_json::to_vec(&moved)?)?;
-        count += 1;
+        count += usize::from(follows);
     }
     Ok(count)
 }
@@ -1489,6 +1448,15 @@ mod tests {
                     None,
                 )
                 .unwrap();
+                deliver(
+                    "scope",
+                    "team-machine",
+                    "ab-old",
+                    "you are polling",
+                    Some("wake:run:1"),
+                    None,
+                )
+                .unwrap();
                 let moved = transfer_pending("scope", "ab-old", "scope", "ab-new").unwrap();
                 assert_eq!(moved, 2);
                 let bodies: Vec<String> = read_unread("scope", "ab-new")
@@ -1507,6 +1475,10 @@ mod tests {
                 assert!(
                     read_paused("scope", "ab-old").unwrap().is_empty(),
                     "held row retired"
+                );
+                assert!(
+                    read_unread("scope", "ab-old").unwrap().is_empty(),
+                    "the old run's own warning is retired, not moved"
                 );
                 assert_eq!(
                     transfer_pending("scope", "ab-old", "scope", "ab-new").unwrap(),

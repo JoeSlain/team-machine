@@ -13,6 +13,7 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize, de};
 use serde_json::Value as Json;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -36,7 +37,12 @@ pub enum Activity {
         status: ToolStatus,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         result: Option<ToolResult>,
+        /// what the agent says this call does, in its own words.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
     },
+    /// a progress note the agent writes between its steps. it is not a reply: nothing waits on it and it never ends a turn.
+    Note { text: String },
     /// A block of assistant prose — the text between tool calls and
     /// thinking indicators. `model` carries the harness-reported model id
     /// that produced this turn (claude transcript `message.model`, codex
@@ -89,13 +95,16 @@ pub enum Activity {
         tool_call_id: Option<String>,
         session_id: Option<String>,
     },
-    /// The provider refused THIS session's own turn for quota. Decoded from a
+    /// The provider refused THIS session's own turn for its account: quota, or
+    /// a model the account's plan cannot run. Decoded from a
     /// harness-native record the session's own process wrote about its own
     /// request, never from terminal text, so reading or quoting someone else's
     /// refusal cannot produce it. Consumers may deprioritize the account that
     /// was refused; it is an observation of one request, not a health
     /// measurement, so it must never be stored as one.
     AccountQuotaRefusal { message: String },
+    /// the agent's own to-do list, restated in full each time it changes.
+    Plan { steps: Vec<PlanStep> },
     /// A harness-level cumulative session diff. This is useful evidence
     /// for commit attribution, but consumers should treat per-tool
     /// [`Activity::FileChange`] rows as more precise when both exist.
@@ -103,6 +112,63 @@ pub enum Activity {
         session_id: String,
         files: Vec<FileDiffSummary>,
     },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+pub struct PlanStep {
+    pub title: String,
+    pub status: PlanStepStatus,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanStepStatus {
+    Pending,
+    Active,
+    Done,
+}
+
+/// reads a harness's full to-do list: agy `steps`, codex `plan`, claude and opencode `todos`, acp `entries`.
+pub(crate) fn plan_steps(value: &Json) -> Option<Vec<PlanStep>> {
+    // a merge names only the steps it changes, so it is not a list on its own.
+    if value["merge"] == true {
+        return None;
+    }
+    let steps: Vec<PlanStep> = ["steps", "plan", "todos", "entries"]
+        .iter()
+        .find_map(|key| value[*key].as_array())?
+        .iter()
+        .filter_map(|step| {
+            let title = ["title", "step", "content"]
+                .iter()
+                .find_map(|key| step[*key].as_str())
+                .map(str::trim)
+                .filter(|title| !title.is_empty())?;
+            let status = match step["status"].as_str().unwrap_or_default() {
+                "done" | "completed" => PlanStepStatus::Done,
+                "in_progress" | "inProgress" => PlanStepStatus::Active,
+                "cancelled" => return None,
+                _ => PlanStepStatus::Pending,
+            };
+            Some(PlanStep {
+                title: title.to_string(),
+                status,
+            })
+        })
+        .collect();
+    (!steps.is_empty()).then_some(steps)
+}
+
+/// the list carried by a to-do tool's own arguments.
+pub(crate) fn plan_tool_steps(tool: &str, args: &str) -> Option<Vec<PlanStep>> {
+    let name = tool.to_ascii_lowercase().replace(['_', ' '], "");
+    if !["updatesteps", "updateplan", "todowrite"]
+        .iter()
+        .any(|plan| name.ends_with(plan))
+    {
+        return None;
+    }
+    plan_steps(&serde_json::from_str(args).ok()?)
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -319,15 +385,25 @@ impl Activity {
     pub fn kind_str(&self) -> &'static str {
         match self {
             Activity::ToolCall { .. } => "tool_call",
+            Activity::Note { .. } => "note",
             Activity::AssistantMessage { .. } => "assistant_message",
             Activity::ModelUsage { .. } => "model_usage",
             Activity::Question { .. } => "question",
             Activity::UserMessage { .. } => "user_message",
             Activity::FileChange { .. } => "file_change",
             Activity::AccountQuotaRefusal { .. } => "account_quota_refusal",
+            Activity::Plan { .. } => "plan",
             Activity::SessionDiff { .. } => "session_diff",
         }
     }
+}
+
+/// an agent's check of its own goal, recorded as a call.
+pub(crate) const GOAL_TOOL: &str = "Goal";
+
+/// a call that reads as its own row in the chat, never folded into a burst of others.
+pub(crate) fn stands_alone(tool: &str) -> bool {
+    tool == helpers::TOOL || tool == GOAL_TOOL
 }
 
 /// a bounded preview of tool arguments, sized to match `ACTIVITY_GROUP_ITEM_BODY_MAX` (2,000 chars); keeps multi-line formatting so commands stay legible in detail sheets.
@@ -340,6 +416,18 @@ pub(crate) fn args_preview(s: &str) -> String {
     }
     let truncated: String = trimmed.chars().take(MAX - 1).collect();
     format!("{}…", truncated.trim_end())
+}
+
+/// what a tool call's arguments say it does: the `description` agents write for a person, on one line.
+pub(crate) fn call_description(input: &serde_json::Value) -> Option<String> {
+    let text = input.get("description")?.as_str()?;
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!line.is_empty()).then(|| args_preview(&line))
+}
+
+/// [`call_description`] for arguments that are still text.
+pub(crate) fn call_description_in(raw_input: &str) -> Option<String> {
+    call_description(&serde_json::from_str(raw_input).ok()?)
 }
 
 /// which activity source a harness uses, recorded in the adapter metadata.
@@ -390,6 +478,10 @@ pub struct ActivitySink {
     state_machine: Option<Arc<StateMachine>>,
     question_sync: Arc<Mutex<QuestionSync>>,
     last_usage_message_id: Arc<Mutex<Option<String>>>,
+    /// the line on show and when it went up.
+    thought: Arc<Mutex<Option<(String, std::time::Instant)>>>,
+    /// every helper this session started; `None` once it reported back.
+    helpers: Arc<Mutex<HashMap<String, Option<helpers::Helper>>>>,
 }
 
 #[derive(Default)]
@@ -409,6 +501,8 @@ impl ActivitySink {
             state_machine: None,
             question_sync: Arc::new(Mutex::new(QuestionSync::default())),
             last_usage_message_id: Arc::new(Mutex::new(None)),
+            thought: Arc::default(),
+            helpers: Arc::default(),
         }
     }
 
@@ -416,6 +510,12 @@ impl ActivitySink {
         ActivitySink {
             state_machine: Some(state_machine),
             ..Self::new(events)
+        }
+    }
+
+    pub(crate) fn expect_permission(&self, expected: bool) {
+        if let Some(state_machine) = &self.state_machine {
+            state_machine.expect_permission(expected);
         }
     }
 
@@ -452,6 +552,39 @@ impl ActivitySink {
         self.emit_with(activity, "native", crate::events::Confidence::Exact, None);
     }
 
+    /// shows the newest finished thought in the turn's thinking so far.
+    pub(crate) fn thinking(&self, thinking: &str) {
+        if let Some(line) = thought::line(thinking) {
+            self.set_thought(Some(line));
+        }
+    }
+
+    // prose and the turn's edges end a thought; tool calls leave it up, so the line holds steady through them.
+    fn set_thought(&self, line: Option<String>) {
+        // grok can finish several sentences a second, too fast to read and a redraw each on a phone.
+        const HELD: std::time::Duration = std::time::Duration::from_secs(2);
+        let mut shown = self.thought.lock().expect("thought poisoned");
+        let path = thought::file(self.events.path());
+        match (&line, &*shown) {
+            (None, None) => return,
+            (Some(line), Some((text, since))) if line == text || since.elapsed() < HELD => return,
+            (Some(line), _) => {
+                let _ = crate::paths::atomic_write_private(&path, line.as_bytes());
+            }
+            (None, Some(_)) => {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+        *shown = line.map(|line| (line, std::time::Instant::now()));
+    }
+
+    /// keeps what a call has printed so far for the chat to read on demand. best-effort, like the log.
+    pub(crate) fn tool_output(&self, call_id: &str, text: &str, running: bool) {
+        if let Err(error) = tool_output::write(self.events.path(), call_id, text, running) {
+            crate::tm_eprintln!("could not keep tool output: {error:#}");
+        }
+    }
+
     /// persists one activity event with explicit row-level provenance (`source`, `confidence`, optional `turn_id`). best-effort: a write failure is logged by the underlying [`EventLog`] and dropped, since the raw transcript is always ground truth.
     pub fn emit_with(
         &self,
@@ -473,6 +606,9 @@ impl ActivitySink {
                 return;
             }
             *last = Some(message_id.clone());
+        }
+        if matches!(activity, Activity::AssistantMessage { .. }) {
+            self.set_thought(None);
         }
         let state_activity = activity.clone();
         let _ = self.events.write(&Event::Activity {
@@ -601,6 +737,10 @@ impl ActivitySink {
                     state_machine.mark_provider_limit_recovered_for_turn(turn_id);
                 }
             }
+            Activity::Plan { .. } => {
+                state_machine.mark_native_progress(None);
+                state_machine.mark_provider_limit_recovered_for_turn(turn_id);
+            }
             Activity::ModelUsage { usage, .. } if usage.total_tokens() > 0 => {
                 state_machine.mark_native_progress(None);
                 state_machine.mark_provider_limit_recovered_for_turn(turn_id);
@@ -644,6 +784,8 @@ impl ActivitySink {
         trigger: crate::events::TurnTrigger,
         source: &str,
     ) {
+        // a wrapper that died mid-thought leaves its file behind.
+        let _ = std::fs::remove_file(thought::file(self.events.path()));
         if let Some(state_machine) = &self.state_machine {
             state_machine.mark_native_turn_started();
         }
@@ -679,6 +821,7 @@ impl ActivitySink {
         source: &str,
         error: Option<String>,
     ) {
+        self.set_thought(None);
         if let Some(state_machine) = &self.state_machine {
             state_machine.mark_native_turn_ended(status);
         }
@@ -764,8 +907,9 @@ impl ActivityDecoder {
 
 // native-API harnesses (codex, claude, grok, agy, muse, opencode): the `*_native` modules are the pure decode half, mapping a native event to an [`Activity`]; the `*_transport` modules feed the decoders from a live harness process into the session's [`ActivitySink`], alongside the PTY.
 
+mod acp_diff;
+mod agent_commands;
 mod agy_hook;
-pub(crate) use agy_hook::is_generated_agy_plugin_file;
 mod agy_native;
 mod agy_transport;
 mod claude_native;
@@ -779,26 +923,32 @@ mod grok_transport;
 mod mail_ride;
 mod muse_native;
 pub(crate) use muse_native::MUSE_SESSION_LOG_SOURCE;
+pub(crate) mod helpers;
 mod muse_transport;
 mod native_log_claim;
 mod opencode_native;
 mod opencode_transport;
 mod session_log_tail;
 pub(crate) mod streaming_text;
+pub(crate) mod thought;
+pub(crate) mod tool_output;
 pub(crate) mod usage;
 pub(crate) use usage::totals as usage_totals;
 mod pi_transport;
 
+pub(crate) use acp_diff::acp_file_change;
+pub use agent_commands::{codex_skill_prompt, record_claude_commands};
 pub(crate) use agy_hook::install_session_hooks as install_agy_session_hooks;
 pub use agy_hook::run_agy_hook;
 pub(crate) use agy_hook::{SHELL_HOOK_ENV as AGY_SHELL_HOOK_ENV, shell_env as agy_shell_env};
 pub use agy_transport::AgySessionLogTransport;
 pub(crate) use agy_transport::agy_home;
 pub(crate) use agy_transport::command_supports_agy_session_log;
+pub(crate) use agy_transport::helper_reports as agy_helper_reports;
 pub use claude_native::ClaudeNativeAdapter;
 pub use claude_transport::{
     ClaudeTranscriptTransport, HookBridge, cleanup_hook_settings, forward_hook_payload,
-    shell_hook_command, shell_quote, write_hook_settings_file,
+    shell_quote, write_hook_settings_file,
 };
 #[cfg(test)]
 pub use codex_native::CodexNativeAdapter;
@@ -811,7 +961,6 @@ pub use codex_transport::{
 pub use grok_guard::{GrokSessionGuard, GrokTuiGuard};
 pub use grok_transport::GrokSessionLogTransport;
 pub(crate) use grok_transport::command_supports_grok_session_log;
-pub(crate) use grok_transport::encode_session_group;
 pub use muse_transport::{MuseMailBridge, MuseSessionLogTransport, forward_muse_mail_payload};
 pub(crate) use muse_transport::{
     cleanup_muse_hook_settings, command_supports_muse_policy_hook,
@@ -835,6 +984,7 @@ mod tests {
                 args_preview: "ls -la".into(),
                 status: ToolStatus::Running,
                 result: None,
+                description: None,
             };
             let json = serde_json::to_value(&tc).unwrap();
             assert_eq!(json["type"], "tool_call");

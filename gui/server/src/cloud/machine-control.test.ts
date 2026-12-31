@@ -125,7 +125,7 @@ test('daemon client forwards urgent sends and their cold-wake override', async (
       return Response.json({ status: 'delivered' })
     }) as unknown as typeof fetch,
   })
-  const payload = { text: 'prod down', priority: 'urgent', wake_cold: true }
+  const payload = { text: 'prod down', priority: 'urgent' }
   await daemon.applyCommand(envelope, payload, 'device-1')
   expect(bodies).toEqual([{ ...payload, client_message_id: 'command-1' }])
 })
@@ -344,6 +344,14 @@ test('daemon client maps every semantic result command to one fixed loopback rou
     device?: string | null
   }> = [
     {
+      kind: 'messenger-post',
+      sessionID: null,
+      payload: { account: 'fixture', origin: 'proof', body: { channel: 'CTEST', text: 'report' } },
+      path: '/api/messenger/accounts/fixture/post',
+      method: 'POST',
+      result: true,
+    },
+    {
       kind: 'command' as const,
       sessionID: 'session-live',
       payload: { text: '/compact' },
@@ -399,6 +407,7 @@ test('daemon client maps every semantic result command to one fixed loopback rou
       payload: {
         runner: 'codex-sol-high',
         options: { model: 'gpt-5.6-sol', effort: 'high', 'service-tier': 'fast' },
+        interrupt: true,
       },
       path: '/api/sessions/session-live/settings',
       method: 'POST',
@@ -545,6 +554,9 @@ test('daemon client maps every semantic result command to one fixed loopback rou
     method: item.method,
     device: item.device === undefined ? 'device-1' : item.device,
   })))
+  const post = requests.find(({url}) => url.endsWith('/fixture/post'))!.init!
+  expect(new Headers(post.headers).get('x-team-machine-messenger-origin')).toBe('proof')
+  expect(JSON.parse(String(post.body))).toEqual({ channel: 'CTEST', text: 'report' })
   const compactRequest = requests.find(({url}) => new URL(url).pathname.endsWith('/compact-at'))
   expect(JSON.parse(String(compactRequest?.init?.body))).toEqual({tokens: 600000})
   expect(requests.filter(({url}) => new URL(url).pathname.endsWith('/throttle')).map(({init}) => JSON.parse(String(init?.body))))

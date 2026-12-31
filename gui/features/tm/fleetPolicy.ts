@@ -25,10 +25,15 @@ export type Automation = {
   always: boolean
 }
 
+export type TreeSetting = { enabled: boolean } | { effort: string; offered: boolean } | { starts_at: string } | { new_chat: true } | import('./botSettingsModel').BotChange
+
 export type ModelListing = {
   provider: string
   label: string
   enabled: boolean
+  efforts?: { id: string; label: string; offered: boolean }[]
+  starts_at?: string
+  new_chat?: boolean
 }
 
 type Retirement = { path: string; entry: string; retired_at_ms: number }
@@ -39,11 +44,11 @@ export type ProviderSetupRow = {
   installed: boolean
   version?: string | null
   signed_in?: boolean | null
-  sign_in_command: string
-  install_command?: string | null
+  can_install?: boolean
 }
 
 export type MachineLocalStatus = {
+  latest_release?: string
   checks: { name: string; status: 'ok' | 'warn' | 'unavailable'; detail: string }[]
   storage: {
     retired_count: number
@@ -184,11 +189,20 @@ export function withPendingFleetPolicies(
 }
 
 export type FleetConfiguration = {
+  release?: string | null
+  access?: import('./access/levels').AccessState
   machine_pool?: string
   machine_pools?: string[]
   automations?: Record<string, Automation>
   models?: Record<string, ModelListing>
   local_status?: MachineLocalStatus
+  pending_device_approval?: {
+    direct: boolean
+    request_id: string
+    key_fingerprint: string
+    expires_at_ms: number
+    verification: 'system' | 'pin' | null
+  }
   policies: PolicySummary | null
   scheduled_commands: {
     id: string

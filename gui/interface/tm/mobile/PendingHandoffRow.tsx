@@ -1,9 +1,14 @@
 import { style } from 'one'
+import { activeWaitsBySession } from '~/features/tm/data/session/queries'
+import { isLive } from '~/features/tm/sessionView'
+import { useTeamMachineCommands, useTeamMachineRosterSession } from '~/features/tm/store'
+import { useQuery } from '~/features/tm/zeroClient'
 import { IS_MACOS } from '~/features/tm/platform'
 import { dismissHandoffError, type PendingHandoff } from '~/features/tm/pendingSessionLaunch'
 import { AlertCircle, Forward, RefreshCw } from '~/interface/icons/lucide'
 import { column, fill, row, singleLine, textSize } from '~/interface/layout'
 import { CHAT_TEXT, MAC_CHAT_CONTENT_INSET } from '../style'
+import { cancelHeldHandoff } from '../handoffChoice'
 import { clockTime } from '../textUtils'
 import { leadingHang } from './chatLeadingColumn'
 import type { HandoffParty } from './sessionFeedModel'
@@ -55,6 +60,32 @@ const handoffDismiss = style(textSize[4], {
 
 function handoffLabelText(verb: string, to?: HandoffParty): string {
   return to?.label ? `${verb} to ${to.label}` : verb
+}
+
+// a handoff its machine holds until the turn ends. it keeps going with the app closed.
+export function HeldHandoffRow({ sessionId }: { sessionId: string }) {
+  const commands = useTeamMachineCommands()
+  const session = useTeamMachineRosterSession(sessionId)
+  const [waits] = useQuery(activeWaitsBySession, { sessionId }, { enabled: !!session && isLive(session) })
+  const held = waits.find((wait) => wait.id === `held-respawn-${sessionId}`)
+  if (!held || !session) return null
+  return (
+    <div {...handoffNoticeRow} data-testid="held-handoff-row">
+      <div {...handoffHeader}>
+        <div {...handoffEventIcon}>
+          <Forward size={11.5} color="color8" />
+        </div>
+        <span {...handoffLabel}>{held.label}</span>
+        <span
+          {...handoffDismiss}
+          role="button"
+          onClick={() => cancelHeldHandoff(session, commands)}
+        >
+          Cancel
+        </span>
+      </div>
+    </div>
+  )
 }
 
 export function PendingHandoffRow({ handoff }: { handoff: PendingHandoff }) {

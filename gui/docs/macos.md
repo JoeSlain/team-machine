@@ -17,7 +17,7 @@ bun run build:v3 --contrast /path/to/contrast --out /path/to/output
 Use the Contrast checkout containing the combined One v3 Mac host.
 The command produces `Team Machine v3.app` and `Team Machine v3.zip`. The
 bundle identifier `dev.teammachine.one-v3` gives the app its own preferences.
-The app requires Apple silicon and macOS 27.
+The app requires Apple silicon and macOS 26 or later.
 
 For live edits, run `bun run dev` in `gui`. The browser and the Mac app use
 the same port. The first request from a Mac app starts its compiler. From
@@ -37,6 +37,12 @@ Give each test its own app-home directory under its task scratch and keep the
 signed bundle identity. Use the app's own window and PID for captures and
 accessibility actions. See [Computer use](../../docs/computer-use.md).
 
+To drag, scroll, select or copy in that window without focusing it, add
+`--env ONE_TEST_INPUT=$TMPDIR/<task>.sock` to the launch and drive it with
+`bun scripts/dev/mac-input.ts select|tap|send <socket> ...`; cua-driver has no
+background drag. Keep `--stdout`/`--stderr` files on the startup disk, or the
+launch fails with -10810.
+
 At launch, the app reads the existing local daemon credential or the configured
 desktop pairing from the Team Machine state directory. Edits to the connection
 in Settings use the v3 app's preferences. Fixture builds keep connection settings
@@ -45,7 +51,7 @@ in memory and skip the local daemon and preferences reads.
 The build caches the pinned GhosttyKit and RoyalVNC libraries in its output
 directory. It uses Team Machine's GhosttyKit Zig toolchain and the macOS 26
 Command Line Tools SDK for GhosttyKit, and SwiftPM for RoyalVNC.
-`--native-dependencies <directory>` reuses an existing native build.
+`--native-dependencies <directory>` shares another build's `native-dependencies` folder and builds what it lacks.
 The same React terminal and screen-sharing components call One Swift on both
 platforms. The Mac build resolves those calls to the AppKit packages in
 `gui/macos/native`. iPhone builds continue to use the UIKit packages in `gui/native`.
@@ -57,8 +63,15 @@ Keychain, gated by device-owner authentication. The default ad-hoc signature
 is suitable for local development and fixture checks.
 
 Use `--package-only` with the version, build number and Sparkle feed URL to
-create a Developer ID-signed DMG in `release/<build-number>`. Notarize the DMG
-and sign the Sparkle appcast with your own Developer ID and Sparkle keys.
+create a Developer ID-signed DMG in `release/<build-number>`. Pass the
+`tm-macos-arm64` release artifact from the same commit as `--daemon-binary`.
+The build signs the helper before sealing the app, so the notarized DMG
+and the Sparkle archive carry the same binary. Notarize the DMG and sign
+the Sparkle appcast with your own Developer ID and Sparkle keys.
+
+The direct download starts its local service on launch and adds `tm` to
+`~/.local/bin` when that command is available. The service keeps running
+after the app quits and picks up the new binary when the updated app opens.
 
 ## Native walkthrough
 

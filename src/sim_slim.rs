@@ -1,5 +1,5 @@
-//! fleet-wide iOS simulator slimming: keeps launchd_sim's per-device disabled.plist
-//! pre-seeded for every local simulator and live-slims any booted simulator that
+//! fleet-wide iOS simulator slimming: seeds launchd_sim's per-device disabled.plist
+//! as each local simulator is created, and live-slims any booted simulator that
 //! spawns a heavy background daemon (mediaanalysisd, PosterBoard, chronod, photoanalysisd).
 
 use crate::process_hygiene::ProcRow;
@@ -7,6 +7,8 @@ use crate::process_hygiene::ProcRow;
 use std::collections::BTreeMap;
 #[cfg(target_os = "macos")]
 use std::collections::{HashMap, HashSet};
+#[cfg(target_os = "macos")]
+use std::ffi::OsStr;
 #[cfg(target_os = "macos")]
 use std::fs;
 #[cfg(target_os = "macos")]
@@ -48,6 +50,8 @@ pub(crate) struct SimSlim {
     plist_cache: HashMap<String, (SystemTime, u64)>,
     #[cfg(target_os = "macos")]
     live_cooldown: HashMap<String, u64>,
+    #[cfg(target_os = "macos")]
+    created: Option<notify::RecommendedWatcher>,
 }
 
 impl SimSlim {
@@ -56,7 +60,11 @@ impl SimSlim {
         if std::env::var("IOS_SIM_SLIM").ok().as_deref() == Some("0") {
             return;
         }
-        let seeded = preseed_all_devices(&mut self.plist_cache, now_ms);
+        if self.created.is_none() {
+            self.created = seed_as_created();
+        }
+        let booted = booted_udids(rows);
+        let seeded = preseed_all_devices(&booted, &mut self.plist_cache, now_ms);
         if seeded > 0 {
             tracing::info!(
                 seeded,
@@ -96,12 +104,22 @@ fn launchd_dir(udid: &str) -> PathBuf {
 }
 
 #[cfg(target_os = "macos")]
-fn preseed_all_devices(cache: &mut HashMap<String, (SystemTime, u64)>, now_ms: u64) -> usize {
-    let Ok(home) = std::env::var("HOME") else {
-        return 0;
-    };
-    let devices_dir = Path::new(&home).join("Library/Developer/CoreSimulator/Devices");
-    let Ok(entries) = fs::read_dir(devices_dir) else {
+fn booted_udids(rows: &[ProcRow]) -> HashSet<String> {
+    rows.iter()
+        .filter(|row| row.exe.rsplit('/').next() == Some("launchd_sim"))
+        .filter_map(crate::process_hygiene::sim_udid_from_proc)
+        .collect()
+}
+
+// a booted device's launchd already read its list. writing one now would make
+// a stock device look like a chosen profile, and live slimming would skip it.
+#[cfg(target_os = "macos")]
+fn preseed_all_devices(
+    booted: &HashSet<String>,
+    cache: &mut HashMap<String, (SystemTime, u64)>,
+    now_ms: u64,
+) -> usize {
+    let Some(entries) = devices_dir().and_then(|dir| fs::read_dir(dir).ok()) else {
         return 0;
     };
     let mut present = HashSet::new();
@@ -114,6 +132,9 @@ fn preseed_all_devices(cache: &mut HashMap<String, (SystemTime, u64)>, now_ms: u
         }
         let udid = name.to_ascii_uppercase();
         present.insert(udid.clone());
+        if booted.contains(&udid) {
+            continue;
+        }
         let dir = launchd_dir(&udid);
         if dir.join(".unslim").exists() {
             continue;
@@ -124,6 +145,42 @@ fn preseed_all_devices(cache: &mut HashMap<String, (SystemTime, u64)>, now_ms: u
     }
     cache.retain(|udid, _| present.contains(udid));
     seeded
+}
+
+#[cfg(target_os = "macos")]
+fn devices_dir() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME")?;
+    Some(Path::new(&home).join("Library/Developer/CoreSimulator/Devices"))
+}
+
+// a device created and booted at once beats the tick, and slimming it live
+// takes a simctl spawn per service.
+#[cfg(target_os = "macos")]
+fn seed_as_created() -> Option<notify::RecommendedWatcher> {
+    use notify::Watcher;
+    let mut watcher = notify::recommended_watcher(|changed: notify::Result<notify::Event>| {
+        let Ok(event) = changed else { return };
+        for path in event.paths {
+            let Some(udid) = path
+                .file_name()
+                .and_then(OsStr::to_str)
+                .filter(|name| is_uuid(name))
+                .map(str::to_ascii_uppercase)
+            else {
+                continue;
+            };
+            // the launchd folder appears at first boot, so a device with one is not new.
+            let dir = launchd_dir(&udid);
+            if path.is_dir() && !dir.exists() {
+                ensure_disabled_plist(&dir, &udid, &mut HashMap::new(), crate::session::now_ms());
+            }
+        }
+    })
+    .ok()?;
+    watcher
+        .watch(&devices_dir()?, notify::RecursiveMode::NonRecursive)
+        .ok()?;
+    Some(watcher)
 }
 
 #[cfg(target_os = "macos")]
@@ -331,42 +388,59 @@ fn live_slim_canaries(rows: &[ProcRow], now_ms: u64, cooldown: &mut HashMap<Stri
         }
         if let Some(canary) = hit {
             cooldown.insert(udid.clone(), now_ms);
-            let applied = apply_live_slim(&udid, custom_profile);
-            tracing::info!(
-                udid = %udid,
-                canary,
-                commands = applied,
-                "process hygiene live-slimmed booted iOS simulator"
-            );
+            match device_set(row.pid).and_then(|set| apply_live_slim(&set, &udid, custom_profile)) {
+                Some(commands) => tracing::info!(
+                    udid = %udid,
+                    canary,
+                    commands,
+                    "process hygiene live-slimmed booted iOS simulator"
+                ),
+                None => tracing::warn!(
+                    udid = %udid,
+                    canary,
+                    "process hygiene could not reach a booted iOS simulator to slim it"
+                ),
+            }
         }
     }
     cooldown.retain(|udid, _| booted.contains(udid));
 }
 
+// launchd_sim runs from `<set>/<udid>/data/var/run/launchd_bootstrap.plist`.
+// without `--set`, simctl knows only the default set.
 #[cfg(target_os = "macos")]
-fn apply_live_slim(udid: &str, only_media: bool) -> usize {
-    let domain = "user/foreground";
-    let disabled_out = Command::new("xcrun")
-        .args([
-            "simctl",
-            "spawn",
-            udid,
-            "launchctl",
-            "print-disabled",
-            domain,
-        ])
-        .output();
-    let list_out = Command::new("xcrun")
-        .args(["simctl", "spawn", udid, "launchctl", "list"])
-        .output();
-    let (Ok(disabled_out), Ok(list_out)) = (disabled_out, list_out) else {
-        return 0;
-    };
-    if !disabled_out.status.success() || !list_out.status.success() {
-        return 0;
-    }
+fn device_set(pid: u32) -> Option<PathBuf> {
+    let args = crate::process_env::process_arguments(pid).ok()?;
+    args.iter().find_map(|arg| {
+        let path = PathBuf::from(String::from_utf8_lossy(arg).into_owned());
+        path.ends_with("data/var/run/launchd_bootstrap.plist")
+            .then(|| path.ancestors().nth(5).map(Path::to_path_buf))?
+    })
+}
 
-    let disabled_text = String::from_utf8_lossy(&disabled_out.stdout);
+#[cfg(target_os = "macos")]
+fn apply_live_slim(set: &Path, udid: &str, only_media: bool) -> Option<usize> {
+    let domain = "user/foreground";
+    let launchctl: [&OsStr; 6] = [
+        "simctl".as_ref(),
+        "--set".as_ref(),
+        set.as_ref(),
+        "spawn".as_ref(),
+        udid.as_ref(),
+        "launchctl".as_ref(),
+    ];
+    let read = |args: &[&str]| {
+        let out = tm_machine::program::command("xcrun")
+            .args(launchctl)
+            .args(args)
+            .output()
+            .ok()?;
+        out.status.success().then_some(out.stdout)
+    };
+    let disabled_out = read(&["print-disabled", domain])?;
+    let list_out = read(&["list"])?;
+
+    let disabled_text = String::from_utf8_lossy(&disabled_out);
     let mut disabled = HashSet::new();
     for line in disabled_text.lines() {
         let trimmed = line.trim();
@@ -378,13 +452,16 @@ fn apply_live_slim(udid: &str, only_media: bool) -> usize {
         }
     }
 
-    let list_text = String::from_utf8_lossy(&list_out.stdout);
-    let mut loaded = HashSet::new();
-    for line in list_text.lines() {
-        if let Some(label) = line.split_whitespace().nth(2) {
-            loaded.insert(label.to_string());
-        }
-    }
+    // each call is a process in the device, so leave the services that are not running.
+    let list_text = String::from_utf8_lossy(&list_out);
+    let running: HashSet<&str> = list_text
+        .lines()
+        .filter_map(|line| {
+            let mut columns = line.split_whitespace();
+            columns.next()?.parse::<u32>().ok()?;
+            columns.nth(1)
+        })
+        .collect();
 
     let mut calls = Vec::new();
     let targets: Vec<&str> = if only_media {
@@ -397,30 +474,22 @@ fn apply_live_slim(udid: &str, only_media: bool) -> usize {
         slim_labels().collect()
     };
     for label in targets {
+        if !running.contains(label) {
+            continue;
+        }
         if !disabled.contains(label) {
             calls.push(format!("disable {domain}/{label}"));
         }
-        if loaded.contains(label) {
-            calls.push(format!("bootout {domain}/{label}"));
-        }
+        calls.push(format!("bootout {domain}/{label}"));
     }
     if calls.is_empty() {
-        return 0;
+        return Some(0);
     }
 
     let count = calls.len();
     if let Ok(mut child) = Command::new("xargs")
-        .args([
-            "-P",
-            "8",
-            "-L",
-            "1",
-            "xcrun",
-            "simctl",
-            "spawn",
-            udid,
-            "launchctl",
-        ])
+        .args(["-P", "8", "-L", "1", "xcrun"])
+        .args(launchctl)
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -431,7 +500,7 @@ fn apply_live_slim(udid: &str, only_media: bool) -> usize {
         }
         let _ = child.wait();
     }
-    count
+    Some(count)
 }
 
 #[cfg(test)]

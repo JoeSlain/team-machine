@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use std::io::IsTerminal;
 use std::path::PathBuf;
 
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use unicode_width::UnicodeWidthStr;
@@ -127,6 +127,8 @@ struct ListEntry {
 pub(crate) struct DaemonMachine {
     pub(crate) machine_id: String,
     pub(crate) label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) shown_name: Option<String>,
     pub(crate) online: bool,
     #[serde(default)]
     pub(crate) restarting: bool,
@@ -322,7 +324,7 @@ fn run_with_children(
             .collect()
     };
     let self_id = authorization::current_session();
-    records.retain(|record| display_record(record, &request));
+    records.retain(|record| record.visible_in_list(request.internal));
     let scope_notice = if request.json {
         None
     } else if machine_wide {
@@ -347,7 +349,7 @@ fn run_with_children(
             let mut hidden_scopes = std::collections::HashSet::new();
             let hidden_sessions = all_records
                 .iter()
-                .filter(|record| display_record(record, &request))
+                .filter(|record| record.visible_in_list(request.internal))
                 .filter(|record| {
                     let selected = local_record_selected(
                         record,
@@ -586,93 +588,13 @@ struct MachineFilter {
     /// true when the query resolved to this machine, so records predating machine stamping
     /// (`machine_id == None`) still match.
     is_self: bool,
-    label: String,
 }
 
-/// errors listing the known machines when the query matches nothing or is ambiguous, so a typo
-/// fails loudly.
 fn resolve_machine_filter(query: &str) -> Result<MachineFilter> {
-    let q = query.trim();
-    let ql = q.to_ascii_lowercase();
-
-    let mut candidates: Vec<(String, bool, String, Vec<String>)> = Vec::new();
-    if let Ok(m) = crate::machine::Machine::load_or_init() {
-        candidates.push((
-            m.id().to_string(),
-            true,
-            m.label().to_string(),
-            vec![
-                m.label().to_ascii_lowercase(),
-                m.hostname.to_ascii_lowercase(),
-                "self".into(),
-                "local".into(),
-                "me".into(),
-            ],
-        ));
-    }
-    for peer in crate::federation::PeerRecord::load_all().unwrap_or_default() {
-        candidates.push((
-            peer.machine_id.clone(),
-            false,
-            peer.label.clone(),
-            vec![peer.label.to_ascii_lowercase()],
-        ));
-    }
-    if candidates.len() <= 1
-        && let Ok(client) = crate::commands::federated::DaemonClient::load_fleet()
-        && let Ok(machines) = known_machines(&client)
-    {
-        for machine in machines {
-            if candidates
-                .iter()
-                .all(|candidate| candidate.0 != machine.machine_id)
-            {
-                candidates.push((
-                    machine.machine_id,
-                    machine.role == "self",
-                    machine.label.clone(),
-                    vec![machine.label.to_ascii_lowercase()],
-                ));
-            }
-        }
-    }
-
-    let pick = |c: &(String, bool, String, Vec<String>)| MachineFilter {
-        id: c.0.clone(),
-        is_self: c.1,
-        label: c.2.clone(),
-    };
-    let describe = |list: &[&(String, bool, String, Vec<String>)]| {
-        list.iter()
-            .map(|c| format!("{} ({})", c.2, c.0))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-
-    if let Some(c) = candidates.iter().find(|c| c.0 == q) {
-        return Ok(pick(c));
-    }
-    let exact: Vec<_> = candidates
-        .iter()
-        .filter(|c| c.3.iter().any(|a| a == &ql))
-        .collect();
-    match exact.as_slice() {
-        [only] => return Ok(pick(only)),
-        [] => {}
-        many => anyhow::bail!("`--machine {q}` is ambiguous; matches: {}", describe(many)),
-    }
-    let fuzzy: Vec<_> = candidates
-        .iter()
-        .filter(|c| c.0.to_ascii_lowercase().contains(&ql) || c.3.iter().any(|a| a.contains(&ql)))
-        .collect();
-    match fuzzy.as_slice() {
-        [only] => Ok(pick(only)),
-        [] => anyhow::bail!(
-            "no federated machine matches `--machine {q}`; known: {}",
-            describe(&candidates.iter().collect::<Vec<_>>())
-        ),
-        many => anyhow::bail!("`--machine {q}` is ambiguous; matches: {}", describe(many)),
-    }
+    let id = crate::commands::federated::resolve_machine_id(query)?
+        .with_context(|| format!("no federated machine matches `--machine {query}`"))?;
+    let is_self = crate::machine::Machine::load_or_init().is_ok_and(|local| local.id() == id);
+    Ok(MachineFilter { id, is_self })
 }
 
 fn machine_matches(record_machine_id: Option<&str>, filter: &MachineFilter) -> bool {
@@ -1478,12 +1400,6 @@ fn short_model(model: &str) -> String {
     model.strip_prefix("claude-").unwrap_or(model).to_string()
 }
 
-/// roster-hidden jobs (peer `tm exec` shells, canaries) are machinery, shown only with
-/// `--internal`.
-fn display_record(record: &SessionRecord, request: &ListRequest) -> bool {
-    request.internal || record.roster_hidden != Some(true)
-}
-
 fn label_with_summary_tags(label: String, summary: Option<&SummaryPreview>) -> String {
     let Some(summary) = summary else {
         return label;
@@ -1858,7 +1774,7 @@ fn run_cloud_fleet_list(
     let mut entries = Vec::new();
     for value in response.sessions {
         let record: SessionRecord = serde_json::from_value(value.clone())?;
-        if !display_record(&record, request) {
+        if !record.visible_in_list(request.internal) {
             continue;
         }
         let wire_live = value.get("live").and_then(Value::as_bool);
@@ -1903,7 +1819,8 @@ fn run_cloud_fleet_list(
         .fleet
         .get("complete")
         .and_then(Value::as_bool)
-        .unwrap_or(false);
+        .unwrap_or(false)
+        && !response.truncated;
     let writer_ready = response
         .fleet
         .get("writer")
@@ -2043,7 +1960,9 @@ fn run_cloud_fleet_list(
             })
             .collect::<Vec<_>>()
             .join(", ");
-        println!("fleet view incomplete: {reasons}");
+        if !reasons.is_empty() {
+            println!("fleet view incomplete: {reasons}");
+        }
     }
     if !writer_ready {
         println!("this machine is not publishing to the cloud fleet projection");
@@ -2186,16 +2105,16 @@ fn list_entry(
     include_live_cause: bool,
 ) -> ListEntry {
     let mut record = record.clone();
-    if matches!(record.state, crate::state::State::Exited) {
+    let usage_current = if matches!(record.state, crate::state::State::Exited) {
         session::enrich_session_list_from_events(&mut record);
+        session::enrich_latest_summary(&mut record);
+        false
     } else {
-        session::enrich_pending_question_from_events(&mut record);
-        session::enrich_derived_from_events(&mut record);
-    }
-    if let Err(error) = session::enrich_usage(&mut record) {
+        session::enrich_session_detail_from_log(&mut record)
+    };
+    if !usage_current && let Err(error) = session::enrich_usage(&mut record) {
         tracing::warn!(session_id = record.id, "resolve session usage: {error:#}");
     }
-    session::enrich_latest_summary(&mut record);
     session::enrich_pty_retention(&mut record);
     let live = session::is_record_live(&record);
     let mut entry = build_entry(&record, now, live, self_id);
@@ -2210,33 +2129,44 @@ fn list_entry(
 
 const COORDINATOR_UNREACHABLE: &str = "the coordinator is unreachable, so only this machine is shown; other machines were not asked and their sessions are unknown";
 
-pub(crate) fn complete_machine_session_rows(
+pub(crate) fn census_path(
+    machine_id: &str,
+    since_ms: Option<u64>,
+    internal: bool,
+) -> Result<String> {
+    // share the archive read within a minute. retain_requested_window trims the extra rows.
+    let mut path = crate::commands::federated::machine_sessions_path(
+        crate::commands::federated::MachineSessionsQuery {
+            machine_id,
+            ended: false,
+            recent_exited: usize::MAX,
+            recent_exited_since_ms: since_ms.map(|ms| ms - ms % 60_000),
+            kind: "worker",
+            since_ms: None,
+            limit: None,
+            model: None,
+            session: None,
+            closed_only: false,
+        },
+    )?;
+    if !internal {
+        path.push_str("&roster_only=true");
+    }
+    Ok(path.replacen("/sessions?", "/sessions-complete?", 1))
+}
+
+fn complete_machine_session_rows(
     client: &crate::commands::federated::DaemonClient,
     machines: &[DaemonMachine],
-    kind: &str,
-    recent_exited: usize,
     recent_exited_since_ms: Option<u64>,
+    internal: bool,
 ) -> Vec<Result<Vec<Value>>> {
     std::thread::scope(|scope| {
         let handles: Vec<_> = machines
             .iter()
             .map(|machine| {
                 scope.spawn(move || {
-                    let path = crate::commands::federated::machine_sessions_path(
-                        crate::commands::federated::MachineSessionsQuery {
-                            machine_id: &machine.machine_id,
-                            ended: false,
-                            recent_exited,
-                            recent_exited_since_ms,
-                            kind,
-                            since_ms: None,
-                            limit: None,
-                            model: None,
-                            session: None,
-                            closed_only: false,
-                        },
-                    )?;
-                    let path = path.replacen("/sessions?", "/sessions-complete?", 1);
+                    let path = census_path(&machine.machine_id, recent_exited_since_ms, internal)?;
                     client
                         .get_json_with_timeout::<CompleteMachineSessions>(
                             &path,
@@ -2394,9 +2324,8 @@ fn run_daemon_list(
             complete_machine_session_rows(
                 &client,
                 machines,
-                kind,
-                usize::MAX,
                 recent_exited_since_ms,
+                request.internal,
             )
         },
     )?;
@@ -2404,7 +2333,7 @@ fn run_daemon_list(
     let mut entries = Vec::new();
     for value in values {
         let record: SessionRecord = serde_json::from_value(value.clone())?;
-        if !display_record(&record, request) {
+        if !record.visible_in_list(request.internal) {
             continue;
         }
         if let Some(machine) = machine
@@ -2498,8 +2427,7 @@ fn run_daemon_list(
         && machines.is_empty()
     {
         anyhow::bail!(
-            "machine `{}` ({}) is known on disk but missing from the running daemon's machine list",
-            machine.label,
+            "machine {} is known on disk but missing from the running daemon's machine list",
             machine.id
         );
     }
@@ -2578,25 +2506,13 @@ fn run_daemon_list(
 
     if entries.is_empty() {
         println!();
-        match machine {
-            Some(machine)
-                if machines
-                    .iter()
-                    .any(|status| status.machine_id == machine.id && status.status != "online") =>
-            {
-                let status = machines
-                    .iter()
-                    .find(|status| status.machine_id == machine.id)
-                    .expect("selected machine status");
-                println!(
-                    "sessions unavailable: machine `{}`: {}",
-                    machine.label,
-                    status.error.as_deref().unwrap_or("unknown error")
-                )
-            }
-            Some(machine) => {
-                println!("no Team Machine sessions on machine `{}`", machine.label)
-            }
+        match machine.and(machines.first()) {
+            Some(status) if status.status != "online" => println!(
+                "sessions unavailable: machine `{}`: {}",
+                status.label,
+                status.error.as_deref().unwrap_or("unknown error")
+            ),
+            Some(status) => println!("no Team Machine sessions on machine `{}`", status.label),
             None => println!("no Team Machine sessions"),
         }
         return Ok(());
@@ -2644,6 +2560,7 @@ pub(crate) fn known_machines_with_timeout(
                 .all(|machine| machine.machine_id != peer.machine_id)
             {
                 daemon_machines.push(DaemonMachine {
+                    shown_name: None,
                     machine_id: peer.machine_id,
                     label: peer.label,
                     restarting: false,
@@ -2683,6 +2600,7 @@ pub(crate) fn known_machines_for_spawn(
                 continue;
             }
             machines.push(DaemonMachine {
+                shown_name: None,
                 machine_id: id,
                 label,
                 online: false,
@@ -2964,6 +2882,7 @@ options:
                     SessionSettings::Runner(SessionSettingsRequest {
                         runner: "fixture".into(),
                         options: [("service-tier".into(), OptionValue::String(tier.into()))].into(),
+                        interrupt: false,
                     }),
                     &actor,
                 )
@@ -3049,6 +2968,7 @@ options:
                 entry("ab-self", "mc-local"),
             ];
             let peer = |machine_id: &str| DaemonMachine {
+                shown_name: None,
                 machine_id: machine_id.into(),
                 label: machine_id.into(),
                 restarting: false,
@@ -3075,6 +2995,7 @@ options:
 
             let local = machine_list_status(
                 DaemonMachine {
+                    shown_name: None,
                     machine_id: "mc-local".into(),
                     label: "primary-128".into(),
                     restarting: false,
@@ -3314,6 +3235,8 @@ options:
         model: &str,
     ) -> crate::config_engine::LaunchReceipt {
         crate::config_engine::LaunchReceipt {
+            launch_parent: None,
+            holder: None,
             lane_task: None,
             task_id: None,
             compact_at: None,

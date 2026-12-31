@@ -1,6 +1,6 @@
-import { memo } from 'react'
+import { memo, useMemo, useState } from 'react'
 import { statusTextToken } from './sessionStatus'
-import { MachineStatusIcons } from './MachineStatusIcons'
+import { ExecutionTargetMark } from './ExecutionTargetMark'
 import { canShowSessionModelChip, SessionMarks, sessionModelEffortLabel } from './SessionModelChip'
 import { SessionMetaHint } from './SessionMetaHint'
 import { MetaSeparator } from './MetaSeparator'
@@ -13,10 +13,12 @@ import {
   type OverviewCard as OverviewCardModel,
   type SessionMetaCard,
 } from './overviewModel'
-import { useNowTick } from './useNowTick'
+import { useClockTick } from './useNowTick'
+import { useStableCallback } from './useStableCallback'
+import { nowMs } from '~/features/tm/now'
 import { IS_MACOS, IS_WEB } from '~/features/tm/platform'
 import { modelDisplayLabel } from '~/features/tm/spawnModel'
-import { sessionServiceTier } from '~/features/tm/sessionSpeed'
+import { sessionFasterSpeed } from '~/features/tm/sessionSpeed'
 import { One, style, systemColor } from 'one'
 import { column, row, singleLine, textSize } from '~/interface/layout'
 import { META_FONT, useShadowScheme, type ShadowScheme } from './style'
@@ -77,9 +79,15 @@ const machineWashFrame = style(column, {
   position: 'absolute', top: 0, left: 0, bottom: 0, width: 18, pointerEvents: 'none',
 })
 const machineBadge = style(column, {
+  position: 'relative',
   alignSelf: 'stretch', width: MACHINE_NAME_WIDTH, flexShrink: 0, overflow: 'visible',
   alignItems: 'center', justifyContent: 'center',
 })
+// a chat whose commands run on another machine wears a plug at the foot of its machine's name
+const REMOTE_PLUG = 8.5
+// the name moves up so the plug only touches its first letter
+const REMOTE_NAME_LIFT = 2.5
+const remotePlug = style({ position: 'absolute', left: MACHINE_NAME_WIDTH - REMOTE_PLUG / 2 - 1.5, bottom: -0.5 })
 function machineSeed(machine: { machine_id?: string | null; label?: string | null }, label?: string | null) {
   return machine.machine_id || machine.label || label || ''
 }
@@ -134,10 +142,12 @@ const ageActivityGroup = style(row, { alignItems: 'center', gap: 2, flexShrink: 
 const MetaMachineBadge = memo(function MetaMachineBadge({
   machine,
   label,
+  remote,
   scheme,
 }: {
   machine: { machine_id?: string | null; label?: string | null }
   label: string
+  remote: boolean
   scheme?: ShadowScheme
 }) {
   const ownScheme = useShadowScheme()
@@ -145,7 +155,8 @@ const MetaMachineBadge = memo(function MetaMachineBadge({
   const light = (scheme ?? ownScheme) === 'light'
   return (
     <div {...machineBadge}>
-      <span {...machineBadgeLabel} style={{ color: light ? machineMark(seed, false) : machineColor(seed) }}>{label}</span>
+      <span {...machineBadgeLabel} style={{ color: light ? machineMark(seed, false) : machineColor(seed), marginBottom: remote ? REMOTE_NAME_LIFT * 2 : undefined }}>{label}</span>
+      {remote ? <div {...remotePlug}><ExecutionTargetMark size={REMOTE_PLUG} outlined /></div> : null}
     </div>
   )
 })
@@ -153,6 +164,25 @@ const MetaMachineBadge = memo(function MetaMachineBadge({
 // every chip's times share one size; only a rare four-letter label ("12mo") shrinks its stack.
 function durationFontSize(length: number) {
   return length <= 3 ? 7 : Math.max(5.5, 21 / length)
+}
+
+function useSessionAges(startedAtMs?: number | null, statusSinceMs?: number | null) {
+  const [tick, setTick] = useState(0)
+  const ages = useMemo(() => {
+    const now = nowMs()
+    return {
+      activeAge: formatStatusDuration(statusSinceMs ?? 0, now),
+      totalAge: formatStatusDuration(startedAtMs ?? 0, now),
+    }
+  }, [startedAtMs, statusSinceMs, tick])
+  const update = useStableCallback((now: number) => {
+    if (
+      formatStatusDuration(statusSinceMs ?? 0, now) !== ages.activeAge ||
+      formatStatusDuration(startedAtMs ?? 0, now) !== ages.totalAge
+    ) setTick(now)
+  })
+  useClockTick(update)
+  return ages
 }
 
 const SessionDurationStack = memo(function SessionDurationStack({
@@ -166,9 +196,7 @@ const SessionDurationStack = memo(function SessionDurationStack({
   color: string
   hidden: boolean
 }) {
-  const now = useNowTick()
-  const activeAge = statusSinceMs ? formatStatusDuration(statusSinceMs, now) : ''
-  const totalAge = startedAtMs ? formatStatusDuration(startedAtMs, now) : ''
+  const { activeAge, totalAge } = useSessionAges(startedAtMs, statusSinceMs)
   const top = activeAge || totalAge
   const bottom = activeAge ? totalAge : ''
   const fontSize = durationFontSize(Math.max(top.length, bottom.length))
@@ -209,11 +237,9 @@ const CompactSidebarRowMeta = memo(function CompactSidebarRowMeta({
   working: boolean
   isWaiting: boolean
 }) {
-  const now = useNowTick()
-  const sessionAge = formatStatusDuration(card.startedAtMs, now)
-  const activityAge = formatStatusDuration(card.statusSinceMs, now)
+  const { activeAge, totalAge } = useSessionAges(card.startedAtMs, card.statusSinceMs)
   const model = showModelChip && card.session.model ? modelDisplayLabel(card.session.model) : undefined
-  const age = activityAge || sessionAge
+  const age = activeAge || totalAge
   return (
     <div
       {...compactMeta}
@@ -246,9 +272,8 @@ export const SessionRowMeta = memo(function SessionRowMeta({
   compactSidebar,
   showMachine = true,
   showModel = true,
-  showSpeed = true,
   showAccount = true,
-  showMachineStatus = false,
+  hideDuration = false,
   offline = false,
   age = true,
   shrink,
@@ -267,9 +292,9 @@ export const SessionRowMeta = memo(function SessionRowMeta({
   // the desktop sidebar turns the model/effort chip off: the rail is a scanning
   // surface, and which model a session runs on is not what you scan it for.
   showModel?: boolean
-  showSpeed?: boolean
   showAccount?: boolean
-  showMachineStatus?: boolean
+  // a chat header keeps its working spinner but not the duration it already shows elsewhere
+  hideDuration?: boolean
   offline?: boolean
   shrink?: number
   scheme?: ShadowScheme
@@ -279,9 +304,7 @@ export const SessionRowMeta = memo(function SessionRowMeta({
   const ageToken = statusTextToken(card.status)
   const ageColor = color || (IS_MACOS && ageToken === 'color9' ? systemColor.tertiaryLabel : `var(--${ageToken})`)
   const showModelChip = showModel && canShowSessionModelChip(card.session)
-  const tier = showSpeed ? sessionServiceTier(card.session) : undefined
-  const speed = tier === 'ultrafast' || tier === 'fast' ? tier : undefined
-  const speedLabel = speed === 'ultrafast' ? 'Ultrafast' : speed === 'fast' ? 'Fast' : undefined
+  const speedLabel = sessionFasterSpeed(card.session)?.label
   // read off the row itself rather than through a prop every caller has to
   // remember: that prop existed, nobody passed it, and the account quietly
   // vanished from every surface that shows a session.
@@ -333,7 +356,7 @@ export const SessionRowMeta = memo(function SessionRowMeta({
         startedAtMs={card.startedAtMs}
         statusSinceMs={card.statusSinceMs}
         color={ageColor}
-        hidden={showMachineStatus}
+        hidden={hideDuration}
       />
       <WorkingSpinner height={PILL_INNER_HEIGHT - 5} width={3} active={working} offline={offline} />
     </div>
@@ -355,9 +378,8 @@ export const SessionRowMeta = memo(function SessionRowMeta({
             <div {...machineWashFrame} style={{ backgroundImage: machineWash(machineSeed(machine, card.machineShortLabel)) }} />
           ) : null}
           <SessionMetaHint hint={card.session.execution_target ? `${machine.label}, ${card.session.execution_target}` : machine.label}>
-            <MetaMachineBadge machine={machine} label={card.machineShortLabel || (machine.label || machine.machine_id || '??').slice(0, 3)} scheme={scheme} />
+            <MetaMachineBadge machine={machine} label={card.machineShortLabel || (machine.label || machine.machine_id || '??').slice(0, 3)} remote={!!card.session.execution_target} scheme={scheme} />
           </SessionMetaHint>
-          <MachineStatusIcons machine={machine} speed={speed} remote={!!card.session.execution_target} />
         </>
       ) : null}
 

@@ -64,7 +64,8 @@ fn emit_codex_turn_failure(sink: &ActivitySink, turn_id: &str, error: Option<&se
             .and_then(|error| error.get("codexErrorInfo"))
             .and_then(serde_json::Value::as_str),
         Some("usageLimitExceeded" | "rateLimitExceeded")
-    ) {
+    ) || crate::harness_filter::is_account_model_refusal(message)
+    {
         sink.emit_with(
             Activity::AccountQuotaRefusal {
                 message: message.to_string(),
@@ -92,6 +93,10 @@ enum CodexEmit {
         activity: super::Activity,
         turn_id: Option<String>,
     },
+    Output {
+        call_id: String,
+        text: String,
+    },
 }
 
 impl CodexEmit {
@@ -105,6 +110,7 @@ impl CodexEmit {
                 crate::events::Confidence::Exact,
                 turn_id.as_deref(),
             ),
+            CodexEmit::Output { call_id, text } => sink.tool_output(&call_id, &text, false),
         }
     }
 }
@@ -256,7 +262,7 @@ struct CodexSessionLogState {
     /// short-yield polls made in all; most are one read after a short-yield command, which the loop steer never sees, so one hint covers them.
     short_reads: u32,
     /// steers to deliver into the running turn, drained after each batch like `pending_alerts`.
-    pending_poll_steers: Vec<String>,
+    pending_poll_steer: Option<(String, crate::delivery::SendPriority)>,
     log_row_index: u64,
     recent_messages: VecDeque<RecentCodexMessage>,
 }
@@ -313,7 +319,7 @@ impl CodexSessionLogState {
             exec_polls: HashMap::new(),
             turn_sleeps: 0,
             short_reads: 0,
-            pending_poll_steers: Vec::new(),
+            pending_poll_steer: None,
             log_row_index: 0,
             recent_messages: VecDeque::new(),
         }
@@ -353,11 +359,19 @@ impl CodexSessionLogState {
             self.turn_sleeps += 1;
             let count = self.turn_sleeps;
             if count >= 2 && (count - 2).is_multiple_of(CODEX_POLL_STEER_EVERY) {
-                self.pending_poll_steers.push(format!(
-                    "Team Machine: you have called sleep {count} times this turn to wait for \
-                     something. Every wake resends your whole context and keeps this turn open, \
-                     so mail cannot reach you. Arm one `tm wait --exec '<check for the exact \
-                     condition>' --timeout <dur>` and end the turn, or continue other work in scope."
+                let priority = if count > 2 {
+                    crate::delivery::SendPriority::Urgent
+                } else {
+                    crate::delivery::SendPriority::Regular
+                };
+                self.pending_poll_steer = Some((
+                    format!(
+                        "Team Machine: you have called sleep {count} times this turn to wait for \
+                         something. Every wake resends your whole context and keeps this turn open, \
+                         so mail cannot reach you. Arm one `tm wait --exec '<check for the exact \
+                         condition>' --timeout <dur>` and end the turn, or continue other work in scope."
+                    ),
+                    priority,
                 ));
             }
             return;
@@ -396,18 +410,27 @@ impl CodexSessionLogState {
         if count >= CODEX_POLL_STEER_AT
             && (count - CODEX_POLL_STEER_AT).is_multiple_of(CODEX_POLL_STEER_EVERY)
         {
-            self.pending_poll_steers.push(format!(
-                "Team Machine: you have polled {key} {count} times in a row with a short yield. \
-                 Every poll resends your whole context and keeps this turn open, so mail cannot \
-                 reach you. Wait once with yield_time_ms {CODEX_LONG_POLL_YIELD_MS}, or run the \
-                 slow thing under `tm wait --exec '<cmd>' --timeout <dur>`; continue other work \
-                 and end the turn only when nothing else in scope can move."
+            let priority = if count > CODEX_POLL_STEER_AT {
+                crate::delivery::SendPriority::Urgent
+            } else {
+                crate::delivery::SendPriority::Regular
+            };
+            self.pending_poll_steer = Some((
+                format!(
+                    "Team Machine: you have polled {key} {count} times in a row with a short yield. \
+                     Every poll resends your whole context and keeps this turn open, so mail cannot \
+                     reach you. Wait once with yield_time_ms {CODEX_LONG_POLL_YIELD_MS}, or run the \
+                     slow thing under `tm wait --exec '<cmd>' --timeout <dur>`; continue other work \
+                     and end the turn only when nothing else in scope can move."
+                ),
+                priority,
             ));
         }
     }
 
     fn note_exec_polls(&mut self, polls: impl IntoIterator<Item = (u64, Option<u64>)>) {
         let mut repeated = Vec::new();
+        let mut max_count = 0u32;
         let mut short = false;
         for (id, yield_ms) in polls {
             if yield_ms.is_some_and(|ms| ms >= CODEX_LONG_POLL_YIELD_MS) {
@@ -416,7 +439,10 @@ impl CodexSessionLogState {
             short = true;
             let count = self.exec_polls.entry(id).or_default();
             *count += 1;
-            if *count == CODEX_POLL_STEER_AT {
+            if *count >= CODEX_POLL_STEER_AT
+                && (*count - CODEX_POLL_STEER_AT).is_multiple_of(CODEX_POLL_STEER_EVERY)
+            {
+                max_count = max_count.max(*count);
                 repeated.push(id.to_string());
             }
         }
@@ -424,25 +450,44 @@ impl CodexSessionLogState {
             self.note_short_read();
         }
         if !repeated.is_empty() {
-            self.pending_poll_steers.push(format!(
-                "Team Machine: you have polled exec session(s) {} {CODEX_POLL_STEER_AT} times with short yields. \
-                 For a running command, use one empty write_stdin with yield_time_ms \
-                 {CODEX_LONG_POLL_YIELD_MS}, or `tm wait --pid` if you know the exact local PID. \
-                 Do not restart it. Start new slow commands with `tm wait --exec '<command>' \
-                 --timeout <duration>` to get their exit status in one wake.",
-                repeated.join(", ")
+            let priority = if max_count > CODEX_POLL_STEER_AT {
+                crate::delivery::SendPriority::Urgent
+            } else {
+                crate::delivery::SendPriority::Regular
+            };
+            self.pending_poll_steer = Some((
+                format!(
+                    "Team Machine: you have polled exec session(s) {} {max_count} times with short yields. \
+                     For a running command, use one empty write_stdin with yield_time_ms \
+                     {CODEX_LONG_POLL_YIELD_MS}, or `tm wait --pid` if you know the exact local PID. \
+                     Do not restart it. Start new slow commands with `tm wait --exec '<command>' \
+                     --timeout <duration>` to get their exit status in one wake.",
+                    repeated.join(", ")
+                ),
+                priority,
             ));
         }
     }
 
     fn note_short_read(&mut self) {
         self.short_reads += 1;
-        if self.short_reads == CODEX_SHORT_READ_HINT_AT {
-            self.pending_poll_steers.push(format!(
-                "Team Machine: this session has made {CODEX_SHORT_READ_HINT_AT} short-yield reads of \
-                 running commands, each a full model call. Start slow commands with \
-                 `tm wait --exec '<command>' --timeout <duration>`. For a running command, use one \
-                 empty write_stdin with yield_time_ms {CODEX_LONG_POLL_YIELD_MS}."
+        let count = self.short_reads;
+        if count >= CODEX_SHORT_READ_HINT_AT
+            && (count - CODEX_SHORT_READ_HINT_AT).is_multiple_of(CODEX_POLL_STEER_EVERY)
+        {
+            let priority = if count > CODEX_SHORT_READ_HINT_AT {
+                crate::delivery::SendPriority::Urgent
+            } else {
+                crate::delivery::SendPriority::Regular
+            };
+            self.pending_poll_steer = Some((
+                format!(
+                    "Team Machine: this session has made {count} short-yield reads of \
+                     running commands, each a full model call. Start slow commands with \
+                     `tm wait --exec '<command>' --timeout <duration>`. For a running command, use one \
+                     empty write_stdin with yield_time_ms {CODEX_LONG_POLL_YIELD_MS}."
+                ),
+                priority,
             ));
         }
     }
@@ -482,6 +527,7 @@ impl CodexSessionLogState {
         self.short_polls.clear();
         self.exec_polls.clear();
         self.turn_sleeps = 0;
+        self.pending_poll_steer = None;
         out.push(CodexEmit::TurnStart {
             turn_id: native_turn_id.clone(),
             native_turn_id: Some(native_turn_id),
@@ -501,6 +547,7 @@ impl CodexSessionLogState {
             return Vec::new();
         }
         let turn_id = self.current_turn.take().expect("open turn checked above");
+        self.pending_poll_steer = None;
         vec![CodexEmit::TurnEnd { turn_id, status }]
     }
 }
@@ -590,11 +637,11 @@ fn code_mode_stdin_polls(code: &str) -> impl Iterator<Item = (u64, Option<u64>)>
 }
 
 /// steer a session out of a short-yield poll loop, off-thread like the downgrade alert.
-fn fire_pending_poll_steers(session_id: &str, state: &mut CodexSessionLogState) {
-    for message in std::mem::take(&mut state.pending_poll_steers) {
+fn fire_pending_poll_steer(session_id: &str, state: &mut CodexSessionLogState) {
+    if let Some((message, priority)) = state.pending_poll_steer.take() {
         let session_id = session_id.to_string();
         thread::spawn(move || {
-            let _ = crate::commands::wait::deliver_wake(&session_id, &message, false);
+            let _ = crate::commands::wait::steer_run(&session_id, &message, priority);
         });
     }
 }
@@ -660,7 +707,7 @@ fn tail_codex_session_log(
         if let Some(path) = &selected_path {
             read_new_codex_session_rows(path, &mut offset, &mut state, &sink);
             fire_pending_downgrade_alert(&session_id, &mut state);
-            fire_pending_poll_steers(&session_id, &mut state);
+            fire_pending_poll_steer(&session_id, &mut state);
         }
         let interval = if selected_path.is_some() {
             CODEX_SESSION_TAIL_INTERVAL
@@ -675,7 +722,6 @@ fn tail_codex_session_log(
     if let Some(path) = &selected_path {
         read_new_codex_session_rows(path, &mut offset, &mut state, &sink);
         fire_pending_downgrade_alert(&session_id, &mut state);
-        fire_pending_poll_steers(&session_id, &mut state);
         release_codex_session_file_claim(path, &session_id);
     }
 }
@@ -1070,6 +1116,7 @@ fn is_codex_injected_context_item(text: &str) -> bool {
         || trimmed.starts_with("<codex_internal_context")
         || trimmed.starts_with("<permissions instructions>")
         || trimmed.starts_with("<collaboration_mode>")
+        || trimmed.starts_with("<skill>")
         || trimmed.starts_with("<turn_aborted>")
 }
 
@@ -1288,6 +1335,7 @@ fn codex_open_tool_call(
             args_preview,
             status: ToolStatus::Running,
             result: None,
+            description: None,
         },
         turn_id: Some(turn_id),
     });
@@ -1325,6 +1373,15 @@ fn codex_close_tool_call(
     let session_id = state.native_session_id.clone();
     let call_id = call_id.map(str::to_string);
     let (mut out, turn_id) = state.ensure_turn();
+    if let Some(call_id) = &call_id
+        && !is_apply_patch_tool(&tool)
+        && let Some(text) = codex_output_text(&item["output"])
+    {
+        out.push(CodexEmit::Output {
+            call_id: call_id.clone(),
+            text,
+        });
+    }
     out.push(CodexEmit::Activity {
         activity: Activity::ToolCall {
             call_id: call_id.clone(),
@@ -1332,6 +1389,7 @@ fn codex_close_tool_call(
             args_preview: args,
             status: ToolStatus::Done,
             result: Some(ToolResult::Ok { exit_code: None }),
+            description: None,
         },
         turn_id: Some(turn_id.clone()),
     });
@@ -1353,6 +1411,33 @@ fn codex_close_tool_call(
         }
     }
     out
+}
+
+/// what a call printed, without the status lines codex writes above it. a script's own command results arrive as json.
+fn codex_output_text(output: &serde_json::Value) -> Option<String> {
+    let parts = output
+        .as_array()
+        .map_or(std::slice::from_ref(output), Vec::as_slice);
+    let printed: Vec<String> = parts
+        .iter()
+        .filter_map(super::tool_output::plain_text)
+        .filter_map(|part| {
+            let part = match part.split_once("\nOutput:\n") {
+                Some((status, rest))
+                    if status.contains("Wall time") && status.lines().count() < 8 =>
+                {
+                    rest.to_string()
+                }
+                _ => part,
+            };
+            let part = serde_json::from_str::<serde_json::Value>(&part)
+                .ok()
+                .and_then(|result| result["output"].as_str().map(str::to_string))
+                .unwrap_or(part);
+            (!part.trim().is_empty()).then_some(part)
+        })
+        .collect();
+    (!printed.is_empty()).then(|| printed.join("\n"))
 }
 
 /// codex carries failure as `output.success` (a bool, or `{ "success": false, ... }`); absent is success, so a missing flag never drops a real edit.
@@ -2123,6 +2208,9 @@ struct CodexDeliveryRequest {
     recover_wake: bool,
 }
 
+/// the wire word `control::update_settings` reads as "from the next turn".
+const SETTINGS_NEXT_TURN: &str = "next_turn";
+
 struct CodexSettingsUpdate {
     model: Option<String>,
     effort: Option<String>,
@@ -2274,6 +2362,8 @@ enum CodexDeliveryMethod {
     Start,
     Steer,
     Settings,
+    /// the same change on the turn already running, sent once the thread has taken it.
+    TurnSettings,
     /// `turn/interrupt` for an urgent send that found an active turn; on success the same delivery is re-issued as a `Start` so the message opens a fresh turn.
     Interrupt,
 }
@@ -2427,6 +2517,40 @@ impl CodexDeliveryState {
                         self.active_turn_id = Some(turn_id.to_string());
                     }
                 }
+                Some("item/completed") if value["params"]["item"]["type"] == "reasoning" => {
+                    if let Some(sink) = &self.activity_sink
+                        && let Some(text) =
+                            super::tool_output::plain_text(&value["params"]["item"]["summary"])
+                    {
+                        sink.thinking(&format!("{text}\n"));
+                    }
+                }
+                Some("item/started" | "item/completed")
+                    if matches!(
+                        value["params"]["item"]["type"].as_str(),
+                        Some("collabAgentToolCall" | "subAgentActivity")
+                    ) =>
+                {
+                    if let Some(sink) = &self.activity_sink {
+                        sink.codex_helpers(
+                            &value["params"]["item"],
+                            CODEX_APP_SERVER_SOURCE,
+                            value["params"]["turnId"].as_str(),
+                        );
+                    }
+                }
+                Some("turn/plan/updated") => {
+                    if let Some(sink) = &self.activity_sink
+                        && let Some(steps) = super::plan_steps(&value["params"])
+                    {
+                        sink.emit_with(
+                            Activity::Plan { steps },
+                            CODEX_APP_SERVER_SOURCE,
+                            crate::events::Confidence::Exact,
+                            value["params"]["turnId"].as_str(),
+                        );
+                    }
+                }
                 Some("error")
                     if value
                         .pointer("/params/willRetry")
@@ -2559,16 +2683,24 @@ impl CodexDeliveryState {
         }
         self.next_request_id += 1;
         let request_id = format!("team-machine-send-{}", self.next_request_id);
-        if pending.recover_wake && pending.method == CodexDeliveryMethod::Start {
-            let client_id = pending.client_message_id.get_or_insert_with(|| {
-                format!("tm-codex-wake:{}", crate::federation::random_hex(12))
-            });
-            self.wake_recovery.track(&request_id, client_id);
+        if pending.method == CodexDeliveryMethod::Start {
+            if pending.recover_wake && pending.client_message_id.is_none() {
+                pending.client_message_id = Some(format!(
+                    "tm-codex-wake:{}",
+                    crate::federation::random_hex(12)
+                ));
+            }
+            // For an ordinary app send, only recover a proven recorded input
+            // with a client id; no prompt hooks or mailbox row are replayed.
+            if let Some(client_id) = &pending.client_message_id {
+                self.wake_recovery
+                    .track(&request_id, client_id, pending.recover_wake);
+            }
         }
         let thread_id = self.thread_id.as_deref().expect("delivery thread checked");
         // borrow `pending.text`: an Interrupt re-issues this delivery as a Start once the turn stops, so the text must survive building this frame.
         let (method, params) = match pending.method {
-            CodexDeliveryMethod::Settings => {
+            CodexDeliveryMethod::Settings | CodexDeliveryMethod::TurnSettings => {
                 let settings = pending
                     .settings
                     .as_ref()
@@ -2586,10 +2718,16 @@ impl CodexDeliveryState {
                 if let Some(service_tier) = settings.service_tier.as_deref() {
                     params.insert("serviceTier".to_string(), serde_json::json!(service_tier));
                 }
-                (
-                    "thread/settings/update",
-                    serde_json::Value::Object(params.clone()),
-                )
+                let method = if pending.method == CodexDeliveryMethod::TurnSettings {
+                    params.insert(
+                        "turnId".to_string(),
+                        serde_json::json!(pending.expected_turn_id),
+                    );
+                    "turn/settings/update"
+                } else {
+                    "thread/settings/update"
+                };
+                (method, serde_json::Value::Object(params.clone()))
             }
             CodexDeliveryMethod::Interrupt => (
                 "turn/interrupt",
@@ -2622,7 +2760,9 @@ impl CodexDeliveryState {
                         "turn/steer"
                     }
                     CodexDeliveryMethod::Interrupt => unreachable!("handled above"),
-                    CodexDeliveryMethod::Settings => unreachable!("handled above"),
+                    CodexDeliveryMethod::Settings | CodexDeliveryMethod::TurnSettings => {
+                        unreachable!("handled above")
+                    }
                 };
                 (name, params)
             }
@@ -2666,6 +2806,12 @@ impl CodexDeliveryState {
                 pending.attempts += 1;
                 return CodexServerAction::Retry(self.insert_request(pending));
             }
+            if pending.method == CodexDeliveryMethod::Settings && self.active_turn_id.is_some() {
+                pending.method = CodexDeliveryMethod::TurnSettings;
+                pending.expected_turn_id = self.active_turn_id.clone();
+                pending.attempts += 1;
+                return CodexServerAction::Retry(self.insert_request(pending));
+            }
             if pending.method == CodexDeliveryMethod::Start
                 && let Some(turn_id) = value
                     .pointer("/result/turn/id")
@@ -2674,7 +2820,19 @@ impl CodexDeliveryState {
             {
                 self.active_turn_id = Some(turn_id.to_string());
             }
-            let _ = pending.reply.send(Ok(()));
+            let missed_turn = pending.method == CodexDeliveryMethod::TurnSettings
+                && value.pointer("/result/status") != Some(&serde_json::json!("applied"));
+            let _ = pending.reply.send(if missed_turn {
+                Err(SETTINGS_NEXT_TURN.to_string())
+            } else {
+                Ok(())
+            });
+            return CodexServerAction::Consumed;
+        }
+
+        // the thread already took this change, so a turn that cannot take it leaves it for the next one.
+        if pending.method == CodexDeliveryMethod::TurnSettings {
+            let _ = pending.reply.send(Err(SETTINGS_NEXT_TURN.to_string()));
             return CodexServerAction::Consumed;
         }
 
@@ -3079,6 +3237,60 @@ impl CodexStreamingText {
         self.pending.clear();
         self.sent_bytes = 0;
         let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// what the running commands have printed, written out once a second for a reader who opens one.
+struct CodexCommandOutput {
+    calls: HashMap<String, (String, bool)>,
+    flushed: Instant,
+}
+
+impl CodexCommandOutput {
+    const KEPT_BYTES: usize = 512 * 1024;
+
+    fn handle_server_frame(&mut self, value: &serde_json::Value, sink: &ActivitySink) {
+        let params = &value["params"];
+        match value["method"].as_str() {
+            Some("item/commandExecution/outputDelta") => {
+                let (Some(id), Some(delta)) = (params["itemId"].as_str(), params["delta"].as_str())
+                else {
+                    return;
+                };
+                let (text, unsaved) = self.calls.entry(id.to_string()).or_default();
+                text.push_str(delta);
+                *unsaved = true;
+                if text.len() > Self::KEPT_BYTES * 2 {
+                    text.drain(..text.floor_char_boundary(text.len() - Self::KEPT_BYTES));
+                }
+            }
+            Some("item/completed") if params["item"]["type"] == "commandExecution" => {
+                let Some(id) = params["item"]["id"].as_str() else {
+                    return;
+                };
+                let streamed = self.calls.remove(id).map(|(text, _)| text);
+                if let Some(text) = params["item"]["aggregatedOutput"]
+                    .as_str()
+                    .map(str::to_string)
+                    .or(streamed)
+                {
+                    sink.tool_output(id, &text, false);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn flush(&mut self, sink: &ActivitySink) {
+        if self.flushed.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        self.flushed = Instant::now();
+        for (id, (text, unsaved)) in &mut self.calls {
+            if std::mem::take(unsaved) {
+                sink.tool_output(id, text, true);
+            }
+        }
     }
 }
 
@@ -3508,7 +3720,12 @@ async fn run_relay(
     let mut child_lines = TokioBufReader::new(child_stdout).lines();
 
     let mut streaming = CodexStreamingText::new(streaming_path);
+    let mut command_output = CodexCommandOutput {
+        calls: HashMap::new(),
+        flushed: Instant::now(),
+    };
     let model_api_names = model_api_tool_names(&dynamic_tools);
+    let mut skills_request = None;
     let mut delivery = CodexDeliveryState::with_ready(delivery_ready, activity_sink.clone());
     delivery.model_api = Arc::clone(&dynamic_tool_calls);
     let mut flush = tokio::time::interval(Duration::from_millis(200));
@@ -3532,6 +3749,9 @@ async fn run_relay(
                         let text = tui_mail.attach(text, delivery.thread_id.as_deref(), false);
                         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
                             delivery.observe_client_frame(&value);
+                            if value["method"] == "skills/list" {
+                                skills_request = Some(value["id"].clone());
+                            }
                         }
                         let text = history_seed.client_frame(&text, delivery.thread_id.as_deref())?;
                         child_stdin.write_all(text.as_bytes()).await?;
@@ -3550,6 +3770,9 @@ async fn run_relay(
                             let text = tui_mail.attach(text, delivery.thread_id.as_deref(), false);
                             if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
                                 delivery.observe_client_frame(&value);
+                                if value["method"] == "skills/list" {
+                                    skills_request = Some(value["id"].clone());
+                                }
                             }
                             let text = history_seed.client_frame(&text, delivery.thread_id.as_deref())?;
                             child_stdin.write_all(text.as_bytes()).await?;
@@ -3572,6 +3795,10 @@ async fn run_relay(
                     Ok(Some(line)) => {
                         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) {
                             tui_mail.settle(&value);
+                            if skills_request.is_some() && value.get("id") == skills_request.as_ref() {
+                                skills_request = None;
+                                super::agent_commands::record_codex_commands(tui_mail.session_id.clone(), &value["result"]);
+                            }
                             if let Some(turn) = history_seed.server_frame(&value)? {
                                 child_stdin.write_all(turn.as_bytes()).await?;
                                 child_stdin.write_all(b"\n").await?;
@@ -3592,6 +3819,9 @@ async fn run_relay(
                             }
                             if delivery.frame_is_for_session_thread(&value) {
                                 streaming.handle_server_frame(&value);
+                                if let Some(sink) = &activity_sink {
+                                    command_output.handle_server_frame(&value, sink);
+                                }
                                 if !dynamic_tools.is_empty() {
                                     expire_model_api_dynamic_tool_calls(&value, &dynamic_tool_calls);
                                 }
@@ -3614,6 +3844,7 @@ async fn run_relay(
                                             args_preview: super::args_preview(&call.arguments.to_string()),
                                             status: ToolStatus::Running,
                                             result: None,
+                                            description: None,
                                         },
                                         CODEX_DYNAMIC_TOOL_SOURCE,
                                         Confidence::Exact,
@@ -3674,6 +3905,7 @@ async fn run_relay(
                                             message: Some(request.output.clone()),
                                         }
                                     }),
+                                    description: None,
                                 },
                                 CODEX_DYNAMIC_TOOL_SOURCE,
                                 Confidence::Exact,
@@ -3689,6 +3921,9 @@ async fn run_relay(
             }
             _ = flush.tick() => {
                 streaming.flush();
+                if let Some(sink) = &activity_sink {
+                    command_output.flush(sink);
+                }
                 if let Some(line) = delivery.prepare_wake_recovery(Instant::now(), || {
                     crate::session::load_record(&tui_mail.session_id)
                         .and_then(|record| crate::pause::is_paused(&record))
@@ -4491,6 +4726,19 @@ for line in sys.stdin:
     }
 
     /// the envelope parser must pull the right path and kind from every hunk kind and count `+`/`-` body lines.
+    #[test]
+    fn a_calls_output_drops_codexs_status_lines() {
+        let script = serde_json::json!([
+            {"type": "input_text", "text": "Script completed\nWall time 0.2 seconds\nOutput:\n"},
+            {"type": "input_text", "text": "{\"exit_code\":0,\"output\":\"one\\ntwo\"}"},
+        ]);
+        assert_eq!(codex_output_text(&script).as_deref(), Some("one\ntwo"));
+        let command = serde_json::json!(
+            "Chunk ID: 1\nWall time: 0.1 seconds\nProcess exited with code 0\nOutput:\nthree"
+        );
+        assert_eq!(codex_output_text(&command).as_deref(), Some("three"));
+    }
+
     #[test]
     fn apply_patch_envelope_parses_add_update_delete_and_rename() {
         let patch = "*** Begin Patch\n\

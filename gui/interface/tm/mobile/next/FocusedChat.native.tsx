@@ -1,7 +1,10 @@
+import { useVoiceMode } from '~/features/voice/voiceMode'
+import { VoiceModeControl } from '../../VoiceModeControl'
 import { deliverReply } from '../../replyDelivery'
 import { resolvedPendingSessionId, usePendingSessionLaunch, useResolvedPendingSessionId } from '~/features/tm/pendingSessionLaunch'
-import { chatHistoryBack, chatHistoryForward, recordChatVisit } from '../mobileChatHistory'
+import { recordChatVisit, stepChatHistory } from '../mobileChatHistory'
 import { type Href, One, type ScrollHandle, type SFSymbolName, Stack, useHeaderHeight, useIsFocused, useNavigation, useRouter, useSafeAreaCornerRadius, useSystemScheme, style, systemColor } from 'one'
+import { StatusBarShade } from '~/interface/platform/StatusBarShade'
 import { Skinned } from 'one/skin'
 import { ChromeDisplayBezel, ChromeDockShell } from '~/interface/skins/ChromeBezelOverlay'
 import { useAppSkinGround, useAppSkinId, useDeviceTiltValues } from '~/interface/skins/skinPref'
@@ -9,6 +12,7 @@ import { RETRO_BAR_TEXT } from '~/interface/skins/skinTokens'
 import { RETRO_CONTROL_SIZE } from '../../RetroTimelineChrome'
 import { headerBackOptions } from '../../HeaderKey.native'
 import { barSkinOf, ShellTabBarFrame, ShellTabButton, shellTabRow, ShellTabWell, TAB_ROW_HEIGHT } from './ShellTabBar'
+import { DOCK_SHEET_MIN, DockSheetContent, setDockSheetDetent, useDockSheetDetent, type DockSheetDetent } from './DockSheet.native'
 import { ease } from '../../ease'
 import { useLatestRef, useStableCallback } from '../../useStableCallback'
 import {
@@ -26,14 +30,16 @@ import { markChatMilestone } from '~/features/tm/perfProbe'
 import { hideLaunchSplash } from '~/features/tm/launchSplash'
 import { useSize } from '~/interface/useSize'
 import { ChatsStartup } from './ChatsStartup'
-import { openChat as openChatState, openFocusedChat } from './openFocusedChat'
+import { useSideInsets } from '~/interface/platform/SideSafeArea'
+import { useCoverDisplay, useFoldable } from '../coverDisplay'
+import { openChat as openChatState, openFocusedChat, unfoldFocusedChat } from './openFocusedChat'
 import { preparePhoneChatCard, usePhoneChatRead } from '../mobileChatOpenIntent'
 import { uiState } from '../../uiState'
 import { Activity, createContext, forwardRef, memo, type ReactNode, type RefObject, startTransition, useCallback, useContext, useDeferredValue, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { column, cover, fill, row, textSize } from '~/interface/layout'
 import '../../floating-pip.css'
-import { useWindowSize } from 'one'
-import { Portal, PortalHost } from '~/interface/platform/overlayPortals'
+import { useSizeClass, useWindowSize } from 'one'
+import { PortalHost } from '~/interface/platform/overlayPortals'
 import { overlayAbsoluteFill } from '~/interface/platform/overlayAbsoluteFill'
 import { useSafeAreaInsets } from 'one'
 import * as UI from 'one/ui'
@@ -46,12 +52,13 @@ import { useFixtureRows } from '~/features/tm/conformanceScenarioContext'
 import { sessionById } from '~/features/tm/data/session/queries'
 import { usePendingSessionChanges, withPendingSessionChanges } from '~/features/tm/pendingSessionChanges'
 import { useSingularQueryWithEquality } from '~/features/tm/zeroClient'
+import { useConfigureBot } from '~/interface/tm/useConfigureBot'
 import { useMachineConfigCatalogGlobals } from '~/features/workspace/useWorkspace'
 import {
   useSessionActivity,
   useSessionConversationLoaded,
+  useTeamMachineBoardRowReader,
   useTeamMachineCommands,
-  useTeamMachineConnected,
   useTeamMachineConnection,
   useTeamMachineConversation,
   useTeamMachineRosterSession,
@@ -60,7 +67,6 @@ import {
   useTeamMachineSessionsSelector,
   useTeamMachineBoardRowData,
   useTeamMachineProjectWorktreeRows,
-  useTeamMachineMachineRows,
   useTeamMachineMachineRowsSelector,
   useTeamMachineSessionCommitCount,
   useTeamMachineSessionDiffFileCount,
@@ -78,34 +84,33 @@ import { Terminal } from '~/interface/icons/lucide'
 import { composerCornerButton, composerCornerButtonOn } from './composerCornerButton'
 import { OverviewGrid } from '../../OverviewGrid'
 import { useNeedsAttention } from '../../useNeedsAttention'
-import { buildOverview, compactMachineLabels, overviewMachines, sessionHeaderIdentity, sessionMetaCard, type OverviewCard, type OverviewMachine } from '../../overviewModel'
+import { buildOverview, sessionHeaderIdentity, type OverviewCard } from '../../overviewModel'
 import { SessionRowMeta } from '../../SessionRowMeta'
-import { ChatHeaderMetaChip } from '../ChatHeaderMetaChip'
 import { useSharedMobileComposerOccupiedHeight, useSharedMobileComposerSurface } from '../../SharedMobileComposer'
-import { useOtaWhatsNewOpen } from '~/interface/platform/ota-update-notification'
 import { sessionDisplaySlug, sessionDisplayTitle } from '../../workspaceModel'
 import { dismissMobileKeyboard } from '~/interface/tm/mobile/keyboardControl'
 import { sessionMenuActions, resumeSessionWithFeedback } from '../../sessionMenuActions'
-import { useFloatingPip, usePipSheetAvoidance } from '../../FloatingPip'
+import { useForkChat, type ForkChat } from '../../useForkChat'
+import { useFloatingPip, usePipRailAvoidance, usePipSheetAvoidance } from '../../FloatingPip'
 import { MiniToastSheetViewport, useMiniToastBottomOffset } from '../MiniToast'
 import { OverviewMoreMenu } from '../overview/OverviewMoreMenu'
 import { useOverviewAgentPresentations } from '../overview/useOverviewAgentPresentations'
 import { useOverviewWorkflowRun } from '../overview/useOverviewWorkflowRun'
-import type { OverviewEmptyProject } from '../../overviewGridNativeTypes'
-import { emptyBoardProjects } from '../useSpawnMenuItems'
+import { emptyBoardProjects, useSpawnMenuItemsForRows } from '../useSpawnMenuItems'
 import { useStableMenuActions, useStableValue } from '../useStableMenuActions'
-import { SESSION_TITLE_LINES_HEIGHT, SessionTitleMenu, type SessionMenuContent } from '../SessionTitleMenu'
-import { AgentInfoCard, type InfoCardOrigin, type InfoCardPull } from './AgentInfoCard'
-import { ChatHeaderGlass } from './ChatHeaderGlass'
+import type { SessionMenuContent } from '../SessionTitleMenu'
+import { ChatIdentityCapsule, chatIdentityHeight, useChatIdentity } from './ChatIdentity.native'
 import { SiblingSheetHost, type SiblingSheetHandle, openLaunchedChat, useSpawnMenuItems } from '../SiblingSheetHost.native'
 import { BoardTasks } from './BoardTasks.native'
+import { SheetStack } from './SheetStack.native'
+import { WidgetPageList } from './widgets/WidgetPageScreen.native'
+import { WidgetDashboard } from './widgets/WidgetDashboard.native'
 import { BoardActivity, BoardAttachments, BoardSettings } from './BoardChatPanes.native'
 import type { ChatBoardTarget } from '../RecentSharesRow'
-import { SlotsSheet } from './SlotsSheet.native'
-import { useStaffedLanes } from '../../useStaffedLanes'
+import { SnoozeSheet } from '../../SnoozeSheet'
 import { CodeView } from './CodeView.native'
 import { FeedList, type FeedFilter } from './FeedList.native'
-import { Dashboard } from './Dashboard.native'
+import { Fleet } from './Fleet.native'
 import { useOverviewSort } from '../overviewSortPref'
 import { ClosedSessionTail } from '../ClosedSessionTail'
 import { SessionFeed } from '../SessionFeed'
@@ -114,7 +119,7 @@ import { setMainSurfacePref, useMainSurfacePref } from '~/features/session/mainS
 import { markSessionViewed, readSessionViewCursors, useSessionViewCursorsHydrated } from '../sessionViewCursor'
 import { nowMs } from '~/features/tm/now'
 import { settleAttention } from '../../useNeedsAttention'
-import { useBoardCards } from '../useBoardCards'
+import { SheetSides } from '~/interface/platform/SheetSides'
 import { AgentPauseProvider, type AgentPauseCard } from '../../agentPause'
 import { pendingChatRequest, useChatNoticesTail, withoutRequestRow, type ChatRequest } from '../../ChatRequest'
 
@@ -123,7 +128,6 @@ const cornerControlsRow = style(row, { alignItems: 'center' })
 // a receipt this close to the exit is the exit itself
 
 const Swift = iOS
-const keepPresented = () => {}
 const StartupDockLayout = createContext<(() => void) | undefined>(undefined)
 // the minimized board is the dock: a row of sf symbols with no drag indicator.
 // in a chat the sheet rests here instead of closing, the chat stays usable
@@ -141,18 +145,41 @@ const BOARD_MIN_HEIGHT = SHEET_BAR_TOP + VIEW_BAR_HEIGHT + SHEET_BAR_BOTTOM
 // chat. an agent swaps the chat to its session.
 // engine.yaml's presentation.dock sets the items, their order and symbols; with
 // none configured the dock is the built-in views.
-const DOCK_VIEWS: Record<string, { label: string; symbol: string; selectedSymbol?: string }> = {
-  sessions: { label: 'All sessions', symbol: 'list.bullet' },
-  feed: { label: 'Feed', symbol: 'newspaper', selectedSymbol: 'newspaper.fill' },
-  machines: { label: 'Dashboard', symbol: 'gauge.with.dots.needle.67percent' },
-  tasks: { label: 'Tasks', symbol: 'checklist' },
-  code: { label: 'Code', symbol: 'chevron.left.forwardslash.chevron.right' },
-  activity: { label: 'Activity', symbol: 'bolt.horizontal', selectedSymbol: 'bolt.horizontal.fill' },
-  attachments: { label: 'Attachments', symbol: 'paperclip' },
-  settings: { label: 'Settings', symbol: 'slider.horizontal.3' },
+// the first page holds the places (group 0); the open chat's own views
+// (group 1) always start the last page.
+const DOCK_VIEWS: Record<string, { label: string; symbol: string; selectedSymbol?: string; group: number }> = {
+  sessions: { label: 'Home', symbol: 'bubble.left.and.bubble.right', selectedSymbol: 'bubble.left.and.bubble.right.fill', group: 0 },
+  dashboard: { label: 'Dashboard', symbol: 'gauge.with.dots.needle.67percent', group: 0 },
+  feed: { label: 'Feed', symbol: 'newspaper', selectedSymbol: 'newspaper.fill', group: 0 },
+  tasks: { label: 'Tasks', symbol: 'checklist', group: 0 },
+  code: { label: 'Code', symbol: 'chevron.left.forwardslash.chevron.right', group: 0 },
+  machines: { label: 'Fleet', symbol: 'server.rack', group: 0 },
+  activity: { label: 'Activity', symbol: 'bolt.horizontal', selectedSymbol: 'bolt.horizontal.fill', group: 1 },
+  attachments: { label: 'Attachments', symbol: 'paperclip', group: 1 },
+  settings: { label: 'Settings', symbol: 'slider.horizontal.3', group: 1 },
+  automations: { label: 'Automations', symbol: 'clock.arrow.2.circlepath', group: 1 },
 }
-type BoardView = 'sessions' | 'feed' | 'machines' | 'tasks' | 'code' | 'activity' | 'attachments' | 'settings'
-const BUILT_IN_DOCK: ApiDockItem[] = (Object.keys(DOCK_VIEWS) as BoardView[]).map((view) => ({ view }))
+type BoardView = 'sessions' | 'dashboard' | 'feed' | 'machines' | 'tasks' | 'code' | 'activity' | 'attachments' | 'settings' | 'automations'
+// each entry's dock page: a group starts a page, and a full page starts another
+function dockPages(dock: readonly DockEntry[]): number[] {
+  let page = -1
+  let group = -1
+  let count = 0
+  return dock.map((entry) => {
+    const next = 'view' in entry ? (DOCK_VIEWS[entry.view]?.group ?? 0) : Math.max(group, 0)
+    if (next !== group || count >= DOCK_PAGE) {
+      page += 1
+      count = 0
+    }
+    group = next
+    count += 1
+    return page
+  })
+}
+// the feed is Home's card row, so the built-in dock leaves its view to configs that name it
+const BUILT_IN_DOCK: ApiDockItem[] = (['sessions', 'dashboard', 'tasks', 'code', 'machines', 'activity', 'attachments', 'settings', 'automations'] as const).map((view) => ({ view }))
+// at rest a touch-down on a dock icon picks the view a drag up raises
+const DockPressStart = createContext<((view: BoardView) => void) | undefined>(undefined)
 const AGENT_SYMBOL = 'person.crop.circle'
 const AGENT_SELECTED_SYMBOL = 'person.crop.circle.fill'
 export type DockEntry = { key: string; label: string; symbol: string; selectedSymbol?: string } & (
@@ -171,19 +198,18 @@ const COMPOSER_SIDE_INSET = 12
 // native split view does. the sidebar takes a reading column's width.
 const SIDEBAR_MIN_WINDOW = 600
 const SIDEBAR_WIDTH = 320
-const BOARD_MIN = { height: BOARD_MIN_HEIGHT } as const
-const BOARD_DETENTS = [BOARD_MIN, 'medium', 'large'] as const
-type BoardDetent = (typeof BOARD_DETENTS)[number]
-// the native sheet reports its height detent as a fresh object, so map it back
-// to BOARD_MIN; the identity checks below treat the minimized board as BOARD_MIN.
-const canonicalDetent = (detent: BoardDetent): BoardDetent =>
-  typeof detent === 'object' && detent.height === BOARD_MIN_HEIGHT ? BOARD_MIN : detent
+// the board's height is the phone's one dock sheet's (DockSheet.native.tsx)
+const BOARD_MIN = DOCK_SHEET_MIN
 
 // the board's height, view and feed filter, kept across launches
 // (specs/mobile-ui-state.md). the first chat a launch shows takes them back;
 // a chat opened after that starts with the board down on the same filter.
 type SavedBoard = { detent: 'min' | 'medium' | 'large'; view: BoardView; feedFilter: FeedFilter }
 type StoredBoard = Omit<SavedBoard, 'feedFilter'> & { feedFilter: FeedFilter | 'shares' | 'agents' }
+const BOARD_ROUTES: Record<string, BoardView> = {
+  '/dashboard': 'dashboard', '/tasks': 'tasks', '/code': 'code', '/fleet': 'machines', '/feed': 'feed',
+  '/widget/automations': 'automations',
+}
 const DEFAULT_BOARD: SavedBoard = { detent: 'min', view: 'sessions', feedFilter: 'chat' }
 const FEED_FILTER_IDS = ['all', 'chat', 'needs-you', 'shares', 'agents', 'saved'] as const
 const savedBoard = uiState<StoredBoard>('board', DEFAULT_BOARD, (stored): stored is StoredBoard => {
@@ -204,10 +230,6 @@ function takeSavedBoard(): SavedBoard {
   return board
 }
 const EMPTY_ACTIVITY: ActivityItem[] = []
-// the floating capsule's two lines plus its vertical padding and gap.
-// the capsule's padding plus the room under it, around its stacked lines.
-const CAPSULE_CHROME = 13
-const CAPSULE_RADIUS = 14
 
 const chatSessionColumns = (Object.keys(teamMachineZeroSchema.tables.session.columns) as (keyof SessionRow)[])
   .filter((column) => column !== 'last_action' && column !== 'last_action_ts_ms')
@@ -242,7 +264,9 @@ function useFocusedChatSession(id: string) {
 // in a native sheet. switching chats from the sheet swaps this screen in place
 // instead of pushing another one.
 
-export function FocusedChatScreen({ routeId }: { routeId: string }) {
+// `cover` is the folded Duo's page. opening the Duo widens it for a moment before
+// the shell shows the same chat beside its own list, so it never builds a second one.
+export function FocusedChatScreen({ routeId, cover = false }: { routeId: string; cover?: boolean }) {
   const router = useRouter()
   const isFocused = useIsFocused()
   const startup = useContext(ChatsStartup) !== 'ready'
@@ -253,7 +277,12 @@ export function FocusedChatScreen({ routeId }: { routeId: string }) {
     setSelection((previous) => previous.routeId === routeId ? { routeId, id } : previous)
   }, [routeId])
   const [initialBoard] = useState(takeSavedBoard)
-  const [detent, setDetent] = useState<BoardDetent>(initialBoard.detent === 'min' ? BOARD_MIN : initialBoard.detent)
+  const detent = useDockSheetDetent()
+  const setDetent = setDockSheetDetent
+  // the first chat a launch shows takes the saved board height back
+  useLayoutEffect(() => {
+    setDockSheetDetent(initialBoard.detent === 'min' ? BOARD_MIN : initialBoard.detent)
+  }, [initialBoard])
   const navigation = useNavigation()
   const [view, setView] = useState<BoardView>(initialBoard.view)
   // keep the feed filter when lowering the board unmounts its panes.
@@ -265,16 +294,25 @@ export function FocusedChatScreen({ routeId }: { routeId: string }) {
     startTransition(() => setFeedFilterState(next))
   }, [])
   const window = useWindowSize()
-  const wantsSidebar = window.width >= SIDEBAR_MIN_WINDOW
+  const wantsSidebar = !cover && window.width >= SIDEBAR_MIN_WINDOW
   const [sidebar, setSidebar] = useState(isFocused && wantsSidebar)
   // keep covered routes at their last visible layout during rotation.
   if (isFocused && sidebar !== wantsSidebar) setSidebar(wantsSidebar)
-  const [dockReady, setDockReady] = useState(One.platform !== 'ios')
+  const regularWidth = useSizeClass().horizontal === 'regular'
+  const folded = useCoverDisplay()
+  const sides = useSideInsets()
+  const sideColumn = cover || folded ? sides.right : 0
+  usePipRailAvoidance(1, cover && isFocused)
+  const unfolded = useFoldable() && regularWidth && !folded
+  useLayoutEffect(() => {
+    if (unfolded && isFocused) unfoldFocusedChat(openId, router)
+  }, [isFocused, openId, router, unfolded])
+  const [dockReady, setDockReady] = useState(false)
   useEffect(() => {
     markChatMilestone(routeId, 'mounted')
     const frame = requestAnimationFrame(() => {
       markChatMilestone(routeId, 'firstFrame')
-      // keep sheet setup out of the chat's initial render.
+      // keep menus and custom dock setup out of the chat's initial render.
       startTransition(() => setDockReady(true))
     })
     return () => cancelAnimationFrame(frame)
@@ -283,8 +321,12 @@ export function FocusedChatScreen({ routeId }: { routeId: string }) {
   const resolvedOpenId = useResolvedPendingSessionId(openId)
   const { setSelectedSessionId } = useTeamMachineCommands()
   const feedId = pendingLaunch && !pendingLaunch.projected ? undefined : resolvedOpenId
+  // the shown chat owns the store's selection: the overview beneath it can read
+  // as focused (a cold-restored chat), so only this screen releases it.
   useLayoutEffect(() => {
-    if (isFocused) setSelectedSessionId(feedId, One.platform === 'ios')
+    if (!isFocused) return
+    setSelectedSessionId(feedId, true)
+    return () => setSelectedSessionId(undefined)
   }, [feedId, isFocused, setSelectedSessionId])
   const byId = useFocusedChatSession(resolvedOpenId)
   const { projectRows, worktreeRows } = useTeamMachineProjectWorktreeRows()
@@ -320,7 +362,7 @@ export function FocusedChatScreen({ routeId }: { routeId: string }) {
     return { sessionId: nextSession.id, title, subtitle, summary }
   })
   // the open chat only reads pause control for its own session; full-board pause
-  // cards mount inside NextBoardExpanded when the sheet is actually raised.
+  // cards mount only with the sessions pane.
   const openPauseCards = useMemo<readonly AgentPauseCard[]>(
     () =>
       open && open.state !== SESSION_STOPPING
@@ -385,21 +427,13 @@ export function FocusedChatScreen({ routeId }: { routeId: string }) {
   }, [closeChat, isFocused, openId, pendingLaunch])
   const navigateChat = useCallback((direction: 'back' | 'forward') => {
     void One.Haptics.selection()
-    // a chat closed since it was visited drops out of the way back, and a
-    // launch recorded under its pending id resolves to the chat it became.
-    const reachable = (id: string) => {
-      const resolved = resolvedPendingSessionId(id)
-      return resolved !== openIdRef.current && readRosterSessions().some((row) => row.id === resolved)
-    }
-    const step = direction === 'back' ? chatHistoryBack : chatHistoryForward
-    let previous = step()
-    while (previous && !reachable(previous)) previous = step()
+    const previous = stepChatHistory(direction, openIdRef.current, (id) => readRosterSessions().some((row) => row.id === id))
     if (!previous) {
       if (direction === 'back') closeChat()
       return
     }
     setDetent(BOARD_MIN)
-    startTransition(() => setOpenId(resolvedPendingSessionId(previous)))
+    startTransition(() => setOpenId(previous))
   }, [closeChat, openIdRef, readRosterSessions, setOpenId])
   const backChat = useCallback(() => navigateChat('back'), [navigateChat])
   const forwardChat = useCallback(() => navigateChat('forward'), [navigateChat])
@@ -410,7 +444,7 @@ export function FocusedChatScreen({ routeId }: { routeId: string }) {
   const [familyVisit, setFamilyVisit] = useState(0)
   const openBoard = useCallback((target: ChatBoardTarget) => {
     startTransition(() => {
-      setDetent('medium')
+      setDetent('large')
       if (target === 'family') {
         setFamilyVisit((visit) => visit + 1)
         setView('sessions')
@@ -425,20 +459,31 @@ export function FocusedChatScreen({ routeId }: { routeId: string }) {
     void One.Haptics.selection()
     lowerBoard()
   }, [lowerBoard])
-  // a view's icon raises the resting sheet to medium, the open view's icon
+  // a view's icon raises the resting sheet full height, the open view's icon
   // lowers it again, and another view's keeps the sheet's height.
+  const pressView = useCallback((next: BoardView) => {
+    if (detent === BOARD_MIN) setView(next)
+  }, [detent])
   const selectView = useCallback(
     (next: BoardView) => {
       void One.Haptics.selection()
       // raise the sheet on the selected pane in the same commit.
       startTransition(() => {
-        setDetent((current) => (current !== BOARD_MIN && next === view ? BOARD_MIN : current === BOARD_MIN ? 'medium' : current))
+        setDetent((current) => (current !== BOARD_MIN && next === view ? BOARD_MIN : current === BOARD_MIN ? 'large' : current))
         setFamilyVisit(0)
         setView(next)
       })
     },
     [view],
   )
+  const openBoardRoute = useCallback((route: string) => {
+    const target = BOARD_ROUTES[route]
+    if (!target) return false
+    setFamilyVisit(0)
+    setView(target)
+    setDetent('large')
+    return true
+  }, [])
   // handoff and child sessions open in the shared sibling sheet. on phones the
   // sheet nests inside the board sheet's content: a second SwiftUI sheet beside
   // the presented board never presents (UIKit drops it and the binding syncs
@@ -454,12 +499,10 @@ export function FocusedChatScreen({ routeId }: { routeId: string }) {
       defaultSourceSessionId={resolvedOpenId}
     />
   ), [resolvedOpenId, siblingSheetKey])
-  // yield while a modal sheet (What's New) is up so the dock never presents on
-  // top of it and buries it at opacity 0.
-  const whatsNewOpen = useOtaWhatsNewOpen()
   // the dock stays put under an open pip: the deck stops at its top instead.
-  const dockShown = !sidebar && (startup || dockReady) && isFocused && !whatsNewOpen
-  usePipSheetAvoidance((barSkin ? TAB_ROW_HEIGHT[barSkin] : BOARD_MIN_HEIGHT) + insets.bottom, dockShown)
+  const dockShown = !sidebar && (!customDock || startup || dockReady) && isFocused
+  // the glass dock is the phone's dock sheet, which declares its own pip avoidance
+  usePipSheetAvoidance((barSkin ? TAB_ROW_HEIGHT[barSkin] : BOARD_MIN_HEIGHT) + insets.bottom, dockShown && customDock)
   const [composerLaidOut, setComposerLaidOut] = useState(false)
   const [dockLaidOut, setDockLaidOut] = useState(false)
   const onComposerLayout = useCallback(() => setComposerLaidOut(true), [])
@@ -513,6 +556,7 @@ export function FocusedChatScreen({ routeId }: { routeId: string }) {
           onOpenBoard={openBoard}
           onOpen={openChat}
           sidebarWidth={sidebar ? SIDEBAR_WIDTH : undefined}
+          sideColumn={sideColumn}
           siblingSheetRef={siblingSheetRef}
         />
         {sidebar && siblingSheet}
@@ -550,7 +594,7 @@ export function FocusedChatScreen({ routeId }: { routeId: string }) {
         </div>
       ) : null}
       {dockShown && barSkin && detent === BOARD_MIN ? (
-        <ShellTabBarFrame skin={barSkin} bottom={insets.bottom} zIndex={4}>
+        <ShellTabBarFrame skin={barSkin} bottom={insets.bottom} overlay={4}>
           <StartupDockLayout.Provider value={startup ? onDockLayout : undefined}>
             <NextBoardMinimized
               openId={resolvedOpenId}
@@ -565,43 +609,62 @@ export function FocusedChatScreen({ routeId }: { routeId: string }) {
       ) : null}
       {isRetro ? <Stack.Screen options={retroChatHeader} /> : null}
       {isChrome ? <ChromeDisplayBezel /> : null}
-      {dockShown && (!customDock || detent !== BOARD_MIN) ? (
+      {dockShown && !customDock ? (
+        <DockSheetContent name="chat" openRoute={openBoardRoute}>
+          <StartupDockLayout.Provider value={startup ? onDockLayout : undefined}>
+            <DockPressStart.Provider value={pressView}>
+              <NextBoardHost
+                openId={resolvedOpenId}
+                onOpen={switchChat}
+                view={view}
+                feedFilter={feedFilter}
+                onFeedFilter={setFeedFilter}
+                onFeedOpened={lowerBoard}
+                minimized={detent === BOARD_MIN}
+                familyVisit={familyVisit}
+                onSelectView={selectView}
+                onShowChat={showChat}
+                siblingSheetRef={siblingSheetRef}
+              />
+            </DockPressStart.Provider>
+          </StartupDockLayout.Provider>
+          {siblingSheet}
+          <MiniToastSheetViewport raised={detent !== BOARD_MIN} />
+        </DockSheetContent>
+      ) : null}
+      {dockShown && customDock && detent !== BOARD_MIN ? (
         <Swift.Sheet
-          key={customDock ? 'custom' : 'glass'}
           // reset on unmount also clears the dimming view on older native builds.
-          isPresented={customDock ? detent !== BOARD_MIN : true}
-          onIsPresentedChange={
-            customDock
-              ? (presented) => {
-                  if (!presented) setDetent(BOARD_MIN)
-                }
-              : keepPresented
-          }
-          presentationDetents={customDock ? (['medium', 'large'] as const) : BOARD_DETENTS}
-          selectedDetent={customDock ? (detent === BOARD_MIN ? 'medium' : detent) : detent}
-          onSelectedDetentChange={(next) => setDetent(canonicalDetent(next as BoardDetent))}
-          interactiveDismissDisabled={!customDock}
+          isPresented={detent !== BOARD_MIN}
+          onIsPresentedChange={(presented) => {
+            if (!presented) setDetent(BOARD_MIN)
+          }}
+          presentationDetents={['medium', 'large'] as const}
+          selectedDetent={detent === BOARD_MIN ? 'medium' : detent}
+          onSelectedDetentChange={(next) => setDetent(next as DockSheetDetent)}
           presentationBackground={barSkin ? ground : undefined}
           // the raised hardware board squares its corners to the console's panels
           presentationCornerRadius={barSkin === 'hardware' ? 12 : undefined}
-          presentationBackgroundInteraction={customDock ? undefined : { enabledUpThrough: BOARD_MIN }}
           presentationDragIndicator="hidden"
           presentationContentInteraction="scrolls"
         >
+          <SheetSides />
           <StartupDockLayout.Provider value={startup ? onDockLayout : undefined}>
-            <NextBoardHost
-              openId={resolvedOpenId}
-              onOpen={switchChat}
-              view={view}
-              feedFilter={feedFilter}
-              onFeedFilter={setFeedFilter}
-              onFeedOpened={lowerBoard}
-              minimized={detent === BOARD_MIN}
-              familyVisit={familyVisit}
-              onSelectView={selectView}
-              onShowChat={showChat}
-              siblingSheetRef={siblingSheetRef}
-            />
+            <DockPressStart.Provider value={pressView}>
+              <NextBoardHost
+                openId={resolvedOpenId}
+                onOpen={switchChat}
+                view={view}
+                feedFilter={feedFilter}
+                onFeedFilter={setFeedFilter}
+                onFeedOpened={lowerBoard}
+                minimized={detent === BOARD_MIN}
+                familyVisit={familyVisit}
+                onSelectView={selectView}
+                onShowChat={showChat}
+                siblingSheetRef={siblingSheetRef}
+              />
+            </DockPressStart.Provider>
           </StartupDockLayout.Provider>
           {siblingSheet}
           <MiniToastSheetViewport raised={detent !== BOARD_MIN} />
@@ -768,66 +831,6 @@ function sameParentsSnapshot(a: ChatParentsSnapshot, b: ChatParentsSnapshot): bo
   return a.parentOpenable === b.parentOpenable && sameParentChain(a.parents, b.parents)
 }
 
-const ChatAgentInfoPortal = memo(function ChatAgentInfoPortal({
-  origin,
-  bounds,
-  progress,
-  pull,
-  session,
-  branchLabel,
-  chip,
-  menu,
-  diffFileCount,
-  onOpenDiff,
-  onOpenSession,
-  onDismissed,
-}: {
-  origin: InfoCardOrigin
-  bounds: { left: number; width: number; height: number; bottom: number }
-  progress: ReturnType<typeof useValue<number>>
-  pull?: InfoCardPull
-  session: SessionRow
-  branchLabel: string
-  chip: ReactNode
-  menu: SessionMenuContent
-  diffFileCount: number
-  onOpenDiff: () => void
-  onOpenSession: (id: string) => void
-  onDismissed: () => void
-}) {
-  const { rows } = useTeamMachineSessions()
-  const machineId = session.machine_id
-  const selectMachineLabel = useCallback(
-    (machines: readonly MachineRow[]) => {
-      if (!machineId) return undefined
-      const machine = machines.find((candidate) => candidate.machine_id === machineId)
-      return machine?.label ?? compactMachineLabels(machines)[machineId]
-    },
-    [machineId],
-  )
-  const machineLabel = useTeamMachineMachineRowsSelector(selectMachineLabel)
-  return (
-    <Portal hostName="root" name="agent-info-card" style={infoLayer}>
-      <AgentInfoCard
-        origin={origin}
-        bounds={bounds}
-        progress={progress}
-        pull={pull}
-        session={session}
-        sessions={rows}
-        branchLabel={branchLabel}
-        machineLabel={machineLabel}
-        chip={chip}
-        menu={menu}
-        diffFileCount={diffFileCount}
-        onOpenDiff={onOpenDiff}
-        onOpenSession={onOpenSession}
-        onDismissed={onDismissed}
-      />
-    </Portal>
-  )
-})
-
 // keep live activity and conversation paging subscriptions isolated to the feed
 // so incoming messages and stream updates never re-render NextChat's chrome.
 const ConnectedSessionFeed = memo(function ConnectedSessionFeed({
@@ -840,6 +843,7 @@ const ConnectedSessionFeed = memo(function ConnectedSessionFeed({
   sessionLive,
   sessionWorking,
   onAnswer,
+  onFork,
   topInset,
   composerHeight,
   composerClearance,
@@ -859,6 +863,7 @@ const ConnectedSessionFeed = memo(function ConnectedSessionFeed({
   sessionLive: boolean
   sessionWorking: boolean
   onAnswer: (option: { label: string; index: number }) => void
+  onFork: ForkChat | undefined
   topInset: number
   composerHeight: number
   composerClearance: number
@@ -872,20 +877,36 @@ const ConnectedSessionFeed = memo(function ConnectedSessionFeed({
   const conversation = useTeamMachineConversation()
   const phoneChatRead = usePhoneChatRead()
   const prepared = phoneChatRead?.sessionId === sessionId
-  const reportPreparedLayout = useCallback(() => {
-    preparePhoneChatCard(sessionId, 'ready')
-  }, [sessionId])
+  const ownsWindow = conversation.windowSessionId === sessionId
+  const windowReady = ownsWindow && conversation.initialWindowReady
+  useLayoutEffect(() => {
+    // a release can arrive after commit but before the list reports its size.
+    if (prepared && !phoneChatRead.opening && windowReady) {
+      preparePhoneChatCard(sessionId, 'ready')
+    }
+  }, [phoneChatRead, prepared, sessionId, windowReady])
   const sessionLoaded = useSessionConversationLoaded(sessionId)
-  const animateOpening = One.platform === 'ios' && !sessionId.startsWith('pending-session-')
+  const animateOpening = !sessionId.startsWith('pending-session-')
+  const navigation = useNavigation()
+  // keep a ready transcript in the first frame. mount late rows after the native push.
+  const [entering, setEntering] = useState(
+    active && prepared && phoneChatRead.opening && ownsWindow && !windowReady,
+  )
+  if (entering && !active) setEntering(false)
+  useLayoutEffect(() => {
+    if (!entering) return
+    markChatMilestone(sessionId, 'rowsDeferred')
+    return navigation.addListener('transitionEnd', () => setEntering(false))
+  }, [entering, navigation, sessionId])
   const storedActivity = useSessionActivity(sessionId)
   const selected = conversation.conversationSessionId === sessionId
   const sessionActivity = useMemo(
     () =>
       withoutRequestRow(selectSessionActivity(
         storedActivity,
-        prepared || selected ? conversation.immediateActivity : undefined,
+        ownsWindow ? conversation.immediateActivity : undefined,
       ) ?? EMPTY_ACTIVITY, request),
-    [conversation.immediateActivity, prepared, request, selected, storedActivity],
+    [conversation.immediateActivity, ownsWindow, request, storedActivity],
   )
   return (
     <SessionFeed
@@ -898,6 +919,7 @@ const ConnectedSessionFeed = memo(function ConnectedSessionFeed({
       sessionLive={sessionLive}
       sessionWorking={sessionWorking}
       onAnswer={onAnswer}
+      onFork={onFork}
       topInset={topInset}
       composerHeight={composerHeight}
       composerClearance={composerClearance}
@@ -905,10 +927,8 @@ const ConnectedSessionFeed = memo(function ConnectedSessionFeed({
       keyboardDockedComposerHeight={keyboardDockedComposerHeight}
       followComposerGrowth={followComposerGrowth}
       animateOpening={animateOpening}
-      onPreparedLayout={prepared && phoneChatRead.stage && !phoneChatRead.opening
-        ? reportPreparedLayout : undefined}
       loaded={showEmpty || (animateOpening
-        ? (prepared || selected) && conversation.initialWindowReady
+        ? !entering && windowReady
         : sessionLoaded)}
       hasMore={selected ? conversation.conversationHasMore : undefined}
       loadingOlder={selected && conversation.conversationLoadingOlder}
@@ -937,6 +957,7 @@ const NextChat = memo(function NextChat({
   onOpen,
   onSwitch,
   sidebarWidth,
+  sideColumn,
   siblingSheetRef,
 }: {
   session?: SessionRow
@@ -958,6 +979,8 @@ const NextChat = memo(function NextChat({
   // set when the board is a sidebar to the chat's left; the composer then
   // rests at the bottom of the chat column instead of over a sheet.
   sidebarWidth?: number
+  // the Duo's status column, which only the composer runs under
+  sideColumn: number
   // the shared sibling sheet's handle, owned by the page so the sheet can
   // render where it presents: nested in the board sheet on phones, beside
   // the chat where the board is a sidebar.
@@ -975,9 +998,10 @@ const NextChat = memo(function NextChat({
   const { tiltX, tiltY } = useDeviceTiltValues(hardwareSkin && isFocused)
   const dpr = globalThis.devicePixelRatio || 3
   const hasBranch = !!headerTreeLabel
-  const capsuleHeight = CAPSULE_CHROME + (hasBranch ? SESSION_TITLE_LINES_HEIGHT.withBranch : SESSION_TITLE_LINES_HEIGHT.withoutBranch)
+  const capsuleHeight = chatIdentityHeight(hasBranch)
   // a retro conversation sets its author strip flush under the bar
-  const capsuleTop = retro ? Math.max(insets.top, headerHeight ?? 0) : insets.top
+  // the folded Duo has no safe area at its top: its status bar runs down the side
+  const capsuleTop = retro ? Math.max(insets.top, headerHeight ?? 0) : Math.max(insets.top, 12)
   // the lcd grows by the branch line and its gap.
   const lcdBranchRoom = hasBranch ? 16 : 0
   const lcdHeight = insets.top + 54 + lcdBranchRoom
@@ -1002,7 +1026,8 @@ const NextChat = memo(function NextChat({
   )
   const pendingLaunch = usePendingSessionLaunch(sessionId)
   const starting = !!pendingLaunch && !pendingLaunch.projected
-  // beside a sidebar the composer rests just above the home indicator.
+  // with no dock under it the composer rests low like Messages, over the home
+  // indicator's inset, as it does in the open Duo's column.
   // over the minimized sheet it rests exactly on the sheet's top: the
   // edge-attached detent excludes the bottom safe area, so the top sits
   // detent + inset above the window bottom. there is no bottom stand-off
@@ -1010,9 +1035,10 @@ const NextChat = memo(function NextChat({
   // a retro or hardware composer rests on the skin's solid dock.
   const barSkin = barSkinOf(skinId)
   const dockHeight = barSkin ? TAB_ROW_HEIGHT[barSkin] : BOARD_MIN_HEIGHT - (hardwareSkin ? 3 : 0)
-  const lift = sidebarWidth === undefined ? dockHeight + insets.bottom : insets.bottom + 10
+  const hasBottomDock = sidebarWidth === undefined
+  const lift = hasBottomDock ? dockHeight + insets.bottom : Math.max(insets.bottom - 14, 10)
   useMiniToastBottomOffset(
-    (sidebarWidth === undefined ? dockHeight : 10) + composerOccupiedHeight,
+    lift - insets.bottom + composerOccupiedHeight,
     isFocused,
   )
 
@@ -1088,6 +1114,9 @@ const NextChat = memo(function NextChat({
   const terminalShown = terminalAvailable && (terminalOnly || preferredSurface === 'terminal')
   const [terminalMounted, setTerminalMounted] = useState(false)
   if (terminalShown && !terminalMounted) setTerminalMounted(true)
+  // a chat that opens on its terminal builds its feed when it is first shown
+  const [feedMounted, setFeedMounted] = useState(!terminalShown)
+  if (!terminalShown && !feedMounted) setFeedMounted(true)
   const openTerminal = useCallback(() => {
     void One.Haptics.selection()
     if (!terminalShown) markTerminalFlip(sessionId)
@@ -1099,6 +1128,8 @@ const NextChat = memo(function NextChat({
   const openChildSession = useStableCallback(() => siblingSheetRef.current?.open('child', '', sessionId))
   // handoff and child sessions open in the shared sibling sheet above this chat.
   const moveMachines = machineRows
+  const readBoard = useTeamMachineBoardRowReader()
+  const configureBot = useConfigureBot()
   const rawSessionActions = useMemo(
     () =>
       menusReady && session
@@ -1109,10 +1140,12 @@ const NextChat = memo(function NextChat({
             relaunchAvailable: !!spawnIntentForSession(session),
             getSessions: readRows,
             getMachines: () => moveMachines,
+            getProjects: readBoard,
             handoffSheet: {
               onReplacement: openHandoffReplacement,
               onAdditional: openHandoffAdditional,
             },
+            configureBot: configureBot(session),
             addChildAction: {
               id: 'add-child-session',
               title: 'New Child Session',
@@ -1122,7 +1155,7 @@ const NextChat = memo(function NextChat({
             onAfterClose: onBack,
           })
         : [],
-    [commands, menusReady, moveMachines, openChildSession, openCloseReason, openHandoffAdditional, openHandoffReplacement, onBack, onOpen, readRows, session],
+    [commands, configureBot, menusReady, moveMachines, openChildSession, openCloseReason, openHandoffAdditional, openHandoffReplacement, onBack, onOpen, readRows, session],
   )
   const sessionActions = useStableMenuActions(rawSessionActions, true)
   const titleMenu = useMemo((): SessionMenuContent => ({
@@ -1134,78 +1167,34 @@ const NextChat = memo(function NextChat({
     sessionActions: starting ? [] : sessionActions,
     onShowInOverview: onBack,
   }), [diffFileCount, onBack, onOpen, openDiff, parents, resolvedHeaderTitle, session, sessionActions, starting])
-  const headerChip = useMemo(
-    () => session ? <ChatHeaderMetaChip session={session} title={resolvedHeaderTitle} bare={hardwareSkin} /> : undefined,
-    [hardwareSkin, resolvedHeaderTitle, session],
-  )
-  // a tap on the capsule grows the agent info card out of the capsule's rect,
-  // and pulling the capsule down grows it under the finger.
-  const capsuleRef = useRef<HTMLDivElement>(null)
-  const infoProgress = useValue(0)
-  const infoPull = useValue(0)
-  const [infoOrigin, setInfoOrigin] = useState<{
-    origin: InfoCardOrigin
-    bounds: { left: number; width: number; height: number; bottom: number }
-    pull?: InfoCardPull
-  } | null>(null)
-  // the root portal can outlive a covered chat and intercept the next chat's gestures.
-  if (!isFocused && infoOrigin) setInfoOrigin(null)
-  const showInfo = useStableCallback((pulled: boolean) => {
-    const rect = capsuleRef.current?.getBoundingClientRect()
-    if (!session || !rect || infoOrigin) return
-    void One.Haptics.impact('soft')
-    dismissMobileKeyboard()
-    infoProgress.set(0)
-    // the capsule is centered at the top of the chat column, which starts
-    // after the sidebar; the card floats in the window's top layer.
-    const left = sidebarWidth ?? 0
-    const width = window.width - left
-    setInfoOrigin({
-      origin: { x: left + (retro ? 0 : (width - rect.width) / 2), y: capsuleTop + (hardwareSkin ? 4 : 0), width: rect.width, height: rect.height },
-      bounds: { left, width, height: window.height, bottom: lift },
-      pull: pulled ? { drag: infoPull } : undefined,
-    })
+  const identity = useChatIdentity({
+    session,
+    launchId: sessionId,
+    menu: titleMenu,
+    branchLabel: headerTreeLabel ?? '',
+    onOpenDiff: openDiff,
+    onOpenSession: onOpen,
+    active: isFocused,
+    top: capsuleTop,
+    // the capsule is centered at the top of the chat column, which starts after the sidebar
+    left: sidebarWidth ?? 0,
+    width: window.width - (sidebarWidth ?? 0) - sideColumn,
+    bottom: lift,
   })
-  const openInfo = useStableCallback(() => showInfo(false))
-  const closeInfo = useStableCallback(() => setInfoOrigin(null))
-  const capsulePullRef = useGesture(
-    useMemo(
-      () =>
-        Gestures.pan({
-          activeOffsetY: [-Infinity, 8],
-          failOffsetX: [-12, 12],
-          outputs: { translationY: infoPull },
-          onStart: ({ translation }) => {
-            infoPull.set(translation.y)
-            showInfo(true)
-          },
-          onEnd: ({ translation, velocity }, success) => {
-            const release = { translation: translation.y, velocity: success ? velocity.y : 0 }
-            setInfoOrigin((shown) => (shown?.pull && !shown.pull.release ? { ...shown, pull: { ...shown.pull, release } } : shown))
-          },
-        }),
-      [infoPull, showInfo],
-    ),
-  )
-  const capsuleNode = useCallback((node: HTMLDivElement | null) => {
-    capsuleRef.current = node
-    return capsulePullRef(node)
-  }, [capsulePullRef])
-  const capsuleMotion = useMemo(() => {
-    const { clamp, multiply, subtract } = Values
-    return { opacity: subtract(1, clamp(multiply(infoProgress, 4), 0, 1)) }
-  }, [infoProgress])
   const { workflowMenu, handleWorkflowSelect } = useOverviewWorkflowRun({
     connectionStatus: connection.status,
     projectId: knownProjectId,
     selfMachineId,
     session: menusReady ? session : undefined,
   })
+  const voiceMode = useVoiceMode()
+  const voice = voiceMode?.sessionId === sessionId ? voiceMode : undefined
   // the split composer's corner controls and more menu.
   const cornerControls = useMemo(
-    () => canOpenTerminal ? (
+    () => canOpenTerminal || voice ? (
       <div {...cornerControlsRow}>
-        <div
+        {voice ? <VoiceModeControl voice={voice} /> : null}
+        {canOpenTerminal ? <div
           {...(terminalShown ? composerCornerButtonOn : composerCornerButton)}
           data-testid="next-chat-terminal"
           onClick={openTerminal}
@@ -1219,10 +1208,10 @@ const NextChat = memo(function NextChat({
           } : undefined}
         >
           <Terminal size={18} color={retro ? RETRO_BAR_TEXT : terminalShown ? 'color1' : 'color12'} />
-        </div>
+        </div> : null}
       </div>
     ) : null,
-    [canOpenTerminal, openTerminal, retro, terminalShown],
+    [canOpenTerminal, openTerminal, retro, terminalShown, voice],
   )
   const moreMenu = useMemo(
     () => (
@@ -1309,6 +1298,7 @@ const NextChat = memo(function NextChat({
       if (id !== sessionId && resumeView.current === view) onOpen(id)
     })
   })
+  const onFork = useForkChat(session, onOpen)
   const exited = session?.exited_at_ms != null && !starting
   const request = session && pendingChatRequest(session)
   const closedTail = useMemo(
@@ -1356,7 +1346,7 @@ const NextChat = memo(function NextChat({
   const readEdgeBounds = useStableCallback(() => ({
     windowWidth: window.width,
     surfaceWidth: chatSurfaceWidth,
-    topSafeY: insets.top + capsuleHeight + 8,
+    topSafeY: capsuleTop + capsuleHeight + 8,
     bottomSafeY: window.height - Math.max(lift + composerOccupiedHeight, lift + 72),
     nextId: peekedNextChatRef.current?.sessionId,
   }))
@@ -1426,37 +1416,40 @@ const NextChat = memo(function NextChat({
   return (
     <div ref={rightEdgeRef} {...page} data-testid={`focused-chat:${sessionId}`} style={{ position: 'relative', backgroundColor: ground, overflow: 'hidden' }}>
       {hardwareSkin ? <Skinned skin="app.ground" state={{ dark }} style={overlayAbsoluteFill} /> : null}
-      <div {...page} motion={chatMotion} style={{ position: 'relative', zIndex: 1, backgroundColor: hardwareSkin ? 'transparent' : ground }}>
-      <Activity mode={terminalShown ? 'hidden' : 'visible'}>
-      <ConnectedSessionFeed
-        active={isFocused && !terminalShown}
-        onOpenBoard={onOpenBoard}
-        key={sessionId}
-        sessionId={sessionId}
-        groundColor={hardwareSkin ? 'transparent' : ground}
-        awaiting={!!session?.awaiting_answer && !request}
-        showEmpty={!session}
-        sessionLive={!!session && isLive(session) && session.state !== SESSION_STOPPING}
-        sessionWorking={!!session && sessionStatus(session) === 'working'}
-        onAnswer={handleAnswer}
-        topInset={hardwareSkin ? 80 + lcdBranchRoom : capsuleHeight + capsuleTop - insets.top}
-        // the feed's tail clears the composer and the board under it. the
-        // occupied height already holds every line the composer grows by, so
-        // it is the whole reserve: the feed's occupied extra would count
-        // growth past its 118pt baseline a second time. the keyboard docks
-        // the composer without the lift.
-        composerHeight={composerOccupiedHeight + lift}
-        composerClearance={0}
-        keyboardRestingLift={lift}
-        keyboardDockedComposerHeight={composerOccupiedHeight + lift}
-        // the occupied height in the reserve already follows the composer's
-        // growth; translating by it too lifted the tail twice as far.
-        followComposerGrowth={false}
-        quickReplies={session?.latest_summary_suggested_replies ?? undefined}
-        tail={feedTail}
-        request={request}
-      />
-      </Activity>
+      <div {...page} motion={chatMotion} style={{ position: 'relative', zIndex: 1, paddingRight: sideColumn, backgroundColor: hardwareSkin ? 'transparent' : ground }}>
+      {feedMounted ? (
+        <Activity mode={terminalShown ? 'hidden' : 'visible'}>
+        <ConnectedSessionFeed
+          active={isFocused && !terminalShown}
+          onOpenBoard={onOpenBoard}
+          key={sessionId}
+          sessionId={sessionId}
+          groundColor={hardwareSkin ? 'transparent' : ground}
+          awaiting={!!session?.awaiting_answer && !request}
+          showEmpty={!session}
+          sessionLive={!!session && isLive(session) && session.state !== SESSION_STOPPING}
+          sessionWorking={!!session && sessionStatus(session) === 'working'}
+          onAnswer={handleAnswer}
+          onFork={onFork}
+          topInset={hardwareSkin ? 80 + lcdBranchRoom : capsuleHeight + capsuleTop - insets.top}
+          // the feed's tail clears the composer and the board under it. the
+          // occupied height already holds every line the composer grows by, so
+          // it is the whole reserve: the feed's occupied extra would count
+          // growth past its 118pt baseline a second time. the keyboard docks
+          // the composer without the lift.
+          composerHeight={composerOccupiedHeight + lift}
+          composerClearance={0}
+          keyboardRestingLift={lift}
+          keyboardDockedComposerHeight={composerOccupiedHeight + lift}
+          // the occupied height in the reserve already follows the composer's
+          // growth; translating by it too lifted the tail twice as far.
+          followComposerGrowth={false}
+          quickReplies={session?.latest_summary_suggested_replies ?? undefined}
+          tail={feedTail}
+          request={request}
+        />
+        </Activity>
+      ) : null}
       {/* the terminal mounts on its first flip and stays mounted, so flipping
           back and forth keeps its scrollback and connection. it ends where the
           composer begins. */}
@@ -1464,6 +1457,7 @@ const NextChat = memo(function NextChat({
         <Activity mode={terminalShown ? 'visible' : 'hidden'}>
           <FocusedChatTerminal
             top={capsuleTop + capsuleHeight}
+            right={sideColumn}
             restingLift={lift}
             composerOccupiedHeight={composerOccupiedHeight}
             sessionId={sessionId}
@@ -1477,6 +1471,7 @@ const NextChat = memo(function NextChat({
         </Activity>
       ) : null}
       <PortalHost name={composerHost} style={overlayAbsoluteFill} />
+      <StatusBarShade ground={ground} />
       {menusReady ? <TaskRowsBridge onRows={updateTaskRows} /> : null}
       {hardwareSkin ? (
         <>
@@ -1541,14 +1536,8 @@ const NextChat = memo(function NextChat({
               '--color12': '#f1efe9',
             }}
           >
-            <div ref={capsuleNode} className="tm-pip-pass" style={{ pointerEvents: 'auto' }} motion={capsuleMotion}>
-              <SessionTitleMenu
-                menu={titleMenu}
-                branchLabel={headerTreeLabel ?? ''}
-                launchId={sessionId}
-                chip={headerChip}
-                onOpenInfo={session ? openInfo : undefined}
-              />
+            <div ref={identity.ref} className="tm-pip-pass" style={{ pointerEvents: 'auto' }} motion={identity.motion}>
+              {identity.title}
             </div>
           </div>
           <Skinned
@@ -1575,38 +1564,9 @@ const NextChat = memo(function NextChat({
           />
         </>
       ) : (
-        /* the chat's centered header capsule; the cap keeps a long slug or
-           branch from spanning the screen. */
-        <div {...capsule} style={retro ? { top: capsuleTop, left: 0, right: 0, alignItems: 'stretch' } : { top: capsuleTop }}>
-          <div ref={capsuleNode} {...capsuleShell} className="tm-pip-pass" style={{ pointerEvents: 'auto' }} motion={capsuleMotion}>
-          <ChatHeaderGlass radius={CAPSULE_RADIUS} centered>
-            <SessionTitleMenu
-              menu={titleMenu}
-              branchLabel={headerTreeLabel ?? ''}
-              launchId={sessionId}
-              chip={headerChip}
-              onOpenInfo={session ? openInfo : undefined}
-            />
-          </ChatHeaderGlass>
-          </div>
-        </div>
+        <ChatIdentityCapsule identity={identity} top={capsuleTop} right={sideColumn} />
       )}
-      {session && infoOrigin ? (
-        <ChatAgentInfoPortal
-          origin={infoOrigin.origin}
-          bounds={infoOrigin.bounds}
-          progress={infoProgress}
-          pull={infoOrigin.pull}
-          session={session}
-          branchLabel={headerTreeLabel ?? ''}
-          chip={headerChip}
-          menu={titleMenu}
-          diffFileCount={diffFileCount}
-          onOpenDiff={openDiff}
-          onOpenSession={onOpen}
-          onDismissed={closeInfo}
-        />
-      ) : null}
+      {identity.card}
       </div>
       {edgePeeking ? (
         nextChat ? (
@@ -1650,53 +1610,6 @@ function TaskRowsBridge({ onRows }: { onRows: (rows: readonly TaskAssignmentRow[
     onRows(rows)
   }, [onRows, rows])
   return null
-}
-
-// the overview's live cards, built by the same pipeline the overview board uses.
-// inactive skips the build and keeps the last stabilized cards: a pushed chat's
-// first paint needs no cards, and an unfocused shell underneath keeps its painted
-// chrome without rebuilding every card on background ticks.
-export function useNextBoardCards(active = true): OverviewCard[] {
-  const sessions = useTeamMachineSessions()
-  const overviewRows = useTeamMachineBoardRowData()
-  const tasks = useTaskAssignments()
-  const sortMode = useOverviewSort()
-  const cursorsHydrated = useSessionViewCursorsHydrated()
-  const viewedAtBySession = useMemo(
-    () => readSessionViewCursors(),
-    // per-row unread state subscribes in OverviewGrid's BoardRow so markSessionViewed never rebuilds the list.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [cursorsHydrated, sessions.liveRows],
-  )
-  const presentations = useOverviewAgentPresentations(useMachineConfigCatalogGlobals().rows)
-  const built = useMemo(
-    () =>
-      active
-        ? buildOverview(
-        sessions.liveRows.filter((row) => row.state !== SESSION_STOPPING),
-        overviewRows.projectRows,
-        overviewRows.worktreeRows,
-        overviewRows.machineRows,
-        sortMode,
-        tasks.rows,
-        viewedAtBySession,
-        'live',
-        presentations,
-      )
-        : null,
-    [
-      active,
-      overviewRows.machineRows,
-      overviewRows.projectRows,
-      overviewRows.worktreeRows,
-      presentations,
-      sessions.liveRows,
-      sortMode,
-      tasks.rows,
-      viewedAtBySession,
-    ],
-  )
-  return useBoardCards(built)
 }
 
 type NextBoardHostProps = {
@@ -1783,7 +1696,7 @@ const NextBoardHost = memo(function NextBoardHost(props: NextBoardHostProps) {
       />
     )
   }
-  return <NextBoardExpanded {...props} />
+  return <NextBoard {...props} />
 })
 
 function sameDockEntries(a: DockEntry[], b: DockEntry[]): boolean {
@@ -1878,65 +1791,6 @@ function NextBoardMinimized({
   )
 }
 
-type NextBoardActiveSnapshot = {
-  cards: OverviewCard[]
-  spawnTargets: ReturnType<typeof useSpawnMenuItems>['spawnTargets']
-}
-const EMPTY_SPAWN_TARGETS: ReturnType<typeof useSpawnMenuItems>['spawnTargets'] = []
-const INITIAL_NEXT_BOARD_SNAPSHOT: NextBoardActiveSnapshot = {
-  cards: NO_CARDS,
-  spawnTargets: EMPTY_SPAWN_TARGETS,
-}
-const EMPTY_OVERVIEW_MACHINES: OverviewMachine[] = []
-
-// unmount board-card and spawn-target subscriptions while the sheet is minimized
-// so live fleet/activity/task/project ticks do not wake the hidden board behind a chat.
-const NextBoardActiveBridge = memo(function NextBoardActiveBridge({
-  onSnapshot,
-}: {
-  onSnapshot: (snapshot: NextBoardActiveSnapshot) => void
-}) {
-  const cards = useNextBoardCards(true)
-  const { spawnTargets } = useSpawnMenuItems()
-  useLayoutEffect(() => {
-    onSnapshot({ cards, spawnTargets })
-  }, [cards, onSnapshot, spawnTargets])
-  return null
-})
-
-const NextBoardDashboardBridge = memo(function NextBoardDashboardBridge({
-  cards,
-  onMachines,
-}: {
-  cards: OverviewCard[]
-  onMachines: (machines: OverviewMachine[]) => void
-}) {
-  const machineRows = useTeamMachineMachineRows()
-  const machines = useMemo(() => overviewMachines(cards, machineRows), [cards, machineRows])
-  useLayoutEffect(() => {
-    onMachines(machines)
-  }, [machines, onMachines])
-  return null
-})
-
-const NextBoardDashboardPane = memo(function NextBoardDashboardPane({
-  active,
-  cards,
-  sessionId,
-}: {
-  active: boolean
-  cards: OverviewCard[]
-  sessionId: string
-}) {
-  const [machines, setMachines] = useState<OverviewMachine[]>(EMPTY_OVERVIEW_MACHINES)
-  return (
-    <>
-      <NextBoardDashboardBridge cards={cards} onMachines={setMachines} />
-      <Dashboard active={active} warm={true} machines={machines} sessionId={sessionId} />
-    </>
-  )
-})
-
 const NextBoardDockBar = memo(function NextBoardDockBar({
   openId,
   view,
@@ -1969,7 +1823,7 @@ const NextBoardDockBar = memo(function NextBoardDockBar({
   )
 })
 
-function NextBoardExpanded({
+const NextBoard = memo(function NextBoard({
   openId,
   onOpen,
   view,
@@ -1983,80 +1837,6 @@ function NextBoardExpanded({
   onShowChat,
   siblingSheetRef,
 }: NextBoardHostProps) {
-  const active = sidebar || !minimized
-  const [boardSnapshot, setBoardSnapshot] = useState<NextBoardActiveSnapshot>(INITIAL_NEXT_BOARD_SNAPSHOT)
-  const onBoardSnapshot = useCallback((next: NextBoardActiveSnapshot) => {
-    setBoardSnapshot((prev) =>
-      prev.cards === next.cards && prev.spawnTargets === next.spawnTargets ? prev : next,
-    )
-  }, [])
-  const { cards, spawnTargets } = boardSnapshot
-  const emptyProjects = useMemo(() => emptyBoardProjects(spawnTargets), [spawnTargets])
-  const launchableWorkspaceKeys = useMemo(
-    () => new Set(spawnTargets.filter((target) => target.treeId).map((target) => target.groupKey)),
-    [spawnTargets],
-  )
-  const openNewChatInWorkspace = useCallback((workspaceGroupKey: string) => {
-    const target = spawnTargets.find((candidate) => candidate.groupKey === workspaceGroupKey)
-    if (target?.treeId) siblingSheetRef.current?.open('new-chat', '', undefined, 'replace', target)
-  }, [siblingSheetRef, spawnTargets])
-  return (
-    <AgentPauseProvider cards={active ? cards : NO_CARDS}>
-      {active ? <NextBoardActiveBridge onSnapshot={onBoardSnapshot} /> : null}
-      <NextBoard
-        cards={cards}
-        openId={openId}
-        onOpen={onOpen}
-        view={view}
-        feedFilter={feedFilter}
-        onFeedFilter={onFeedFilter}
-        onFeedOpened={onFeedOpened}
-        minimized={minimized}
-        sidebar={sidebar}
-        familyVisit={familyVisit}
-        onSelectView={onSelectView}
-        onShowChat={onShowChat}
-        emptyProjects={emptyProjects}
-        launchableWorkspaceKeys={launchableWorkspaceKeys}
-        onNewChatInWorkspace={openNewChatInWorkspace}
-      />
-    </AgentPauseProvider>
-  )
-}
-
-const NextBoard = memo(function NextBoard({
-  cards,
-  openId,
-  onOpen,
-  view,
-  feedFilter,
-  onFeedFilter,
-  onFeedOpened,
-  minimized,
-  sidebar = false,
-  familyVisit = 0,
-  onSelectView,
-  onShowChat,
-  emptyProjects,
-  launchableWorkspaceKeys,
-  onNewChatInWorkspace,
-}: {
-  cards: OverviewCard[]
-  openId: string
-  onOpen: (id: string) => void
-  view: BoardView
-  feedFilter: FeedFilter
-  onFeedFilter: (filter: FeedFilter) => void
-  onFeedOpened?: () => void
-  minimized: boolean
-  sidebar?: boolean
-  familyVisit?: number
-  onSelectView: (view: BoardView) => void
-  onShowChat: () => void
-  emptyProjects?: readonly OverviewEmptyProject[]
-  launchableWorkspaceKeys?: ReadonlySet<string>
-  onNewChatInWorkspace?: (workspaceGroupKey: string) => void
-}) {
   // the sheet sizes its content to the current detent, so the board fills the
   // visible sheet and each view scrolls to its own end at every detent. a fixed
   // large-detent height hid the bottom of every list at medium.
@@ -2071,20 +1851,20 @@ const NextBoard = memo(function NextBoard({
   if (boardVisible && !mounted.includes(view)) setMounted([...mounted, view])
   // the dock marks the new chat with the tap; the views follow in a render behind it.
   const paneId = useDeferredValue(openId)
-  const sessionCards = useMemo(() => (familyVisit ? familyCards(cards, paneId) : cards), [cards, familyVisit, paneId])
-  const centerRequest = useMemo(() => (familyVisit ? { sessionId: paneId, token: familyVisit } : undefined), [familyVisit, paneId])
   const panes: Record<BoardView, ReactNode> = {
     // each view opens on what belongs to the open chat: its tasks, its machine
     // and account, its commits. the session list leaves the machines out, since
-    // the dashboard holds them.
-    sessions: <BoardSessions active={boardVisible && view === 'sessions'} cards={sessionCards} centerRequest={centerRequest} openId={paneId} onOpen={onOpen} emptyProjects={familyVisit ? undefined : emptyProjects} launchableWorkspaceKeys={launchableWorkspaceKeys} onNewChatInWorkspace={onNewChatInWorkspace} />,
+    // fleet holds them.
+    sessions: <BoardSessions active={boardVisible && view === 'sessions'} familyVisit={familyVisit} openId={paneId} onOpen={onOpen} siblingSheetRef={siblingSheetRef} />,
     feed: <FeedList active={boardVisible && view === 'feed'} warm={true} sessionId={paneId} filter={feedFilter} onFilter={onFeedFilter} onOpenChat={onOpen} onOpened={onFeedOpened} />,
-    machines: <NextBoardDashboardPane active={boardVisible && view === 'machines'} cards={cards} sessionId={paneId} />,
+    machines: <Fleet active={boardVisible && view === 'machines'} sessionId={paneId} />,
+    dashboard: <WidgetDashboard active={boardVisible && view === 'dashboard'} />,
     tasks: <BoardTasks active={boardVisible && view === 'tasks'} warm={true} sessionId={paneId} />,
     code: <CodeView active={boardVisible && view === 'code'} warm={true} sessionId={paneId} />,
     activity: <BoardActivity active={boardVisible && view === 'activity'} sessionId={paneId} />,
     attachments: <BoardAttachments sessionId={paneId} />,
     settings: <BoardSettings sessionId={paneId} />,
+    automations: <SheetStack><WidgetPageList id="automations" active={boardVisible && view === 'automations'} inSheet top={8} /></SheetStack>,
   }
   const dockBar = (
     <NextBoardDockBar
@@ -2150,9 +1930,12 @@ const BoardDock = memo(function BoardDock({
 }) {
   // past one row's worth the dock pages sideways, a page of icons per swipe,
   // so the bar keeps the tab bar's spacing however many views it holds.
-  const [width, setWidth] = useState(0)
-  const [host, setHost] = useState<HTMLDivElement | null>(null)
+  // the resting sheet lays out at window width. render its pages on the first commit,
+  // then follow the host as the sheet resizes or the dock moves into a sidebar.
+  const [width, setWidth] = useState(useWindowSize().width)
+  const measureDock = useSize((w) => { if (w) setWidth(Math.floor(w)) })
   const onDockLayout = useContext(StartupDockLayout)
+  const pressStart = useContext(DockPressStart)
   const dockLayoutRef = useSize((width, height) => {
     if (width && height) onDockLayout?.()
   })
@@ -2160,16 +1943,11 @@ const BoardDock = memo(function BoardDock({
   // one opens on the page holding the chosen icon.
   const scroll = useRef<ScrollHandle>(null)
   const chosen = dock.findIndex((entry) => ('sessionId' in entry ? minimized && entry.sessionId === openId : !minimized && entry.view === view))
-  const chosenPage = chosen < 0 ? 0 : Math.floor(chosen / DOCK_PAGE)
+  const pageOf = useMemo(() => dockPages(dock), [dock])
+  const chosenPage = chosen < 0 ? 0 : pageOf[chosen]!
   useLayoutEffect(() => {
     if (width && chosenPage) scroll.current?.scrollTo({ x: width * chosenPage, y: 0, animated: false })
   }, [chosenPage, width])
-  useLayoutEffect(() => {
-    if (!host) return
-    const observer = new ResizeObserver(([entry]) => setWidth(Math.floor(entry!.contentRect.width)))
-    observer.observe(host)
-    return () => observer.disconnect()
-  }, [host])
   const skinId = useAppSkinId()
   // retro keys the resting dock only; the hardware console keeps its keys raised too,
   // latching the chosen view
@@ -2224,6 +2002,7 @@ const BoardDock = memo(function BoardDock({
             selectedSymbol={entry.selectedSymbol}
             count={boardView === 'code' ? codeCount : undefined}
             selected={!minimized && boardView === view}
+            onPressStart={pressStart && (() => pressStart(boardView))}
             onPress={() => onSelectView(boardView)}
           />
         )
@@ -2237,21 +2016,19 @@ const BoardDock = memo(function BoardDock({
     )
   }
   const pages: ReactNode[][] = []
-  for (let i = 0; i < buttons.length; i += DOCK_PAGE) pages.push(buttons.slice(i, i + DOCK_PAGE))
+  pageOf.forEach((page, index) => (pages[page] ??= []).push(buttons[index]))
   // a retro page keeps the bar's even slots, as the period's tab bar did
   const last = pages[pages.length - 1]!
   if (barSkin) for (let i = last.length; i < DOCK_PAGE; i++) last.push(<div key={`slot-${i}`} style={RETRO_EMPTY_SLOT} />)
   return (
-    <div ref={setHost} {...dockHost} style={barSkin ? { height: TAB_ROW_HEIGHT[barSkin] } : style}>
+    <div ref={measureDock} {...dockHost} style={barSkin ? { height: TAB_ROW_HEIGHT[barSkin] } : style}>
       <UI.Scroll ref={scroll} axis="x" paging showsHorizontalScrollIndicator={false} style={barSkin ? { height: TAB_ROW_HEIGHT[barSkin] } : DOCK_SCROLL} data-testid="next-board-views">
-        {width
-          ? pages.map((page, index) => (
-              <div key={index} ref={onDockLayout && index === chosenPage ? dockLayoutRef : undefined} {...(barSkin ? shellTabRow[barSkin] : viewBar)} role="tablist" style={{ width }}>
-                {barSkin ? <ShellTabWell skin={barSkin} /> : null}
-                {page}
-              </div>
-            ))
-          : null}
+        {pages.map((page, index) => (
+          <div key={index} ref={onDockLayout && index === chosenPage ? dockLayoutRef : undefined} {...(barSkin ? shellTabRow[barSkin] : viewBar)} role="tablist" style={{ width }}>
+            {barSkin ? <ShellTabWell skin={barSkin} /> : null}
+            {page}
+          </div>
+        ))}
       </UI.Scroll>
     </div>
   )
@@ -2264,6 +2041,7 @@ function DockButton({
   selectedSymbol,
   count,
   selected,
+  onPressStart,
   onPress,
 }: {
   id: string
@@ -2272,15 +2050,17 @@ function DockButton({
   selectedSymbol?: string
   count?: number
   selected: boolean
+  onPressStart?: () => void
   onPress: () => void
 }) {
   return (
     <div
-      {...(selected ? viewButtonSelected : viewButton)}
+      {...viewButton}
       data-testid={`next-board-view-${id}`}
       role="tab"
       aria-label={count ? `${label}, ${count}` : label}
       aria-selected={selected}
+      onPointerDown={onPressStart}
       onClick={onPress}
     >
       {/* only swap to a fill glyph when the symbol actually has one: swiftui
@@ -2292,7 +2072,7 @@ function DockButton({
         swiftStyle={{
           imageScale: 'medium',
           fontSize: 19,
-          foregroundStyle: selected ? systemColor.label : systemColor.secondaryLabel,
+          foregroundStyle: selected ? systemColor.label : systemColor.tertiaryLabel,
           frameWithWidthAndHeightAndAlignment: { width: 28, height: 28, alignment: 'center' },
         }}
       />
@@ -2305,27 +2085,61 @@ function DockButton({
   )
 }
 
-type BoardSessionsLanesSnapshot = {
-  rows: readonly SessionRow[]
-  tasks: ReturnType<typeof useStaffedLanes>['tasks']
-  lanes: ReturnType<typeof useStaffedLanes>['lanes']
+type BoardSessionsSnapshot = {
+  cards: OverviewCard[]
+  spawnTargets: ReturnType<typeof useSpawnMenuItems>['spawnTargets']
 }
-const EMPTY_BOARD_SESSIONS_LANES: BoardSessionsLanesSnapshot = {
-  rows: [],
-  tasks: [],
-  lanes: [],
+const EMPTY_BOARD_SESSIONS: BoardSessionsSnapshot = {
+  cards: NO_CARDS,
+  spawnTargets: [],
 }
 
-const BoardSessionsLanesBridge = memo(function BoardSessionsLanesBridge({
+// keep the grid mounted while hidden, but subscribe to live board data only while in use.
+const BoardSessionsBridge = memo(function BoardSessionsBridge({
   onSnapshot,
 }: {
-  onSnapshot: (snapshot: BoardSessionsLanesSnapshot) => void
+  onSnapshot: (snapshot: BoardSessionsSnapshot) => void
 }) {
-  const { rows } = useTeamMachineSessions()
-  const { tasks, lanes } = useStaffedLanes(rows)
+  const sessions = useTeamMachineSessions()
+  const overviewRows = useTeamMachineBoardRowData()
+  const assignments = useTaskAssignments()
+  const sortMode = useOverviewSort()
+  const cursorsHydrated = useSessionViewCursorsHydrated()
+  const viewedAtBySession = useMemo(
+    () => readSessionViewCursors(),
+    // per-row unread state subscribes in OverviewGrid's BoardRow so markSessionViewed never rebuilds the list.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [cursorsHydrated, sessions.liveRows],
+  )
+  const presentations = useOverviewAgentPresentations(useMachineConfigCatalogGlobals().rows)
+  const cards = useMemo(
+    () =>
+      buildOverview(
+        sessions.liveRows.filter((row) => row.state !== SESSION_STOPPING),
+        overviewRows.projectRows,
+        overviewRows.worktreeRows,
+        overviewRows.machineRows,
+        sortMode,
+        assignments.rows,
+        viewedAtBySession,
+        'live',
+        presentations,
+      ),
+    [
+      overviewRows.machineRows,
+      overviewRows.projectRows,
+      overviewRows.worktreeRows,
+      presentations,
+      sessions.liveRows,
+      sortMode,
+      assignments.rows,
+      viewedAtBySession,
+    ],
+  )
+  const { spawnTargets } = useSpawnMenuItemsForRows(overviewRows)
   useLayoutEffect(() => {
-    onSnapshot({ rows, tasks, lanes })
-  }, [lanes, onSnapshot, rows, tasks])
+    onSnapshot({ cards, spawnTargets })
+  }, [cards, onSnapshot, spawnTargets])
   return null
 })
 
@@ -2352,78 +2166,46 @@ function familyCards(cards: OverviewCard[], openId: string): OverviewCard[] {
 
 const BoardSessions = memo(function BoardSessions({
   active,
-  cards,
-  centerRequest,
   openId,
   onOpen,
-  emptyProjects,
-  launchableWorkspaceKeys,
-  onNewChatInWorkspace,
-}: {
-  active: boolean
-  cards: OverviewCard[]
-  centerRequest?: { sessionId: string; token: number }
-  openId?: string
-  onOpen: (id: string) => void
-  emptyProjects?: readonly OverviewEmptyProject[]
-  launchableWorkspaceKeys?: ReadonlySet<string>
-  onNewChatInWorkspace?: (workspaceGroupKey: string) => void
-}) {
-  const [lanesSnapshot, setLanesSnapshot] = useState<BoardSessionsLanesSnapshot>(EMPTY_BOARD_SESSIONS_LANES)
-  const onLanesSnapshot = useCallback((next: BoardSessionsLanesSnapshot) => {
-    setLanesSnapshot((prev) =>
-      prev.rows === next.rows && prev.tasks === next.tasks && prev.lanes === next.lanes ? prev : next,
-    )
-  }, [])
-  const { rows: sessionRows, tasks: slotTasks, lanes: slotLanes } = lanesSnapshot
-  const attention = useNeedsAttention(cards, openId, false)
-  const [slotsEditor, setSlotsEditor] = useState<{ laneId: string; seatNumber?: number; open: boolean; visit: number }>()
-  const slotLane = slotsEditor && slotTasks.find((task) => task.id === slotsEditor.laneId)
-  const openSlotsEditor = useCallback((laneId: string, seatNumber?: number) => {
-    setSlotsEditor((previous) => ({ laneId, seatNumber, open: true, visit: (previous?.visit ?? 0) + 1 }))
-  }, [])
-  const closeSlotsEditor = useCallback(() => {
-    setSlotsEditor((current) => current && { ...current, open: false })
-  }, [])
+  familyVisit,
+  siblingSheetRef,
+}: Pick<NextBoardHostProps, 'openId' | 'onOpen' | 'familyVisit' | 'siblingSheetRef'> & { active: boolean }) {
+  const [snapshot, setSnapshot] = useState(EMPTY_BOARD_SESSIONS)
+  const { cards, spawnTargets } = snapshot
+  const sessionCards = useMemo(() => (familyVisit ? familyCards(cards, openId) : cards), [cards, familyVisit, openId])
+  const centerRequest = useMemo(() => (familyVisit ? { sessionId: openId, token: familyVisit } : undefined), [familyVisit, openId])
+  const emptyProjects = useMemo(() => emptyBoardProjects(spawnTargets), [spawnTargets])
+  const launchableWorkspaceKeys = useMemo(
+    () => new Set(spawnTargets.filter((target) => target.treeId).map((target) => target.groupKey)),
+    [spawnTargets],
+  )
+  const openNewChatInWorkspace = useCallback((workspaceGroupKey: string) => {
+    const target = spawnTargets.find((candidate) => candidate.groupKey === workspaceGroupKey)
+    if (target?.treeId) siblingSheetRef.current?.open('new-chat', '', undefined, 'replace', target)
+  }, [siblingSheetRef, spawnTargets])
+  const attention = useNeedsAttention(sessionCards, openId, false)
   return (
-    <>
-      {active || slotsEditor?.open ? <BoardSessionsLanesBridge onSnapshot={onLanesSnapshot} /> : null}
+    <AgentPauseProvider cards={active ? cards : NO_CARDS}>
+      {active ? <BoardSessionsBridge onSnapshot={setSnapshot} /> : null}
       <OverviewGrid
         groundColor="transparent"
-        cards={cards}
+        cards={sessionCards}
         selectedSessionId={openId}
         centerSessionRequest={centerRequest}
         chatTargetSessionId={openId}
         onSelectSession={onOpen}
         onOpenSession={onOpen}
-        hideFilterRow
         topInset={0}
         bottomInset={24}
-        emptyProjects={emptyProjects}
+        emptyProjects={familyVisit ? undefined : emptyProjects}
         launchableWorkspaceKeys={launchableWorkspaceKeys}
-        onNewChatInWorkspace={onNewChatInWorkspace}
-        slotLanes={slotLanes}
-        onConfigureSlots={openSlotsEditor}
+        onNewChatInWorkspace={openNewChatInWorkspace}
         attention={attention.entries}
         getSessionMenuActions={attention.getMenuActions}
       />
-      {slotLane && slotsEditor ? (
-        <SlotsSheet
-          key={slotsEditor.visit}
-          lane={slotLane}
-          tasks={slotTasks}
-          sessions={sessionRows}
-          seatNumber={slotsEditor.seatNumber}
-          open={slotsEditor.open}
-          onClose={closeSlotsEditor}
-          onOpenTask={() => closeSlotsEditor()}
-          onOpenSession={(id) => {
-            closeSlotsEditor()
-            onOpen(id)
-          }}
-        />
-      ) : null}
-    </>
+      <SnoozeSheet {...attention.snoozeSheet} />
+    </AgentPauseProvider>
   )
 })
 
@@ -2433,21 +2215,6 @@ const splitPage = style(row, fill)
 const boardView = style(column, fill)
 const raisedStrip = style({ position: 'relative', zIndex: 1, paddingBottom: 4 })
 const RAISED_CONTENT = { position: 'relative', zIndex: 1 } as const
-// box-none: the full-width centering wrapper passes touches through to the feed.
-const capsule = style(column, {
-  position: 'absolute',
-  left: 10,
-  right: 10,
-  alignItems: 'center',
-  zIndex: 40,
-  pointerEvents: 'none',
-  userSelect: 'none',
-})
-const capsuleShell = style(column, {
-  borderRadius: CAPSULE_RADIUS,
-})
-// above the board sheet, the pip deck and the placed composer.
-const infoLayer = { ...overlayAbsoluteFill, zIndex: 100003 } as const
 const sidebarFrame = style(column, {
   width: SIDEBAR_WIDTH,
   backgroundColor: systemColor.secondarySystemBackground,
@@ -2472,7 +2239,6 @@ const viewButton = style(column, {
   '--one-hit-slop-left': 5,
   '--one-hit-slop-right': 5,
 })
-const viewButtonSelected = style(viewButton, { backgroundColor: systemColor.tertiarySystemFill })
 const SHEET_BAR = { marginTop: SHEET_BAR_TOP, marginBottom: SHEET_BAR_BOTTOM }
 const DOCK_PAGE = 5
 const dockHost = style(column, { height: VIEW_BAR_HEIGHT, alignSelf: 'stretch' })

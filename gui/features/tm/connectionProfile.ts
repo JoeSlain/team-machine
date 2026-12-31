@@ -278,6 +278,7 @@ export function connectionScopeWarning(
 
 export type ResolveConnectionOptions = {
   readonly targetRole?: 'coordinator' | 'participant'
+  readonly firstReachable?: boolean
 }
 
 // resolve the socket-capable endpoint to use right now. automatic selection
@@ -384,10 +385,11 @@ export async function resolveConnectionEndpointDetailed(
   // only the paired machine can produce a credential verdict; see classifyFailure.
   const pairedDirectUrls = new Set(profile.urls.map(normalizeEndpointUrl))
   const pairedTunnelUrls = new Set(pairedTunnelUrl ? [pairedTunnelUrl] : [])
+  const firstReachable = options?.targetRole === 'coordinator' && options.firstReachable
 
   const direct =
     allows('direct') && directCandidates.length
-      ? resolveReachableBaseUrlDetailed(directCandidates, timeoutMs, profile.token, directAttempts).then(
+      ? resolveReachableBaseUrlDetailed(directCandidates, timeoutMs, profile.token, directAttempts, undefined, firstReachable).then(
           (result) => ({
             endpoint: result.baseUrl
               ? ({
@@ -410,6 +412,7 @@ export async function resolveConnectionEndpointDetailed(
           undefined,
           1,
           profile.pin,
+          firstReachable,
         ).then((result) => {
           for (const probe of result.probes) {
             if (!pairedTunnelUrls.has(normalizeEndpointUrl(probe.url))) {
@@ -431,6 +434,10 @@ export async function resolveConnectionEndpointDetailed(
       : null
 
   if (direct && tunnel) {
+    if (firstReachable) {
+      const first = await Promise.race([direct, tunnel])
+      if (first.endpoint) return outcome({ endpoint: first.endpoint, failure: null })
+    }
     const [directResult, tunnelResult] = await Promise.all([direct, tunnel])
     if (directResult.endpoint && tunnelResult.endpoint) {
       return outcome({

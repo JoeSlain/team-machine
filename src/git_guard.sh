@@ -7,8 +7,7 @@
 # `cd x && git checkout -f ...` runs in the primary checkout), so the check
 # lives here, where the real cwd and arguments are known. Starting a rebase
 # requires a linked worktree even when the primary checkout is clean. A linked
-# worktree is refused only a dirty merge without --ff-only; every other
-# subcommand execs git directly.
+# worktree holds one owner's edits, so every subcommand execs git directly there.
 # A stash in a dirty primary checkout, including a rebase, pull or merge
 # autostash, takes every session's edits out of the tree, and a reapply that
 # fails leaves them in a stash entry their owners never see.
@@ -54,31 +53,6 @@ else
   export TM_GIT_GUARD_ACTIVE=1 TM_GIT_GUARD_REAL_GIT="$real_git"
 fi
 set +f
-
-# a login shell can put another git ahead of the daemon's direct-git link.
-# discard the link's paths, leaving different overrides intact.
-direct_git=${TM_HOME:-$HOME/.team-machine}/direct-git/git
-if [ -n "${GIT_EXEC_PATH:-}" ] && [ -L "$direct_git" ] && ! [ "$real_git" -ef "$direct_git" ]; then
-  direct_usr=$(dirname "$(dirname "$(readlink "$direct_git")")")
-  [ "$GIT_EXEC_PATH" != "$direct_usr/libexec/git-core" ] || unset GIT_EXEC_PATH
-  [ "${GIT_TEMPLATE_DIR:-}" != "$direct_usr/share/git-core/templates" ] || unset GIT_TEMPLATE_DIR
-fi
-
-# the daemon's direct-git link points at an Xcode git whose helper and
-# template paths are compiled in as /Applications/Xcode.app, so a session that
-# inherited the link's PATH without GIT_EXEC_PATH (started under an older
-# daemon) breaks https remotes once Xcode has another name. name them from
-# the link's target, as the daemon does.
-case $real_git in
-  */direct-git/git)
-    if [ -z "${GIT_EXEC_PATH:-}" ] && [ -L "$real_git" ]; then
-      usr=$(dirname "$(dirname "$(readlink "$real_git")")")
-      if [ -d "$usr/libexec/git-core" ]; then
-        export GIT_EXEC_PATH="$usr/libexec/git-core" GIT_TEMPLATE_DIR="$usr/share/git-core/templates"
-      fi
-    fi
-    ;;
-esac
 
 sub=
 takes_value=false
@@ -472,18 +446,8 @@ EOF
   # runs); its leftovers, including a delivery's staged source, are a previous
   # build's, never another session's work.
   [ ! -e "$git_dir/tm-exec-workspace" ] || exit 0
-  # a linked worktree holds one owner's edits, so only the merge rule below
-  # applies there: a failed merge restoring its saved index loses dirty edits
-  # to any process holding index.lock (tm's own background reads stay
-  # lock-free; a user's parallel git command can still hold it).
-  linked=false
-  [ "$git_dir" = "$common_dir" ] || linked=true
-  if $linked; then
-    case $sub in
-      merge | pull) ;;
-      *) exit 0 ;;
-    esac
-  fi
+  # a linked worktree holds one owner's edits.
+  [ "$git_dir" = "$common_dir" ] || exit 0
   # a clone that was never checked out has no index: its "changes" are every
   # file reading as deleted, and there is nothing on disk to lose. a build
   # script's `clone --no-checkout` then `checkout <sha>` (libghostty-vt-sys
@@ -556,7 +520,6 @@ EOF
           ;;
       esac
       if $rebases; then
-        $linked && exit 0
         top=$("$real_git" rev-parse --show-toplevel)
         printf 'Team Machine refused `git %s %s`: %s is a primary checkout other sessions share. To put your commits on the latest main and push them, run: tm run land\n' "$sub" "$*" "$top"
         return
@@ -580,7 +543,7 @@ EOF
           [ "$("$real_git" config --bool --get "$key" 2>/dev/null)" = true ] && autostash=true
         done
       fi
-      if [ "$autostash" = true ] && ! $linked; then
+      if [ "$autostash" = true ]; then
         why=autostash
         stashes=true
       elif [ "$sub" = merge ] || [ "$sub" = pull ]; then
@@ -726,12 +689,6 @@ EOF
   top=$("$real_git" rev-parse --show-toplevel)
   count=$(printf '%s\n' "$dirt" | wc -l | tr -d ' ')
   if [ "$why" = 'merge without --ff-only' ]; then
-    if $linked; then
-      printf 'Team Machine refused `git %s %s`: worktree %s has %s uncommitted change(s); a failed merge can overwrite those edits while restoring its saved index:\n' "$sub" "$*" "$top" "$count"
-      printf '%s\n' "$dirt" | head -5 | sed 's/^/  /'
-      echo 'Commit the edits first (a branch commit is a save point), then merge; or use git merge --ff-only when the branch has not diverged.'
-      return
-    fi
     printf 'Team Machine refused `git %s %s`: %s is a shared primary checkout with %s uncommitted change(s); a failed merge can overwrite those edits while restoring its saved index:\n' "$sub" "$*" "$top" "$count"
     printf '%s\n' "$dirt" | head -5 | sed 's/^/  /'
     echo 'Sync with git fetch origin main && git merge --ff-only origin/main. If your commits diverged from main, run: tm run land'

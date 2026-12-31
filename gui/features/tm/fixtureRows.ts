@@ -8,11 +8,13 @@
 // the ONLY place a view→row conversion lives, and only for fixtures — never the
 // live data path.
 
+import fixtureWidgetsJson from './fixtureWidgets.json'
+import type { WidgetDefinition } from '~/features/widgets/widgetModel'
 import { envValue } from './env'
 import { FIXTURE_NOW_MS } from './mock'
 import { fixtureSampleFiles, FRAME_CHART_DIMENSIONS } from './fixtureShareAssets'
 import type { Machine, Project, Session, Tree } from './types'
-import type { ApiAgentCatalog, ApiWorkflowCatalog } from './api'
+import type { ApiAgent, ApiAgentCatalog, ApiWorkflowCatalog } from './api'
 import type {
   InboxItemRow,
   LocalServerRow,
@@ -27,6 +29,9 @@ import type {
   TaskRow,
   WorktreeRow,
 } from './zeroSchema'
+
+// json widens the value kinds' literal tags, which the catalog boundary checks
+const FIXTURE_WIDGETS = fixtureWidgetsJson as unknown as WidgetDefinition[]
 
 export type FixtureRows = {
   sessions: SessionRow[]
@@ -65,6 +70,15 @@ const FIXTURE_AGENT_CATALOG: ApiAgentCatalog = {
   revision: 'fixture-agent-catalog-v1',
   effort_levels: ['light', 'standard', 'hard', 'max'],
   execution_targets: [{ id: 'fixture-builder', label: 'Builder' }],
+  provider_capabilities: {
+    schema: 1,
+    revision: 'fixture-capabilities-v1',
+    entries: [],
+    harness_descriptors: [
+      { harness: 'claude', version: 1, revision: 'fixture', launch_schema: '', history: { fork: { support: 'emulated', boundary: 'message' }, rewind: { support: 'emulated', boundary: 'message' } } },
+      { harness: 'codex', version: 1, revision: 'fixture', launch_schema: '', input: { settings: { support: 'native', boundary: 'turn' } } },
+    ],
+  },
   runners: {
     revision: 'fixture-runner-catalog-v1',
     runners: [{
@@ -99,8 +113,9 @@ const FIXTURE_AGENT_CATALOG: ApiAgentCatalog = {
           ],
         },
         effort: FIXTURE_EFFORT,
+        approval: fixtureEnum('Mode', [['bypass', 'Full Access'], ['auto', 'Auto'], ['accept-edits', 'Accept Edits'], ['ask', 'Ask First'], ['plan', 'Plan First']]),
       },
-      defaults: { model: 'claude-fable-5-2', effort: 'high' },
+      defaults: { model: 'claude-fable-5-2', effort: 'high', approval: 'bypass' },
       available: true,
       account_ids: [],
       presentation: { provider: 'claude', label: 'Claude', create_session: true },
@@ -111,7 +126,7 @@ const FIXTURE_AGENT_CATALOG: ApiAgentCatalog = {
       mode: 'control',
       capture_provider_raw: false,
       options: {
-        model: fixtureEnum('Model', [['gemini-4-neon', 'Neon'], ['gemini-4-hydrogen', 'Hydrogen']]),
+        model: fixtureEnum('Model', [['gemini-4-neon', 'Neon'], ['gemini-helium', 'Helium']]),
         effort: FIXTURE_EFFORT,
       },
       defaults: { model: 'gemini-4-neon', effort: 'medium' },
@@ -123,25 +138,25 @@ const FIXTURE_AGENT_CATALOG: ApiAgentCatalog = {
   agents: [{
     id: 'global:lead', name: 'lead', source: 'global', permissions: 'global:manager',
     runners: ['fixture-claude'], default_runner: 'fixture-claude', option_defaults: {},
-    lifecycle: { activation: 'manual', placement: 'machine', restart: 'never', auto_reap: false, project_activity: false },
+    lifecycle: { activation: 'manual', placement: 'project', restart: 'never', auto_reap: false, project_activity: false },
     presentation: { label: 'Lead', create_session: true, pinned: false, parked: false },
     runtime: { running: false, session_ids: [], stopped: false },
   }, {
     id: 'global:coordinator', name: 'coordinator', source: 'global', permissions: 'global:admin',
     runners: ['fixture-claude'], default_runner: 'fixture-claude', option_defaults: {},
-    lifecycle: { activation: 'manual', placement: 'machine', restart: 'never', auto_reap: false, project_activity: false },
+    lifecycle: { activation: 'manual', placement: 'project', restart: 'never', auto_reap: false, project_activity: false },
     presentation: { label: 'Coordinator', create_session: true, pinned: false, parked: false },
     runtime: { running: false, session_ids: [], stopped: false },
   }, {
     id: 'global:daily-sweep', name: 'daily-sweep', source: 'global', permissions: 'global:worker',
     runners: ['fixture-claude'], default_runner: 'fixture-claude', option_defaults: {},
-    lifecycle: { activation: 'manual', placement: 'machine', restart: 'never', auto_reap: false, project_activity: false },
+    lifecycle: { activation: 'manual', placement: 'project', restart: 'never', auto_reap: false, project_activity: false },
     presentation: { label: 'Daily sweep', create_session: true, pinned: false, parked: false },
     runtime: { running: false, session_ids: [], stopped: false },
   }, {
     id: 'global:monthly-sweep', name: 'monthly-sweep', source: 'global', permissions: 'global:worker',
     runners: ['fixture-claude'], default_runner: 'fixture-claude', option_defaults: {},
-    lifecycle: { activation: 'manual', placement: 'machine', restart: 'never', auto_reap: false, project_activity: false },
+    lifecycle: { activation: 'manual', placement: 'project', restart: 'never', auto_reap: false, project_activity: false },
     presentation: { label: 'Monthly sweep', create_session: true, pinned: false, parked: false },
     runtime: { running: false, session_ids: [], stopped: false },
   }, {
@@ -154,14 +169,25 @@ const FIXTURE_AGENT_CATALOG: ApiAgentCatalog = {
     option_defaults: {},
     lifecycle: {
       activation: 'manual',
-      placement: 'machine',
+      placement: 'project',
       restart: 'never',
       auto_reap: false,
       project_activity: false,
     },
     presentation: { label: 'Codex', create_session: false, pinned: false, parked: false },
     runtime: { running: false, session_ids: [], stopped: false },
-  }],
+  }, ...([
+    ['release-captain', 'Release captain', 'rocket/orange', 'model:claude-opus-5-5:high'],
+    ['support-triage', 'Support triage', 'message-circle/green', 'model:gemini-4-neon:medium'],
+    ['night-watch', 'Night watch', 'moon/yellow', 'model:claude-opus-5-5:medium'],
+  ] as const).map(([name, label, icon, who]): ApiAgent => ({
+    id: `global:${name}`, name, source: 'global', permissions: 'global:manager',
+    who: [who],
+    runners: ['fixture-claude'], default_runner: 'fixture-claude', option_defaults: {},
+    lifecycle: { activation: 'manual', placement: 'network', restart: 'never', auto_reap: false, project_activity: false },
+    presentation: { label, icon, create_session: false, pinned: false, parked: true },
+    runtime: { running: false, session_ids: [], stopped: false },
+  }))],
 }
 
 const FIXTURE_WORKFLOW_CATALOG: ApiWorkflowCatalog = {
@@ -260,6 +286,7 @@ export function buildFixtureRows(mock: Mock, sessionScale = 0): FixtureRows {
     gpu_busy_percent: 20,
     memory_available_bytes: 16_000_000_000,
     disk_free_bytes: null,
+    external_disk_total_bytes: null,
     home_disk_free_bytes: null,
     windows: null,
     live_sessions: Object.values(mock.SESSIONS).filter(
@@ -308,6 +335,7 @@ export function buildFixtureRows(mock: Mock, sessionScale = 0): FixtureRows {
     project_id,
     agent_catalog: FIXTURE_AGENT_CATALOG,
     workflow_catalog: FIXTURE_WORKFLOW_CATALOG,
+    plugin_catalog: null,
     fleet_configuration: null,
   }))
   const standingPolicy = {
@@ -324,19 +352,20 @@ export function buildFixtureRows(mock: Mock, sessionScale = 0): FixtureRows {
     project_id: null,
     agent_catalog: FIXTURE_AGENT_CATALOG,
     workflow_catalog: FIXTURE_WORKFLOW_CATALOG,
+    plugin_catalog: FIXTURE_WIDGETS,
     fleet_configuration: {
       local_status: {
         checks: [
           { name: 'Disk', status: 'ok', detail: '412.0 GiB free' },
-          { name: 'Processes', status: 'ok', detail: '0 unreaped processes' },
+          { name: 'Processes', status: 'ok', detail: 'none stuck' },
           { name: 'Provider sign-in', status: 'ok', detail: 'claude ready, codex signed out' },
         ],
         storage: null,
         providers: [
-          { id: 'claude', label: 'Claude', installed: true, version: '2.1.337', signed_in: true, sign_in_command: 'claude auth login', install_command: 'npm install -g @anthropic-ai/claude-code' },
-          { id: 'codex', label: 'Codex', installed: true, version: '0.118.0', signed_in: false, sign_in_command: 'codex login', install_command: 'npm install -g @openai/codex' },
-          { id: 'agy', label: 'Gemini', installed: true, version: '1.4.0', signed_in: true, sign_in_command: 'agy', install_command: null },
-          { id: 'opencode', label: 'OpenCode', installed: false, version: null, signed_in: null, sign_in_command: 'opencode auth login', install_command: 'curl -fsSL https://opencode.ai/install | bash' },
+          { id: 'claude', label: 'Claude', installed: true, version: '2.1.337', signed_in: true, can_install: true },
+          { id: 'codex', label: 'Codex', installed: true, version: '0.118.0', signed_in: false, can_install: true },
+          { id: 'agy', label: 'Gemini', installed: true, version: '1.4.0', signed_in: true, can_install: true },
+          { id: 'opencode', label: 'OpenCode', installed: false, version: null, signed_in: null, can_install: true },
         ],
         recent_folders: ['/Users/demo/web-app', '/Users/demo/api-server', '/Users/demo/mobile-client'],
       },
@@ -344,8 +373,12 @@ export function buildFixtureRows(mock: Mock, sessionScale = 0): FixtureRows {
       models: Object.fromEntries(([
         ['haiku', 'claude', 'Haiku 5.5'], ['sonnet', 'claude', 'Sonnet 5.5'], ['opus', 'claude', 'Opus 5.5'], ['fable', 'claude', 'Fable 5.2'],
         ['luna', 'codex', 'Luna 6.1'], ['terra', 'codex', 'Terra 6.1'], ['sol', 'codex', 'Sol 6.2'], ['astra', 'codex', 'Astra 6.2'],
-        ['hydrogen', 'agy', 'Hydrogen'], ['neon', 'agy', 'Neon'],
-      ] as const).map(([name, provider, label]) => [name, { provider: `fixture-${provider}`, label, enabled: name !== 'astra' }])),
+        ['helium', 'agy', 'Helium'], ['neon', 'agy', 'Neon'],
+      ] as const).map(([name, provider, label]) => [name, {
+        provider: `fixture-${provider}`, label, enabled: name !== 'luna',
+        efforts: [['low', 'Low'], ['medium', 'Medium'], ['high', 'High'], ['xhigh', 'XHigh'], ['max', 'Max']].map(([id, text]) => ({ id, label: text, offered: true })),
+        starts_at: name === 'haiku' || name === 'terra' ? 'medium' : 'high',
+      }])),
       scheduled_commands: [],
       context: null,
     },

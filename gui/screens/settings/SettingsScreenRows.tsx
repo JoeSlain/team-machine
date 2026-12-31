@@ -13,6 +13,7 @@ import type {
   SettingsSectionProps,
   SplitAction,
   SplitRowProps,
+  SwitchRowProps,
 } from './SettingsPresentationTypes'
 import { One, style, systemColor } from 'one'
 import * as UI from 'one/ui'
@@ -26,9 +27,10 @@ import {
 } from '~/interface/skins/skinTokens'
 import { Skinned } from 'one/skin'
 import { column, fill, row, singleLine, textSize } from '~/interface/layout'
+import { openExternalUrl } from '~/interface/platform/siteActions'
 import { IS_MOBILE } from '~/features/tm/platform'
 import { SettingsIconBadge } from './SettingsScreenControls'
-import { ActionButton, Select } from '~/interface/tm/shellParts'
+import { ActionButton, Select, Switch } from '~/interface/tm/shellParts'
 
 export { SettingsIconBadge }
 
@@ -189,7 +191,7 @@ const infoLabel = style(textSize[5], fill, {
   ...(compact && { fontSize: 13, lineHeight: '17px', color: systemColor.label }),
 })
 
-const infoValue = style(textSize[4], {
+export const settingsRowValue = style(textSize[4], {
   color: 'var(--color10)',
   fontVariant: 'tabular-nums',
   ...(ios && { ...iosBody, color: systemColor.secondaryLabel }),
@@ -361,31 +363,45 @@ const preferenceRow = style(settingsRow, { gap: 12 })
 const preferencePopup = style(row, { justifyContent: 'flex-end', flexShrink: 0 })
 const choiceTiles = style(column, { gap: 2, backgroundColor: 'var(--color2)' })
 
-// desktop picks one option from a trailing popup, as macOS settings do; phones list every option
+// one option picked from a trailing popup, as macOS settings do
+export function MenuChoice({ testID, label, subtitle, options, value, onChange }: {
+  testID?: string
+  label: string
+  subtitle?: string
+  options: { value: string; label: string }[]
+  value?: string
+  onChange: (value: string) => void
+}) {
+  const chrome = useAppSkinId() === 'chrome' ? CHROME_UI_TEXT_STYLE : undefined
+  const longest = options.reduce((max, option) => Math.max(max, option.label.length), 8)
+  return (
+    <div {...preferenceRow}>
+      <div {...choiceCopy}>
+        <span {...settingsRowTitle} style={chrome}>{label}</span>
+        {subtitle ? <span {...choiceSubtitle} style={chrome}>{subtitle}</span> : null}
+      </div>
+      {options.length < 2 ? (
+        <span {...settingsRowDetail} data-testid={testID}>{options[0]?.label}</span>
+      ) : <div {...preferencePopup} style={{ width: Math.min(220, Math.max(126, longest * 7.5 + 46)) }}>
+        <Select label={label} testID={testID} options={options} value={value ?? ''} onChange={onChange} />
+      </div>}
+    </div>
+  )
+}
+
+// desktop picks from a popup; phones list every option
 export function PreferenceChoices({ label, options }: PreferenceChoicesProps) {
-  const isChrome = useAppSkinId() === 'chrome'
   if (compact) {
     const selectedIndex = Math.max(0, options.findIndex((option) => option.selected))
-    const subtitle = options[selectedIndex]?.subtitle
-    const longest = options.reduce((max, option) => Math.max(max, option.title.length), 8)
     return (
-      <div {...preferenceRow}>
-        <div {...choiceCopy}>
-          <span {...settingsRowTitle} style={isChrome ? CHROME_UI_TEXT_STYLE : undefined}>{label}</span>
-          {subtitle ? <span {...choiceSubtitle} style={isChrome ? CHROME_UI_TEXT_STYLE : undefined}>{subtitle}</span> : null}
-        </div>
-        {options.length < 2 ? (
-          <span {...settingsRowDetail} data-testid={options[0]?.testID}>{options[0]?.title}</span>
-        ) : <div {...preferencePopup} style={{ width: Math.min(220, Math.max(126, longest * 7.5 + 46)) }}>
-          <Select
-            label={label}
-            testID={options[selectedIndex]?.testID}
-            options={options.map((option, index) => ({ value: String(index), label: option.title }))}
-            value={String(selectedIndex)}
-            onChange={(index) => options[Number(index)]?.onPress()}
-          />
-        </div>}
-      </div>
+      <MenuChoice
+        testID={options[selectedIndex]?.testID}
+        label={label}
+        subtitle={options[selectedIndex]?.subtitle}
+        options={options.map((option, index) => ({ value: String(index), label: option.title }))}
+        value={String(selectedIndex)}
+        onChange={(index) => options[Number(index)]?.onPress()}
+      />
     )
   }
   const rows = childrenWithSeparators(options.map((option) => <ChoiceRow key={option.testID ?? option.title} {...option} />))
@@ -454,6 +470,28 @@ export const Row = memo(function Row({ testID, children }: SettingsRowProps) {
   )
 })
 
+const switchCopy = style(column, fill, { gap: compact ? 2 : 4, minWidth: 0, paddingBlock: compact ? 2 : 6 })
+const switchWrap = style({ flexShrink: 0, marginLeft: 12 })
+
+export const SwitchRow = memo(function SwitchRow({ testID, label, checked, disabled, error, onChange, children }: SwitchRowProps) {
+  const toggle = { checked, disabled, onCheckedChange: onChange }
+  return (
+    <Row testID={testID}>
+      <div {...switchCopy}>
+        {children ?? <span {...settingsRowTitle}>{label}</span>}
+        {error ? <span {...settingsError} role="alert">{error}</span> : null}
+      </div>
+      <div {...switchWrap}>
+        {ios ? (
+          <UI.Switch.Root aria-label={label} {...toggle}>
+            <UI.Switch.Thumb />
+          </UI.Switch.Root>
+        ) : <Switch label={label} {...toggle} />}
+      </div>
+    </Row>
+  )
+})
+
 export const PressRow = memo(function PressRow({
   testID,
   label,
@@ -497,6 +535,16 @@ export const PressRow = memo(function PressRow({
   )
 })
 
+export function PrivacyPolicyRow({ testID = 'settings-privacy' }: { testID?: string }) {
+  return (
+    <PressRow
+      testID={testID}
+      label="Privacy Policy"
+      onPress={() => void openExternalUrl('https://teammachine.sh/privacy')}
+    />
+  )
+}
+
 export const NavRow = memo(function NavRow({
   testID,
   title,
@@ -530,7 +578,7 @@ export const NavRow = memo(function NavRow({
         ) : null}
       </div>
       {value ? (
-        <span {...infoValue} style={isChrome ? CHROME_UI_TEXT_STYLE : undefined}>
+        <span {...settingsRowValue} style={isChrome ? CHROME_UI_TEXT_STYLE : undefined}>
           {value}
         </span>
       ) : null}
@@ -551,7 +599,7 @@ export const InfoRow = memo(function InfoRow({
       <span {...infoLabel} style={isChrome ? CHROME_UI_TEXT_STYLE : undefined}>
         {label}
       </span>
-      <span {...infoValue} style={isChrome ? CHROME_MONO_TEXT_STYLE : undefined}>
+      <span {...settingsRowValue} style={isChrome ? CHROME_MONO_TEXT_STYLE : undefined}>
         {value}
       </span>
     </>

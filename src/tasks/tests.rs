@@ -1375,6 +1375,30 @@ fn archive_fence_rejects_a_claim_when_the_archive_moves_during_push() {
 }
 
 #[test]
+fn ownership_hydrates_promised_archive_blobs_only() {
+    let (_guard, _home) = crate::test_env::EnvGuard::isolated_home();
+    let temp = tempfile::tempdir().unwrap();
+    let (_, remote, clone) = archive_test_lanes(temp.path());
+    let (dir, lane) = lane_target(&clone);
+    let lane = lane.unwrap();
+    let task = sample();
+    let path = temp.path().join("task.md");
+    fs::write(&path, to_file_string(&task).unwrap()).unwrap();
+    let oid = git(&remote, &["hash-object", "-w", path.to_str().unwrap()]);
+    git(
+        &remote,
+        &["update-ref", &format!("{TASK_REF_PREFIX}{}", task.id), &oid],
+    );
+    let entry = format!("100644 blob {oid}\t{}.md\n", task.id);
+    let tree = git_input(&lane, &["mktree", "--missing"], entry.as_bytes()).unwrap();
+    git(&clone, &["update-ref", TASK_ARCHIVE_REF, &tree]);
+    let census = || ownership_lane_records(&dir, &lane, &TaskFilter::everything());
+    assert!(census().is_err());
+    git(&clone, &["config", "remote.origin.promisor", "true"]);
+    assert_eq!(census().unwrap()[0].id, task.id);
+}
+
+#[test]
 fn task_fetch_is_independent_of_unrelated_refs_and_fetch_head() {
     let (_guard, _home) = crate::test_env::EnvGuard::isolated_home();
     let temp = tempfile::tempdir().unwrap();
@@ -2072,6 +2096,174 @@ fn rejected_note_archive_push_keeps_live_notes_and_published_archive_is_monotoni
     let notes = notes::read(&dir, &archived).unwrap();
     assert!(notes.missing.is_none());
     assert_eq!(notes.entries.get(&note_id).map(String::as_str), Some(text));
+}
+
+#[test]
+fn commit_notes_sync_defers_during_quiet_break_and_publishes_after_walk() {
+    let (_env, _home) = crate::test_env::EnvGuard::isolated_home();
+    let temp = tempfile::tempdir().unwrap();
+    let (source, remote, _) = archive_test_lanes(temp.path());
+    let (dir, lane) = lane_target(&source);
+    let lane = lane.unwrap();
+    ensure_lane_marker(&dir, &lane).unwrap();
+    let (shard, _) = notes_shard("origin").unwrap();
+
+    let mut record = sample();
+    let note_id = format!("{:020}:test:{}", now_ms(), notes::machine_tag());
+    let live_key = format!("{TASK_NOTE_PREFIX}{note_id}");
+    let flushed_key = format!("{TASK_NOTE_FLUSHED_PREFIX}{note_id}");
+    let text = "defer during quiet break and publish after";
+    record.extra.insert(live_key.clone(), text.into());
+    write_cache_record(&dir, &record).unwrap();
+
+    let pid = std::process::id();
+    let started_ms = crate::windows::process_started_ms(pid).unwrap();
+    crate::windows::with_gate(|state| {
+        state.pending.push(crate::windows::WindowEntry {
+            id: "quiet-walk-break".into(),
+            kind: crate::windows::WindowKind::Quiet,
+            cores: 0,
+            resource_sized: false,
+            requires_console: false,
+            movable: false,
+            priority: 5,
+            boost: None,
+            memory_mib: 0,
+            memory_exempt: false,
+            scopes: Vec::new(),
+            successor_of: None,
+            hold_cores: false,
+            profile: None,
+            service: false,
+            independent: None,
+            holder_pid: pid,
+            holder_started_ms: started_ms,
+            pgid: None,
+            maintenance_reserves_core: false,
+            members: Vec::new(),
+            session: None,
+            command: "quiet homepage walk".into(),
+            job_kind: String::new(),
+            expected_memory_mib: None,
+            argv: Some(Vec::new()),
+            since_ms: now_ms(),
+            granted_ms: None,
+            lease_ms: None,
+            borrowed_quiet: false,
+            command_started_ms: None,
+            waiting_for: Some(
+                "throttled between quiet batches (26s left; 5 queued, 90s cadence)".into(),
+            ),
+            quiet_blocker: None,
+            quiet_wait: None,
+            noise_wait: false,
+            alone_since_ms: None,
+            unavailable: false,
+            quiet_deferred: true,
+            yielded: 0,
+            min_cpu_idle_percent: None,
+            max_gpu_busy_percent: None,
+            max_load_1m: None,
+            narrow: false,
+        });
+    })
+    .unwrap();
+
+    // while a quiet walk is queued in a batch break, notes sync defers without stamping or pushing.
+    sync_lane_notes(&dir, &lane, None).unwrap();
+    assert!(notes_sync_due(&dir));
+    let still_pending = load_record(&dir, &record.id).unwrap();
+    assert!(still_pending.extra.contains_key(&live_key));
+    assert!(!still_pending.field_marks.contains_key(&flushed_key));
+    assert!(
+        git(&remote, &["for-each-ref", &shard]).trim().is_empty(),
+        "notes should not push while a quiet walk is deferred in a batch break"
+    );
+
+    // once the quiet queue drains, the next sync publishes the deferred note cleanly.
+    crate::windows::with_gate(|state| state.pending.clear()).unwrap();
+    sync_lane_notes(&dir, &lane, None).unwrap();
+    assert!(!notes_sync_due(&dir));
+    let published = load_record(&dir, &record.id).unwrap();
+    assert!(published.field_marks.contains_key(&flushed_key));
+    assert!(!published.extra.contains_key(&live_key));
+    let marker = git_input(
+        &lane,
+        &["hash-object", "--stdin"],
+        format!("team-machine task notes {}", record.id).as_bytes(),
+    )
+    .unwrap();
+    let show = ["notes", &format!("--ref={shard}"), "show", &marker];
+    let remote_note = git(&remote, &show);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&remote_note).unwrap()["text"],
+        text
+    );
+}
+
+#[test]
+fn a_task_with_thousands_of_flushed_notes_moves_lanes_whole_and_under_the_record_limit() {
+    let (_env, _home) = crate::test_env::EnvGuard::isolated_home();
+    let temp = tempfile::tempdir().unwrap();
+    let (source, _, _) = archive_test_lanes(temp.path());
+    let (dir, lane) = lane_target(&source);
+    let lane = lane.unwrap();
+    ensure_lane_marker(&dir, &lane).unwrap();
+
+    let mut record = sample();
+    let first = now_ms() - 3_600_000;
+    let written: BTreeMap<String, String> = (0..8_000u64)
+        .map(|n| {
+            let id = format!("{:020}:{n:032x}:{}", first + n, notes::machine_tag());
+            (id, format!("note {n}"))
+        })
+        .collect();
+    for (id, text) in &written {
+        record
+            .extra
+            .insert(format!("{TASK_NOTE_PREFIX}{id}"), text.clone().into());
+    }
+    write_cache_record(&dir, &record).unwrap();
+    sync_lane_notes(&dir, &lane, None).unwrap();
+    let archived = load_record(&dir, &record.id).unwrap();
+    assert!(!notes::has_pending(&archived));
+    assert!(to_file_string(&archived).unwrap().len() < crate::task_store::MAX_RECORD_BYTES / 10);
+
+    let destination_remote = temp.path().join("destination.git");
+    git(
+        temp.path(),
+        &["init", "-q", "--bare", destination_remote.to_str().unwrap()],
+    );
+    let lane_at = |name: &str| {
+        let repo = temp.path().join(name);
+        seed_git_repo(&repo);
+        git(
+            &repo,
+            &[
+                "remote",
+                "add",
+                "origin",
+                destination_remote.to_str().unwrap(),
+            ],
+        );
+        GitTaskLane {
+            git_dir: git_common_dir(&repo).unwrap(),
+            remote: Some("origin".into()),
+            scope: TaskLaneScope::Project,
+        }
+    };
+    let destination = lane_at("destination");
+    let reader = lane_at("reader");
+    // the move reads the source remote, not a local notes ref that can lag it.
+    git(&source, &["update-ref", "-d", NOTES_REF]);
+    notes::copy_archive(&lane, &destination, &archived).unwrap();
+
+    // the reader has never fetched the notes the row names, so the read fetches them.
+    let reader_dir = lane_cache_dir(&reader);
+    ensure_lane_marker(&reader_dir, &reader).unwrap();
+    let read = notes::read(&reader_dir, &archived).unwrap();
+    assert!(read.missing.is_none());
+    assert_eq!(read.entries, written);
 }
 
 #[test]

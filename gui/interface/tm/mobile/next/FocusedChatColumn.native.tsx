@@ -1,17 +1,21 @@
 import { deliverReply } from '../../replyDelivery'
+import { stopVoiceMode, type VoiceMode } from '~/features/voice/voiceMode'
+import { toggleVoiceMute } from '../../VoiceModeControl'
 import { resolvedPendingSessionId, usePendingSessionLaunch, useResolvedPendingSessionId } from '~/features/tm/pendingSessionLaunch'
-import { type Href, One, style, systemColor, useRouter } from 'one'
-import { column, cover, fill } from '~/interface/layout'
+import { type Href, One, type SFSymbolName, Stack, type StackScreenOptions, style, systemColor, useRouter, useScreen } from 'one'
+import { column, fill } from '~/interface/layout'
 import { CONVERSATION_GUTTER, CONVERSATION_MAX_WIDTH } from '../../style'
-import { Activity, memo, useCallback, useContext, useEffect, useId, useMemo, useRef, useState, type RefObject } from 'react'
+import { Activity, memo, useCallback, useContext, useId, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react'
 import { useWindowSize } from 'one'
 import { useSafeAreaFrame, useSafeAreaInsets } from 'one'
 import * as UI from 'one/ui'
-import { iOS } from 'one/ios'
+import { Gestures, useGesture } from 'one/gestures'
 import { PortalHost } from '~/interface/platform/overlayPortals'
 import { overlayAbsoluteFill } from '~/interface/platform/overlayAbsoluteFill'
 import { useSideInsets } from '~/interface/platform/SideSafeArea'
+import { useFoldable } from '../coverDisplay'
 import { Terminal } from '~/interface/icons/lucide'
+import { ChatIdentityCapsule, chatIdentityHeight, useChatIdentity } from './ChatIdentity.native'
 import { composerCornerButton, composerCornerButtonOn } from './composerCornerButton'
 import {
   useSessionActivity,
@@ -20,6 +24,7 @@ import {
   useTeamMachineSessionsReader,
   useTeamMachineSessionsSelector,
   useTeamMachineMachineRowsSelector,
+  useTeamMachineBoardRowReader,
   useTeamMachineCommands,
   useTeamMachineConnection,
   useTeamMachineConversation,
@@ -36,9 +41,11 @@ import { pendingChatRequest, useChatNoticesTail, withoutRequestRow } from '../..
 import { sameMachineMoveTargets } from '../sessionPlacementTargets'
 import { setMainSurfacePref, useMainSurfacePref } from '~/features/session/mainSurfacePref'
 import type { MenuAction } from '../../menuActions'
+import { OverviewMoreMenu } from '../overview/OverviewMoreMenu'
 import { useSharedMobileComposerOccupiedHeight, useSharedMobileComposerSurface } from '../../SharedMobileComposer'
 import { sessionDisplaySlug, sessionDisplayTitle } from '../../workspaceModel'
 import { dismissMobileKeyboard } from '~/interface/tm/mobile/keyboardControl'
+import { useConfigureBot } from '~/interface/tm/useConfigureBot'
 import { sessionMenuActions } from '../../sessionMenuActions'
 import { useFloatingPip } from '../../FloatingPip'
 import { SiblingSheetHost, type SiblingSheetHandle, openLaunchedChat, useSpawnMenuItems } from '../SiblingSheetHost.native'
@@ -47,10 +54,16 @@ import { useStableMenuActions } from '../useStableMenuActions'
 import { useStableCallback } from '../../useStableCallback'
 import { SessionFeed } from '../SessionFeed'
 import { FocusedChatTerminal } from './FocusedChatTerminal.native'
-import { backFocusedChat, openFocusedChat } from './openFocusedChat'
-import { ChatsTabActive, ShellBottomInset } from './shellListMargin'
+import { backFocusedChat, openFocusedChat, stepFocusedChat } from './openFocusedChat'
+import { useForkChat } from '../../useForkChat'
+import { ChatsTabActive } from './shellListMargin'
+import { useChatSidePage } from './chatSidePage'
+import { setSidePane, useSidePane, type SidePaneControls } from './sidePane'
+import { changeChatColumns, useChatBeside, useChatColumns } from './chatBeside'
+import { showFeedPanel } from './feedPanelState'
+import { sidePaneLeft } from '../../floatingPipStack'
+import { ChatSidePages } from './SheetStack.native'
 
-const Swift = iOS
 const EMPTY_ACTIVITY: ActivityItem[] = []
 const selectMachineRows = (rows: readonly MachineRow[]) => rows
 const selectSelfMachineId = (rows: readonly MachineRow[]) =>
@@ -76,6 +89,7 @@ export type FocusedChatController = {
   canOpenTerminal: boolean
   openTerminal: () => void
   menuActions: MenuAction[]
+  openDiff: () => void
   siblingSheetRef: RefObject<SiblingSheetHandle | null>
 }
 
@@ -120,6 +134,7 @@ export function useFocusedChatController(
       sameMachineMoveTargets(prev, next, sessionMachineId),
     [sessionMachineId],
   )
+  const readBoard = useTeamMachineBoardRowReader()
   const stableMenuMachines = useTeamMachineMachineRowsSelector(selectMachineRows, sameMoveTargets)
   const readRows = useTeamMachineSessionsReader()
   const goBack = useCallback(() => {
@@ -161,6 +176,12 @@ export function useFocusedChatController(
     }
     return entries
   }, [parentId, resolvedSessionId]), sameParents)
+  const openDiff = useCallback(() => {
+    if (!resolvedSessionId) return
+    dismissMobileKeyboard()
+    router.push(`/session/${encodeURIComponent(resolvedSessionId)}/diff` as Href)
+  }, [resolvedSessionId, router])
+  const configureBot = useConfigureBot()
   const rawMenuActions = useMemo(() => {
     if (!session) return []
     const diffFileCount = sessionFileCount
@@ -176,21 +197,20 @@ export function useFocusedChatController(
       relaunchAvailable: !!spawnIntentForSession(session),
       getSessions: readRows,
       getMachines: () => stableMenuMachines,
+      getProjects: readBoard,
       topAction:
         diffFileCount > 0
           ? {
               id: 'open-diff',
               title: `Open Diff (${diffFileCount} ${diffFileCount === 1 ? 'file' : 'files'})`,
-              onSelect: () => {
-                dismissMobileKeyboard()
-                router.push(`/session/${encodeURIComponent(session.id)}/diff` as Href)
-              },
+              onSelect: openDiff,
             }
           : undefined,
       handoffSheet: {
         onReplacement: openHandoffReplacement,
         onAdditional: openHandoffAdditional,
       },
+      configureBot: configureBot(session),
       addChildAction: {
         id: 'add-child-session',
         title: 'New Child Session',
@@ -202,7 +222,7 @@ export function useFocusedChatController(
     return parents.length > 0
       ? [{ kind: 'submenu' as const, id: 'parents', title: 'Parent Sessions', items: parents }, ...actions]
       : actions
-  }, [commands, openChildSession, openCloseReason, openHandoffAdditional, openHandoffReplacement, parentEntries, readRows, router, session, sessionFileCount, stableMenuMachines])
+  }, [commands, configureBot, openChildSession, openCloseReason, openDiff, openHandoffAdditional, openHandoffReplacement, parentEntries, readRows, session, sessionFileCount, stableMenuMachines])
   // held by content, like the overview's row menus: a session tick elsewhere
   // must not hand the toolbar a new tree for an unchanged chat.
   const menuActions = useStableMenuActions(rawMenuActions, true)
@@ -221,94 +241,152 @@ export function useFocusedChatController(
       canOpenTerminal: terminalAvailable && !terminalOnly,
       openTerminal,
       menuActions,
+      openDiff,
       siblingSheetRef,
     }
-  }, [canGoBack, card, openTerminal, goBack, menuActions, session, siblingSheetRef, terminalAvailable, terminalOnly, terminalShown])
+  }, [canGoBack, card, openTerminal, goBack, menuActions, openDiff, session, siblingSheetRef, terminalAvailable, terminalOnly, terminalShown])
 }
 
-// the bar's title and subtitle, applied to the detail column. the column reaches
-// every edge, so the chat's ground runs under its bar and the Duo's side column.
-export function focusedChatBarStyle(chat: FocusedChatController | undefined) {
+// the detail column's bar holds only buttons: the chat names itself on the same glass
+// capsule as on the phone. the last-chat back leads and the chat/terminal flip trails. the
+// chat's session actions live in the composer's menu, as on the phone. every item carries a
+// title and a symbol so the system can show it as a label in a side column or fold it into
+// the overflow menu.
+type HeaderButton = { id: string; label: string; symbol: SFSymbolName; onPress: () => void }
+const headerButton = ({ id, label, symbol, onPress }: HeaderButton) => ({
+  type: 'button' as const, identifier: id, label, icon: { type: 'sfSymbol' as const, name: symbol }, onClick: onPress,
+})
+
+function besideBar({ chat, voice, pane, onFeed, onList, listAside }: {
+  chat?: FocusedChatController
+  voice?: VoiceMode
+  pane?: SidePaneControls
+  onFeed?: () => void
+  onList?: () => void
+  listAside: boolean
+}): StackScreenOptions {
+  const list = onList && { id: 'show-chats', label: 'Show Chats', symbol: 'sidebar.leading', onPress: onList } satisfies HeaderButton
+  const left: HeaderButton[] = [
+    ...(list && !listAside ? [list] : []),
+    ...(chat?.canGoBack ? [{ id: 'last-chat', label: 'Last Chat', symbol: 'chevron.left', onPress: chat.goBack } as const] : []),
+  ]
+  const browser = pane?.actions?.browser
+  const right: HeaderButton[] = [
+    ...(voice ? [
+      { id: 'voice-mute', label: voice.muted ? 'Unmute' : 'Mute', symbol: voice.muted ? 'mic.slash.fill' : voice.speaking ? 'waveform' : 'mic.fill', onPress: () => toggleVoiceMute(voice) },
+      { id: 'voice-stop', label: 'Stop Voice Mode', symbol: 'xmark', onPress: stopVoiceMode },
+    ] as const : []),
+    // what fills the half beside the chat is closed and made a card again from here
+    ...(pane ? [
+      { id: 'pane-close', label: 'Close', symbol: 'xmark', onPress: pane.close },
+      { id: 'pane-card', label: 'Show as Card', symbol: 'pip.enter', onPress: pane.showAsCard },
+    ] as const : []),
+    ...(browser?.canGoBack ? [{ id: 'pane-back', label: 'Back', symbol: 'chevron.backward', onPress: browser.onBack } as const] : []),
+    ...(list && listAside ? [list] : []),
+    ...(onFeed ? [{ id: 'chat-feed', label: 'Feed', symbol: 'newspaper', onPress: onFeed } as const] : []),
+    ...(chat?.canOpenTerminal ? [{ id: 'chat-terminal', label: chat.terminalShown ? 'Chat' : 'Terminal', symbol: chat.terminalShown ? 'bubble.left' : 'terminal', onPress: chat.openTerminal } as const] : []),
+  ]
   return {
-    navigationTitleWithText: chat?.title ?? '',
-    navigationSubtitle: chat?.subtitle ?? '',
-    navigationBarTitleDisplayMode: 'inline' as const,
-    // the editor role leads the title, as Notes and Files do: centered, an
-    // iPad's tab bar at the top of the window covers it.
-    toolbarRole: 'editor' as const,
-    ignoresSafeAreaWithSafeAreaRegions: 'container' as const,
+    unstable_headerLeftItems: () => left.map(headerButton),
+    unstable_headerRightItems: () => right.map(headerButton),
   }
 }
 
-// the detail column's toolbar: the last-chat back leads and the chat/terminal
-// flip trails. the chat's session actions live in the sidebar's menu beside it.
-// every item carries a title and a symbol so the system can show it as a label
-// in a side column or fold it into the overflow menu.
-export function focusedChatToolbar(chat: FocusedChatController | undefined) {
+// the page beside the list. folded there is no beside, so it gives the window back to the list
+export function ChatBesidePage() {
+  const { chat, voice, active, columns, onShowList } = useChatBeside()
+  const foldable = useFoldable()
+  const { open: paneOpen, controls } = useSidePane()
+  const pane = paneOpen ? controls : undefined
+  const collapsed = !!useScreen().split?.collapsed
+  const router = useRouter()
+  useLayoutEffect(() => {
+    if (collapsed) void router.navigate('/')
+  }, [collapsed, router])
+  const options = useMemo(() => besideBar({
+    chat, voice, pane, onFeed: foldable ? showFeedPanel : undefined, listAside: foldable,
+    onList: columns === 'detailOnly' && !(foldable && pane) ? showChatList : undefined,
+  }), [chat, columns, foldable, pane, voice])
   return (
-    <Swift.Toolbar>
-      <Swift.Toolbar.Content>
-        {chat?.canGoBack ? (
-          <Swift.ToolbarItem key="last-chat" placement="cancellationAction">
-            <Swift.Button label="Last Chat" systemImage="chevron.left" onPress={chat.goBack} />
-          </Swift.ToolbarItem>
-        ) : null}
-        {chat?.canOpenTerminal ? (
-          <Swift.ToolbarItem key="terminal" placement="topBarTrailing">
-            <Swift.Button label={chat.terminalShown ? 'Chat' : 'Terminal'} systemImage={chat.terminalShown ? 'bubble.left' : 'terminal'} onPress={chat.openTerminal} />
-          </Swift.ToolbarItem>
-        ) : null}
-      </Swift.Toolbar.Content>
-    </Swift.Toolbar>
+    <>
+      <Stack.Screen options={options} />
+      {collapsed ? null : <FocusedChatDetail chat={chat} active={active} onShowList={onShowList} />}
+    </>
   )
 }
+
+const showChatList = () => changeChatColumns('all')
 
 // the chat's page in the detail column. the composer floats above the whole app
 // on glass, so the page reports its window frame and the composer takes the
 // column's edges. the page fills the column absolutely and draws in the commit
 // that mounts it: a geometry reader would leave the column blank until its
 // first native size arrived, which a rotation that swaps layouts shows.
-export const FocusedChatDetail = memo(function FocusedChatDetail({ chat, active: shown }: { chat?: FocusedChatController; active: boolean }) {
+export const FocusedChatDetail = memo(function FocusedChatDetail({ chat, active: shown, onShowList }: { chat?: FocusedChatController; active: boolean; onShowList?: () => void }) {
   // the shell's other tabs sit beside the chats tab under the same navigation
   // focus, so the composer, which floats above the whole app, also waits for it.
   const chatsTab = useContext(ChatsTabActive)
-  const active = shown && chatsTab
+  const reading = useChatSidePage().open
+  const active = shown && chatsTab && !reading
   // the system background, as a native detail column draws it: black in dark
   // runs on into the Duo's side column with no seam.
   const ground = systemColor.systemBackground
-  const { width: windowWidth } = useWindowSize()
+  const { width: windowWidth, height: windowHeight } = useWindowSize()
+  const { open: paneOpen } = useSidePane()
+  const paneLeft = paneOpen ? sidePaneLeft({ w: windowWidth, h: windowHeight }) : undefined
+  useLayoutEffect(() => setSidePane({ covered: !active }), [active])
   const sides = useSideInsets()
-  if (!chat) return <div {...columnFrame} style={{ backgroundColor: ground }} />
+  const windowBottom = useSafeAreaInsets().bottom
   // the column reaches every edge of the window, its sidebar floating over its
   // leading side. the page's own safe-area provider reads the column's insets off
   // the hosting view: the sidebar, the title bar and the Duo's side column.
   return (
     <UI.SafeArea.Provider style={{ ...overlayAbsoluteFill, backgroundColor: ground }}>
       {/* the detail page owns the feed, terminal and composer host for one chat. */}
-      <FocusedChatPage key={chat.session.id} chat={chat} ground={ground} active={active} windowWidth={windowWidth} sides={sides} />
+      {/* its own provider ends where the pane beside it starts, so the chat reads the insets of its half. */}
+      {chat ? (
+        <UI.SafeArea.Provider style={{ ...overlayAbsoluteFill, right: paneLeft === undefined ? 0 : windowWidth - paneLeft }}>
+          <FocusedChatPage key={chat.session.id} chat={chat} ground={ground} active={active} windowWidth={windowWidth} windowBottom={windowBottom} sides={sides} onShowList={onShowList} />
+        </UI.SafeArea.Provider>
+      ) : null}
+      {paneLeft === undefined ? null : <div {...dividerLine} style={{ left: paneLeft }} aria-hidden />}
+      {DIVIDER}
+      <ChatSidePages ground={ground} divider={DIVIDER} />
     </UI.SafeArea.Provider>
   )
 })
+
+const DIVIDER = <DividerLine />
+
+// the split view draws nothing between its columns. the line marks where they
+// meet, which is also what a finger drags to resize them.
+function DividerLine() {
+  return useChatColumns() === 'detailOnly' ? null : <div {...dividerLine} style={{ left: 0 }} aria-hidden />
+}
 
 function FocusedChatPage({
   chat,
   ground,
   active,
   windowWidth,
+  windowBottom,
   sides,
+  onShowList,
 }: {
   chat: FocusedChatController
   ground: string
   active: boolean
   windowWidth: number
+  windowBottom: number
   sides: { left: number; right: number }
+  onShowList?: () => void
 }) {
   const { session } = chat
   const sessionId = session.id
   const pendingLaunch = usePendingSessionLaunch(sessionId)
   const starting = !!pendingLaunch && !pendingLaunch.projected
   const commands = useTeamMachineCommands()
-  const { connection } = useTeamMachineConnection()
+  const { connection, reconnect } = useTeamMachineConnection()
   const composerOccupiedHeight = useSharedMobileComposerOccupiedHeight()
   const insets = useSafeAreaInsets()
   const frame = useSafeAreaFrame()
@@ -319,23 +397,42 @@ function FocusedChatPage({
   // and connection.
   const [terminalMounted, setTerminalMounted] = useState(false)
   if (terminalShown && !terminalMounted) setTerminalMounted(true)
+  // a chat that opens on its terminal builds its feed when it is first shown
+  const [feedMounted, setFeedMounted] = useState(!terminalShown)
+  if (!terminalShown && !feedMounted) setFeedMounted(true)
   // the composer rests low like Messages: it may overlap the home indicator's
   // inset, keeping 10 points above the window's edge. where the system keeps
   // the shell's tabs at the bottom (the Duo held upright) it rests above them.
-  const tabBar = useContext(ShellBottomInset)
-  const lift = tabBar > insets.bottom ? tabBar + 8 : Math.max(insets.bottom - 14, 10)
+  // the tabs leave while the list covers an upright Duo's chat. the chat keeps
+  // their room, so it does not lay out again under the sliding list.
+  const [bottomInset, setBottomInset] = useState(insets.bottom)
+  if (onShowList ? insets.bottom > bottomInset : insets.bottom !== bottomInset) setBottomInset(insets.bottom)
+  const lift = bottomInset > windowBottom ? bottomInset + 8 : Math.max(bottomInset - 14, 10)
   const readingMargin = Math.max(0, (frame.width - insets.left - insets.right - READING_COLUMN) / 2)
+  // the Duo's side column is empty below its buttons, so the composer runs to the window's edge
+  const foldable = useFoldable()
+  const composerRight = foldable ? 0 : Math.max(insets.right, sides.right) + readingMargin
 
-  // the store streams detail for one selected session; the overview restores
-  // its own selection when it is in front again.
-  useEffect(() => {
+  // the store streams detail for one selected session, while this column shows it.
+  // a layout effect, so a release here lands before a chat mounted in the same commit selects.
+  useLayoutEffect(() => {
     commands.setSelectedSessionId(starting ? undefined : sessionId)
+    return () => commands.setSelectedSessionId(undefined)
   }, [commands, sessionId, starting])
 
   const onSubmit = useCallback(
     (targetId: string, text: string) => deliverReply(commands, targetId, text),
     [commands],
   )
+  // with no earlier chat, a pull back shows a hidden list, as it returns to the list on a phone.
+  const readRows = useTeamMachineSessionsReader()
+  const stepChat = useCallback((direction: 'back' | 'forward') => {
+    void One.Haptics.selection()
+    const moved = stepFocusedChat(direction, sessionId, (id) => readRows().some((row) => row.id === id))
+    if (!moved && direction === 'back') onShowList?.()
+  }, [onShowList, readRows, sessionId])
+  const backChat = useCallback(() => stepChat('back'), [stepChat])
+  const forwardChat = useCallback(() => stepChat('forward'), [stepChat])
   const { spawnTargets, newChatMenuItems } = useSpawnMenuItems()
   const { workflowMenu, handleWorkflowSelect } = useOverviewWorkflowRun({
     connectionStatus: connection.status,
@@ -359,6 +456,32 @@ function FocusedChatPage({
       <Terminal size={18} color={terminalShown ? 'color1' : 'color12'} />
     </div>
   ) : null, [chat.canOpenTerminal, chat.openTerminal, terminalShown])
+  const moreMenu = useMemo(
+    () => (
+      <OverviewMoreMenu
+        variant="chat"
+        sessionActions={chat.menuActions}
+        onRefresh={reconnect}
+        reconnectMenuTitle={connection.status === 'live' ? 'Refresh' : 'Reconnect'}
+        reconnectMenuSubtitle={connection.status === 'live' ? 'Reload sessions' : 'Try connecting again'}
+      />
+    ),
+    [chat.menuActions, connection.status, reconnect],
+  )
+  const identityTop = Math.max(insets.top - chatIdentityHeight(!!chat.subtitle) - 4, 4)
+  const identity = useChatIdentity({
+    session,
+    launchId: sessionId,
+    menu: useMemo(() => ({ title: chat.title, sessionActions: chat.menuActions }), [chat.menuActions, chat.title]),
+    branchLabel: chat.subtitle,
+    onOpenDiff: chat.openDiff,
+    onOpenSession: openFocusedChat,
+    active,
+    top: frame.y + identityTop,
+    left: frame.x + insets.left,
+    width: frame.width - insets.left - insets.right,
+    bottom: lift,
+  })
   const composerSurface = useMemo(
     () => ({
       active,
@@ -376,29 +499,42 @@ function FocusedChatPage({
       restingLift: lift,
       sideInset: COMPOSER_SIDE_INSET,
       frameLeftInset: Math.max(frame.x + insets.left, sides.left) + readingMargin,
-      frameRightInset: Math.max(windowWidth - (frame.x + frame.width) + insets.right, sides.right) + readingMargin,
+      frameRightInset: windowWidth - (frame.x + frame.width) + composerRight,
       floatingTargetContent: terminalControl,
+      sendLeadingContent: moreMenu,
       workflowMenu,
       onWorkflowSelect: handleWorkflowSelect,
       onSubmit,
+      onSwipeBack: backChat,
+      onSwipeForward: forwardChat,
+      swipeBackWithContent: true,
     }),
-    [active, composerHost, connection.status, frame, handleWorkflowSelect, insets, lift, onSubmit, readingMargin, session, sessionId, sides, terminalControl, windowWidth, workflowMenu],
+    [active, backChat, composerHost, composerRight, connection.status, forwardChat, frame, handleWorkflowSelect, insets, lift, moreMenu, onSubmit, readingMargin, session, sessionId, sides, terminalControl, windowWidth, workflowMenu],
   )
   useSharedMobileComposerSurface('next', composerSurface)
+  // the system opens a hidden list only from the screen's outer few points, so a
+  // rightward swipe on the messages opens it too, as it goes back on a phone.
+  const listPan = useMemo(
+    () => onShowList && Gestures.pan({ activeOffsetX: [-Infinity, 20], failOffsetX: [-10, Infinity], failOffsetY: [-12, 12], maxPointers: 1, onStart: onShowList }),
+    [onShowList],
+  )
+  const listPanRef = useGesture(listPan)
 
   return (
     <div {...pageFrame} style={{ backgroundColor: ground, paddingLeft: insets.left, paddingRight: insets.right }}>
-      <Activity mode={terminalShown ? 'hidden' : 'visible'}>
-        <div {...feedFrame} style={{ left: insets.left, right: insets.right }}>
-          <FocusedChatFeed
-            session={session}
-            active={active && !terminalShown}
-            ground={ground}
-            composerHeight={composerOccupiedHeight + lift}
-            lift={lift}
-          />
-        </div>
-      </Activity>
+      {feedMounted ? (
+        <Activity mode={terminalShown ? 'hidden' : 'visible'}>
+          <div ref={listPanRef} {...feedFrame} style={{ left: insets.left, right: insets.right }}>
+            <FocusedChatFeed
+              session={session}
+              active={active && !terminalShown}
+              ground={ground}
+              composerHeight={composerOccupiedHeight + lift}
+              lift={lift}
+            />
+          </div>
+        </Activity>
+      ) : null}
       {terminalMounted ? (
         <Activity mode={terminalShown ? 'visible' : 'hidden'}>
           <FocusedChatTerminal
@@ -417,9 +553,11 @@ function FocusedChatPage({
           />
         </Activity>
       ) : null}
+      <ChatIdentityCapsule identity={identity} top={identityTop} left={insets.left} right={insets.right} />
+      {identity.card}
       <PortalHost
         name={composerHost}
-        style={{ ...overlayAbsoluteFill, left: Math.max(insets.left, sides.left) + readingMargin, right: Math.max(insets.right, sides.right) + readingMargin }}
+        style={{ ...overlayAbsoluteFill, left: Math.max(insets.left, sides.left) + readingMargin, right: composerRight }}
       />
       <SiblingSheetHost
         ref={chat.siblingSheetRef}
@@ -457,6 +595,7 @@ const FocusedChatFeed = memo(function FocusedChatFeed({
     (option: { label: string; index: number }) => void commands.answerSession(sessionId, option),
     [commands, sessionId],
   )
+  const onFork = useForkChat(session, openFocusedChat)
   const ownsConversation = conversation.conversationSessionId === sessionId
   return (
     <SessionFeed
@@ -469,6 +608,7 @@ const FocusedChatFeed = memo(function FocusedChatFeed({
       sessionLive={isLive(session) && session.state !== SESSION_STOPPING}
       sessionWorking={sessionStatus(session) === 'working'}
       onAnswer={onAnswer}
+      onFork={onFork}
       topInset={0}
       composerHeight={composerHeight}
       composerClearance={0}
@@ -488,5 +628,13 @@ const FocusedChatFeed = memo(function FocusedChatFeed({
 })
 
 const pageFrame = style(column, fill, { position: 'relative' })
-const columnFrame = style(column, cover)
+const dividerLine = style({
+  position: 'absolute',
+  top: 0,
+  bottom: 0,
+  zIndex: 30,
+  width: 'var(--hairline)',
+  backgroundColor: systemColor.separator,
+  pointerEvents: 'none',
+})
 const feedFrame = style(column, { position: 'absolute', top: 0, bottom: 0 })

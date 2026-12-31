@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::WorktreeConfig;
 use std::collections::VecDeque;
 
 const CHECKPOINT: &str = "worktree-prune-v2";
@@ -27,24 +28,31 @@ enum Unit {
 }
 
 impl Unit {
-    fn key(&self) -> String {
+    fn target(&self) -> (&'static str, Option<&Path>) {
         match self {
-            Self::Seed => "seed".into(),
-            Self::Roots => "roots".into(),
-            Self::Discover(path) => format!("discover:{}", path.display()),
-            Self::Repository(path) => format!("repository:{}", path.display()),
-            Self::Registry(path) => format!("registry:{}", path.display()),
-            Self::Tree(path) => format!("tree:{}", path.display()),
-            Self::Pending(_, path) => format!("pending:{}", path.display()),
-            Self::Root(path) => format!("root:{}", path.display()),
-            Self::Bin(path) => format!("bin:{}", path.display()),
-            Self::LooseRoot(path) => format!("loose-root:{}", path.display()),
-            Self::Entry(path) => format!("entry:{}", path.display()),
-            Self::CheckTree(path) => format!("check-tree:{}", path.display()),
-            Self::Unregistered(path) => format!("unregistered:{}", path.display()),
-            Self::Recovery(path) => format!("recovery:{}", path.display()),
-            Self::Refs(path) => format!("refs:{}", path.display()),
-            Self::Exit(path) => format!("exit:{}", path.display()),
+            Self::Seed => ("seed", None),
+            Self::Roots => ("roots", None),
+            Self::Discover(path) => ("discover", Some(path)),
+            Self::Repository(path) => ("repository", Some(path)),
+            Self::Registry(path) => ("registry", Some(path)),
+            Self::Tree(path) => ("tree", Some(path)),
+            Self::Pending(_, path) => ("pending", Some(path)),
+            Self::Root(path) => ("root", Some(path)),
+            Self::Bin(path) => ("bin", Some(path)),
+            Self::LooseRoot(path) => ("loose-root", Some(path)),
+            Self::Entry(path) => ("entry", Some(path)),
+            Self::CheckTree(path) => ("check-tree", Some(path)),
+            Self::Unregistered(path) => ("unregistered", Some(path)),
+            Self::Recovery(path) => ("recovery", Some(path)),
+            Self::Refs(path) => ("refs", Some(path)),
+            Self::Exit(path) => ("exit", Some(path)),
+        }
+    }
+
+    fn key(&self) -> String {
+        match self.target() {
+            (name, Some(path)) => format!("{name}:{}", path.display()),
+            (name, None) => name.into(),
         }
     }
 }
@@ -64,6 +72,8 @@ struct Checkpoint {
     queue: VecDeque<Work>,
     deferred: Vec<Work>,
     seen: HashSet<String>,
+    #[serde(skip)]
+    paused: Vec<PathBuf>,
 }
 
 impl Checkpoint {
@@ -104,25 +114,95 @@ impl Checkpoint {
         if !self.seen.insert(unit.key()) {
             return;
         }
-        let work = Work {
+        self.queue.push_back(Work {
             unit,
             attempts: 0,
             retry_at_ms: 0,
             resume_front: false,
-        };
-        let priority = unit_priority(&work.unit);
-        if priority < 2 {
-            // drain existing trash/archive bins before repo discovery so busy builders reclaim disk first.
-            let insert_at = self
-                .queue
-                .iter()
-                .position(|existing| unit_priority(&existing.unit) > priority)
-                .unwrap_or(self.queue.len());
-            self.queue.insert(insert_at, work);
-        } else {
-            self.queue.push_back(work);
+        });
+    }
+
+    fn prioritize(&mut self, config: &WorktreeConfig) {
+        // deadline sorting reads the entry. park both old and newly discovered work before that read.
+        if !self.paused.is_empty() {
+            self.queue.retain(|work| {
+                let (_, Some(path)) = work.unit.target() else {
+                    return true;
+                };
+                if !self.paused.iter().any(|root| path.starts_with(root)) {
+                    return true;
+                }
+                self.deferred.push(Work {
+                    resume_front: false,
+                    ..work.clone()
+                });
+                false
+            });
+        }
+        let queue = self.queue.make_contiguous();
+        queue.sort_by_key(|work| unit_priority(&work.unit));
+        // wait for all roots and bins before comparing recovery deadlines across volumes.
+        if !queue.first().is_some_and(|work| is_drain_unit(&work.unit)) {
+            return;
+        }
+        let drains = queue.partition_point(|work| is_drain_unit(&work.unit));
+        let now = now_ms();
+        let mut ordered: Vec<((u8, u64), Work)> = queue[..drains]
+            .iter()
+            .map(|work| (drain_deadline(&work.unit, config, now), work.clone()))
+            .collect();
+        ordered.sort_by_key(|(order, _)| *order);
+        // managed roots take turns, so one slow volume's backlog cannot hold back another's expired entries.
+        let mut turns = HashMap::<(u8, Option<PathBuf>), usize>::new();
+        let mut ordered: Vec<((u8, usize), Work)> = ordered
+            .into_iter()
+            .map(|((rank, _), work)| {
+                let turn = turns.entry((rank, drain_root(&work.unit))).or_default();
+                *turn += 1;
+                ((rank, *turn), work)
+            })
+            .collect();
+        ordered.sort_by_key(|(order, _)| *order);
+        for (slot, (_, work)) in queue.iter_mut().zip(ordered) {
+            *slot = work;
         }
     }
+}
+
+/// expired entries and check trees by age, then everything still in its retention window.
+fn drain_deadline(unit: &Unit, config: &WorktreeConfig, now: u64) -> (u8, u64) {
+    let path = match unit {
+        Unit::Entry(path) => path,
+        // discovery queues only expired check trees. a busy root always has expired entries, so a lower rank never drains.
+        Unit::CheckTree(path) => {
+            let retired_at = path_modified_ms(path).unwrap_or(0);
+            return (0, retired_at.saturating_add(config.trash_expire_ms()));
+        }
+        _ => return (2, u64::MAX),
+    };
+    let bin = path.parent().and_then(Path::file_name);
+    let retention = match bin.and_then(|name| name.to_str()) {
+        Some(".archive") => config.archive_expire_ms(),
+        Some(".trash") => config.trash_expire_ms(),
+        _ => return (2, u64::MAX),
+    };
+    if !plain_directory(path) {
+        return (2, u64::MAX);
+    }
+    let deadline = trash_marker(path).map_or(u64::MAX, |marker| {
+        marker.trashed_at_ms.saturating_add(retention)
+    });
+    (if deadline <= now { 0 } else { 2 }, deadline)
+}
+
+/// entries sit in `<root>/<bin>/<entry>`, check trees directly in `<root>`.
+fn drain_root(unit: &Unit) -> Option<PathBuf> {
+    let root = match unit {
+        Unit::Entry(path) => path.parent()?.parent(),
+        Unit::CheckTree(path) => path.parent(),
+        _ => None,
+    };
+    root.map(Path::to_path_buf)
 }
 
 #[derive(Serialize, Deserialize)]
@@ -135,6 +215,8 @@ struct Request {
     #[serde(default)]
     parallel: bool,
     budget_ms: u64,
+    #[serde(default)]
+    remote_refs_cache: Option<PathBuf>,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -258,7 +340,6 @@ pub(crate) fn run(
     all: bool,
     budget_secs: u64,
     scheduled: Option<ScheduledPass>,
-    drain_width: usize,
 ) -> Result<SweepReport> {
     if scheduled == Some(ScheduledPass::Discover)
         && let Err(error) = crate::execution_target::sweep()
@@ -266,14 +347,7 @@ pub(crate) fn run(
         eprintln!("execution target sweep: {error:#}");
     }
     let full = scheduled != Some(ScheduledPass::Resume);
-    run_mode(
-        apply,
-        all,
-        budget_secs,
-        full,
-        scheduled.is_none(),
-        drain_width,
-    )
+    run_mode(apply, all, budget_secs, full, scheduled.is_none())
 }
 
 fn run_mode(
@@ -282,7 +356,6 @@ fn run_mode(
     budget_secs: u64,
     full: bool,
     manual: bool,
-    drain_width: usize,
 ) -> Result<SweepReport> {
     let deadline = Instant::now() + Duration::from_secs(budget_secs);
     let path = checkpoint_path(apply, all)?;
@@ -308,6 +381,10 @@ fn run_mode(
         manual,
     };
     let mut state = load(&path)?;
+    let config = Config::load()?.worktree;
+    if !manual && let Ok(roots) = std::env::var("TM_PRUNE_PAUSED_ROOTS") {
+        state.paused = serde_json::from_str(&roots).context("invalid scheduled prune roots")?;
+    }
     state.start_pass(full, manual);
     if apply {
         let directory = crate::paths::state_dir()?.join("worktree-exit-releases");
@@ -340,17 +417,19 @@ fn run_mode(
             Err(error) => return Err(error.into()),
         }
     }
+    state.prioritize(&config);
     save(&path, &state)?;
     write_progress(&progress_file, &state, &mut progress, None);
     let directory = tempfile::tempdir_in(crate::home_layout::scratch_dir()?)?;
+    let remote_refs_cache = directory.path().join("remote-refs");
     let mut report = SweepReport::default();
-    let mut cleanup_remaining = Config::load()?.worktree.cleanup_batch_size;
+    let mut cleanup_remaining = config.cleanup_batch_size;
     loop {
-        // on a manual pass with budget left, resume entries that checkpointed partway through a large delete.
+        // with budget left, resume entries that checkpointed partway through a large delete: one
+        // quantum per pass cannot keep up with a volume archiving several large worktrees an hour.
         if state.queue.is_empty()
-            && manual
             && cleanup_remaining > 0
-            && !crate::windows::quiet_active()
+            && !crate::windows::quiet_held_or_starting()
             && deadline.saturating_duration_since(Instant::now()) >= MIN_SCHEDULED_DRAIN_BUDGET
         {
             let mut rest = Vec::new();
@@ -370,6 +449,7 @@ fn run_mode(
                 for item in resumed.into_iter().rev() {
                     state.queue.push_front(item);
                 }
+                state.prioritize(&config);
                 save(&path, &state)?;
             }
         }
@@ -384,7 +464,7 @@ fn run_mode(
             break;
         }
         // git status and fetch under a unit cost cores a measurement must not share.
-        if !manual && crate::windows::quiet_active() {
+        if !manual && crate::windows::quiet_held_or_starting() {
             break;
         }
         if state
@@ -399,33 +479,16 @@ fn run_mode(
                 .queue
                 .front()
                 .is_some_and(|work| is_drain_unit(&work.unit));
-        let width = if draining && cleanup_remaining > 0 {
-            drain_width
-        } else {
-            1
-        };
-        if width > 1 {
-            if let Some(front) = state.queue.front().map(|work| work.unit.clone()) {
-                write_progress(&progress_file, &state, &mut progress, Some(&front));
-            }
-            run_drain_batch(
-                &mut state,
-                &mut report,
-                &mut cleanup_remaining,
-                &path,
-                directory.path(),
-                width,
-                remaining,
-                apply,
-                all,
-                manual,
-            )?;
-            continue;
-        }
         let work = state.queue.front().cloned().expect("front checked");
         if draining {
             if cleanup_remaining == 0 {
                 state.queue.pop_front();
+                report.rows.push(ReleaseReport {
+                    path: work.unit.key(),
+                    worktree_id: None,
+                    action: ReleaseAction::Kept,
+                    detail: "deferred: this pass reached worktree.cleanup_batch_size".into(),
+                });
                 state.deferred.push(Work {
                     retry_at_ms: now_ms().saturating_add(30_000),
                     ..work
@@ -444,12 +507,16 @@ fn run_mode(
             manual,
             parallel: false,
             budget_ms: budget.as_millis().try_into()?,
+            remote_refs_cache: Some(remote_refs_cache.clone()),
         };
         phase(&work.unit.key());
         write_progress(&progress_file, &state, &mut progress, Some(&work.unit));
         let result = execute(directory.path(), &request, budget, false);
         state.queue.pop_front();
         absorb_unit_result(&mut state, &mut report, work, result);
+        if !is_drain_unit(&request.unit) {
+            state.prioritize(&config);
+        }
         // a killed worker may have persisted an archive-pending receipt; its retry uses that receipt, never a preview.
         save(&path, &state)?;
     }
@@ -475,25 +542,10 @@ fn is_drain_unit(unit: &Unit) -> bool {
 
 fn unit_priority(unit: &Unit) -> u8 {
     match unit {
-        Unit::Seed | Unit::Roots | Unit::Root(_) | Unit::Bin(_) => 0,
+        Unit::Seed | Unit::Roots | Unit::Root(_) | Unit::Bin(_) | Unit::Exit(_) => 0,
         Unit::Entry(_) | Unit::CheckTree(_) => 1,
         _ => 2,
     }
-}
-
-fn drain_device(unit: &Unit) -> Option<u64> {
-    use std::os::unix::fs::MetadataExt;
-    let path = match unit {
-        Unit::Entry(path) | Unit::CheckTree(path) => path,
-        _ => return None,
-    };
-    fs::symlink_metadata(path)
-        .ok()
-        .or_else(|| {
-            path.parent()
-                .and_then(|parent| fs::symlink_metadata(parent).ok())
-        })
-        .map(|meta| meta.dev())
 }
 
 fn scheduled_drain_budget_exhausted(manual: bool, unit: &Unit, remaining: Duration) -> bool {
@@ -517,25 +569,6 @@ fn step_delete_deadline_secs(request: &Request) -> Option<u64> {
         .saturating_sub(DRAIN_DELETE_HEADROOM_SECS)
         .max(5);
     Some(now_ms() / 1000 + margin)
-}
-
-/// one entry per device, because the deletion hook serializes a volume.
-fn pop_drain_batch(queue: &mut VecDeque<Work>, width: usize) -> Vec<Work> {
-    let mut batch = Vec::new();
-    let mut seen_devices = HashSet::new();
-    let mut index = 0;
-    while batch.len() < width && index < queue.len() {
-        let unit = &queue[index].unit;
-        if !is_drain_unit(unit) {
-            break;
-        }
-        if drain_device(unit).is_some_and(|device| !seen_devices.insert(device)) {
-            index += 1;
-            continue;
-        }
-        batch.push(queue.remove(index).expect("index checked"));
-    }
-    batch
 }
 
 fn absorb_unit_result(
@@ -576,100 +609,6 @@ fn absorb_unit_result(
             });
         }
     }
-}
-
-/// workers share the pass deadline and join in queue order; the checkpoint saves once after the batch.
-#[allow(clippy::too_many_arguments)]
-fn run_drain_batch(
-    state: &mut Checkpoint,
-    report: &mut SweepReport,
-    cleanup_remaining: &mut usize,
-    checkpoint: &Path,
-    directory: &Path,
-    width: usize,
-    remaining: Duration,
-    apply: bool,
-    all: bool,
-    manual: bool,
-) -> Result<()> {
-    let mut runnable = Vec::new();
-    for work in pop_drain_batch(&mut state.queue, width) {
-        if apply && is_drain_unit(&work.unit) {
-            if *cleanup_remaining == 0 {
-                state.deferred.push(Work {
-                    retry_at_ms: now_ms().saturating_add(30_000),
-                    ..work
-                });
-                continue;
-            }
-            *cleanup_remaining -= 1;
-        }
-        runnable.push(work);
-    }
-    if runnable.is_empty() {
-        return save(checkpoint, state);
-    }
-    struct Job {
-        work: Work,
-        request: Request,
-        budget: Duration,
-    }
-    let mut jobs = Vec::with_capacity(runnable.len());
-    for work in runnable {
-        let quantum = unit_quantum(&work);
-        let budget = remaining.min(quantum);
-        phase(&work.unit.key());
-        jobs.push(Job {
-            request: Request {
-                unit: work.unit.clone(),
-                apply,
-                all,
-                manual,
-                parallel: true,
-                budget_ms: budget.as_millis().try_into()?,
-            },
-            budget,
-            work,
-        });
-    }
-    let results: Vec<(Work, Result<Response>)> = if jobs.len() == 1 {
-        let job = jobs.pop().expect("one job");
-        vec![(
-            job.work,
-            execute(directory, &job.request, job.budget, false),
-        )]
-    } else {
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(jobs.len());
-            for (index, job) in jobs.into_iter().enumerate() {
-                let slot = directory.join(format!("slot-{index}"));
-                fs::create_dir_all(&slot)?;
-                let Job {
-                    work,
-                    request,
-                    budget,
-                } = job;
-                handles.push((
-                    work,
-                    scope.spawn(move || execute(&slot, &request, budget, false)),
-                ));
-            }
-            let mut out = Vec::with_capacity(handles.len());
-            for (work, handle) in handles {
-                out.push((
-                    work,
-                    handle
-                        .join()
-                        .unwrap_or_else(|_| Err(anyhow::anyhow!("drain worker panicked"))),
-                ));
-            }
-            Ok::<_, anyhow::Error>(out)
-        })?
-    };
-    for (work, result) in results {
-        absorb_unit_result(state, report, work, result);
-    }
-    save(checkpoint, state)
 }
 
 fn execute(directory: &Path, request: &Request, budget: Duration, raw: bool) -> Result<Response> {
@@ -753,6 +692,9 @@ pub(crate) fn step(input: &Path, output: &Path, raw: bool) -> Result<()> {
             true,
         )?;
         return write_response(output, &response);
+    }
+    if let Some(cache) = request.remote_refs_cache.clone() {
+        drift::set_scan_remote_refs_cache(cache);
     }
     report_phases_with(|message| eprintln!("worktree: {message}..."));
     let mut response = Response::default();
@@ -883,6 +825,7 @@ pub(crate) fn step(input: &Path, output: &Path, raw: bool) -> Result<()> {
             if is_disallowed_isolated_path(&path)
                 || is_primary_path(&path)
                 || matches!(fs::symlink_metadata(&path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+                || matches!(fs::symlink_metadata(path.join(".git")), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
             {
                 return write_response(output, &response);
             }
@@ -920,22 +863,12 @@ pub(crate) fn step(input: &Path, output: &Path, raw: bool) -> Result<()> {
             let Some(service) = open_for_path(&root)? else {
                 bail!("repository unavailable")
             };
-            let Some(managed) = service.find_managed_by_path(&path)? else {
-                return write_response(output, &response);
-            };
-            if managed.lifecycle != ManagedLifecycle::ArchivePending
-                || !(fs::symlink_metadata(&path).is_err()
-                    || open_for_path(&path).ok().flatten().is_none()
-                    || service.receipt_retired_at(&managed, &path))
-            {
-                return write_response(output, &response);
-            }
             let mut report = SweepReport::default();
             resume_stranded_retirements(
                 &service,
                 &LiveSessions::load()?,
                 &mut report,
-                vec![managed],
+                Some(&path),
                 request.apply,
             )?;
             if request.apply {
@@ -951,6 +884,9 @@ pub(crate) fn step(input: &Path, output: &Path, raw: bool) -> Result<()> {
         Unit::Root(root) => {
             if is_disallowed_isolated_path(&root) {
                 return write_response(output, &response);
+            }
+            if request.apply {
+                super::drop_stale_entry_fences(&root);
             }
             if request.all {
                 response.units.push(Unit::LooseRoot(root.clone()));
@@ -977,31 +913,27 @@ pub(crate) fn step(input: &Path, output: &Path, raw: bool) -> Result<()> {
                 }
             }
         }
-        Unit::Bin(directory) => match fs::read_dir(directory) {
-            Ok(entries) => {
-                let mut candidates = Vec::new();
-                for entry in entries {
-                    let entry = entry?;
-                    let name = entry.file_name();
-                    if name.to_string_lossy().starts_with('.') {
-                        continue;
-                    }
-                    let path = entry.path();
-                    if !plain_directory(&path) {
-                        continue;
-                    }
-                    let retired_at =
-                        trash_marker(&path).map_or(u64::MAX, |marker| marker.trashed_at_ms);
-                    candidates.push((retired_at, path));
-                }
-                candidates.sort();
-                for (_, path) in candidates {
-                    response.units.push(Unit::Entry(path));
-                }
+        Unit::Bin(directory) => {
+            if request.apply {
+                super::drop_stale_entry_fences(&directory);
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        },
+            match fs::read_dir(directory) {
+                Ok(entries) => {
+                    for entry in entries {
+                        let entry = entry?;
+                        let name = entry.file_name();
+                        if name.to_string_lossy().starts_with('.') {
+                            continue;
+                        }
+                        if entry.file_type()?.is_dir() {
+                            response.units.push(Unit::Entry(entry.path()));
+                        }
+                    }
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
         Unit::Entry(entry) => {
             if is_disallowed_isolated_path(&entry) {
                 return write_response(output, &response);
@@ -1027,7 +959,13 @@ pub(crate) fn step(input: &Path, output: &Path, raw: bool) -> Result<()> {
                 trash_expire_ms,
                 &pins,
                 &mut |command, lock| {
-                    run_retirement_command(command, lock, delete_deadline_secs, request.parallel)
+                    run_retirement_command(
+                        &entry,
+                        command,
+                        lock,
+                        delete_deadline_secs,
+                        request.parallel,
+                    )
                 },
             )?;
             response.rows = report.rows;
@@ -1140,6 +1078,7 @@ fn maintenance_entry(
         && retirement_capacity(crate::disk_cache::sampled_idle)(entry)
     {
         let output = run_retirement_command(
+            entry,
             archive_strip_command(entry, &[RETIRED_OUTPUT_DIR.to_string()]),
             &lock,
             delete_deadline_secs,
@@ -1151,10 +1090,12 @@ fn maintenance_entry(
 }
 
 fn expired_check_trees(root: &Path, now: u64, expire_ms: u64) -> Vec<PathBuf> {
-    retired_check_tree_candidates(root)
+    let mut candidates: Vec<(u64, PathBuf)> = retired_check_tree_candidates(root)
         .filter(|(_, retired_at)| now.saturating_sub(*retired_at) >= expire_ms)
-        .map(|(name, _)| root.join(name))
-        .collect()
+        .map(|(name, retired_at)| (retired_at, root.join(name)))
+        .collect();
+    candidates.sort();
+    candidates.into_iter().map(|(_, path)| path).collect()
 }
 
 /// check trees carry no marker or receipt, so the retired prefix plus the trash grace is the whole identity: anything renamed, young, pinned or not a plain directory stays. tests inject a stub for `delete`.
@@ -1243,14 +1184,17 @@ fn maintenance_check_tree(
         return Ok(report);
     }
     let display = entry.display().to_string();
-    let (action, detail) = match delete(trash_delete_command(entry), &lock) {
-        Ok(output) if output.status.success() || !entry.exists() => {
-            (ReleaseAction::Removed, "check tree; deleted".into())
+    let delete_command =
+        super::archive_strip_command(entry.parent().unwrap_or(entry), &[name.to_string()]);
+    let (action, detail) = match delete(delete_command, &lock) {
+        Ok(_) if !entry.exists() => (ReleaseAction::Removed, "check tree; deleted".into()),
+        Ok(output) => {
+            report.retry_cleanup = true;
+            (
+                ReleaseAction::Kept,
+                format!("check tree; background delete failed ({})", output.status),
+            )
         }
-        Ok(output) => (
-            ReleaseAction::Kept,
-            format!("check tree; background delete failed ({})", output.status),
-        ),
         Err(error) => {
             let deferred = is_cleanup_deferral(&error);
             report.rows.push(ReleaseReport {
@@ -1292,12 +1236,61 @@ mod tests {
                 manual: true,
                 parallel: false,
                 budget_ms: 1_000,
+                remote_refs_cache: None,
             };
             fs::write(&input, serde_json::to_vec(&request).unwrap()).unwrap();
             step(&input, &output, true).unwrap();
             let response: Response = serde_json::from_slice(&fs::read(&output).unwrap()).unwrap();
             assert!(response.units.is_empty() && response.rows.is_empty() && !response.retry);
         }
+    }
+
+    #[test]
+    fn expired_entries_and_check_trees_drain_by_age() {
+        let root = tempfile::tempdir().unwrap();
+        let entry = |name: &str, retired: u64| {
+            let path = root.path().join(name);
+            fs::create_dir_all(&path).unwrap();
+            let marker = serde_json::json!({
+                "version": TRASH_MARKER_VERSION, "original_path": "/tree",
+                "pid": 1, "trashed_at_ms": retired
+            });
+            fs::write(path.join(TRASH_MARKER_FILE), marker.to_string()).unwrap();
+            Unit::Entry(path)
+        };
+        let archive = entry("other/.archive/old", 2);
+        let trash = entry(".trash/later", 1);
+        let backlog = entry("other/.archive/next", 3);
+        let check_path = root.path().join(".tm-retired-check-tree-retry");
+        fs::create_dir(&check_path).unwrap();
+        fs::File::open(&check_path)
+            .unwrap()
+            .set_modified(std::time::UNIX_EPOCH)
+            .unwrap();
+        let check = Unit::CheckTree(check_path);
+        let mut state = Checkpoint::default();
+        state.enqueue(Unit::Discover(root.path().into()));
+        state.enqueue(entry(".archive/young", now_ms()));
+        state.enqueue(backlog.clone());
+        state.enqueue(trash.clone());
+        state.enqueue(archive.clone());
+        state.deferred.push(Work {
+            resume_front: true,
+            ..work(check.clone())
+        });
+        state.start_pass(false, false);
+        state.prioritize(&WorktreeConfig {
+            archive_expire_hours: Some(1),
+            trash_expire_hours: Some(2),
+            ..Default::default()
+        });
+        assert_eq!(state.queue[0].unit.key(), archive.key());
+        assert_eq!(state.queue[1].unit.key(), check.key());
+        // the other root's second entry expired earlier, but waits for its next turn.
+        assert_eq!(state.queue[2].unit.key(), backlog.key());
+        assert_eq!(state.queue[3].unit.key(), trash.key());
+        assert!(matches!(state.queue[4].unit, Unit::Entry(_)));
+        assert!(matches!(state.queue[5].unit, Unit::Discover(_)));
     }
 
     #[test]
@@ -1318,6 +1311,7 @@ mod tests {
 
             state.start_pass(true, false);
             state.start_pass(true, false);
+            state.prioritize(&WorktreeConfig::default());
             assert_eq!(state.queue.len(), 2);
             assert!(matches!(state.queue.pop_front().unwrap().unit, Unit::Seed));
             assert_eq!(state.queue.pop_front().unwrap().unit.key(), queued.key());
@@ -1361,35 +1355,15 @@ mod tests {
 
         {
             let root = tempfile::tempdir().unwrap();
-            let first = root.path().join("first");
-            let second = root.path().join("second");
-            fs::create_dir_all(&first).unwrap();
-            fs::create_dir_all(&second).unwrap();
-            let mut queue = VecDeque::from([
-                work(Unit::Entry(first.clone())),
-                work(Unit::Entry(second.clone())),
-                work(Unit::Tree(root.path().to_path_buf())),
-            ]);
-            let batch = pop_drain_batch(&mut queue, 4);
-            assert_eq!(batch.len(), 1);
-            assert_eq!(batch[0].unit.key(), Unit::Entry(first).key());
-            assert_eq!(queue.len(), 2);
-            assert_eq!(queue.front().unwrap().unit.key(), Unit::Entry(second).key());
-        }
-
-        {
-            let root = tempfile::tempdir().unwrap();
-            let old = root.path().join(".tm-retired-check-tree-old");
-            let young = root.path().join(".tm-retired-check-tree-young");
+            let old = root.path().join(".tm-retired-check-tree-z-old");
+            let young = root.path().join(".tm-retired-check-tree-a-young");
             let live = root.path().join("example-app-live-tree");
             fs::create_dir_all(&old).unwrap();
+            std::thread::sleep(Duration::from_millis(20));
             fs::create_dir_all(&young).unwrap();
             fs::create_dir_all(&live).unwrap();
-            let mut listed = expired_check_trees(root.path(), now_ms(), 0);
-            listed.sort();
-            let mut expected = vec![old, young];
-            expected.sort();
-            assert_eq!(listed, expected);
+            let listed = expired_check_trees(root.path(), now_ms(), 0);
+            assert_eq!(listed, vec![old, young]);
             assert!(expired_check_trees(root.path(), now_ms(), u64::MAX).is_empty());
         }
 
@@ -1421,6 +1395,35 @@ mod tests {
             let gone = root.path().join(".tm-retired-check-tree-gone");
             let report = maintenance_check_tree(&gone, true, 0, &pins, &mut unreachable).unwrap();
             assert!(report.rows.is_empty());
+
+            // check trees have no .tm-trash marker, so deletion uses --entries / entry strip rather than trash_delete_command; a zero exit that leaves the tree in place must stay Kept and retry.
+            let noop_tree = root.path().join(".tm-retired-check-tree-noop");
+            fs::create_dir_all(&noop_tree).unwrap();
+            let mut saw_entries_or_strip = false;
+            let mut noop = |cmd: Command, _: &crate::disk_cache::MaintenanceLock| {
+                let args: Vec<String> = cmd
+                    .get_args()
+                    .map(|arg| arg.to_string_lossy().into_owned())
+                    .collect();
+                saw_entries_or_strip = args
+                    .iter()
+                    .any(|arg| arg == "--entries" || arg == "tm-archive-strip");
+                Ok(std::process::Command::new("true").output().unwrap())
+            };
+            let report = maintenance_check_tree(&noop_tree, true, 0, &pins, &mut noop).unwrap();
+            assert!(saw_entries_or_strip);
+            assert!(report.retry_cleanup);
+            assert_eq!(report.rows[0].action, ReleaseAction::Kept);
+
+            let doomed = root.path().join(".tm-retired-check-tree-doomed");
+            fs::create_dir_all(doomed.join("tree")).unwrap();
+            let mut remove = |_: Command, _: &crate::disk_cache::MaintenanceLock| {
+                fs::remove_dir_all(&doomed).unwrap();
+                Ok(std::process::Command::new("true").output().unwrap())
+            };
+            let report = maintenance_check_tree(&doomed, true, 0, &pins, &mut remove).unwrap();
+            assert!(!report.retry_cleanup);
+            assert_eq!(report.rows[0].action, ReleaseAction::Removed);
         }
 
         {
@@ -1456,6 +1459,7 @@ mod tests {
                 manual: false,
                 parallel: false,
                 budget_ms: 120_000,
+                remote_refs_cache: None,
             };
             let now_secs = now_ms() / 1000;
             let deadline = step_delete_deadline_secs(&req).expect("scheduled deadline");
@@ -1466,22 +1470,6 @@ mod tests {
             };
             let manual_deadline = step_delete_deadline_secs(&manual_req).expect("manual deadline");
             assert!(manual_deadline >= now_secs + 109 && manual_deadline <= now_secs + 111);
-
-            let mut order = Checkpoint::default();
-            order.enqueue(Unit::Discover(PathBuf::from("/repo")));
-            order.enqueue(Unit::Repository(PathBuf::from("/repo")));
-            order.enqueue(entry.clone());
-            order.enqueue(Unit::Roots);
-            assert!(matches!(order.queue.pop_front().unwrap().unit, Unit::Roots));
-            assert_eq!(order.queue.pop_front().unwrap().unit.key(), entry.key());
-            assert!(matches!(
-                order.queue.pop_front().unwrap().unit,
-                Unit::Discover(_)
-            ));
-            assert!(matches!(
-                order.queue.pop_front().unwrap().unit,
-                Unit::Repository(_)
-            ));
         }
 
         {

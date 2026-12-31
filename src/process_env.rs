@@ -58,17 +58,6 @@ pub(crate) const CLAUDE_PARENT_IDENTITY_ENV: &[&str] = &[
     "CLAUDE_EFFORT",
 ];
 
-pub(crate) fn scrub_claude_parent_identity(command: &mut portable_pty::CommandBuilder) {
-    for key in CLAUDE_PARENT_IDENTITY_ENV {
-        command.env_remove(key);
-    }
-}
-
-/// roster hiding belongs to the wrapper's own record, never to the command it wraps. call after every child env overlay so none can restore the inherited flag.
-pub(crate) fn scrub_wrapper_roster_hidden(command: &mut portable_pty::CommandBuilder) {
-    command.env_remove(crate::session::ROSTER_HIDDEN_ENV);
-}
-
 /// mise's per-cwd shim directory. non-interactive children never run the `mise activate` hook, so without these shims first on PATH a repo's pinned toolchain (node, bun) resolves to something else. agents get them too, with their own binary resolved beforehand (see `resolve_harness_argv0`), since `codex` also has a shim.
 pub(crate) fn mise_shims_dir() -> Option<std::path::PathBuf> {
     std::env::var_os("HOME")
@@ -157,46 +146,68 @@ pub(crate) fn find_on_path(
         .find(|candidate| is_executable_file(candidate))
 }
 
-const DIRECT_NODE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const DIRECT_RUNTIME_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const WATCHER_DIRECT_RUNTIMES: &[(&str, &[&str])] = &[
+    ("node", &["-p", "process.execPath"]),
+    ("bun", &["-e", "console.log(process.execPath)"]),
+];
 
-/// insert the directory of the real `node` for `cwd` ahead of `shims_dir`, when the shims change what `node` resolves to. a `tm wait` watcher and its children inherit this PATH; mise's `node` shim re-execs itself instead of the runtime when a child swaps HOME, hanging the job, so node is resolved once here under the real HOME. only `node` and its siblings move; if the shims change nothing, or any probe fails, the paths come back unchanged.
-pub(crate) fn watcher_paths_with_direct_node(
+/// insert the directories of the real `node` and `bun` for `cwd` ahead of `shims_dir`, when the shims intercept them. a `tm wait` watcher and its children inherit this PATH; mise shims re-exec or re-download runtimes when a child swaps HOME, hanging or breaking the job, so each runtime is resolved once here under the real HOME.
+pub(crate) fn watcher_paths_with_direct_runtimes(
     cwd: &Path,
     shims_dir: &Path,
     paths: Vec<PathBuf>,
 ) -> Vec<PathBuf> {
-    watcher_paths_with_direct_node_timeout(cwd, shims_dir, paths, DIRECT_NODE_PROBE_TIMEOUT)
+    watcher_paths_with_direct_runtimes_timeout(cwd, shims_dir, paths, DIRECT_RUNTIME_PROBE_TIMEOUT)
 }
 
-fn watcher_paths_with_direct_node_timeout(
+fn watcher_paths_with_direct_runtimes_timeout(
     cwd: &Path,
     shims_dir: &Path,
     mut paths: Vec<PathBuf>,
     timeout: Duration,
 ) -> Vec<PathBuf> {
-    let Some(shim_index) = paths.iter().position(|dir| dir.as_path() == shims_dir) else {
+    let Some(mut shim_index) = paths.iter().position(|dir| dir.as_path() == shims_dir) else {
         return paths;
     };
     let Ok(full_path) = std::env::join_paths(paths.iter()) else {
         return paths;
     };
-    let Some(resolved) = probe_node_exec_path(cwd, &full_path, timeout) else {
-        return paths;
-    };
-    let Some(parent) = resolved.parent().map(Path::to_path_buf) else {
-        return paths;
-    };
-    if node_without_shims_matches(&paths, shims_dir, &resolved) {
-        return paths;
+    for &(runtime, args) in WATCHER_DIRECT_RUNTIMES {
+        if !is_executable_file(&shims_dir.join(runtime)) {
+            continue;
+        }
+        let Some(resolved) = probe_runtime_exec_path(runtime, args, cwd, &full_path, timeout)
+        else {
+            continue;
+        };
+        let Some(parent) = resolved.parent().map(Path::to_path_buf) else {
+            continue;
+        };
+        if parent == shims_dir || paths[..shim_index].contains(&parent) {
+            continue;
+        }
+        let mise_managed = shims_dir
+            .parent()
+            .is_some_and(|data_dir| resolved.starts_with(data_dir));
+        if !mise_managed && runtime_without_shims_matches(&paths, shims_dir, runtime, &resolved) {
+            continue;
+        }
+        paths.insert(shim_index, parent);
+        shim_index += 1;
     }
-    paths.insert(shim_index, parent);
     paths
 }
 
-fn probe_node_exec_path(cwd: &Path, path: &OsStr, timeout: Duration) -> Option<PathBuf> {
-    let mut child = std::process::Command::new("node")
-        .arg("-p")
-        .arg("process.execPath")
+fn probe_runtime_exec_path(
+    runtime: &str,
+    args: &[&str],
+    cwd: &Path,
+    path: &OsStr,
+    timeout: Duration,
+) -> Option<PathBuf> {
+    let mut child = std::process::Command::new(runtime)
+        .args(args)
         .current_dir(cwd)
         .env("PATH", path)
         .env(
@@ -307,11 +318,16 @@ fn collect_probe_stdout(child: &mut std::process::Child, _deadline: Instant) -> 
     Some(collected)
 }
 
-fn node_without_shims_matches(paths: &[PathBuf], shims_dir: &Path, resolved: &Path) -> bool {
+fn runtime_without_shims_matches(
+    paths: &[PathBuf],
+    shims_dir: &Path,
+    runtime: &str,
+    resolved: &Path,
+) -> bool {
     let bare = paths
         .iter()
         .filter(|dir| dir.as_path() != shims_dir)
-        .map(|dir| dir.join("node"))
+        .map(|dir| dir.join(runtime))
         .find(|candidate| is_executable_file(candidate));
     let Some(bare) = bare else {
         return false;
@@ -428,16 +444,32 @@ impl TransferredWindows {
     }
 }
 
+/// a handoff passes what the old run left running to its successor, so a
+/// process belongs to the heir of the session its environment names.
+#[derive(Default)]
+struct Heirs(std::collections::HashMap<String, String>);
+
+impl Heirs {
+    fn own(&mut self, pid: u32, session_id: &str) -> bool {
+        let Some(named) = process_claimed_session(pid) else {
+            return false;
+        };
+        let heir = self
+            .0
+            .entry(named.clone())
+            .or_insert_with(|| crate::succession::process_heir(&named));
+        heir == session_id && process_names_session(pid, &named)
+    }
+}
+
 pub fn session_owned_pids(session_id: &str) -> Vec<u32> {
-    let Some(machine_id) = expected_machine_id(session_id) else {
-        return Vec::new();
-    };
+    let mut heirs = Heirs::default();
     let mut transferred = TransferredWindows(None);
     same_user_pids()
         .unwrap_or_default()
         .into_iter()
         .filter(|pid| {
-            process_is_owned_by_session_on_machine(*pid, session_id, machine_id.as_deref())
+            heirs.own(*pid, session_id)
                 && crate::session::pid_is_live(*pid)
                 && !transferred.holds(*pid)
         })
@@ -445,14 +477,15 @@ pub fn session_owned_pids(session_id: &str) -> Vec<u32> {
 }
 
 pub fn session_has_live_process(session_id: &str) -> bool {
-    let Some(machine_id) = expected_machine_id(session_id) else {
+    if expected_machine_id(session_id).is_none() {
         return true;
-    };
+    }
+    let mut heirs = Heirs::default();
     let mut transferred = TransferredWindows(None);
     same_user_pids()
         .map(|pids| {
             pids.into_iter().any(|pid| {
-                process_is_owned_by_session_on_machine(pid, session_id, machine_id.as_deref())
+                heirs.own(pid, session_id)
                     && crate::session::pid_is_live(pid)
                     && !transferred.holds(pid)
             })
@@ -461,6 +494,11 @@ pub fn session_has_live_process(session_id: &str) -> bool {
 }
 
 pub fn process_is_owned_by_session(pid: u32, session_id: &str) -> bool {
+    Heirs::default().own(pid, session_id)
+}
+
+/// the exact run a process was started by, whoever owns it since.
+pub(crate) fn process_names_session(pid: u32, session_id: &str) -> bool {
     let Some(machine_id) = expected_machine_id(session_id) else {
         return false;
     };
@@ -469,10 +507,59 @@ pub fn process_is_owned_by_session(pid: u32, session_id: &str) -> bool {
 
 /// one environment value of a live process, for resource attribution. dead pids, unreadable environments and missing keys all mean "unattributed", never an error.
 pub(crate) fn process_env_value(pid: u32, key: &[u8]) -> Option<String> {
-    let environment = process_environment(pid).ok()?;
-    environment_value(&environment, key)
-        .and_then(|value| std::str::from_utf8(value).ok())
-        .map(str::to_string)
+    let [value] = process_env_values(pid, [key])?;
+    value
+}
+
+/// read several environment values of a live process in a single kernel read, avoiding repeated `KERN_PROCARGS2` / `/proc/<pid>/environ` fetches and allocations.
+pub(crate) fn process_env_values<const N: usize>(
+    pid: u32,
+    keys: [&[u8]; N],
+) -> Option<[Option<String>; N]> {
+    #[cfg(target_os = "macos")]
+    {
+        with_macos_procargs2(pid, |buffer| {
+            let env = macos_procargs_env_iter(buffer)?;
+            Ok(extract_env_values(env, keys))
+        })
+        .ok()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let bytes = process_environment(pid).ok()?;
+        Some(extract_env_values(linux_proc_entries(&bytes), keys))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (pid, keys);
+        None
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn extract_env_values<'a, const N: usize>(
+    entries: impl Iterator<Item = &'a [u8]>,
+    keys: [&[u8]; N],
+) -> [Option<String>; N] {
+    let mut values: [Option<String>; N] = std::array::from_fn(|_| None);
+    let mut remaining = N;
+    if remaining == 0 {
+        return values;
+    }
+    for entry in entries {
+        for (slot, key) in values.iter_mut().zip(keys.iter()) {
+            if slot.is_none()
+                && let Some(raw) = entry_value(entry, key)
+            {
+                *slot = std::str::from_utf8(raw).ok().map(str::to_string);
+                remaining -= 1;
+                if remaining == 0 {
+                    return values;
+                }
+            }
+        }
+    }
+    values
 }
 
 /// the session a process claims via `TM_SESSION`, without the machine and lifetime checks of [`process_is_owned_by_session`]: a stale marker only protects, never authorizes a kill, since every kill revalidates through the strict path.
@@ -492,55 +579,100 @@ pub(crate) struct ProcessMarkers {
 }
 
 pub(crate) fn process_markers(pid: u32) -> Option<ProcessMarkers> {
-    #[cfg(target_os = "macos")]
-    let command = process_command_line(pid).ok()?;
-    #[cfg(target_os = "macos")]
-    let environment = command.environment;
-    #[cfg(not(target_os = "macos"))]
-    let environment = process_environment(pid).ok()?;
-    let text = |key: &[u8]| {
-        environment_value(&environment, key)
-            .and_then(|value| std::str::from_utf8(value).ok())
-            .map(str::to_string)
-    };
     let state_dir = crate::paths::state_dir().ok();
-    let markers = ProcessMarkers {
-        session: text(b"TM_SESSION"),
-        machine: text(PROCESS_MACHINE_ENV.as_bytes()),
-        independent: environment_value(&environment, PROCESS_LIFETIME_ENV.as_bytes())
-            == Some(PROCESS_LIFETIME_INDEPENDENT.as_bytes()),
-        user_owned: environment_value(&environment, b"USER_OWNED_DO_NOT_KILL")
-            .is_some_and(|value| !value.is_empty() && value != b"0"),
-        test_app: false,
-        same_state_dir: state_dir_matches(
-            environment_value(&environment, b"TM_HOME"),
-            state_dir.as_deref(),
-        ),
-        ssh_client: text(b"SSH_CLIENT")
-            .and_then(|value| value.split_whitespace().next().map(str::to_string)),
-    };
     #[cfg(target_os = "macos")]
-    if markers.session.is_none()
-        && !markers.independent
-        && !markers.user_owned
-        && let Some([session, machine, home]) =
-            test_app_owner(&command.executable, &command.arguments)
-        && state_dir_matches(Some(home.as_bytes()), state_dir.as_deref())
-        && crate::machine::this_machine_id().as_deref() == Some(machine.as_str())
     {
-        return Some(ProcessMarkers {
-            session: Some(session),
-            machine: Some(machine),
-            same_state_dir: true,
-            test_app: true,
-            ..markers
-        });
+        with_macos_procargs2(pid, |buffer| {
+            let mut env = macos_procargs_env_iter(buffer)?.peekable();
+            let has_env = env.peek().is_some();
+            let markers = markers_from_env_iter(env, state_dir.as_deref());
+            if markers.session.is_none()
+                && !markers.independent
+                && !markers.user_owned
+                && let Ok((executable, arguments)) = parse_macos_procargs_head(buffer)
+                && let Some([session, machine, home]) = test_app_owner(executable, &arguments)
+                && state_dir_matches(Some(home.as_bytes()), state_dir.as_deref())
+                && crate::machine::this_machine_id().as_deref() == Some(machine.as_str())
+            {
+                return Ok(Some(ProcessMarkers {
+                    session: Some(session),
+                    machine: Some(machine),
+                    same_state_dir: true,
+                    test_app: true,
+                    ..markers
+                }));
+            }
+            Ok(has_env.then_some(markers))
+        })
+        .ok()
+        .flatten()
     }
-    (!environment.is_empty()).then_some(markers)
+    #[cfg(target_os = "linux")]
+    {
+        let environment = process_environment(pid).ok()?;
+        let mut env = linux_proc_entries(&environment).peekable();
+        let has_env = env.peek().is_some();
+        let markers = markers_from_env_iter(env, state_dir.as_deref());
+        has_env.then_some(markers)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (pid, state_dir);
+        None
+    }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn markers_from_env_iter<'a>(
+    entries: impl Iterator<Item = &'a [u8]>,
+    state_dir: Option<&Path>,
+) -> ProcessMarkers {
+    let mut session = None;
+    let mut machine = None;
+    let mut independent = false;
+    let mut user_owned = false;
+    let mut tm_home = None;
+    let mut ssh_client = None;
+    for entry in entries {
+        if session.is_none()
+            && let Some(value) = entry_value(entry, b"TM_SESSION")
+        {
+            session = std::str::from_utf8(value).ok().map(str::to_string);
+        } else if machine.is_none()
+            && let Some(value) = entry_value(entry, PROCESS_MACHINE_ENV.as_bytes())
+        {
+            machine = std::str::from_utf8(value).ok().map(str::to_string);
+        } else if !independent
+            && let Some(value) = entry_value(entry, PROCESS_LIFETIME_ENV.as_bytes())
+        {
+            independent = value == PROCESS_LIFETIME_INDEPENDENT.as_bytes();
+        } else if !user_owned && let Some(value) = entry_value(entry, b"USER_OWNED_DO_NOT_KILL") {
+            user_owned = !value.is_empty() && value != b"0";
+        } else if tm_home.is_none()
+            && let Some(value) = entry_value(entry, b"TM_HOME")
+        {
+            tm_home = Some(value);
+        } else if ssh_client.is_none()
+            && let Some(value) = entry_value(entry, b"SSH_CLIENT")
+        {
+            ssh_client = std::str::from_utf8(value)
+                .ok()
+                .and_then(|value| value.split_whitespace().next().map(str::to_string));
+        }
+    }
+    ProcessMarkers {
+        session,
+        machine,
+        independent,
+        user_owned,
+        test_app: false,
+        same_state_dir: state_dir_matches(tm_home, state_dir),
+        ssh_client,
+    }
 }
 
 #[cfg(target_os = "macos")]
-fn test_app_owner(executable: &[u8], arguments: &[Vec<u8>]) -> Option<[String; 3]> {
+fn test_app_owner(executable: &[u8], arguments: &[&[u8]]) -> Option<[String; 3]> {
     use std::os::unix::ffi::OsStrExt;
 
     let [_, flag, payload, ..] = arguments else {
@@ -568,7 +700,18 @@ pub(crate) fn markers_owner<'a>(
     markers: &'a ProcessMarkers,
     this_machine: Option<&str>,
 ) -> Option<&'a str> {
-    if markers.independent || markers.user_owned || !markers.same_state_dir {
+    if markers.independent {
+        return None;
+    }
+    markers_session(markers, this_machine)
+}
+
+/// the session that started a process, even when an independent lifetime keeps the process past it.
+pub(crate) fn markers_session<'a>(
+    markers: &'a ProcessMarkers,
+    this_machine: Option<&str>,
+) -> Option<&'a str> {
+    if markers.user_owned || !markers.same_state_dir {
         return None;
     }
     let session = markers.session.as_deref()?;
@@ -580,7 +723,7 @@ pub(crate) fn markers_owner<'a>(
 
 /// a session's recorded PTY leader is still that process, so signalling the recorded pid is safe. two independent proofs, because XNU withholds the environment of a code-signing-restricted target (an Apple platform binary such as `/bin/sleep` on macOS 15) from unentitled callers. `proven_wrapper` is the surviving proof: `tm _session` forked this process and recorded its pid, argv and the parent link stay readable, and a recycled pid cannot become the child of the live wrapper that recorded it.
 pub fn process_is_session_leader(pid: u32, session_id: &str, proven_wrapper: Option<u32>) -> bool {
-    process_is_owned_by_session(pid, session_id)
+    process_names_session(pid, session_id)
         || proven_wrapper.is_some_and(|wrapper| {
             crate::session::pid_is_live(pid)
                 && (pid == wrapper || crate::session::pid_parent(pid) == Some(wrapper))
@@ -607,8 +750,13 @@ pub fn process_is_session_wrapper(pid: u32) -> bool {
 }
 
 fn is_session_executable(path: &std::path::Path) -> bool {
-    path.file_name()
-        .is_some_and(|name| name == crate::paths::BINARY_NAME || name == "tm-agent")
+    path.file_name().is_some_and(|name| {
+        name == crate::paths::BINARY_NAME
+            || name == "tm-agent"
+            || std::env::current_exe()
+                .ok()
+                .is_some_and(|exe| exe.file_name() == Some(name))
+    })
 }
 
 fn arguments_are_session_wrapper(arguments: &[Vec<u8>]) -> bool {
@@ -689,32 +837,50 @@ fn process_is_owned_by_session_on_machine(
     session_id: &str,
     machine_id: Option<&str>,
 ) -> bool {
+    let state_dir = crate::paths::state_dir().ok();
+    #[cfg(target_os = "macos")]
+    {
+        with_macos_procargs2(pid, |buffer| {
+            let env: Vec<&[u8]> = macos_procargs_env_iter(buffer)?.collect();
+            Ok(
+                environment_is_owned_by_session(&env, session_id, machine_id)
+                    && state_dir_matches(environment_value(&env, b"TM_HOME"), state_dir.as_deref()),
+            )
+        })
+        .unwrap_or(false)
+    }
     #[cfg(target_os = "linux")]
-    let Ok(bytes) = std::fs::read(format!("/proc/{pid}/environ")) else {
-        return false;
-    };
-    #[cfg(target_os = "linux")]
-    let environment: Vec<_> = linux_proc_entries(&bytes).collect();
-    #[cfg(not(target_os = "linux"))]
-    let Ok(environment) = process_environment(pid) else {
-        return false;
-    };
-    environment_is_owned_by_session(&environment, session_id, machine_id)
-        && state_dir_matches(
-            environment_value(&environment, b"TM_HOME"),
-            crate::paths::state_dir().ok().as_deref(),
-        )
+    {
+        let Ok(environment) = process_environment(pid) else {
+            return false;
+        };
+        let environment: Vec<_> = linux_proc_entries(&environment).collect();
+        environment_is_owned_by_session(&environment, session_id, machine_id)
+            && state_dir_matches(
+                environment_value(&environment, b"TM_HOME"),
+                state_dir.as_deref(),
+            )
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (pid, session_id, machine_id, state_dir);
+        false
+    }
 }
 
 /// a process's argv as reported by the kernel. macOS may withhold a foreign process's environment while still returning argv, so identity that must stay observable belongs in argv.
 #[cfg(target_os = "macos")]
 pub(crate) fn process_arguments(pid: u32) -> io::Result<Vec<Vec<u8>>> {
-    Ok(process_command_line(pid)?.arguments)
+    with_macos_procargs2(pid, |buffer| {
+        let (_, arguments) = parse_macos_procargs_head(buffer)?;
+        Ok(arguments.into_iter().map(<[u8]>::to_vec).collect())
+    })
 }
 
 #[cfg(target_os = "linux")]
 pub(crate) fn process_arguments(pid: u32) -> io::Result<Vec<Vec<u8>>> {
-    read_linux_proc_entries(pid, "cmdline")
+    let bytes = std::fs::read(format!("/proc/{pid}/cmdline"))?;
+    Ok(linux_proc_entries(&bytes).map(<[u8]>::to_vec).collect())
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -790,13 +956,13 @@ fn state_dir_matches(theirs_env: Option<&[u8]>, ours: Option<&std::path::Path>) 
 }
 
 fn environment_value<'a>(environment: &'a [impl AsRef<[u8]>], key: &[u8]) -> Option<&'a [u8]> {
-    environment.iter().find_map(|entry| {
-        let entry = entry.as_ref();
-        let split = entry.iter().position(|byte| *byte == b'=')?;
-        let (entry_key, value) = entry.split_at(split);
-        let value = value.get(1..)?;
-        (entry_key == key).then_some(value)
-    })
+    environment
+        .iter()
+        .find_map(|entry| entry_value(entry.as_ref(), key))
+}
+
+fn entry_value<'a>(entry: &'a [u8], key: &[u8]) -> Option<&'a [u8]> {
+    entry.strip_prefix(key)?.strip_prefix(b"=")
 }
 
 #[cfg(target_os = "macos")]
@@ -815,6 +981,36 @@ pub(crate) fn rusage(pid: u32) -> io::Result<libc::rusage_info_v2> {
         return Err(io::Error::last_os_error());
     }
     Ok(unsafe { info.assume_init() })
+}
+
+/// ratio of the kernel's CPU clock ticks to nanoseconds.
+#[cfg(target_os = "macos")]
+pub(crate) fn ticks_per_ns() -> Option<f64> {
+    #[repr(C)]
+    struct Timebase {
+        numer: u32,
+        denom: u32,
+    }
+    unsafe extern "C" {
+        fn mach_timebase_info(info: *mut Timebase) -> libc::c_int;
+    }
+    let mut timebase = Timebase { numer: 0, denom: 0 };
+    // safety: the kernel writes the platform's clock conversion ratio.
+    let status = unsafe { mach_timebase_info(&mut timebase) };
+    (status == 0 && timebase.numer != 0 && timebase.denom != 0)
+        .then_some(f64::from(timebase.denom) / f64::from(timebase.numer))
+}
+
+/// own CPU plus that of reaped children, in centiseconds.
+#[cfg(target_os = "macos")]
+pub(crate) fn tree_cpu_cs(pid: u32) -> Option<u64> {
+    let info = rusage(pid).ok()?;
+    let ticks = info
+        .ri_user_time
+        .saturating_add(info.ri_system_time)
+        .saturating_add(info.ri_child_user_time)
+        .saturating_add(info.ri_child_system_time);
+    Some((ticks as f64 / ticks_per_ns()? / 10_000_000.0) as u64)
 }
 
 // proc_info list types from <sys/proc_info.h>; libc does not export them.
@@ -869,34 +1065,50 @@ fn list_pids(kind: u32, info: u32) -> io::Result<Vec<u32>> {
     }
 }
 
-#[cfg(target_os = "macos")]
-fn process_environment(pid: u32) -> io::Result<Vec<Vec<u8>>> {
-    Ok(process_command_line(pid)?.environment)
-}
-
-#[cfg(target_os = "macos")]
+#[cfg(all(test, target_os = "macos"))]
 struct CommandLine {
     executable: Vec<u8>,
     arguments: Vec<Vec<u8>>,
     environment: Vec<Vec<u8>>,
 }
 
+/// macOS `KERN_PROCARGS2` returns `KERN_ARGMAX` (~1 MiB) per call; pooling scratch buffers eliminates per-call large malloc/free cycles and `_xzm_fork_lock_wait` contention across concurrent process scans.
 #[cfg(target_os = "macos")]
-fn process_command_line(pid: u32) -> io::Result<CommandLine> {
+static PROCARGS2_SCRATCH: std::sync::Mutex<Vec<Vec<u8>>> = std::sync::Mutex::new(Vec::new());
+#[cfg(target_os = "macos")]
+const PROCARGS2_SCRATCH_MAX_KEEP: usize = 4 * 1024 * 1024;
+#[cfg(target_os = "macos")]
+const PROCARGS2_SCRATCH_MAX_POOLED: usize = 4;
+
+#[cfg(target_os = "macos")]
+fn with_macos_procargs2<T>(pid: u32, parse: impl FnOnce(&[u8]) -> io::Result<T>) -> io::Result<T> {
     // XNU omits environment variables for code-signing-restricted targets unless the caller has a private entitlement; ownership is only established when the marker is present in the returned data.
     let raw_pid = pid;
     let pid = i32::try_from(pid)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "pid exceeds pid_t"))?;
+    let mut buffer = {
+        let mut guard = PROCARGS2_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+        guard.pop().unwrap_or_default()
+    };
     // KERN_PROCARGS2 is a size-then-fetch pair whose region is rewritten while the target execs, so a fetch in that window returns EIO for a healthy process. retry with backoff to span the microsecond-wide window, because callers treat "unreadable" as a real answer.
-    for attempt in 0..5 {
-        match read_procargs2(pid) {
-            Ok(buffer) => return parse_macos_procargs(&buffer),
-            Err(error) if attempt < 4 && procargs2_retryable(raw_pid, &error) => {}
-            Err(error) => return Err(error),
+    let result = (|| {
+        for attempt in 0..5 {
+            match read_procargs2_into(pid, &mut buffer) {
+                Ok(written) => return parse(&buffer[..written]),
+                Err(error) if attempt < 4 && procargs2_retryable(raw_pid, &error) => {}
+                Err(error) => return Err(error),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2 << attempt));
         }
-        std::thread::sleep(std::time::Duration::from_millis(2 << attempt));
+        unreachable!("the final procargs2 attempt returns its error")
+    })();
+    if buffer.capacity() > 0 && buffer.capacity() <= PROCARGS2_SCRATCH_MAX_KEEP {
+        let mut guard = PROCARGS2_SCRATCH.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() < PROCARGS2_SCRATCH_MAX_POOLED {
+            guard.push(buffer);
+        }
     }
-    unreachable!("the final procargs2 attempt returns its error")
+    result
 }
 
 #[cfg(target_os = "macos")]
@@ -918,7 +1130,7 @@ fn bsdinfo_allows_procargs_retry(info: &libc::proc_bsdinfo, effective_uid: u32) 
 }
 
 #[cfg(target_os = "macos")]
-fn read_procargs2(pid: i32) -> io::Result<Vec<u8>> {
+fn read_procargs2_into(pid: i32, buffer: &mut Vec<u8>) -> io::Result<usize> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
     let mut size = 0usize;
     let rc = unsafe {
@@ -934,14 +1146,17 @@ fn read_procargs2(pid: i32) -> io::Result<Vec<u8>> {
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
-    size = size.saturating_add(4096);
-    let mut buffer = vec![0u8; size];
+    let needed = size.saturating_add(4096);
+    if buffer.len() < needed {
+        buffer.resize(needed, 0);
+    }
+    let mut written = buffer.len();
     let rc = unsafe {
         libc::sysctl(
             mib.as_mut_ptr(),
             mib.len() as u32,
             buffer.as_mut_ptr().cast(),
-            &mut size,
+            &mut written,
             std::ptr::null_mut(),
             0,
         )
@@ -949,12 +1164,48 @@ fn read_procargs2(pid: i32) -> io::Result<Vec<u8>> {
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
-    buffer.truncate(size);
-    Ok(buffer)
+    Ok(written)
 }
 
 #[cfg(target_os = "macos")]
-fn parse_macos_procargs(buffer: &[u8]) -> io::Result<CommandLine> {
+fn macos_procargs_env_offset(buffer: &[u8]) -> io::Result<usize> {
+    let argc_bytes: [u8; std::mem::size_of::<i32>()] = buffer
+        .get(..std::mem::size_of::<i32>())
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing argc"))?;
+    let argc = i32::from_ne_bytes(argc_bytes);
+    if argc < 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "negative argc"));
+    }
+    let mut offset = std::mem::size_of::<i32>();
+    skip_c_string(buffer, &mut offset)?;
+    skip_nuls(buffer, &mut offset);
+    for _ in 0..argc {
+        skip_c_string(buffer, &mut offset)?;
+    }
+    Ok(offset)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_procargs_env_iter(buffer: &[u8]) -> io::Result<impl Iterator<Item = &[u8]>> {
+    let mut offset = macos_procargs_env_offset(buffer)?;
+    Ok(std::iter::from_fn(move || {
+        while offset < buffer.len() && buffer[offset] == 0 {
+            offset += 1;
+        }
+        if offset >= buffer.len() {
+            return None;
+        }
+        let start = offset;
+        skip_c_string(buffer, &mut offset).ok()?;
+        let entry = &buffer[start..offset - 1];
+        skip_nuls(buffer, &mut offset);
+        Some(entry)
+    }))
+}
+
+#[cfg(target_os = "macos")]
+fn parse_macos_procargs_head(buffer: &[u8]) -> io::Result<(&[u8], Vec<&[u8]>)> {
     let argc_bytes: [u8; std::mem::size_of::<i32>()] = buffer
         .get(..std::mem::size_of::<i32>())
         .and_then(|bytes| bytes.try_into().ok())
@@ -967,29 +1218,26 @@ fn parse_macos_procargs(buffer: &[u8]) -> io::Result<CommandLine> {
     let mut offset = std::mem::size_of::<i32>();
     let executable_start = offset;
     skip_c_string(buffer, &mut offset)?;
-    let executable = buffer[executable_start..offset - 1].to_vec();
+    let executable = &buffer[executable_start..offset - 1];
     skip_nuls(buffer, &mut offset);
-    let mut arguments = Vec::new();
+    let mut arguments = Vec::with_capacity(argc as usize);
     for _ in 0..argc {
         let start = offset;
         skip_c_string(buffer, &mut offset)?;
-        arguments.push(buffer[start..offset - 1].to_vec());
+        arguments.push(&buffer[start..offset - 1]);
     }
+    Ok((executable, arguments))
+}
 
-    let mut environment = Vec::new();
-    while offset < buffer.len() {
-        if buffer[offset] == 0 {
-            offset += 1;
-            continue;
-        }
-        let start = offset;
-        skip_c_string(buffer, &mut offset)?;
-        environment.push(buffer[start..offset - 1].to_vec());
-        skip_nuls(buffer, &mut offset);
-    }
+#[cfg(all(test, target_os = "macos"))]
+fn parse_macos_procargs(buffer: &[u8]) -> io::Result<CommandLine> {
+    let (executable, arguments) = parse_macos_procargs_head(buffer)?;
+    let environment = macos_procargs_env_iter(buffer)?
+        .map(<[u8]>::to_vec)
+        .collect();
     Ok(CommandLine {
-        executable,
-        arguments,
+        executable: executable.to_vec(),
+        arguments: arguments.into_iter().map(<[u8]>::to_vec).collect(),
         environment,
     })
 }
@@ -1069,21 +1317,22 @@ pub(crate) fn read_linux_proc_text(pid: u32, file: &str, buffer: &mut String) ->
 }
 
 #[cfg(target_os = "linux")]
-fn process_environment(pid: u32) -> io::Result<Vec<Vec<u8>>> {
-    read_linux_proc_entries(pid, "environ")
+fn process_environment(pid: u32) -> io::Result<Vec<u8>> {
+    std::fs::read(format!("/proc/{pid}/environ"))
 }
 
 #[cfg(target_os = "linux")]
-fn read_linux_proc_entries(pid: u32, file: &str) -> io::Result<Vec<Vec<u8>>> {
-    let bytes = std::fs::read(format!("/proc/{pid}/{file}"))?;
-    Ok(linux_proc_entries(&bytes).map(<[u8]>::to_vec).collect())
-}
-
-#[cfg(target_os = "linux")]
-fn linux_proc_entries(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
-    bytes
-        .split(|byte| *byte == 0)
-        .filter(|entry| !entry.is_empty())
+fn linux_proc_entries(mut bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    std::iter::from_fn(move || {
+        if bytes.is_empty() {
+            return None;
+        }
+        // use the standard library's nul search and retain a final unterminated procfs field.
+        let entry = std::ffi::CStr::from_bytes_until_nul(bytes).map_or(bytes, |s| s.to_bytes());
+        bytes = bytes.get(entry.len() + 1..).unwrap_or_default();
+        Some(entry)
+    })
+    .filter(|entry| !entry.is_empty())
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -1168,6 +1417,14 @@ mod tests {
             "ab-target",
             None
         ));
+        let extracted = extract_env_values(
+            macos_procargs_env_iter(&buffer).expect("env iter"),
+            [b"TM_SESSION", b"PATH", b"MISSING"],
+        );
+        assert_eq!(
+            extracted,
+            [Some("ab-other".to_string()), Some("/bin".to_string()), None,]
+        );
     }
 
     #[test]
@@ -1185,5 +1442,66 @@ mod tests {
             session_started_at_ms - MAX_WRAPPER_STARTUP_MS - 1,
             session_started_at_ms,
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn watcher_paths_unwraps_both_node_and_bun_shims_ahead_of_shims() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mise_data = dir.path().join("mise");
+        let shims = mise_data.join("shims");
+        let node_dir = mise_data.join("installs/node/22/bin");
+        let bun_dir = mise_data.join("installs/bun/1.5.0/bin");
+        for d in [&shims, &node_dir, &bun_dir] {
+            std::fs::create_dir_all(d).expect("mkdir");
+        }
+        let write_exec = |path: &Path, body: &str| {
+            std::fs::write(path, body).expect("write");
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        };
+        let real_node = node_dir.join("node");
+        let real_bun = bun_dir.join("bun");
+        write_exec(
+            &real_node,
+            &format!("#!/bin/sh\necho {}\n", real_node.display()),
+        );
+        write_exec(
+            &real_bun,
+            &format!("#!/bin/sh\necho {}\n", real_bun.display()),
+        );
+        write_exec(
+            &shims.join("node"),
+            &format!("#!/bin/sh\nexec {} \"$@\"\n", real_node.display()),
+        );
+        write_exec(
+            &shims.join("bun"),
+            &format!("#!/bin/sh\nexec {} \"$@\"\n", real_bun.display()),
+        );
+
+        // even when bun_dir already sits after shims on PATH, it must move ahead of shims.
+        let paths = watcher_paths_with_direct_runtimes(
+            dir.path(),
+            &shims,
+            vec![shims.clone(), bun_dir.clone()],
+        );
+        let shim_pos = paths
+            .iter()
+            .position(|p| p == &shims)
+            .expect("shims present");
+        let node_pos = paths
+            .iter()
+            .position(|p| p == &node_dir)
+            .expect("node_dir present");
+        let bun_pos = paths
+            .iter()
+            .position(|p| p == &bun_dir)
+            .expect("bun_dir present");
+        assert!(
+            node_pos < shim_pos,
+            "node_dir must precede shims: {paths:?}"
+        );
+        assert!(bun_pos < shim_pos, "bun_dir must precede shims: {paths:?}");
     }
 }

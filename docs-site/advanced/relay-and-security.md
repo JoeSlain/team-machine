@@ -21,7 +21,7 @@ A spend limit caps relay writes. Session logs stay on the machine that ran the s
 
 ## Pairing phones and remote devices
 
-On your home network or Tailscale, `tm app connect` pairs your phone directly with a generated bearer token, which the phone keeps in the iOS Keychain.
+On your home network or over Tailscale, `tm app connect` pairs your phone directly with a generated bearer token, which the phone keeps in the iOS Keychain.
 
 The daemon never accepts pairing over a public tunnel. Away from home, a new device's key needs your approval. `pair open` gives your designated phone a short window to pair without that second step. Any other device waits until you compare its fingerprint with the one on the phone and approve it:
 
@@ -30,6 +30,10 @@ tm app relay pair open
 tm app relay device approve <request-id>
 tm app relay device revoke <device-id>
 ```
+
+## Sharing with someone else
+
+`tm app access invite <name>` prints a link for one person, `tm app access match <number>` confirms the number their device shows, and `tm app access grant` chooses the projects and chats they can see. Making the first invite needs a relay. Someone who joined your invite with `tm app access join` can invite you back without one: their machine keeps a connection to your relay, which passes their chats along without being able to read them. Removing the person ends that connection.
 
 ## Daemon authentication and permission sets
 

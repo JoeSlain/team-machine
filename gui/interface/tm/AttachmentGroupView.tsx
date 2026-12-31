@@ -24,7 +24,6 @@ const galleryItemsEnd = style(galleryItems, { justifyContent: 'flex-end' })
 const compactGalleryItems = style(galleryItems, { gap: 8, flexWrap: 'nowrap' })
 const galleryImage = style(column, {
   borderRadius: 'var(--c-radius-4)', overflow: 'hidden', backgroundColor: PLACEHOLDER_FILL,
-  borderWidth: 1, borderColor: 'var(--color4)', borderStyle: 'solid',
 })
 const compactGalleryImage = style(galleryImage, { borderRadius: 8 })
 const galleryImageCover = style({ width: '100%', height: '100%', objectFit: 'cover' })

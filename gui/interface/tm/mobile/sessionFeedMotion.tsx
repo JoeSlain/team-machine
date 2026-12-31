@@ -1,10 +1,10 @@
-import { style, type Value } from 'one'
-import { Values, useCurrent, useKeyboardValues, useValue } from 'one/values'
-import { useLayoutEffect, useMemo, useState, type ReactNode } from 'react'
-import { IS_ANDROID, IS_MACOS } from '~/features/tm/platform'
+import { style, type Value, useKeyboardValues } from 'one'
+import { Values, useCurrent, useValue } from 'one/values'
+import { useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { IS_MACOS } from '~/features/tm/platform'
 import { column } from '~/interface/layout'
 import { ease } from '../ease'
-import { sessionFeedKeyboardOffset } from './sessionFeedAnchorModel'
+import { mobileComposerKeyboardLift } from './keyboardControl'
 
 const COMPOSER_RESERVE_MS = 200
 const JUMP_ENTER_MS = 160
@@ -35,27 +35,13 @@ export function useFeedLift({
   keyboardGap,
   keyboardRestingLift,
 }: FeedLiftOptions): Value<number> {
-  const keyboard = useKeyboardValues().height
-  // android resizes the layout viewport for the ime, so the feed already sits above it
-  const resized = useValue(0)
-  const height = IS_ANDROID ? resized : keyboard
+  const { height, visible } = useKeyboardValues()
   // the sizes ride values, so the lift keeps one identity for what follows it
-  const gap = useSizeValue(keyboardGap)
   const restingLift = useSizeValue(keyboardRestingLift ?? 0)
-  const resting = useSizeValue(composerHeight)
-  const docked = useSizeValue(keyboardDockedComposerHeight ?? composerHeight)
+  const releasedReserve = useSizeValue(Math.max(0, composerHeight - (keyboardDockedComposerHeight ?? composerHeight)))
   return useMemo(
-    () =>
-      Values.derive(() =>
-        sessionFeedKeyboardOffset({
-          keyboardHeight: Math.max(0, height.get()),
-          keyboardGap: gap.get(),
-          keyboardRestingLift: restingLift.get(),
-          restingComposerHeight: resting.get(),
-          dockedComposerHeight: docked.get(),
-        })
-      ),
-    [docked, gap, height, resting, restingLift]
+    () => Values.subtract(releasedReserve, mobileComposerKeyboardLift(restingLift, height, visible, keyboardGap)),
+    [height, keyboardGap, releasedReserve, restingLift, visible]
   )
 }
 
@@ -69,8 +55,13 @@ function useSizeValue(size: number) {
 
 export function useFeedReserve(reserve: number, _clearance: number): Value<number> {
   const animatedReserve = useValue(reserve)
+  // the feed mounts on the composer's last height and learns this chat's a frame later:
+  // that first answer lands in place, and only a later resize (a new line, a chip) glides
+  const resized = useRef(-1)
   useLayoutEffect(() => {
-    void animatedReserve.setSource(ease(reserve, COMPOSER_RESERVE_MS))
+    resized.current += 1
+    if (resized.current < 2) animatedReserve.set(reserve)
+    else void animatedReserve.setSource(ease(reserve, COMPOSER_RESERVE_MS))
   }, [animatedReserve, reserve])
   return useMemo(() => Values.max(0, animatedReserve), [animatedReserve])
 }
@@ -87,14 +78,15 @@ function useAnimatedFeedTail(reserve: Value<number>, _restingReserve: number) {
 export const useFeedTail = IS_MACOS ? useStaticFeedTail : useAnimatedFeedTail
 
 export function JumpToLatestFrame({
-  visible,
+  atBottom,
   bottom,
   children,
 }: {
-  visible: boolean
+  atBottom: Value<boolean>
   bottom: number
   children: ReactNode
 }) {
+  const visible = !useCurrent(atBottom)
   const [mounted, setMounted] = useState(visible)
   if (visible && !mounted) setMounted(true)
   const shown = useValue(0)

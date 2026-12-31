@@ -1,19 +1,26 @@
 /* Markdown in chat, share previews and the showcase: one stylesheet for web, macOS and iOS.
    each scale variant only sets the custom properties the shared rules read */
 
+/* every separator and quote bar in a document is this one line; surfaces are fills, never outlines */
+:is(.tm-md, .tm-md-preview, .tm-md-showcase) {
+  --md-line: light-dark(rgba(0, 0, 0, 0.08), rgba(255, 255, 255, 0.08));
+}
+:is(.tm-md, .tm-md-preview, .tm-md-showcase) blockquote { border-color: var(--md-line); color: var(--color11); }
+:is(.tm-md, .tm-md-preview, .tm-md-showcase) hr { border-top-color: var(--md-line); }
+:is(.tm-md, .tm-md-preview, .tm-md-showcase) :is(th, td) { border-bottom-color: var(--md-line); }
+
 /* chat (desktop, regular) */
 .tm-md {
-  --md-body: 15px; --md-body-lh: 22.5px; --md-gap: 16px;
-  --md-h1: 21px; --md-h1-lh: 28px; --md-h2: 19px; --md-h2-lh: 25px; --md-h3: 17px; --md-h3-lh: 23px;
-  --md-h4: 15px; --md-h4-lh: 21px; --md-h5: 15px; --md-h5-lh: 21px; --md-h6: 14px; --md-h6-lh: 19px;
-  --md-code: 13.5px; --md-code-lh: 20px;
-  --md-block: 13px; --md-block-lh: 19px; --md-block-pad: 0; --md-block-gap: 16px;
-  --md-table: 14px; --md-table-lh: 20px; --md-table-gap: 16px;
-  --md-item: 5px; --md-rule-top: 8px; --md-rule-bottom: 10px;
+  --md-body: 16px; --md-body-lh: 25px; --md-gap: 16px;
+  --md-h1: 20px; --md-h1-lh: 27px; --md-h2: 17px; --md-h2-lh: 25px; --md-h3: 16px; --md-h3-lh: 25px;
+  --md-h4: 16px; --md-h4-lh: 25px; --md-h5: 16px; --md-h5-lh: 25px; --md-h6: 14px; --md-h6-lh: 20px;
+  --md-code: 14px; --md-code-lh: 20px;
+  --md-block: 14px; --md-block-lh: 22px; --md-block-pad: 0; --md-block-gap: 16px;
+  --md-table: 14px; --md-table-lh: 22px; --md-table-gap: 16px;
+  --md-item: 6px; --md-rule-top: 8px; --md-rule-bottom: 12px;
   --md-text: light-dark(#18181b, #f4f4f5);
   --md-dim: light-dark(#52525b, #a1a1aa);
-  --md-code-bg: light-dark(#f1f1f3, #1a1a1d);
-  --md-line: light-dark(rgba(0, 0, 0, 0.1), rgba(255, 255, 255, 0.08));
+  --md-code-bg: light-dark(rgba(24, 24, 27, 0.06), rgba(235, 235, 245, 0.09));
   --md-link: light-dark(#2563eb, #60a5fa);
   /* a desktop sets code blocks on the page itself */
   --md-block-bg: transparent;
@@ -24,13 +31,13 @@
   line-height: var(--md-body-lh);
 }
 .tm-md-compact {
-  --md-body: 13.5px; --md-body-lh: 19px; --md-gap: 6px;
-  --md-h1: 16px; --md-h1-lh: 21px; --md-h2: 15px; --md-h2-lh: 20px; --md-h3: 14px; --md-h3-lh: 19px;
-  --md-h4: 13.5px; --md-h4-lh: 19px; --md-h5: 13.5px; --md-h5-lh: 19px; --md-h6: 12.5px; --md-h6-lh: 18px;
-  --md-code: 12.5px; --md-code-lh: 18px;
-  --md-block: 12px; --md-block-lh: 17px; --md-block-gap: 6px;
-  --md-table: 12.5px; --md-table-lh: 17px; --md-table-gap: 6px;
-  --md-item: 3px; --md-rule-top: 4px; --md-rule-bottom: 6px;
+  --md-body: 14px; --md-body-lh: 21px; --md-gap: 8px;
+  --md-h1: 17px; --md-h1-lh: 23px; --md-h2: 16px; --md-h2-lh: 22px; --md-h3: 15px; --md-h3-lh: 21px;
+  --md-h4: 14px; --md-h4-lh: 21px; --md-h5: 14px; --md-h5-lh: 21px; --md-h6: 13px; --md-h6-lh: 18px;
+  --md-code: 13px; --md-code-lh: 18px;
+  --md-block: 13px; --md-block-lh: 19px; --md-block-gap: 8px;
+  --md-table: 13px; --md-table-lh: 19px; --md-table-gap: 8px;
+  --md-item: 4px; --md-rule-top: 4px; --md-rule-bottom: 8px;
 }
 .tm-md-phone {
   --md-body: 17px; --md-body-lh: 22px; --md-gap: 10px;
@@ -50,6 +57,10 @@
   --md-block: 12.5px; --md-block-lh: 17px; --md-block-pad: 8px; --md-block-gap: 6px;
   --md-table: 13.5px; --md-table-lh: 18px; --md-table-gap: 6px;
 }
+/* a progress note between an agent's steps reads quieter than its reply */
+.tm-md-note {
+  --md-text: var(--color10);
+}
 .tm-md-retro {
   --md-link: light-dark(#1766ad, #82bfff);
 }
@@ -61,6 +72,8 @@
   font-family: system-ui;
   font-weight: var(--md-heading-weight);
 }
+/* a table's header names its columns; the rows are what gets read */
+.tm-md th { font-weight: 400; color: var(--md-dim); }
 .tm-md h1 { font-size: var(--md-h1); line-height: var(--md-h1-lh); margin: 14px 0 6px; }
 .tm-md h2 { font-size: var(--md-h2); line-height: var(--md-h2-lh); margin: 12px 0 4px; }
 .tm-md h3 { font-size: var(--md-h3); line-height: var(--md-h3-lh); margin: 10px 0 4px; }
@@ -93,16 +106,20 @@
   font-size: var(--md-block);
   line-height: var(--md-block-lh);
 }
+/* code scrolls sideways only, as One's tables do: a code block that also scrolled
+   vertically would answer a card's pull-down as a scroller already at its top */
+:is(.tm-md, .tm-md-preview) pre {
+  overflow-x: auto;
+  overflow-y: hidden;
+}
 .tm-md li + li {
   margin-top: var(--md-item);
 }
 .tm-md blockquote {
-  border-color: var(--md-line);
   color: var(--md-dim);
 }
 .tm-md hr {
   margin: var(--md-rule-top) 0 var(--md-rule-bottom);
-  border-top-color: var(--md-line);
 }
 .tm-md .one-markdown-table {
   margin-bottom: var(--md-table-gap);
@@ -111,9 +128,6 @@
   font-family: system-ui;
   font-size: var(--md-table);
   line-height: var(--md-table-lh);
-}
-.tm-md :is(th, td) {
-  border-bottom-color: var(--md-line);
 }
 
 /* a shared document: the app palette, a calmer desktop scale beside the chat */
@@ -138,19 +152,19 @@
   font-size: 12.5px;
   line-height: 18px;
 }
+.tm-md-preview pre, .tm-md-code {
+  border-radius: 8px;
+  background: light-dark(rgba(120, 120, 128, 0.08), rgba(120, 120, 128, 0.14));
+}
 .tm-md-preview pre {
   margin: 6px 0 10px;
   padding: 10px;
-  border: 1px solid light-dark(rgba(120, 120, 128, 0.15), rgba(120, 120, 128, 0.25));
-  background: light-dark(rgba(120, 120, 128, 0.08), rgba(0, 0, 0, 0.3));
   font-family: ui-monospace, monospace;
   font-size: 12px;
   line-height: 17.5px;
 }
 .tm-md-preview .one-markdown-table { margin: 6px 0 10px; }
 .tm-md-preview table { font-size: 13px; line-height: 18px; }
-.tm-md-preview th { background: light-dark(rgba(120, 120, 128, 0.06), rgba(120, 120, 128, 0.1)); }
-.tm-md-preview :is(th, td) { border-bottom-color: rgba(120, 120, 128, 0.2); }
 /* the document starts at the body's top inset whatever block opens it */
 .tm-md-preview .one-markdown-text:first-child > :first-child { margin-top: 0; }
 .tm-md-preview.tm-md-phone { font-size: 17px; line-height: 22px; }
@@ -167,6 +181,8 @@
 .tm-md-preview.tm-md-phone pre { margin-bottom: 12px; padding: 12px; font-size: 13.5px; line-height: 19px; }
 .tm-md-preview.tm-md-phone .one-markdown-table { margin-bottom: 12px; }
 .tm-md-preview.tm-md-phone table { font-size: 15px; line-height: 20px; }
+/* a code block with a copy button: its frame draws the block, the code scrolls inside it */
+.tm-md-code .tm-md-preview pre { margin: 0; padding-right: 0; border-radius: 0; background: transparent; }
 
 /* the streaming showcase */
 .tm-md-showcase {
@@ -182,14 +198,11 @@
 .tm-md-showcase pre {
   margin: 4px 0 12px;
   padding: 12px;
-  border: 1px solid light-dark(rgba(120, 120, 128, 0.18), rgba(120, 120, 128, 0.28));
-  background: light-dark(rgba(120, 120, 128, 0.08), rgba(0, 0, 0, 0.34));
+  background: light-dark(rgba(120, 120, 128, 0.08), rgba(120, 120, 128, 0.14));
   font-size: 12.5px;
   line-height: 19px;
 }
 .tm-md-showcase .one-markdown-table { margin: 4px 0 12px; }
 .tm-md-showcase table { font-size: 14px; line-height: 21px; }
-.tm-md-showcase th { background: light-dark(rgba(120, 120, 128, 0.08), rgba(120, 120, 128, 0.14)); }
-.tm-md-showcase :is(th, td) { border-bottom-color: rgba(120, 120, 128, 0.24); }
 .tm-md-showcase .one-markdown-images { margin-bottom: 10px; }
 .tm-md-showcase .one-markdown-image { height: 152px; border-radius: 10px; }

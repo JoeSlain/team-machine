@@ -13,6 +13,7 @@ use anyhow::{Context, Result, bail};
 
 const URGENT_WAIT: Duration = Duration::from_secs(300);
 const DELETE_TIMEOUT: Duration = Duration::from_secs(3600);
+pub(crate) const RETIRED_OUTPUT: &str = "--retired-output";
 
 struct Marker(PathBuf);
 impl Drop for Marker {
@@ -130,7 +131,7 @@ fn canonicalize_missing(path: &Path) -> Result<PathBuf> {
 }
 
 fn git_active(path: &Path) -> Result<bool> {
-    let mut ps = Command::new("ps");
+    let mut ps = tm_machine::program::command("ps");
     ps.args(["-axo", "pid=,comm="]);
     let result = command_output(ps)?;
     if !result.status.success() {
@@ -148,7 +149,7 @@ fn git_active(path: &Path) -> Result<bool> {
     if pids.is_empty() {
         return Ok(false);
     }
-    let mut lsof = Command::new("lsof");
+    let mut lsof = tm_machine::program::command("lsof");
     let env_path = std::env::var_os("PATH").unwrap_or_default();
     let search =
         std::env::join_paths(std::env::split_paths(&env_path).chain([PathBuf::from("/usr/sbin")]))?;
@@ -208,6 +209,18 @@ fn child(path: &Path, args: &[OsString]) -> Result<()> {
         .unwrap_or(1)
         .clamp(1, 16) as usize;
     let file = acquire(path, &root, slots, URGENT_WAIT)?;
+    let args = if args[0] == RETIRED_OUTPUT {
+        let (id, command) = args[1..]
+            .split_first()
+            .context("missing retirement identity")?;
+        crate::worktree_lifecycle::check_retired_output(
+            path,
+            id.to_str().context("invalid retirement identity")?,
+        )?;
+        command
+    } else {
+        args
+    };
     if git_active(path)? {
         bail!("git active; preserve output for the next pass");
     }
@@ -221,7 +234,8 @@ fn child(path: &Path, args: &[OsString]) -> Result<()> {
     {
         return Err(std::io::Error::last_os_error()).context("inherit cleanup lock");
     }
-    Err(Command::new(&args[0]).args(&args[1..]).exec().into())
+    let (program, arguments) = args.split_first().context("missing delete command")?;
+    Err(Command::new(program).args(arguments).exec().into())
 }
 
 pub(crate) fn run(args: Vec<OsString>) -> i32 {

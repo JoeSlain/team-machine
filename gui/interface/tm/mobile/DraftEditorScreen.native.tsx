@@ -1,8 +1,8 @@
-import { One, useNavigation, useRouter, style } from 'one'
+import { One, useIsFocused, useNavigation, useRouter, style, useKeyboardValues } from 'one'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Alert } from '~/interface/platform/alert'
 import { useSafeAreaInsets } from 'one'
-import { Values, useKeyboardValues } from 'one/values'
+import { Values } from 'one/values'
 import { ArrowUpIcon } from '~/interface/icons/phosphor/ArrowUpIcon'
 import { CheckIcon } from '~/interface/icons/phosphor/CheckIcon'
 import { TrashIcon } from '~/interface/icons/phosphor/TrashIcon'
@@ -13,6 +13,7 @@ import {
   updateLibraryDraftBody,
   useDraftLibraryHydrated,
 } from '../draftLibrary'
+import { usePipBottomAvoidance } from '../FloatingPip'
 import { GlassIconButton } from '../GlassIconButton'
 import { navigateBack } from './navBack'
 import { column, fill } from '~/interface/layout'
@@ -30,6 +31,7 @@ const draftEditorInput = style(fill, {
   paddingLeft: 22,
   paddingRight: 22,
   border: 0,
+  outlineStyle: 'none',
   backgroundColor: 'transparent',
   fontSize: 18,
   lineHeight: '27px',
@@ -76,6 +78,7 @@ export function DraftEditorScreen({
   const router = useRouter()
   const navigation = useNavigation()
   const insets = useSafeAreaInsets()
+  usePipBottomAvoidance(ICON_ROW_HEIGHT, useIsFocused(), { ridesKeyboard: true })
   const keyboardHeight = useKeyboardValues().height
   // Latch the draft into state instead of reading the library every render: the
   // delete this screen performs on its way out would otherwise read as "the draft

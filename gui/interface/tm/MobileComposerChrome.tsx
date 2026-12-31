@@ -11,10 +11,13 @@ import '~/theme/one-ui.css'
 import './mobile-composer-chrome.css'
 import { generatedThemes } from '~/theme/generatedThemes'
 import { ComposerActionMenu } from '~/one-ui/ComposerActionMenu'
+import type { VoicePhase } from './voiceCaptureTypes'
 import type { MenuAction } from './menuActions'
 import { ComposerReactionsMenu } from '~/one-ui/ComposerReactionsMenu'
+import { ComposerKeyNotice } from './ComposerKeyNotice'
 import { ComposerModelChip } from './ComposerModelChip'
 import { useSession } from '~/features/session/useSession'
+import { useVoiceMode } from '~/features/voice/voiceMode'
 import { showFeedback } from '~/interface/platform/toastFeedback'
 import type { SessionRow } from '~/features/tm/zeroSchema'
 import { SkinnedGlass } from '~/interface/SkinnedGlass'
@@ -23,7 +26,9 @@ import { Chip, ChipStrip } from './ChipStrip'
 import { useSessionMentionRows } from '~/features/tm/store'
 import type { ComposerInputHandle } from './composerInputContract'
 import { settle } from './ease'
-import { TEXTAREA_FONT_SIZE, TEXTAREA_LINE_HEIGHT, attachmentMarker, slashCommandMatches, type AgentCommand, type Attachment } from './composerModel'
+import { TEXTAREA_FONT_SIZE, TEXTAREA_LINE_HEIGHT, attachmentMarker, canMarkUp, slashCommandMatches, type AgentCommand, type Attachment } from './composerModel'
+import type { Markup } from './markup/marks'
+import { useAttachmentMarkup } from './markup/useAttachmentMarkup'
 import { ComposerSlashCommands } from './ComposerSlashCommands'
 import type { ComposerReactions } from './composerReactions'
 import { useDraftMenu, useRecentMessages } from './draftLibrary'
@@ -31,6 +36,7 @@ import { RotateCcw } from '~/interface/icons/lucide/icons/RotateCcw'
 import { Image as MediaIcon } from '~/interface/icons/lucide'
 import { useSize } from '~/interface/useSize'
 import { OverflowStrip } from '~/interface/OverflowStrip'
+import type { KeyNotice } from './useKeyNotice'
 import { useLatestRef } from './useStableCallback'
 import { RETRO_CONTROL_SIZE, RetroBarTitle, retroBarButton } from './RetroTimelineChrome'
 import { dismissMobileKeyboard } from './mobile/keyboardControl'
@@ -48,7 +54,6 @@ import {
 
 // left and right corner capsules share one hang and one height so their
 // vertical centers match.
-// Android lays the glass composer out on an opaque material surface; iOS and the web float it on glass
 const HAS_GLASS = One.platform !== 'android'
 export const COMPOSER_CORNER_GLASS_HEIGHT = 30
 export const COMPOSER_CORNER_GLASS_TOP = -27
@@ -109,8 +114,6 @@ type WorkflowMenu = {
   items: { id: string; title: string; subtitle?: string; disabled?: boolean }[]
 }
 
-type VoicePhase = 'idle' | 'checking' | 'downloading' | 'starting' | 'recording' | 'stopping'
-
 type TextInputBehavior = {
   autoCapitalize: 'none' | 'sentences' | 'words' | 'characters'
   autoCorrect: boolean
@@ -126,8 +129,10 @@ export const MobileComposerChrome = memo(function MobileComposerChrome({
   onChromeOverhangChange,
   attachments,
   heldMailNotice,
+  keyNotice,
   removeAttachments,
   openAttachment,
+  markUpAttachment,
   canPreviewAttachment,
   floatingTargetContent,
   floatingCenterContent,
@@ -195,6 +200,7 @@ export const MobileComposerChrome = memo(function MobileComposerChrome({
   reactions,
   modelSession,
   sideInset,
+  restActions,
 }: {
   // the native dock's keyboard and swipe motion; a page-docked composer has none
   composerMotion?: MotionStyle
@@ -206,9 +212,11 @@ export const MobileComposerChrome = memo(function MobileComposerChrome({
   // how far the corner chrome reaches above the sticky content
   onChromeOverhangChange: (overhang: number) => void
   attachments: Attachment[]
+  keyNotice?: KeyNotice
   heldMailNotice?: { count: number; onSend: () => void; onClear: () => void }
   removeAttachments: (attachments: readonly Attachment[]) => void
   openAttachment: (attachment: Attachment) => void
+  markUpAttachment: (attachment: Attachment, markup: Markup | undefined) => void
   canPreviewAttachment: (attachment: Attachment) => boolean
   floatingTargetContent?: ReactNode
   floatingCenterContent?: ReactNode
@@ -282,8 +290,10 @@ export const MobileComposerChrome = memo(function MobileComposerChrome({
   // the chat whose model chip takes the leading slot when there are no reactions
   modelSession?: SessionRow
   sideInset?: number
+  restActions?: { write: ReactNode; content: ReactNode }
 }) {
   const scheme = useSystemScheme()
+  const talking = !!useVoiceMode()
   const glass = appearance === 'glass'
   const skinId = useAppSkinId()
   const hardwareSkin = skinId === 'hardware' || skinId === 'chrome'
@@ -299,6 +309,7 @@ export const MobileComposerChrome = memo(function MobileComposerChrome({
   const card: Record<RampColor, string> = glass || hardwareSkin || One.platform === 'android'
     ? app
     : generatedThemes[scheme === 'dark' ? 'light_white' : 'light_black']
+  const markup = useAttachmentMarkup(markUpAttachment)
   const composerDragRef = useGesture(composerDragGesture)
   const sendSwipeRef = useGesture(sendSwipeGesture)
   const expanded = glass && !collapsed ? 1 : 0
@@ -306,6 +317,7 @@ export const MobileComposerChrome = memo(function MobileComposerChrome({
   const isCreateSession = !hasComposerContent && !!onCreateSession
   const retroReply = retro && glass && !isCreateSession
   const retroReplySheet = retroReply && !collapsed
+  const iconBar = restActions !== undefined && glass && collapsed && !hasComposerContent && !retro && !hardwareSkin && !voiceVisuallyActive && !voiceRecording
   // the glass input's shell opens to the field's height on the chat's spring: a
   // new line waits under its clip while the card and glass grow around it. the
   // chrome reports the height it is settling to, so the feed moves once.
@@ -382,8 +394,10 @@ export const MobileComposerChrome = memo(function MobileComposerChrome({
 
   const steadyInput = expanded === 1
   const glassTopInset = glass ? GLASS_BODY_TOP : 0
-  // UITextView draws its line lower than the web and Mac text fields.
-  const restingTextTop = One.platform === 'web' || IS_MACOS ? MOBILE_TEXTAREA_GLASS_PADDING : MOBILE_TEXTAREA_PADDING_TOP
+  // uitextview draws its line lower than the other text fields.
+  const restingTextTop = One.platform === 'web' || IS_MACOS
+    ? MOBILE_TEXTAREA_GLASS_PADDING
+    : MOBILE_TEXTAREA_PADDING_TOP + (glass && One.platform === 'android' ? 2.5 : 0)
   const inputPaddingTop = (steadyInput ? MOBILE_TEXTAREA_GLASS_PADDING : restingTextTop) + glassTopInset
   const inputPaddingBottom = steadyInput ? MOBILE_TEXTAREA_GLASS_PADDING : MOBILE_TEXTAREA_SINGLE_BOTTOM_PADDING
   const inputMaxHeight = TEXTAREA_LINE_HEIGHT * Math.max(1, maxInputLines) + inputPaddingTop + inputPaddingBottom
@@ -461,7 +475,7 @@ export const MobileComposerChrome = memo(function MobileComposerChrome({
   ) : null
   const controlStripButtons = (
     <>
-      <ComposerPlusMenu
+      {iconBar ? null : <ComposerPlusMenu
         canAttach={canAttach}
         onAttach={onAttach}
         onStartDraft={onStartDraft}
@@ -477,10 +491,11 @@ export const MobileComposerChrome = memo(function MobileComposerChrome({
         sessionId={sessionId}
         onAttachSkill={(name) => updateDraft(`/${name} `)}
         color={raised}
-      />
+      />}
       {glass ? null : undoClearButton}
-      <VoiceButton
-        label={voiceRecording ? 'Stop voice input' : voiceBusy ? 'Cancel voice input' : 'Start voice input'}
+      {/* a spoken conversation has the microphone */}
+      {talking ? null : <VoiceButton
+        label={voicePhase === 'loading' ? 'Loading speech model. Stop voice input' : voiceRecording ? 'Stop voice input' : voiceBusy ? 'Cancel voice input' : 'Start voice input'}
         active={voiceVisuallyActive || voiceRecording}
         disabled={voiceButtonDisabled}
         onPress={handleVoiceAccessibilityPress}
@@ -488,16 +503,16 @@ export const MobileComposerChrome = memo(function MobileComposerChrome({
         onPressOut={handleVoicePressOut}
       >
         <span className="tm-composer-mic">
-          {voicePhase === 'stopping' || voicePhase === 'downloading' ? (
+          {voicePhase === 'stopping' || voicePhase === 'loading' ? (
             <progress aria-label="Voice input working" style={{ color: raised }} />
           ) : (
-            // busy phases still take a press (a press during them cancels), so
+            // busy phases still take a press (one while starting stops once recording lands), so
             // the mic paints the disabled ink only when it really cannot act.
             <MicrophoneIcon size={hardwareSkin ? 16 : 18} color={voiceVisuallyActive ? app.red10 : voiceButtonDisabled ? raisedDisabled : raised} />
           )}
           {voiceVisuallyActive ? <span className="tm-composer-mic-dot" /> : null}
         </span>
-      </VoiceButton>
+      </VoiceButton>}
       {voiceRecording && !hideVoiceCancel ? (
         <button
           type="button"
@@ -536,6 +551,9 @@ export const MobileComposerChrome = memo(function MobileComposerChrome({
               items: [
                 ...(canPreviewAttachment(attachment)
                   ? [{ id: `preview-${index}`, title: 'Preview', onSelect: () => openAttachment(attachment) }]
+                  : []),
+                ...(canMarkUp(attachment)
+                  ? [{ id: `markup-${index}`, title: attachment.markup ? 'Edit Markup' : 'Mark Up', onSelect: () => markup.open(attachment) }]
                   : []),
                 { id: `remove-${index}`, title: 'Remove', destructive: true, onSelect: () => removeAttachments([attachment]) },
               ],
@@ -599,7 +617,7 @@ export const MobileComposerChrome = memo(function MobileComposerChrome({
         autoCapitalize={textInputBehavior.autoCapitalize}
         autoCorrect={textInputBehavior.autoCorrect}
         spellCheck={textInputBehavior.spellCheck}
-        placeholder={collapsed ? 'Message' : voiceRecording ? 'Listening…' : glass && !expandedPlaceholder ? 'Message' : placeholder}
+        placeholder={voicePhase === 'loading' ? 'Listening · Loading model…' : collapsed ? 'Message' : voiceRecording ? 'Listening…' : glass && !expandedPlaceholder ? 'Message' : placeholder}
         placeholderTextColor={retro ? '#596b7d' : card.color9}
         hitSlop={inputIsSingleLine ? { top: 6, bottom: 6 } : undefined}
         style={{
@@ -658,6 +676,8 @@ export const MobileComposerChrome = memo(function MobileComposerChrome({
       // keep the mask mounted so growing to the line cap preserves focus.
       style={{
         overflow: collapsed ? undefined : 'hidden',
+        opacity: iconBar ? 0 : 1,
+        pointerEvents: iconBar ? 'none' : undefined,
         maskImage: showTopFadeMask ? GLASS_TOP_FADE_MASK : GLASS_OPAQUE_MASK,
       }}
     >
@@ -666,8 +686,9 @@ export const MobileComposerChrome = memo(function MobileComposerChrome({
   )
 
   return (
-    <div className="tm-composer" data-one-id="mobile-composer">
-      <div motion={composerMotion}>
+    <>
+      {markup.editor}
+      <div className="tm-composer" data-one-id="mobile-composer" motion={composerMotion}>
         <Skinned
           skin="composer.content"
           render={
@@ -703,16 +724,16 @@ export const MobileComposerChrome = memo(function MobileComposerChrome({
               data-glass={glass || undefined}
               style={retro || flush ? { borderRadius: 0 } : undefined}
             >
-              {retro || (glass && HAS_GLASS) ? null : (
+              {retro || glass ? null : (
                 <Skinned
                   skin="composer.fill"
                   className="tm-composer-fill"
-                  style={{ background: One.platform !== 'android' ? card.color1 : glass ? 'var(--color3)' : 'var(--pageBg)' }}
+                  style={{ background: HAS_GLASS ? card.color1 : 'var(--pageBg)' }}
                 />
               )}
               {/* the fill sits under a clear glass rather than replacing the
                   material, so the specular edge and blur survive. */}
-              {HAS_GLASS && !retro ? (
+              {(glass || HAS_GLASS) && !retro ? (
                 <SkinnedGlass
                   radius={28}
                   variant={glass ? 'regular' : 'clear'}
@@ -752,6 +773,7 @@ export const MobileComposerChrome = memo(function MobileComposerChrome({
               {commandDraft === null ? null : (
                 <ComposerSlashCommands matches={slashCommandMatches(commandDraft, agentCommands)} inset={COMMAND_INSET} onSelect={onCompleteCommand} />
               )}
+              {keyNotice ? <ComposerKeyNotice notice={keyNotice} colors={{ text: card.color11, action: card.color12, quiet: card.color10 }} /> : null}
               {heldMailNotice ? (
                 <div className="tm-composer-notice" data-testid="mobile-composer-held-mail" style={{ color: card.color11 }}>
                   <span>
@@ -814,7 +836,7 @@ export const MobileComposerChrome = memo(function MobileComposerChrome({
               motion={glassMotion?.controls}
               style={hardwareSkin ? { height: 37, bottom: 9, left: 11, right: 11 } : undefined}
             >
-              <div ref={glassLeftRef} className="tm-composer-row">
+              <div ref={glassLeftRef} className="tm-composer-row" data-even={iconBar || undefined} style={iconBar ? { flex: 2 } : undefined}>
                 {hardwareSkin ? (
                   <Skinned skin="composer.keywell">
                     {reactions ? <HardwareKeycap as="div">{reactionsMenu}</HardwareKeycap> : reactionsMenu}
@@ -830,11 +852,16 @@ export const MobileComposerChrome = memo(function MobileComposerChrome({
                     {draftTarget}
                     {collapsed ? null : attachmentsButton}
                     {undoClearButton}
+                    {iconBar && restActions ? (
+                      <button type="button" className="tm-composer-icon-button" aria-label="Write a reply" data-testid="mobile-composer-write" onClick={() => inputRef.current?.focus()}>
+                        {restActions.write}
+                      </button>
+                    ) : null}
                   </>
                 )}
               </div>
-              <div className="tm-composer-spacer" />
-              <div ref={glassRightRef} className="tm-composer-row">
+              {iconBar && restActions ? <div className="tm-composer-rest-actions">{restActions.content}</div> : <div className="tm-composer-spacer" />}
+              <div ref={glassRightRef} className="tm-composer-row" data-even={iconBar || undefined} style={iconBar ? { flex: 1 } : undefined}>
                 {hardwareSkin ? (
                   <Skinned skin="composer.keywell">
                     {controlsLeadingContent}
@@ -855,7 +882,7 @@ export const MobileComposerChrome = memo(function MobileComposerChrome({
           ) : null}
         </Skinned>
       </div>
-    </div>
+    </>
   )
 })
 

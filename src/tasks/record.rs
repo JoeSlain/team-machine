@@ -370,6 +370,13 @@ where
 }
 
 impl TaskRecord {
+    pub(crate) fn cmp_newest_first(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .updated_at
+            .cmp(&self.updated_at)
+            .then_with(|| self.id.cmp(&other.id))
+    }
+
     // marks preserve edge membership through writers that predate dependencies.
     pub fn blockers(&self) -> Vec<String> {
         self.field_marks
@@ -580,6 +587,7 @@ pub fn parse(content: &str) -> Result<TaskRecord> {
         record.backend = default_backend();
     }
     record.origin_project = record.project.clone();
+    notes::bound_flushed_marks(&mut record.field_marks);
     Ok(record)
 }
 

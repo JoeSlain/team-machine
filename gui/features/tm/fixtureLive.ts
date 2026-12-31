@@ -136,6 +136,8 @@ function timelineEntryFor(item: ActivityItem, seq: number, baseMs: number): ApiT
       return { ...base, role: 'user', kind: 'message', text: item.body ?? '' }
     case 'assistant':
       return { ...base, role: 'assistant', kind: 'message', text: item.body ?? '' }
+    case 'note':
+      return { ...base, role: 'assistant', kind: 'note', text: item.body ?? '' }
     case 'share': {
       const share = item.share
       if (!share) return null
@@ -165,6 +167,7 @@ function timelineEntryFor(item: ActivityItem, seq: number, baseMs: number): ApiT
         kind: 'tool_call',
         tool: item.title,
         args_preview: item.body ?? '',
+        text: item.description,
         status: item.status || 'done',
       }
     default:

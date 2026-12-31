@@ -1,10 +1,10 @@
 ---
 title: Desktop, web and phone
-description: Use the macOS, Linux, iOS and web apps on your local network, or away from home through your own Cloudflare account.
+description: Use the macOS, Linux, iOS and web apps on your local network, or away from home over Tailscale or your own Cloudflare account.
 order: 3
 ---
 
-The macOS, Linux, iOS and web apps share one interface and update live. Each connects to your local daemon, or away from home to your own Cloudflare tunnel or encrypted sync relay, and shows the same sessions, diffs, terminals, tasks and inbox as the CLI.
+The macOS, Linux, iOS and web apps share one interface and update live. Each connects to your local daemon, or away from home over Tailscale, your own Cloudflare tunnel or your encrypted relay, and shows the same sessions, diffs, terminals, tasks and inbox as the CLI.
 
 ## Desktop workspace (macOS, Linux and desktop web)
 
@@ -24,7 +24,7 @@ The desktop apps and the web app use the same multi-pane workspace. Shortcuts us
 - **Switch to the raw terminal.** The terminal button in the composer flips between the chat view and the live PTY on iPhone, Mac, Linux and web.
 - **Dictate and keep drafts.** Dictation audio goes to your daemon for transcription and is deleted afterward. The composer's `+` menu keeps reusable drafts and your recently sent or cleared messages.
 - **Answer shares and approvals.** Screenshots, videos, proxied localhost dev servers and Markdown approval cards arrive in your inbox. Answering a card unblocks the waiting agent on whatever machine it runs on.
-- **Approve secrets with Face ID.** When a script or agent runs `tm app secret <name>`, your phone asks for Face ID and seals the value to that one command.
+- **Send and receive secrets.** When a script or agent runs `tm app secret <name>`, type the value (or use one saved on your phone behind Face ID) and it is sealed to that one command. When an agent runs `tm app secret <name> --show`, reveal, copy or open the value it shows you until it expires. Neither value enters chat, shares or logs.
 - **Start and steer sessions on any machine.** Launch on any online machine, switch models or accounts, or send a priority message that skips an agent's mail throttle.
 
 ## Web app
@@ -57,14 +57,14 @@ tm app connect --url <URL>     # custom URL or tunnel endpoint
 tm app connect --no-qr         # pairing link only
 ```
 
-## Remote access on your own Cloudflare account
+## Away from home
 
-At home, the apps reach your machines over the local network or Tailscale. Away from home you have two options, both on your own Cloudflare account:
+With Tailscale on your phone and your machine, the code from `tm app connect` works at home and away. Without Tailscale you have two options, both on your own Cloudflare account:
 
 - **A named tunnel:** create a tunnel with `cloudflared tunnel create` and point `tm daemon tunnel setup cloudflare --tunnel-id <uuid> --hostname tm.example.com` at it for a persistent address on your domain. New devices pair by approving a fingerprint.
 - **The encrypted sync relay:** deploy the Orez sync Worker and Durable Objects (`gui/server/wrangler.cloud.toml`). Session history, project names, tasks and commands are encrypted on your machines before upload, so Cloudflare can relay them without reading or changing them.
 
-Setup steps are in [Reach your phone away from home](/guides/reach-your-phone-away-from-home) and [Relay and security](/advanced/relay-and-security). If a phone cannot connect, its logs are on the host in `~/.team-machine/logs/device-logs/<device>.jsonl`.
+Setup steps are in [Connect with Tailscale or Cloudflare](/guides/reach-your-phone-away-from-home) and [Relay and security](/advanced/relay-and-security). If a phone cannot connect, its logs are on the host in `~/.team-machine/logs/device-logs/<device>.jsonl`.
 
 ## Native desktop apps
 

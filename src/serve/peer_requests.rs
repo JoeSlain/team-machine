@@ -27,25 +27,37 @@ pub(super) async fn peer_for_session(
 pub(super) const PEER_RECONNECT_GRACE: Duration = Duration::from_secs(15);
 pub(crate) const PEER_RECENT_DROP_MS: u64 = 60_000;
 
-async fn online_peer_within_reconnect_grace(
+// release the registry before waiting for a reply. a queued reconnect would block ack readers.
+pub(super) async fn online_peer(
     state: &AppState,
     machine_id: &str,
 ) -> Option<Arc<federation::PeerFanout>> {
-    let deadline = tokio::time::Instant::now() + PEER_RECONNECT_GRACE;
+    state
+        .peers
+        .read()
+        .await
+        .get(machine_id)
+        .filter(|peer| peer.is_online())
+        .cloned()
+}
+
+pub(super) async fn online_peer_until(
+    state: &AppState,
+    machine_id: &str,
+    deadline: tokio::time::Instant,
+    closed_link: Option<u64>,
+) -> Option<Arc<federation::PeerFanout>> {
     loop {
         let registered = state.peer_registered.notified();
         tokio::pin!(registered);
         registered.as_mut().enable();
-        let peer = state
-            .peers
-            .read()
+        let peer = online_peer(state, machine_id)
             .await
-            .get(machine_id)
-            .filter(|peer| peer.is_online())
-            .map(Arc::clone);
+            .filter(|peer| Some(peer.link_seq) != closed_link);
         if peer.is_some()
             || tokio::time::Instant::now() >= deadline
-            || !peer_link_dropped_recently(state, machine_id)
+            // closing the old link wakes pending requests before its drop is recorded.
+            || (closed_link.is_none() && !peer_link_dropped_recently(state, machine_id))
         {
             return peer;
         }
@@ -136,6 +148,8 @@ pub(super) async fn federation_peer_writer_loop<S>(
     mut control_rx: tokio::sync::mpsc::Receiver<FedServerMsg>,
     mut bulk_rx: tokio::sync::mpsc::Receiver<FedServerMsg>,
     mut ws_tx: S,
+    protocol_version: u32,
+    peer: Arc<federation::PeerFanout>,
 ) -> FedWriterClose
 where
     S: futures::Sink<Message> + Unpin,
@@ -148,20 +162,24 @@ where
             Some(msg) = bulk_rx.recv() => msg,
             else => break,
         };
-        let Ok(text) = serde_json::to_string(&msg) else {
-            return FedWriterClose::EncodeFailed;
-        };
-        let frame_bytes = text.len();
-        if let Err(fault) =
-            federation_sink_send(&mut ws_tx, Message::Text(text.into()), frame_bytes, "text").await
+        // a session list is large, and callers give up on one while a slow link holds the queue
+        if let FedServerMsg::AuthorizedDataRequest {
+            request_id,
+            kind: DataRequestKind::SessionList,
+            ..
+        } = &msg
+            && peer.abandoned(request_id).await
         {
-            return FedWriterClose::Flush(fault);
+            continue;
+        }
+        if let Err(error) = send_server_frame(&mut ws_tx, protocol_version, &msg).await {
+            return error;
         }
     }
     FedWriterClose::Drained
 }
 
-/// send a peer request frame with a deadline covering both enqueue and ack (remote.md §7).
+/// send a peer request frame with a deadline covering both enqueue and ack.
 pub(super) async fn peer_request(
     peer: &Arc<federation::PeerFanout>,
     timeout: Duration,
@@ -621,6 +639,7 @@ pub(super) async fn route_remote_data_request(
         DataRequestKind::Turns => Some(crate::fleet::CapabilityFetchKind::SessionTurns),
         DataRequestKind::Output => Some(crate::fleet::CapabilityFetchKind::SessionOutput),
         DataRequestKind::Changes => Some(crate::fleet::CapabilityFetchKind::SessionChanges),
+        DataRequestKind::Secret => Some(crate::fleet::CapabilityFetchKind::SessionSecret),
         _ => None,
     };
     if let Some(cloud_kind) = cloud_kind
@@ -684,7 +703,8 @@ pub(super) async fn peer_machine_request(
 ) -> Result<Json, String> {
     let request_id = federation::random_hex(8);
     let timeout = match &action {
-        federation::MachineAction::InstallBinaryUpdate { .. } => Duration::from_secs(600),
+        federation::MachineAction::InstallBinaryUpdate { .. }
+        | federation::MachineAction::InstallRelease => Duration::from_secs(600),
         federation::MachineAction::SessionMove { action } => action.timeout(),
         federation::MachineAction::Version
         | federation::MachineAction::RestartDaemon
@@ -693,7 +713,6 @@ pub(super) async fn peer_machine_request(
         | federation::MachineAction::SyncRunnerBalance { .. }
         | federation::MachineAction::SyncAccountPauses { .. }
         | federation::MachineAction::RecordAccountMeasurement { .. }
-        | federation::MachineAction::AccountCredentialSave { .. }
         | federation::MachineAction::CodexRefresh { .. } => Duration::from_secs(30),
         federation::MachineAction::Inventory { .. } => Duration::from_secs(15),
         federation::MachineAction::TaskSlotPreview { .. } => Duration::from_secs(30),
@@ -758,6 +777,13 @@ pub(super) async fn route_remote_machine_request(
     };
     if !peer.is_online() {
         return Err(format!("peer {machine_id} is offline"));
+    }
+    if matches!(action, federation::MachineAction::InstallRelease)
+        && !peer.supports_install_release()
+    {
+        return Err(format!(
+            "peer {machine_id} is too old to update from the app; run `tm setup update` there once"
+        ));
     }
     if matches!(action, federation::MachineAction::TaskSlotPreview { .. })
         && !peer.supports_task_slot_preview()
@@ -869,10 +895,19 @@ pub(super) async fn route_remote_lifecycle(
     // deadline covers the owner's teardown ladder bound before reporting timeout.
     let budget = crate::pty::SESSION_TEARDOWN_WORST_CASE;
     let started = Instant::now();
+    let mut failed_closed_peer: Option<Arc<federation::PeerFanout>> = None;
     loop {
         let peer = peer_for_session(state, session_id)
             .await
             .map_err(PeerRequestError::Unreachable)?;
+        if failed_closed_peer
+            .as_ref()
+            .is_some_and(|failed| Arc::ptr_eq(failed, &peer) && peer.control.is_closed())
+        {
+            return Err(PeerRequestError::Unreachable(
+                "peer connection closed".into(),
+            ));
+        }
         let remaining = budget.saturating_sub(started.elapsed());
         if remaining.is_zero() {
             return Err(PeerRequestError::Unreachable(
@@ -895,6 +930,8 @@ pub(super) async fn route_remote_lifecycle(
         match result {
             Ok(()) => return Ok(()),
             Err(error) if resendable && error.is_retryable() && started.elapsed() < budget => {
+                // a closed control lane on the same PeerFanout cannot recover; retry only if a reconnect replaces it.
+                failed_closed_peer = peer.control.is_closed().then_some(peer);
                 tokio::time::sleep(Duration::from_millis(250)).await;
                 continue;
             }
@@ -1325,9 +1362,10 @@ pub(super) async fn route_remote_spawn_any(
     mut spec: federation::SpawnSpec,
 ) -> Result<RemoteSpawnOutcome, RemoteSpawnError> {
     let pending_worktree = spec.worktree.clone();
-    let _ = spec
+    let token = spec
         .launch_token
-        .get_or_insert_with(crate::session::mint_launch_token);
+        .get_or_insert_with(crate::session::mint_launch_token)
+        .clone();
     let privilege_origin = resolve_spawn_privilege_origin(state, &spec.actor, &spec).await;
     spec.privilege_origin = privilege_origin;
     if spec.source_blocked_models.is_empty() || spec.source_tier_rules.is_empty() {
@@ -1370,11 +1408,25 @@ pub(super) async fn route_remote_spawn_any(
         if spec.env.contains_key(crate::task_slots::SERIES_FENCE_ENV) {
             return spawn_task_slot_locally(state, spec).await;
         }
-        match start_local_spawn(state, spec, None, None).await {
-            Ok(session_id) => {
-                return Ok(RemoteSpawnOutcome::Started {
-                    session_id,
-                    reply_lost: false,
+        let local = state.clone();
+        // keep the tracked launch alive if the forwarding HTTP request times out.
+        let result = tokio::spawn(async move { run_peer_spawn(&local, spec).await })
+            .await
+            .map_err(|error| RemoteSpawnError::Route(error.to_string()))?;
+        match result {
+            Ok(ack) => {
+                return Ok(match ack.session_id {
+                    Some(session_id) => RemoteSpawnOutcome::Started {
+                        session_id,
+                        reply_lost: false,
+                    },
+                    None => RemoteSpawnOutcome::Pending(
+                        crate::launch_receipt::PendingLaunchReceipt::preparing(
+                            token,
+                            machine_id.to_owned(),
+                            pending_worktree,
+                        ),
+                    ),
                 });
             }
             Err(error) => {
@@ -1388,8 +1440,13 @@ pub(super) async fn route_remote_spawn_any(
         }
     }
     let parent_id = spec.parent_id.clone();
-    let (session_id, reply_lost, owner_machine_id) = if let Some(peer) =
-        online_peer_within_reconnect_grace(state, machine_id).await
+    let (session_id, reply_lost, owner_machine_id) = if let Some(peer) = online_peer_until(
+        state,
+        machine_id,
+        tokio::time::Instant::now() + PEER_RECONNECT_GRACE,
+        None,
+    )
+    .await
     {
         match request_remote_spawn(state, &peer, machine_id, spec).await? {
             DirectSpawn::Started {

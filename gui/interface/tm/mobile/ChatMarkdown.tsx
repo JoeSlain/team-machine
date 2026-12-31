@@ -33,6 +33,7 @@ const pickerBlock = /(?:^|\n) {0,3}<(?:SingleChoice|YesNo|MultiSelect|MultiSelec
 type AssistantMarkdownProps = MarkdownProps & {
   allowBlocks?: boolean
   compact?: boolean
+  note?: boolean
   messageId?: string
   sessionId?: string
   shares?: ReadonlyMap<string, ShareItem>
@@ -42,15 +43,15 @@ type AssistantMarkdownProps = MarkdownProps & {
 }
 
 export const AssistantMarkdown = memo(function AssistantMarkdown({
-  text, streaming, allowBlocks, compact = false, messageId, sessionId, shares, onLinkPress, bleed,
+  text, streaming, allowBlocks, compact = false, note, messageId, sessionId, shares, onLinkPress, bleed,
 }: AssistantMarkdownProps) {
   const [startedStreaming] = useState(!!streaming)
   const source = useMentionMarkdown(text)
   const hasBlocks = !!allowBlocks && hasChatMarkdownBlock(text)
   const renderBlock = hasBlocks ? renderShareMarkdownBlockSync : undefined
   const renderText = useCallback((text: string, streaming?: boolean) => (
-    <MarkdownText {...{ text, streaming, compact, renderBlock, onLinkPress, bleed }} stopBubbleTap={hasBlocks} />
-  ), [bleed, compact, hasBlocks, onLinkPress, renderBlock])
+    <MarkdownText {...{ text, streaming, compact, note, renderBlock, onLinkPress, bleed }} stopBubbleTap={hasBlocks} />
+  ), [bleed, compact, hasBlocks, note, onLinkPress, renderBlock])
   const markdown = (
     <StreamingMarkdownSource.Provider value={streaming ? source : undefined}>
       <SharedAttachmentMarkdown {...{ source, renderText, streaming, shares }} appendable={startedStreaming} />
@@ -135,8 +136,9 @@ function openLink(url: string) {
   if (!openMentionLink(url)) void Linking.open(url).catch(console.error)
 }
 
-const MarkdownText = memo(function MarkdownText({ text, streaming = false, compact = false, renderBlock, onLinkPress, bleed, stopBubbleTap }: MarkdownProps & {
+const MarkdownText = memo(function MarkdownText({ text, streaming = false, compact = false, note, renderBlock, onLinkPress, bleed, stopBubbleTap }: MarkdownProps & {
   compact?: boolean
+  note?: boolean
   renderBlock?: OneMarkdownProps['renderBlock']
   onLinkPress?: (url: string) => void
   bleed?: number
@@ -155,7 +157,7 @@ const MarkdownText = memo(function MarkdownText({ text, streaming = false, compa
       <Markdown
         source={text}
         streaming={streaming}
-        className={className}
+        className={note ? `${className} tm-md-note` : className}
         onLinkPress={handleLinkPress}
         renderBlock={renderBlock}
         inset={bleed ? { left: bleed, right: bleed } : undefined}

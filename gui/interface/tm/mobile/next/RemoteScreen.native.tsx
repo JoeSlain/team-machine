@@ -2,9 +2,14 @@ import { Loader } from '~/interface/Loader'
 import { style, systemColor } from 'one'
 import * as UI from 'one/ui'
 import { iOS } from 'one/ios'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { ScreenShareView, ScreenShareCredentials, type ScreenShareStatus, type ScreenShareViewRef } from 'tm-native'
 import { IS_MACOS } from '~/features/tm/platform'
+import { TeamMachineClient } from '~/features/tm/api'
+import { loadConnectionProfile } from '~/features/tm/connectionProfile'
+import { fleetTailnetAddress } from '~/features/tm/fleetEndpoints'
+import { useTeamMachineConnectionValue, useTeamMachineMachineRowsSelector } from '~/features/tm/store'
+import { recordDiagnosticEvent } from '~/features/tm/diagnostics'
 import { GlassIconButton } from '../../GlassIconButton'
 import { uiState } from '../../uiState'
 import { column, cover, row } from '~/interface/layout'
@@ -34,13 +39,22 @@ const POINTER_HINT: Record<PointerMode, string> = {
 }
 
 const STATUS_TEXT: Record<Status, string> = {
-  authenticating: IS_MACOS ? 'Waiting for authentication' : 'Waiting for Face ID',
-  locked: IS_MACOS ? 'Authentication failed' : 'Face ID did not pass',
+  authenticating: 'Waiting for authentication',
+  locked: 'Authentication failed',
   needsCredential: '',
   connecting: 'Connecting',
   connected: '',
   disconnected: 'Disconnected',
+  unreachable: 'Could not reach the Mac',
+  refused: 'Screen Sharing is off',
   error: 'Could not connect',
+}
+
+// both the direct and the carried connection failed, so neither is about this device's network.
+const REACH_ADVICE: Partial<Record<Status, (host: string) => string>> = {
+  unreachable: (host) =>
+    `${host} did not answer. Check that it is awake and online, then try again.`,
+  refused: (host) => `Turn on Screen Sharing on ${host} in System Settings > General > Sharing, then try again.`,
 }
 
 // a fleet mac's screen inside a floating card. trackpad mode steers the mac's
@@ -48,7 +62,7 @@ const STATUS_TEXT: Record<Status, string> = {
 // pan and zoom the picture in both. the first visit to a machine asks for its mac
 // account login, which stays on this phone behind face id. the card keeps this
 // one view mounted while it is docked, so minimizing keeps the connection.
-export function RemoteScreen({ host }: { host: string }) {
+export function RemoteScreen({ host, onClose }: { host: string; onClose?: () => void }) {
   const viewRef = useRef<ScreenShareViewRef>(null)
   const [status, setStatus] = useState<Status>('authenticating')
   const [message, setMessage] = useState<string>()
@@ -60,6 +74,20 @@ export function RemoteScreen({ host }: { host: string }) {
   const [zoomed, setZoomed] = useState(false)
   const [hint, setHint] = useState(false)
   const connected = status === 'connected'
+  const advice = REACH_ADVICE[status]?.(host) ?? message
+  const connection = useTeamMachineConnectionValue()
+  // the name shown for a mac can differ from its name on the network
+  const machine = useTeamMachineMachineRowsSelector((rows) => rows.find((row) => row.label === host)?.machine_id) ?? host
+  const address = useMemo(() => fleetTailnetAddress(loadConnectionProfile()?.fleetEndpoints, machine) ?? host, [host, machine])
+  const tunnelURL = new TeamMachineClient(
+    { baseUrl: connection.url, token: connection.token ?? '', pin: connection.pin ?? '' },
+    'daemon'
+  ).wsUrl('/ws/screen', { machine })
+  // every status, including a failed save, reaches the device log, so a login loop
+  // shows which step failed without anyone reproducing it.
+  useEffect(() => {
+    recordDiagnosticEvent('screen.status', { host, status, message, via: connection.url })
+  }, [host, status, message, connection.url])
 
   // the gestures differ per mode, so each connect and each switch says them once.
   useEffect(() => {
@@ -101,6 +129,8 @@ export function RemoteScreen({ host }: { host: string }) {
         ref={viewRef}
         style={overlayAbsoluteFill}
         host={host}
+        address={address}
+        tunnelURL={tunnelURL}
         attempt={attempt}
         pointerMode={pointerMode}
         onStatus={(status, message) => {
@@ -164,7 +194,7 @@ export function RemoteScreen({ host }: { host: string }) {
             <span {...formNote}>
               {IS_MACOS
                 ? 'Use the account you log in to the remote Mac with. Team Machine stores it in your Keychain.'
-                : 'Use the Mac account you log in with. It stays on this phone and opens only with Face ID.'}
+                : 'Use the Mac account you log in with. It stays on this phone, locked by Face ID or Touch ID.'}
             </span>
             <input
               {...loginField}
@@ -200,6 +230,11 @@ export function RemoteScreen({ host }: { host: string }) {
             >
               <span {...buttonText}>Connect</span>
             </UI.Button>
+            {onClose ? (
+              <UI.Button {...secondaryButton} data-testid="remote-screen-cancel" onClick={onClose}>
+                <span {...buttonText}>Cancel</span>
+              </UI.Button>
+            ) : null}
           </div>
         </div>
       ) : status !== 'connected' ? (
@@ -207,8 +242,8 @@ export function RemoteScreen({ host }: { host: string }) {
           <div className="tm-pip-pass" style={{ pointerEvents: 'auto' }}>
           {status === 'authenticating' || status === 'connecting' ? <Loader color="white" /> : null}
           <span {...statusText}>{STATUS_TEXT[status]}</span>
-          {message ? <span {...messageText}>{message}</span> : null}
-          {status === 'locked' || status === 'error' || status === 'disconnected' ? (
+          {advice ? <span {...messageText}>{advice}</span> : null}
+          {status === 'locked' || status === 'error' || status === 'disconnected' || REACH_ADVICE[status] ? (
             <div {...remoteScreenRow}>
               <UI.Button {...primaryButton} onClick={retry}>
                 <span {...buttonText}>Try again</span>

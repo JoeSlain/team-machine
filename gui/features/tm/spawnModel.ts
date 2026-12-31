@@ -21,7 +21,6 @@ export {
 import {
   DEFAULT_STT_ENGINE,
   normalizeCustomDictionary,
-  type SttEngineId,
 } from '~/interface/tm/sttTypes'
 import {
   EFFORT_LEVELS,
@@ -43,13 +42,6 @@ export const DEFAULT_SPEECH_CONFIG: TeamMachineSpeechConfig = {
   custom_dictionary: [],
 }
 
-export function speechConfigWithSttEngine(
-  previous: TeamMachineSpeechConfig,
-  sttEngine: SttEngineId,
-): TeamMachineSpeechConfig {
-  return { ...previous, stt_engine: sttEngine }
-}
-
 export function speechConfigWithCustomDictionary(
   previous: TeamMachineSpeechConfig,
   words: readonly string[],
@@ -59,6 +51,12 @@ export function speechConfigWithCustomDictionary(
 
 export function createSessionAgents(catalog: ApiAgentCatalog): ApiAgent[] {
   return catalog.agents.filter((agent) => agent.presentation.create_session)
+}
+
+// the agents whose last session stays on the board, dimmed, after it ends.
+export function parkedAgents(catalogs: readonly { agent_catalog: ApiAgentCatalog }[]): string[] {
+  return [...new Set(catalogs.flatMap((row) =>
+    row.agent_catalog.agents.filter((agent) => agent.presentation.parked).map((agent) => agent.id)))]
 }
 
 export function runnersForAgent(catalog: ApiAgentCatalog, agent: ApiAgent | undefined): ApiRunner[] {
@@ -148,17 +146,8 @@ function qualifiedCatalogId(value: string | undefined): value is string {
 // Every consumer truncates this ladder to what the model actually supports, so
 // never show an effort step the model rejects.
 //
-// `ultra` stays in the vocabulary but is no model's ceiling. The codex CLI
-// accepts it, yet it is not a reasoning tier: measured on codex 0.153.3 against
-// a capturing provider, `ultra` and `max` both send
-// `reasoning: {"effort":"max","context":"all_turns"}`, and the server's own
-// effort enum is none/minimal/low/medium/high/xhigh/max with no `ultra` in it
-// (a bogus value is rejected with exactly that list). What `ultra` really
-// changes is a `<multi_agent_mode>` developer message that turns codex's
-// internal sub-agent delegation ON, where `max` and `xhigh` turn it OFF. Those
-// helpers are invisible to Team Machine, which this repo forbids. It is not
-// model-specific either (gpt-5.5 accepts it too). So it remains renderable
-// for a live session that reports it, and nothing offers it.
+// codex's `ultra` thinks like `max` and also lets the model hand work to codex's
+// own sub-agents, which Team Machine cannot see. `persistent` is Astra 6.3 only.
 const CLAUDE_EFFORT_OPTIONS = effortLevelsUpTo('max')
 
 // Codex model catalog — the single source of truth for every codex model's
@@ -168,11 +157,12 @@ const CLAUDE_EFFORT_OPTIONS = effortLevelsUpTo('max')
 // (the runner catalog owns that now). Order matters for dated legacy runtime
 // variants because prefix matching returns the first entry whose id is a prefix.
 const CODEX_MODEL_CATALOG = [
-  { id: 'gpt-6.2-astra', label: 'Astra', maxEffort: 'max' },
-  { id: 'gpt-6.2-sol', label: 'Sol', maxEffort: 'max' },
-  { id: 'gpt-6-astra', label: 'Astra', maxEffort: 'max' },
-  { id: 'gpt-6.1-terra', label: 'Terra', maxEffort: 'max' },
-  { id: 'gpt-6-luna', label: 'Luna', maxEffort: 'xhigh' },
+  { id: 'gpt-6.3-astra', label: 'Astra', maxEffort: 'persistent' },
+  { id: 'gpt-6.2-astra', label: 'Astra', maxEffort: 'ultra' },
+  { id: 'gpt-6.2-sol', label: 'Sol', maxEffort: 'ultra' },
+  { id: 'gpt-6-astra', label: 'Astra', maxEffort: 'ultra' },
+  { id: 'gpt-6.1-terra', label: 'Terra', maxEffort: 'ultra' },
+  { id: 'gpt-6-luna', label: 'Luna', maxEffort: 'max' },
   { id: 'gpt-5.6-sol', label: 'Sol', maxEffort: 'max' },
   { id: 'gpt-5.6-luna', label: 'Luna', maxEffort: 'max' },
   { id: 'gpt-5.5', label: 'GPT 5.5', maxEffort: 'xhigh' },

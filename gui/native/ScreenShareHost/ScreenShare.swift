@@ -8,7 +8,9 @@ import SwiftUI
   func toggleKeyboard(_ id: String) { screens.object(forKey: id as NSString)?.toggleKeyboard() }
   func toggleZoom(_ id: String) { screens.object(forKey: id as NSString)?.toggleZoom() }
   func saveCredential(_ host: String, _ username: String, _ password: String) throws {
-    try ScreenShareKeychain.save(host: host, credential: ScreenShareCredential(username: username, password: password))
+    let credential = ScreenShareCredential(username: username, password: password)
+    try ScreenShareKeychain.save(host: host, credential: credential)
+    ScreenShareKeychain.keepTyped(host: host, credential: credential)
   }
   func forgetCredential(_ host: String) { ScreenShareKeychain.delete(host: host) }
 }
@@ -16,6 +18,8 @@ import SwiftUI
 public struct ScreenShare: View {
   let instanceId: String
   let host: String
+  let address: String
+  let tunnelURL: String
   let attempt: Int
   let pointerMode: String
   let onStatus: (String, String?) -> Void
@@ -39,6 +43,7 @@ private struct ScreenSurface: UIViewRepresentable {
     view.onStatus = props.onStatus
     view.onZoom = props.onZoom
     view.setPointerMode(props.pointerMode)
+    view.setRoutes(address: props.address, tunnelURL: props.tunnelURL)
     view.setHost(props.host)
     view.setAttempt(props.attempt)
   }

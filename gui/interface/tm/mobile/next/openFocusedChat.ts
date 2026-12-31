@@ -1,9 +1,13 @@
-import { type Href, One, router, routerStore } from 'one'
+import { IS_MOBILE } from '~/features/tm/platform'
+import { type Href, router, routerStore } from 'one'
 import { useSyncExternalStore } from 'react'
-import { markChatTap } from '~/features/tm/perfProbe'
+import { markChatTap, setChatBesideList } from '~/features/tm/perfProbe'
 import { uiState } from '../../uiState'
 import { dismissExpandedPipCards } from '../pipDismiss'
-import { openPhoneChatRead, releasePhoneChatRead } from '../mobileChatOpenIntent'
+import { closeChatSidePage } from './chatSidePage'
+import { closeFeedPanel } from './feedPanelState'
+import { stepChatHistory } from '../mobileChatHistory'
+import { openPhoneChatRead, phoneChatHref, releasePhoneChatRead } from '../mobileChatOpenIntent'
 import {
   getMobileOverviewSelectedSessionId,
   setMobileOverviewSelectedSessionId,
@@ -11,10 +15,14 @@ import {
 } from '../overviewSelection'
 
 // opening a chat from the shell. a phone and the Duo's cover display push the
-// full-screen chat (app/session/[id]). a regular-width window, the Duo unfolded,
-// shows the chat beside the list in the chats tab's split view, so opening one
-// selects it there; `history` holds the chats opened before it for the
-// toolbar's last-chat back.
+// chat (app/session/[id]) inside the current tab's stack. a regular-width
+// window, the Duo unfolded, shows the chat beside the list in the chats tab's
+// split view, so opening one selects it there; `history` holds the chats
+// opened before it for the toolbar's last-chat back.
+
+// a chat beside the list has a page of its own in the tab's split; which chat is kept here
+export const CHAT_BESIDE_HREF = '/beside'
+export const isShellHome = (pathname: string | undefined) => pathname === '/' || pathname === CHAT_BESIDE_HREF
 
 // a reload reopens the last phone chat when the router has no saved route.
 export const openChat = uiState('openChat', '', (stored): stored is string => typeof stored === 'string')
@@ -24,7 +32,7 @@ let history: readonly string[] = []
 const listeners = new Set<() => void>()
 
 export function showShellChats() {
-  return router.navigate('/')
+  return router.navigate((wide ? CHAT_BESIDE_HREF : '/') as Href)
 }
 
 function setHistory(next: readonly string[]) {
@@ -35,6 +43,7 @@ function setHistory(next: readonly string[]) {
 // the shell reports whether its split view shows the chat beside the list.
 export function setFocusedShellWide(next: boolean) {
   wide = next
+  setChatBesideList(next)
 }
 
 export function isFocusedShellWide() {
@@ -48,10 +57,10 @@ const listOverChatListeners = new Set<() => void>()
 
 export function isFocusedChatVisible(sessionId: string) {
   const pathname = routerStore.routeInfo?.pathname
-  if (wide && pathname === '/') {
+  if (wide && isShellHome(pathname)) {
     return !listOverChat && getMobileOverviewSelectedSessionId() === sessionId
   }
-  return /^\/session\/[^/]+$/.test(pathname ?? '') && openChat.get() === sessionId
+  return /^\/(?:session|duo-chat)\/[^/]+$/.test(pathname ?? '') && openChat.get() === sessionId
 }
 
 export function setListOverChat(next: boolean) {
@@ -75,9 +84,23 @@ export function useListOverChat() {
 // a chat picked from the list starts a fresh history.
 export function selectFocusedChat(sessionId: string) {
   if (!wide) return openFocusedChat(sessionId)
+  selectBesideList(sessionId)
+}
+
+function selectBesideList(sessionId: string) {
+  closeFeedPanel()
+  closeChatSidePage()
   markChatTap(sessionId)
   setHistory([])
   setMobileOverviewSelectedSessionId(sessionId)
+}
+
+// the folded Duo pushes its chat as a page. unfolded, or restored unfolded, that chat
+// belongs beside the list, so it becomes the split's selection.
+// this can run as the app launches, before the global router is ready, so it takes the page's own.
+export function unfoldFocusedChat(sessionId: string, navigation: Pick<typeof router, 'replace'>) {
+  selectBesideList(sessionId)
+  void navigation.replace(CHAT_BESIDE_HREF as Href)
 }
 
 // a chat opened from a chat (a parent, a restart), another tab, a notification
@@ -86,15 +109,19 @@ export async function openFocusedChat(sessionId: string) {
   dismissExpandedPipCards()
   markChatTap(sessionId)
   if (wide) {
-    if (routerStore.routeInfo?.pathname !== '/') void showShellChats()
+    closeFeedPanel()
+    closeChatSidePage()
+    if (routerStore.routeInfo?.pathname !== CHAT_BESIDE_HREF) void showShellChats()
     const current = getMobileOverviewSelectedSessionId()
     if (sessionId === current) return
     setHistory(current ? [...history, current] : [])
     setMobileOverviewSelectedSessionId(sessionId)
     return
   }
-  const href = `/session/${encodeURIComponent(sessionId)}` as Href
-  if (One.platform !== 'ios' || sessionId.startsWith('pending-session-')) {
+  // a notification for the chat already showing leaves it in place.
+  if (isFocusedChatVisible(sessionId)) return
+  const href = phoneChatHref(sessionId) as Href
+  if (!IS_MOBILE || sessionId.startsWith('pending-session-')) {
     return router.push(href)
   }
   const read = openPhoneChatRead(sessionId)
@@ -113,6 +140,18 @@ export function backFocusedChat(isOpen: (sessionId: string) => boolean) {
   while (previous && !isOpen(previous)) previous = rest.pop()
   setHistory(previous ? rest : [])
   if (previous) setMobileOverviewSelectedSessionId(previous)
+}
+
+// the composer's sideways pull beside the list walks the visited chats, as it does on the
+// phone. a step back to a chat the toolbar also leads back to takes the toolbar there too.
+export function stepFocusedChat(direction: 'back' | 'forward', current: string, isOpen: (sessionId: string) => boolean) {
+  const target = stepChatHistory(direction, current, isOpen)
+  if (!target) return false
+  const at = history.lastIndexOf(target)
+  if (at >= 0) setHistory(history.slice(0, at))
+  markChatTap(target)
+  setMobileOverviewSelectedSessionId(target)
+  return true
 }
 
 function subscribe(listener: () => void) {

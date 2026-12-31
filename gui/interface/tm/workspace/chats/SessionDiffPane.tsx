@@ -4,17 +4,18 @@ import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } fro
 import { useSession } from '~/features/session/useSession'
 import { TeamMachineClient, TeamMachineHttpError, type ApiReviewAction, type ApiReviewReceipt } from '~/features/tm/api'
 import { randomID } from '~/features/tm/encryption/random'
+import { askAboutCheck, askToWatch, httpsUrl, readPullRequest } from '~/features/tm/pullRequest'
 import { useTeamMachineCommands, useTeamMachineConnectionValue, useTeamMachineSessionGitActivity, useTeamMachineSessionsReader } from '~/features/tm/store'
+import { useReviewRead } from '~/features/tm/useReviewRead'
 import { writeCheckoutReview } from '~/features/tm/useTeamMachineActions'
 import { changeSetFilesToFiles } from '~/features/workspace/changeModel'
-import { ChevronDown, ChevronRight, MessageSquare, RefreshCw } from '~/interface/icons/lucide'
+import { ChevronDown, ChevronRight, Eye, MessageSquare, RefreshCw } from '~/interface/icons/lucide'
 import { column, fill, row, scrollY, singleLine, textSize } from '~/interface/layout'
 import { openExternalUrl } from '~/interface/platform/siteActions'
 import { Delta, DiffLines } from '~/screens/tabs/CodeTab'
 import { toolbarPill, toolbarValue } from '../../composerToolbar'
 import { ActionButton } from '../../shellParts'
-import { getComposerDraft, stashComposerDraft } from '../../composerDrafts'
-import { requestComposerFocus } from '../../composerFocus'
+import { askAgent } from '../../askAgent'
 import { WorkspaceMenu, type WorkspaceMenuItem } from '../../WorkspaceMenu'
 import { chatHref } from './chatUrl'
 
@@ -158,19 +159,9 @@ function Review({ sessionId, header }: { sessionId: string; header: PaneHeader }
     }
   }
 
-  const askAgent = (context: string) => {
-    const draft = getComposerDraft(sessionId)
-    stashComposerDraft(sessionId, {
-      ...draft,
-      draft: [draft.draft, context].filter((text) => text.trim()).join('\n\n'),
-    })
-    requestComposerFocus(sessionId)
-  }
   const pr = git?.pull_request
-  const failedChecks = pr?.statusCheckRollup.filter((check) =>
-    /^(failure|error|timed_out|cancelled|action_required|startup_failure|stale)$/i.test(check.conclusion || check.state || ''),
-  ) ?? []
-  const prUrl = httpsUrl(pr?.url) ?? httpsUrl(git?.compare_url)
+  const pull = pr ? readPullRequest(pr) : undefined
+  const prUrl = pull?.url ?? httpsUrl(git?.compare_url)
   const receipts = new Map((git?.receipts ?? []).map((item) => [item.action, item]))
   if (receipt && (receipts.get(receipt.action)?.updated_at_ms ?? 0) <= receipt.updated_at_ms) receipts.set(receipt.action, receipt)
   const commits = attribution?.activity?.commits
@@ -218,23 +209,28 @@ function Review({ sessionId, header }: { sessionId: string; header: PaneHeader }
         </div>,
       )}
       <div {...scrollY} style={{ flex: 1 }}>
-        {pr && failedChecks.length ? (
+        {pr && pull ? (
           <>
-            <div {...sectionHeader}><span {...sectionTitle}>#{pr.number} {pr.title}</span></div>
-            {failedChecks.map((check, index) => {
-              const name = check.name ?? check.context ?? 'Check'
-              const result = check.conclusion ?? check.state ?? 'failed'
-              const link = httpsUrl(check.detailsUrl ?? check.targetUrl)
-              return (
-                <div key={`${name}:${index}`} {...line}>
-                  <span {...errorText} style={{ flex: 1 }}>{name} ({result.toLowerCase().replaceAll('_', ' ')})</span>
-                  {link ? <UI.Button {...quietButton} onClick={() => void openExternalUrl(link)}>Open check</UI.Button> : null}
-                  <UI.Button {...quietButton} style={{ marginRight: -10 }} onClick={() => askAgent(
-                    `Can you investigate the ${name} check on PR #${pr.number}? It reported ${result}.${link ? `\n${link}` : ''}`,
-                  )}><MessageSquare size={13} color="color11" />Ask agent</UI.Button>
-                </div>
-              )
-            })}
+            <div {...line}>
+              <div {...fileName}>
+                <span {...label}>{pull.title}</span>
+                <span {...mutedLine}>{pull.status}</span>
+              </div>
+              {pull.open ? (
+                <UI.Button {...quietButton} style={{ marginRight: -10 }} onClick={() => askAgent(sessionId, askToWatch(pr))}>
+                  <Eye size={13} color="color11" />Ask agent to watch
+                </UI.Button>
+              ) : null}
+            </div>
+            {pull.failed.map((check, index) => (
+              <div key={`${check.name}:${index}`} {...line}>
+                <span {...errorText} style={{ flex: 1 }}>{check.name} ({check.result.toLowerCase().replaceAll('_', ' ')})</span>
+                {check.url ? <UI.Button {...quietButton} onClick={() => void openExternalUrl(check.url!)}>Open check</UI.Button> : null}
+                <UI.Button {...quietButton} style={{ marginRight: -10 }} onClick={() => askAgent(sessionId, askAboutCheck(pr, check))}>
+                  <MessageSquare size={13} color="color11" />Ask agent
+                </UI.Button>
+              </div>
+            ))}
           </>
         ) : null}
         {empty ? <div {...line}><span {...(changes.error || turns.error || checkout.error ? errorText : muted)}>{empty}</span></div> : null}
@@ -244,7 +240,7 @@ function Review({ sessionId, header }: { sessionId: string; header: PaneHeader }
           const raw = rawFiles[index]
           const unavailable = raw?.patch_too_large ? 'Diff too large to show' : raw?.status === 'binary' ? 'Binary file' : !file.patch ? 'No text changes' : undefined
           const hunks = file.patch?.split(/(?=^@@ )/m).filter((part) => part.startsWith('@@ ')) ?? []
-          const askHunk = (hunk: string) => askAgent(`What should we do about this change in ${file.path}?\n\n\`\`\`diff\n${hunk.trimEnd().slice(0, 16_000)}\n\`\`\``)
+          const askHunk = (hunk: string) => askAgent(sessionId, `What should we do about this change in ${file.path}?\n\n\`\`\`diff\n${hunk.trimEnd().slice(0, 16_000)}\n\`\`\``)
           return (
             <div key={file.path} {...column}>
               <div {...fileHeader} role="button" tabIndex={0} aria-expanded={open} aria-label={file.path}
@@ -356,26 +352,4 @@ function ReviewPicker({ label: text, items, onSelect }: { label: string; items: 
       </div>
     </WorkspaceMenu>
   )
-}
-
-function useReviewRead<T>(load: (signal: AbortSignal) => Promise<T> | undefined, version: number): { data?: T; error?: string } {
-  const [result, setResult] = useState<{ load: typeof load; data?: T; error?: string }>()
-  useEffect(() => {
-    const controller = new AbortController()
-    load(controller.signal)?.then((data) => {
-      if (!controller.signal.aborted) setResult({ load, data })
-    }).catch((error: unknown) => {
-      if (!controller.signal.aborted) setResult({ load, error: error instanceof Error ? error.message : String(error) })
-    })
-    return () => controller.abort()
-  }, [load, version])
-  return result?.load === load ? result : {}
-}
-
-function httpsUrl(value?: string | null) {
-  if (!value) return
-  try {
-    const url = new URL(value)
-    if (url.protocol === 'https:') return url.toString()
-  } catch {}
 }

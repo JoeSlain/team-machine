@@ -132,12 +132,57 @@ pub fn fork(checkpoint_id: &str, session_id: Option<&str>) -> Result<ForkedSessi
         );
     }
     let source = session::load_record(&source_session_id)?;
+    let (mut fork, summaries_path) = copy_session(&source, event_seq)?;
+    fork.parent_id = Some(source.id.clone());
+    let record_path = crate::paths::archived_record_path(&fork.scope, &fork.id)?;
+    crate::session::write_record_at(&record_path, &fork)
+        .with_context(|| format!("write {}", record_path.display()))?;
+
+    Ok(ForkedSession {
+        id: fork.id,
+        source_session_id: source.id,
+        checkpoint_id,
+        event_seq,
+        record_path,
+        events_path: fork.events_path,
+        summaries_path,
+        pty_log_path: fork.pty_log_path,
+    })
+}
+
+/// an ended copy of `source` with a new id and only its first `event_seq` events. it takes over nothing the
+/// original still holds: no name, role, parent or tree. the caller writes the record.
+pub(crate) fn copy_session(
+    source: &session::SessionRecord,
+    event_seq: u64,
+) -> Result<(session::SessionRecord, PathBuf)> {
     let fork_id = session::new_session_id()?;
     let mut fork = source.clone();
     let now = session::now_ms();
     fork.id = fork_id.clone();
     fork.pid = 0;
-    fork.parent_id = Some(source.id.clone());
+    fork.wrapper_pid = None;
+    fork.agent = None;
+    fork.slug = None;
+    fork.slug_pinned = false;
+    fork.parent_id = None;
+    fork.spawner_id = None;
+    fork.team_run_id = None;
+    fork.workflow = None;
+    fork.lifecycle_managed = false;
+    fork.has_launched_worker = false;
+    fork.pause = None;
+    fork.provider_limit_wedge = None;
+    fork.started_at_ms = now;
+    fork.finished_at_ms = None;
+    fork.finish_notified_at_ms = None;
+    fork.finish_result = None;
+    fork.finish_refusal = None;
+    fork.launch_token = None;
+    fork.successor_id = None;
+    fork.successor_request_id = None;
+    fork.successor_committed_at_ms = None;
+    fork.provider_threads.clear();
     fork.authorization_token_hash = None;
     fork.state = State::Exited;
     fork.awaiting_answer = false;
@@ -153,7 +198,8 @@ pub fn fork(checkpoint_id: &str, session_id: Option<&str>) -> Result<ForkedSessi
     fork.events_path = crate::paths::events_path(&fork.scope, &fork_id)?;
     fork.summary_path = crate::paths::summary_path(&fork.scope, &fork_id)?;
 
-    let copied_events = copy_event_prefix(&source.events_path, &fork.events_path, event_seq)?;
+    let copied_events =
+        copy_event_prefix(&source.events_path, &fork.events_path, event_seq, &fork_id)?;
     if copied_events < event_seq {
         bail!(
             "source session {} only has {copied_events} event row(s), below checkpoint event_seq {}",
@@ -162,7 +208,7 @@ pub fn fork(checkpoint_id: &str, session_id: Option<&str>) -> Result<ForkedSessi
         );
     }
     let summaries_path = chunks::chunks_path(&fork.scope, &fork.id)?;
-    let copied_chunks = copy_summary_prefix(&source, &summaries_path, event_seq)?;
+    let copied_chunks = copy_summary_prefix(source, &summaries_path, event_seq)?;
     let pty_until = copied_chunks
         .iter()
         .map(|chunk| chunk.until_pty_offset)
@@ -170,21 +216,7 @@ pub fn fork(checkpoint_id: &str, session_id: Option<&str>) -> Result<ForkedSessi
         .unwrap_or_default();
     copy_pty_prefix(&source.pty_log_path, &fork.pty_log_path, pty_until)?;
     write_markdown_mirror(&fork, &copied_chunks)?;
-
-    let record_path = crate::paths::archived_record_path(&fork.scope, &fork.id)?;
-    crate::session::write_record_at(&record_path, &fork)
-        .with_context(|| format!("write {}", record_path.display()))?;
-
-    Ok(ForkedSession {
-        id: fork.id,
-        source_session_id: source.id,
-        checkpoint_id,
-        event_seq,
-        record_path,
-        events_path: fork.events_path,
-        summaries_path,
-        pty_log_path: fork.pty_log_path,
-    })
+    Ok((fork, summaries_path))
 }
 
 fn select_bundle<'a>(
@@ -216,7 +248,9 @@ fn select_bundle<'a>(
     }
 }
 
-fn copy_event_prefix(source: &Path, target: &Path, event_seq: u64) -> Result<u64> {
+/// a message id names one row in the synced store, so the copy's messages get ids of their own. the id keeps
+/// its start, which says who sent it.
+fn copy_event_prefix(source: &Path, target: &Path, event_seq: u64, fork_id: &str) -> Result<u64> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     }
@@ -228,7 +262,16 @@ fn copy_event_prefix(source: &Path, target: &Path, event_seq: u64) -> Result<u64
         if copied >= event_seq {
             break;
         }
-        let line = line.with_context(|| format!("read {}", source.display()))?;
+        let mut line = line.with_context(|| format!("read {}", source.display()))?;
+        if line.contains(r#""message_id":""#) {
+            let mut event: serde_json::Value = serde_json::from_str(&line)
+                .with_context(|| format!("read {}", source.display()))?;
+            if let Some(serde_json::Value::String(id)) = event.get_mut("message_id") {
+                id.push(':');
+                id.push_str(fork_id);
+            }
+            line = event.to_string();
+        }
         output.write_all(line.as_bytes())?;
         output.write_all(b"\n")?;
         copied += 1;

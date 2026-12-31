@@ -5,7 +5,6 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::de::DeserializeOwned;
-use serde::ser::SerializeMap;
 use serde::{Deserialize, Serialize};
 
 const SCHEMA_VERSION: u16 = 1;
@@ -13,6 +12,7 @@ const MAX_TERMINAL_HISTORY_PAGE_KB: u64 = 128;
 const MAX_TERMINAL_SCROLLBACK_MB: u64 = 8;
 const MAX_TERMINAL_PTY_LOG_MB: u64 = 64;
 const MAX_SEARCH_RETENTION_DAYS: u64 = 90;
+const DEFAULT_SEARCH_JOB_RETENTION_DAYS: u64 = 7;
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, utoipa::ToSchema,
@@ -102,7 +102,7 @@ pub struct ConfigError {
 }
 
 impl ConfigError {
-    fn new(
+    pub(crate) fn new(
         path: impl Into<PathBuf>,
         pointer: impl Into<String>,
         message: impl Into<String>,
@@ -195,6 +195,8 @@ pub struct EngineFile {
     pub placement: PlacementSettings,
     #[serde(default, skip_serializing_if = "LaunchSettings::is_default")]
     pub launch: LaunchSettings,
+    #[serde(default, skip_serializing_if = "DecisionModelSettings::is_default")]
+    pub decision_model: DecisionModelSettings,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub machine_pools: MachinesSettings,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -301,6 +303,9 @@ pub struct ExecutionSettings {
     /// resolves against HOME). absent means no dispatcher.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatcher: Option<PathBuf>,
+    /// environment defaults for direct peer commands, resolved on the destination at launch.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub peer_environment: BTreeMap<String, String>,
     /// executable registered as an extra shell `PreToolUse` hook in every
     /// Claude and Codex launch (relative resolves against HOME). it may
     /// answer with a rewritten command. absent means no hook.
@@ -326,6 +331,7 @@ impl ExecutionSettings {
     fn is_default(&self) -> bool {
         self.local_label.is_none()
             && self.dispatcher.is_none()
+            && self.peer_environment.is_empty()
             && self.shell_hook.is_none()
             && self.linux_shell_slice.is_none()
             && self.landing_checks.is_empty()
@@ -551,11 +557,39 @@ pub struct LaunchSettings {
     /// account providers whose launches ask the `runner-select` rule.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runner_decide_providers: Vec<String>,
+    /// repositories (checkout directory names) whose sessions run iOS simulators: placement skips a
+    /// machine whose policy allows none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub simulator_repos: Vec<String>,
+}
+
+/// a model that picks from given choices. setting one turns on the New Chat microphone, channel
+/// routes and `ctx.decide` in scripts; `rules/decision-model.ts` answers in its place.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionModelSettings {
+    /// `cloudflare/clef`, `cloudflare/jev` or `openrouter/jev`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Cloudflare account id, for a `cloudflare/` model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account: Option<String>,
+    /// file holding the service's API key, read on the machine that asks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_file: Option<String>,
+}
+
+impl DecisionModelSettings {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 impl LaunchSettings {
     fn is_default(&self) -> bool {
-        self.prepare_timeout_secs.is_none() && self.runner_decide_providers.is_empty()
+        self.prepare_timeout_secs.is_none()
+            && self.runner_decide_providers.is_empty()
+            && self.simulator_repos.is_empty()
     }
 }
 
@@ -612,7 +646,7 @@ impl PlacementSettings {
     }
 }
 
-/// Per-machine policy (plans/fleet-policy.md), keyed by machine label or id.
+/// Per-machine policy (docs/placement.md), keyed by machine label or id.
 /// The reserved key `defaults` fills every field a machine leaves unset.
 pub type MachinesSettings = BTreeMap<String, MachinePolicyOverride>;
 
@@ -649,37 +683,20 @@ pub struct QuietLending {
     pub max_ms: std::num::NonZeroU64,
 }
 
-/// a host-wide queue of browser launch tickets named `<pid>-<start>-<random>`,
-/// one file per live launcher; the first `limit` live tickets hold lanes.
-#[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
-pub struct BrowserAdmission {
-    pub dir: PathBuf,
-    /// absent is the launcher's own `max(2, cpus / 3)`, so one policy fits
-    /// hosts of every size.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub limit: Option<u32>,
-    /// commands that launch a browser and so need a lane.
-    command_regex: String,
-    #[serde(skip)]
-    #[schemars(skip)]
-    matcher: Arc<OnceLock<Option<regex::Regex>>>,
+fn default_quiet_background_heavy_min_priority() -> i32 {
+    1
 }
 
-impl PartialEq for BrowserAdmission {
-    fn eq(&self, other: &Self) -> bool {
-        self.dir == other.dir
-            && self.limit == other.limit
-            && self.command_regex == other.command_regex
-    }
-}
-
-impl BrowserAdmission {
-    pub(crate) fn matches_command(&self, command: &str) -> bool {
-        self.matcher
-            .get_or_init(|| regex::Regex::new(&self.command_regex).ok())
-            .as_ref()
-            .is_some_and(|matcher| matcher.is_match(command))
-    }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct QuietBackgroundHeavy {
+    /// maximum quiet lease (ms) allowed to yield eligible managed heavy grants
+    /// to efficiency cores instead of draining them; runtime caps this at 120_000 ms.
+    pub max_ms: std::num::NonZeroU64,
+    /// minimum asked priority on the quiet request; defaults to 1 so routine
+    /// priority-0 quiet probes keep full drain.
+    #[serde(default = "default_quiet_background_heavy_min_priority")]
+    pub min_priority: i32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize, schemars::JsonSchema)]
@@ -702,6 +719,15 @@ pub struct MachinePolicyOverride {
     /// independent HOME volume floor for state that stays on the internal disk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub minimum_home_free_disk_gib: Option<f64>,
+    /// at or above this used percent of an external job or worktree volume
+    /// (a filesystem other than HOME's), measured against its total when
+    /// checked, the machine takes no placed work, heavy window or new
+    /// worktree there. 0 turns it off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximum_external_disk_used_percent: Option<f64>,
+    /// share of the job disk reserve retained for local windows of live agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_agent_disk_reserve_percent: Option<f64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub admission_by_role: BTreeMap<String, LaunchAdmissionRule>,
     /// available memory (MiB) to retain before admitting more work; absent disables it.
@@ -732,9 +758,19 @@ pub struct MachinePolicyOverride {
     /// shared with CI can cap ad hoc commands with a profile's niceness.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exec_profile: Option<String>,
+    /// cores of the narrow window taken in place of a heavy `exec_window` by a
+    /// command that names no window, cores, memory, profile or prepare step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exec_narrow_cores: Option<std::num::NonZeroU32>,
+    /// regular expressions on inline command arguments joined by spaces, mapped to refusal messages.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub exec_refusals: BTreeMap<String, String>,
     /// concurrent simulators; 0 means this machine runs none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub simulators: Option<u32>,
+    /// real devices attached to this machine, by udid, that `scripts/sim-claim.sh` lends out.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lab_devices: BTreeMap<String, LabDevice>,
     /// a claimed android emulator whose console and adb ports carried no
     /// traffic this long is stopped, even while its owner is live; absent
     /// never stops one (`crate::emulators`).
@@ -747,10 +783,10 @@ pub struct MachinePolicyOverride {
     /// memory (MiB) heavy grants may reserve together; absent never gates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heavy_memory_mib: Option<u64>,
-    /// a heavy request whose command matches waits while this many browser
-    /// tickets are live, so it is not granted a slot it cannot use.
+    /// memory (MiB) per requested core an unsized heavy grant reserves against
+    /// `heavy_memory_mib`; absent reserves the whole budget, so unsized heavy jobs run alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub browser_admission: Option<BrowserAdmission>,
+    pub heavy_unsized_memory_mib_per_core: Option<u64>,
     /// seconds a waiting heavy request waits per priority step; zero or
     /// absent keeps arrival order within a priority.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -759,6 +795,23 @@ pub struct MachinePolicyOverride {
     /// smaller ones that do; absent is 600, zero keeps strict arrival order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heavy_backfill_secs: Option<u64>,
+    /// CPU idle percent a heavy request for every schedulable core needs to
+    /// start once no other grant holds cores; absent allows 10% busy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub whole_host_idle_percent: Option<f64>,
+    /// seconds the disk inventory rests between passes while this Linux host's I/O is
+    /// quiet (PSI io full avg60 under 5%); otherwise the fleet `disk.refresh_rest_secs` applies.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inventory_quiet_rest_secs: Option<u64>,
+    /// GiB each named cache may hold in total on this host, for the tools that prune it
+    /// (e.g. `swift` for Peach's Swift cache roots). the core only reports it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_budget_gib: Option<BTreeMap<String, f64>>,
+    /// directory entries per second an automatic disk inventory reads from a root on a volume
+    /// other than home's; on the heavy data volume it drops to a quarter while a heavy window is
+    /// held. absent leaves them unpaced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inventory_external_steps_per_second: Option<std::num::NonZeroU32>,
     /// Seconds a quiet drain may hold a later heavy request before declining.
     /// Absent or zero keeps the ordinary quiet admission deadline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -776,6 +829,10 @@ pub struct MachinePolicyOverride {
     /// use reversible background priority for owned jobs during a quiet grant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quiet_background_jobs: Option<bool>,
+    /// let one short bounded quiet walk (<= 120s) yield eligible managed heavy
+    /// grants to efficiency cores when `quiet_background_jobs` is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet_background_heavy: Option<QuietBackgroundHeavy>,
     /// refuses a new simulator claim while a quiet window is held by another
     /// session, for a measurement host where a booted simulator's load would
     /// distort or starve the window. absent admits claims beside quiet windows.
@@ -851,6 +908,24 @@ pub struct HeavyLimits {
     pub max_live_agents: u32,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LabDevice {
+    pub name: String,
+    pub model: String,
+    /// what it is set up for, such as profiling or web inspector.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub can: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// why no agent may use it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub off_limits: Option<String>,
+    /// the machine it is attached to, filled in when the policy is resolved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub machine: Option<String>,
+}
+
 /// One machine's resolved policy: code defaults, then the deprecated
 /// `placement` lists, then `machines.defaults`, then any named `machine_pools`
 /// entry, then the machine's own entry.
@@ -862,6 +937,10 @@ pub struct MachinePolicy {
     pub placement: MachinePlacement,
     pub minimum_free_disk_gib: f64,
     pub minimum_home_free_disk_gib: f64,
+    #[serde(default)]
+    pub maximum_external_disk_used_percent: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub existing_agent_disk_reserve_percent: Option<f64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub admission_by_role: BTreeMap<String, LaunchAdmissionRule>,
     pub minimum_available_memory_mib: u64,
@@ -876,18 +955,31 @@ pub struct MachinePolicy {
     pub quiet_lending: Option<QuietLending>,
     pub exec_window: Option<crate::windows::WindowKind>,
     pub exec_profile: Option<String>,
+    #[serde(default)]
+    pub exec_narrow_cores: Option<std::num::NonZeroU32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub exec_refusals: BTreeMap<String, String>,
     pub simulators: Option<u32>,
+    /// every machine's, each naming its own.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub lab_devices: BTreeMap<String, LabDevice>,
     pub emulator_idle_minutes: Option<u32>,
     pub emulator_heavy_slots: u32,
     pub heavy_memory_mib: Option<u64>,
-    pub browser_admission: Option<BrowserAdmission>,
+    pub heavy_unsized_memory_mib_per_core: Option<u64>,
     pub priority_aging_secs: u64,
     pub heavy_backfill_secs: u64,
+    pub whole_host_idle_percent: Option<f64>,
+    pub inventory_quiet_rest_secs: Option<u64>,
+    pub cache_budget_gib: BTreeMap<String, f64>,
+    pub inventory_external_steps_per_second: Option<std::num::NonZeroU32>,
     pub quiet_patience_secs: u64,
     pub quiet_noise_hold_secs: u64,
     pub quiet_admits_narrow: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub quiet_background_jobs: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quiet_background_heavy: Option<QuietBackgroundHeavy>,
     pub quiet_blocks_simulators: bool,
     pub heavy_tier: u32,
     pub priority_aging_step: u32,
@@ -901,6 +993,32 @@ pub struct MachinePolicy {
 }
 
 impl MachinePolicy {
+    /// A heavy job stages files before the worktree guard checks the base floor again.
+    pub(crate) fn heavy_start_free_disk_gib(&self) -> f64 {
+        if self.minimum_free_disk_gib > 0.0 {
+            self.minimum_free_disk_gib + 5.0
+        } else {
+            0.0
+        }
+    }
+
+    /// a host that takes no builds and measures beside background work.
+    pub(crate) fn measures_only(&self) -> bool {
+        self.heavy_windows == 0 && self.quiet_background_jobs
+    }
+
+    pub(crate) fn check_exec(&self, command: &[String]) -> anyhow::Result<()> {
+        if !self.exec_refusals.is_empty() {
+            let text = command.join(" ");
+            for (pattern, reason) in &self.exec_refusals {
+                if regex::Regex::new(pattern)?.is_match(&text) {
+                    anyhow::bail!("{reason}");
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn allows_account(&self, provider: Option<&str>, account: Option<&str>) -> bool {
         self.allowed_accounts.as_ref().is_none_or(|allowed| {
             provider
@@ -937,6 +1055,8 @@ pub fn machine_policy_with_pools(
         placement: MachinePlacement::Pool,
         minimum_free_disk_gib: placement.minimum_free_disk_gib,
         minimum_home_free_disk_gib: 0.0,
+        maximum_external_disk_used_percent: 0.0,
+        existing_agent_disk_reserve_percent: None,
         admission_by_role: BTreeMap::new(),
         maintenance_free_disk_gib: None,
         heavy_windows: 1,
@@ -946,18 +1066,40 @@ pub fn machine_policy_with_pools(
         quiet_lending: None,
         exec_window: None,
         exec_profile: None,
+        exec_narrow_cores: None,
+        exec_refusals: BTreeMap::new(),
         simulators: None,
+        lab_devices: machines
+            .iter()
+            .flat_map(|(machine, entry)| {
+                entry.lab_devices.iter().map(|(udid, device)| {
+                    let machine = Some(machine.clone());
+                    (
+                        udid.clone(),
+                        LabDevice {
+                            machine,
+                            ..device.clone()
+                        },
+                    )
+                })
+            })
+            .collect(),
         emulator_idle_minutes: None,
         emulator_heavy_slots: 0,
         heavy_memory_mib: None,
+        heavy_unsized_memory_mib_per_core: None,
         minimum_available_memory_mib: 0,
-        browser_admission: None,
         priority_aging_secs: 0,
         heavy_backfill_secs: 600,
+        whole_host_idle_percent: None,
+        inventory_quiet_rest_secs: None,
+        cache_budget_gib: BTreeMap::new(),
+        inventory_external_steps_per_second: None,
         quiet_patience_secs: 0,
         quiet_noise_hold_secs: 0,
         quiet_admits_narrow: false,
         quiet_background_jobs: false,
+        quiet_background_heavy: None,
         quiet_blocks_simulators: false,
         heavy_tier: 0,
         priority_aging_step: 1,
@@ -1006,6 +1148,12 @@ pub fn machine_policy_with_pools(
         if let Some(value) = entry.minimum_home_free_disk_gib {
             policy.minimum_home_free_disk_gib = value;
         }
+        if entry.existing_agent_disk_reserve_percent.is_some() {
+            policy.existing_agent_disk_reserve_percent = entry.existing_agent_disk_reserve_percent;
+        }
+        if let Some(value) = entry.maximum_external_disk_used_percent {
+            policy.maximum_external_disk_used_percent = value;
+        }
         policy
             .admission_by_role
             .extend(entry.admission_by_role.clone());
@@ -1032,6 +1180,10 @@ pub fn machine_policy_with_pools(
         if let Some(value) = &entry.exec_profile {
             policy.exec_profile = Some(value.clone());
         }
+        if entry.exec_narrow_cores.is_some() {
+            policy.exec_narrow_cores = entry.exec_narrow_cores;
+        }
+        policy.exec_refusals.extend(entry.exec_refusals.clone());
         if let Some(value) = entry.simulators {
             policy.simulators = Some(value);
         }
@@ -1044,17 +1196,29 @@ pub fn machine_policy_with_pools(
         if let Some(value) = entry.heavy_memory_mib {
             policy.heavy_memory_mib = Some(value);
         }
+        if let Some(value) = entry.heavy_unsized_memory_mib_per_core {
+            policy.heavy_unsized_memory_mib_per_core = Some(value);
+        }
         if let Some(value) = entry.minimum_available_memory_mib {
             policy.minimum_available_memory_mib = value;
-        }
-        if let Some(value) = &entry.browser_admission {
-            policy.browser_admission = Some(value.clone());
         }
         if let Some(value) = entry.priority_aging_secs {
             policy.priority_aging_secs = value;
         }
         if let Some(value) = entry.heavy_backfill_secs {
             policy.heavy_backfill_secs = value;
+        }
+        if entry.whole_host_idle_percent.is_some() {
+            policy.whole_host_idle_percent = entry.whole_host_idle_percent;
+        }
+        if entry.inventory_quiet_rest_secs.is_some() {
+            policy.inventory_quiet_rest_secs = entry.inventory_quiet_rest_secs;
+        }
+        if let Some(value) = &entry.cache_budget_gib {
+            policy.cache_budget_gib.clone_from(value);
+        }
+        if entry.inventory_external_steps_per_second.is_some() {
+            policy.inventory_external_steps_per_second = entry.inventory_external_steps_per_second;
         }
         if let Some(value) = entry.quiet_patience_secs {
             policy.quiet_patience_secs = value;
@@ -1067,6 +1231,9 @@ pub fn machine_policy_with_pools(
         }
         if let Some(value) = entry.quiet_background_jobs {
             policy.quiet_background_jobs = value;
+        }
+        if entry.quiet_background_heavy.is_some() {
+            policy.quiet_background_heavy = entry.quiet_background_heavy;
         }
         if let Some(value) = entry.quiet_blocks_simulators {
             policy.quiet_blocks_simulators = value;
@@ -1133,24 +1300,13 @@ pub fn machine_policy_with_pools(
     policy
 }
 
-/// A runner group is preference tiers walked from the top; `keep` is the
-/// chance a tier that is not behind on usage ends the walk. See
-/// specs/model-selection.md.
+/// A runner group is a set of model names; each launch draws one by the quota
+/// its account pool has to spare. `ordered` groups (`who`) list launch
+/// selectors to try in order instead. See specs/model-selection.md.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunnerGroup {
-    pub tiers: Vec<Vec<String>>,
-    pub keep: f64,
+    pub runners: Vec<String>,
     pub ordered: bool,
-}
-
-impl RunnerGroup {
-    pub fn members(&self) -> impl Iterator<Item = &String> {
-        self.tiers.iter().flatten()
-    }
-
-    pub fn runners(&self) -> Vec<String> {
-        self.members().cloned().collect()
-    }
 }
 
 impl Serialize for RunnerGroup {
@@ -1159,18 +1315,10 @@ impl Serialize for RunnerGroup {
         S: serde::Serializer,
     {
         if self.ordered {
-            return BTreeMap::from([("who", self.runners())]).serialize(serializer);
+            BTreeMap::from([("who", &self.runners)]).serialize(serializer)
+        } else {
+            self.runners.serialize(serializer)
         }
-        if self.keep == 1.0 {
-            return match self.tiers.as_slice() {
-                [only] => only.serialize(serializer),
-                tiers => tiers.serialize(serializer),
-            };
-        }
-        let mut map = serializer.serialize_map(Some(2))?;
-        map.serialize_entry("keep", &self.keep)?;
-        map.serialize_entry("tiers", &self.tiers)?;
-        map.end()
     }
 }
 
@@ -1204,21 +1352,16 @@ pub enum ContributorScope {
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
-struct RunnerGroupConfig {
-    who: Option<Vec<crate::launch_shorthand::LaunchSelector>>,
-    keep: Option<f64>,
-    tiers: Option<Vec<Vec<String>>>,
-    // the legacy form stays until every host's engine.yaml is migrated.
-    strategy: Option<String>,
-    runners: Option<Vec<String>>,
+#[serde(deny_unknown_fields)]
+struct OrderedRunnerGroup {
+    who: Vec<crate::launch_shorthand::LaunchSelector>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(untagged)]
 enum RunnerGroupValue {
     Runners(Vec<String>),
-    Tiers(Vec<Vec<String>>),
-    Config(RunnerGroupConfig),
+    Ordered(OrderedRunnerGroup),
 }
 
 fn deserialize_runner_groups<'de, D>(
@@ -1227,67 +1370,23 @@ fn deserialize_runner_groups<'de, D>(
 where
     D: serde::Deserializer<'de>,
 {
-    let values = BTreeMap::<String, RunnerGroupValue>::deserialize(deserializer)?;
-    values
+    BTreeMap::<String, serde_json::Value>::deserialize(deserializer)?
         .into_iter()
         .map(|(name, value)| {
-            let group = match value {
-                RunnerGroupValue::Runners(runners) => RunnerGroup {
-                    tiers: vec![runners],
-                    keep: 1.0,
+            let group = match serde_json::from_value(value) {
+                Ok(RunnerGroupValue::Runners(runners)) => RunnerGroup {
+                    runners,
                     ordered: false,
                 },
-                RunnerGroupValue::Tiers(tiers) => RunnerGroup { tiers, keep: 1.0, ordered: false },
-                RunnerGroupValue::Config(config) if config.who.is_some() => {
-                    if config.keep.is_some() || config.tiers.is_some() || config.strategy.is_some() || config.runners.is_some() {
-                        return Err(serde::de::Error::custom(format!(
-                            "runner group `{name}` cannot mix who with tiers, keep, strategy or runners"
-                        )));
-                    }
-                    RunnerGroup {
-                        tiers: config.who.unwrap().into_iter().map(|choice| vec![choice.into()]).collect(),
-                        keep: 1.0,
-                        ordered: true,
-                    }
-                }
-                RunnerGroupValue::Config(config) => match (config.strategy, config.runners) {
-                    (Some(strategy), Some(runners)) => {
-                        if config.keep.is_some() || config.tiers.is_some() {
-                            return Err(serde::de::Error::custom(format!(
-                                "runner group `{name}` mixes the legacy `strategy` form with `keep` or `tiers`"
-                            )));
-                        }
-                        let tiers = match strategy.as_str() {
-                            "round_robin" => vec![runners],
-                            "prefer_first" => runners.into_iter().map(|runner| vec![runner]).collect(),
-                            strategy => {
-                                return Err(serde::de::Error::custom(format!(
-                                    "runner group `{name}` has unknown strategy `{strategy}`; expected `round_robin` or `prefer_first`"
-                                )));
-                            }
-                        };
-                        RunnerGroup { tiers, keep: 1.0, ordered: false }
-                    }
-                    (None, None) => {
-                        let keep = config.keep.unwrap_or(1.0);
-                        if !(0.0..=1.0).contains(&keep) {
-                            return Err(serde::de::Error::custom(format!(
-                                "runner group `{name}` has keep {keep}; keep must be from 0 to 1"
-                            )));
-                        }
-                        let tiers = config.tiers.ok_or_else(|| {
-                            serde::de::Error::custom(format!(
-                                "runner group `{name}` needs `tiers`"
-                            ))
-                        })?;
-                        RunnerGroup { tiers, keep, ordered: false }
-                    }
-                    _ => {
-                        return Err(serde::de::Error::custom(format!(
-                            "runner group `{name}` has `strategy` without `runners` or the reverse"
-                        )));
-                    }
+                Ok(RunnerGroupValue::Ordered(group)) => RunnerGroup {
+                    runners: group.who.into_iter().map(Into::into).collect(),
+                    ordered: true,
                 },
+                Err(_) => {
+                    return Err(serde::de::Error::custom(format!(
+                        "runner group `{name}` must be a plain list of model names, such as `{name}: [sonnet-high, codex-high]`"
+                    )));
+                }
             };
             Ok((name, group))
         })
@@ -1316,6 +1415,7 @@ impl Default for EngineFile {
             diagnostics: DiagnosticsSettings::default(),
             placement: PlacementSettings::default(),
             launch: LaunchSettings::default(),
+            decision_model: DecisionModelSettings::default(),
             load_governor: LoadGovernorSettings::default(),
             machine_pools: MachinesSettings::new(),
             machines: MachinesSettings::new(),
@@ -1338,6 +1438,13 @@ pub struct ProjectsSettings {
     /// commit; that tree runs the repository's code, so any other loads none
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub trusted: BTreeMap<String, String>,
+}
+
+impl ProjectsSettings {
+    pub(crate) fn trusts(&self, bundle: &Path) -> bool {
+        let roots = repository_roots(bundle);
+        self.trusted.values().any(|root| roots.contains(root))
+    }
 }
 
 /// The order surfaces offer profiles, runners and groups in. Anything a list does
@@ -1415,8 +1522,10 @@ pub struct LoadGovernorSettings {
     pub tick_ms: Option<std::num::NonZeroU32>,
     #[serde(default = "default_load_governor_enabled")]
     pub enabled: bool,
-    #[serde(default = "default_heavy_classes")]
-    pub heavy_classes: Vec<String>,
+    /// kinds of process the governor may pause, each named by the first class
+    /// whose rule matches; empty governs no class.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub heavy_jobs: Vec<HeavyJobClass>,
     /// directories of generation-numbered shared locks (`NNN.owner`,
     /// `NNN.child.*`, `NNN.released`). a job holding one is never paused.
     #[serde(default)]
@@ -1429,6 +1538,20 @@ pub struct LoadGovernorSettings {
     /// governable (a CI runner, a transport carrier, an editor).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pass_through: Vec<ProcessRule>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HeavyJobClass {
+    pub class: String,
+    /// paused last: work whose own timers fail while frozen, such as tests.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deadline_bound: bool,
+    /// processes running under a simulator runtime belong to this class and to no other.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub simulator: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub processes: Vec<ProcessRule>,
 }
 
 /// one process match: every regex given must hold. `command` matches the
@@ -1469,11 +1592,6 @@ fn default_load_governor_enabled() -> bool {
     false
 }
 
-// empty configuration governs no class. a simulator stays governable only through its claim: pausing one freezes a device its holder is driving while that driver's deadlines keep running.
-fn default_heavy_classes() -> Vec<String> {
-    Vec::new()
-}
-
 impl LoadGovernorSettings {
     fn is_default(&self) -> bool {
         *self == Self::default()
@@ -1485,7 +1603,7 @@ impl Default for LoadGovernorSettings {
         Self {
             tick_ms: None,
             enabled: default_load_governor_enabled(),
-            heavy_classes: default_heavy_classes(),
+            heavy_jobs: Vec::new(),
             shared_lock_dirs: Vec::new(),
             protect: Vec::new(),
             pass_through: Vec::new(),
@@ -1493,7 +1611,7 @@ impl Default for LoadGovernorSettings {
     }
 }
 
-/// Resource window policy (plans/fleet-policy.md §3): the quiet bound, the
+/// Resource window policy (docs/placement.md): the quiet bound, the
 /// idle-heavy lending preference, and the generic dispatcher path mac work
 /// routes through. Portable work goes to automatic execution (`execution`).
 /// Empty is neutral: no dispatcher means no forced routing, and the bounds
@@ -1581,6 +1699,11 @@ pub struct WindowProfile {
     pub priority: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub memory_mib: Option<u64>,
+    /// hard memory limit, without swap, on a narrow grant that names no
+    /// `memory_mib`, on a host that runs grants in their own systemd scope.
+    /// it reserves nothing in the queue.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub narrow_memory_max_mib: Option<std::num::NonZeroU64>,
     /// reserve no memory and skip the memory-pressure gate, for work that
     /// compiles nothing, such as promoting a verified artifact.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -1799,6 +1922,12 @@ pub struct AccountSettings {
     pub display_email: Option<String>,
     #[serde(default, alias = "signin", skip_serializing_if = "Option::is_none")]
     pub sign_in: Option<RunnerSignIn>,
+    /// models the account's plan cannot run; automatic routing skips the account for them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unsupported_models: Vec<String>,
+    /// the account signs in with an API key, which bills per use: it stays paused until someone unpauses it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub api_key: bool,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, schemars::JsonSchema)]
@@ -1934,6 +2063,9 @@ impl DiagnosticsSettings {
 pub struct NetworkSettings {
     #[serde(default)]
     pub peer_labels: BTreeMap<String, String>,
+    /// what the app shows for a machine, by id; labels stay the handles config, schedules and commands match
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub shown_names: BTreeMap<String, String>,
     /// time between participant heartbeats, capped by the peer liveness protocol.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub heartbeat_ms: Option<std::num::NonZeroU32>,
@@ -1980,9 +2112,6 @@ pub struct SessionSettings {
     /// Time window for attributing a session death to a shutdown; absent disables time-based attribution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restart_death_window_ms: Option<u64>,
-    /// Idle age at which an agent send requires explicit permission to wake a cold session.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cold_delivery_idle_ms: Option<u64>,
 }
 
 impl SessionSettings {
@@ -1991,18 +2120,28 @@ impl SessionSettings {
     }
 }
 
-/// How long the derived search index keeps conversation events. Session
-/// headers, titles and summaries outlive the window, so an older session stays
-/// findable by what it was about; only its per-event text ages out. Unset
-/// keeps the compiled maximum so the index is always bounded.
+/// How long the derived search index keeps a session after its last
+/// activity. Past its window a session leaves the index entirely: header,
+/// conversation, summaries and bookkeeping. Agent sessions keep
+/// `retention_days`, which also ages conversation events out of sessions
+/// still kept; job sessions (shell and other commands) keep
+/// `job_retention_days`. Unset keeps the compiled defaults so the index is
+/// always bounded.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct SearchSettings {
     pub retention_days: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_retention_days: Option<u64>,
 }
 
 impl SearchSettings {
     pub fn retention_days(&self) -> u64 {
         self.retention_days.unwrap_or(MAX_SEARCH_RETENTION_DAYS)
+    }
+
+    pub fn job_retention_days(&self) -> u64 {
+        self.job_retention_days
+            .unwrap_or(DEFAULT_SEARCH_JOB_RETENTION_DAYS)
     }
 }
 
@@ -2437,6 +2576,10 @@ pub enum RunnerOptionKind {
     Debug, Clone, PartialEq, Eq, Deserialize, Serialize, utoipa::ToSchema, schemars::JsonSchema,
 )]
 pub struct RunnerOptionChoice {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub starts_at: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub new_chat: bool,
     pub value: OptionValue,
     pub label: String,
     pub description: Option<String>,
@@ -2454,6 +2597,39 @@ pub struct RunnerOptionChoice {
     /// free labels a launch can filter on (`--avoid slow`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
+    /// multiplies the model's share of its group's launches; 1 unless set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Option<f64>")]
+    #[schema(value_type = Option<f64>)]
+    pub prefer: Option<Preference>,
+    /// what the model is good at, in words a launch asks for (`--need video`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub good_for: Vec<String>,
+}
+
+/// A positive, finite weight.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize, Serialize)]
+#[serde(try_from = "f64", into = "f64")]
+pub struct Preference(f64);
+
+impl Eq for Preference {}
+
+impl TryFrom<f64> for Preference {
+    type Error = String;
+
+    fn try_from(value: f64) -> std::result::Result<Self, String> {
+        if value.is_finite() && value > 0.0 {
+            Ok(Self(value))
+        } else {
+            Err(format!("prefer must be a positive number, not {value}"))
+        }
+    }
+}
+
+impl From<Preference> for f64 {
+    fn from(value: Preference) -> Self {
+        value.0
+    }
 }
 
 #[derive(
@@ -2648,6 +2824,8 @@ pub struct CapabilityInput {
     pub commands: Option<CapabilityFact>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminal_input: Option<CapabilityFact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settings: Option<CapabilityFact>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -2778,6 +2956,10 @@ pub struct ProviderCapabilityCatalog {
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct LaunchReceipt {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch_parent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holder: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compact_at: Option<u64>,
     pub schema: u16,
     pub route_id: String,
@@ -2845,6 +3027,8 @@ pub struct LaunchReceipt {
 impl PartialEq for LaunchReceipt {
     fn eq(&self, other: &Self) -> bool {
         self.schema == other.schema
+            && self.launch_parent == other.launch_parent
+            && self.holder == other.holder
             && self.route_id == other.route_id
             && self.machine_id == other.machine_id
             && self.project_id == other.project_id
@@ -2895,17 +3079,10 @@ pub struct LaunchReceiptRequest<'a> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct PublicRunnerGroup {
     pub id: String,
-    pub tiers: Vec<Vec<String>>,
-    pub keep: f64,
+    pub runners: Vec<String>,
     /// Models selected by members of a group offered in the launch sheet.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models: Option<Vec<PublicGroupModel>>,
-}
-
-impl PublicRunnerGroup {
-    pub fn runners(&self) -> impl Iterator<Item = &String> {
-        self.tiers.iter().flatten()
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -3387,6 +3564,18 @@ pub enum AgentWorkspaceKind {
 pub struct AgentRecord {
     pub definition: AgentDefinition,
     pub prompt: String,
+    /// the trusted checkout that defines a global agent, when the fleet's own tree does not.
+    pub repository: Option<PathBuf>,
+}
+
+impl Sourced<AgentRecord> {
+    /// a repository's agent keeps a repository's limits even when it runs for the whole fleet.
+    pub(crate) fn authority_scope(&self) -> ConfigScope {
+        match self.value.repository {
+            Some(_) => ConfigScope::Project,
+            None => self.scope,
+        }
+    }
 }
 
 #[derive(
@@ -3737,8 +3926,7 @@ pub struct EffectiveConfigSnapshot {
     pub effective_agents: BTreeMap<String, String>,
     pub workflows: BTreeMap<String, Sourced<WorkflowRecord>>,
     pub effective_workflows: BTreeMap<String, String>,
-    // teams load and validate here; nothing consumes the definitions until `tm team` exists.
-    #[allow(dead_code)]
+    pub(crate) plugins: BTreeMap<ConfigScope, Vec<crate::tree::Plugin>>,
     pub hooks: Vec<Sourced<tm_policy::hooks::Hook>>,
     engine_explain: Option<EngineExplainSources>,
     shadowed_runner_variants: BTreeMap<String, String>,
@@ -3938,7 +4126,7 @@ impl EffectiveConfigSnapshot {
         use crate::launch_shorthand::{LaunchChoice, LaunchSelector};
         self.runner_group(id).is_some_and(|group| {
             group.ordered
-                || group.members().any(|member| {
+                || group.runners.iter().any(|member| {
                     member.starts_with("model:")
                         || member.parse::<LaunchSelector>().is_ok_and(|selector| {
                             matches!(
@@ -3961,8 +4149,7 @@ impl EffectiveConfigSnapshot {
             .iter()
             .map(|(id, group)| PublicRunnerGroup {
                 id: id.clone(),
-                tiers: group.tiers.clone(),
-                keep: group.keep,
+                runners: group.runners.clone(),
                 models: (sizes.is_empty() || sizes.contains(id))
                     .then(|| self.public_group_models(id)),
             })
@@ -4021,7 +4208,7 @@ impl EffectiveConfigSnapshot {
         let mut value = index.values.get(&normalized)?.clone();
         if normalized
             .split('/')
-            .any(|segment| segment == "environment")
+            .any(|segment| matches!(segment, "environment" | "peer_environment"))
         {
             value = serde_json::Value::String("<redacted>".to_string());
         }
@@ -4315,7 +4502,7 @@ impl EffectiveConfigSnapshot {
                 let definition = self
                     .runner_group(group)
                     .ok_or_else(|| format!("unknown runner group `{group}`"))?;
-                for entry in definition.members() {
+                for entry in &definition.runners {
                     let entry = entry
                         .parse::<LaunchSelector>()
                         .map_err(|error| error.to_string())?;
@@ -4348,42 +4535,32 @@ impl EffectiveConfigSnapshot {
         Ok(())
     }
 
-    pub fn tiers_for_agent(
+    /// the runners an agent launches on before any fallback group, and whether
+    /// they are tried in order rather than drawn.
+    pub fn preferred_runners_for_agent(
         &self,
         agent: &AgentDefinition,
-    ) -> std::result::Result<(Vec<Vec<String>>, f64), String> {
+    ) -> std::result::Result<(Vec<String>, bool), String> {
         if !agent.who.is_empty()
             || agent
                 .group
                 .as_deref()
                 .is_some_and(|group| self.group_has_selectors(group))
         {
-            let runners = self.runner_ids_for_agent(agent)?;
-            return Ok((
-                runners.into_iter().map(|runner| vec![runner]).collect(),
-                1.0,
-            ));
+            return Ok((self.runner_ids_for_agent(agent)?, true));
         }
         if agent.runner.is_none()
             && agent.runners.is_empty()
             && let Some(group) = &agent.group
         {
             return self
-                .engine
-                .as_ref()
-                .and_then(|engine| engine.value.runner_groups.get(group))
-                .map(|group| (group.tiers.clone(), group.keep))
+                .runner_group(group)
+                .map(|group| (group.runners.clone(), false))
                 .ok_or_else(|| format!("unknown runner group `{group}`"));
         }
-        let runners = agent
-            .runner
-            .iter()
-            .cloned()
-            .chain(agent.runners.iter().cloned())
-            .collect::<Vec<_>>();
         Ok((
-            runners.into_iter().map(|runner| vec![runner]).collect(),
-            1.0,
+            agent.runner.iter().chain(&agent.runners).cloned().collect(),
+            true,
         ))
     }
 
@@ -4468,6 +4645,8 @@ impl EffectiveConfigSnapshot {
             support_snapshot.insert(operation.to_string(), support);
         }
         Ok(LaunchReceipt {
+            launch_parent: None,
+            holder: None,
             schema: 1,
             route_id: stable_route_id_for_harness(machine_id, route, &selected_harness.adapter),
             machine_id: machine_id.to_string(),
@@ -4643,6 +4822,16 @@ fn harness_descriptor(harness: crate::harness::Harness) -> HarnessCapabilityDesc
         answers: Some(fact(primary, "question", None)),
         commands: Some(fact(primary, "control", None)),
         terminal_input: Some(fact(primary, "pty", None)),
+        // codex moves a running turn to a new model, effort or mode; the others finish the turn first.
+        settings: Some(fact(
+            primary,
+            if harness == crate::harness::Harness::Codex {
+                "turn"
+            } else {
+                "turn_boundary"
+            },
+            None,
+        )),
     };
     let history = CapabilityHistory {
         resume: Some(fact(
@@ -4664,15 +4853,35 @@ fn harness_descriptor(harness: crate::harness::Harness) -> HarnessCapabilityDesc
             None,
         )),
         fork: Some(fact(
-            if known {
+            if matches!(harness, crate::harness::Harness::Claude) {
                 CapabilitySupport::Emulated
+            } else if matches!(harness, crate::harness::Harness::Codex) {
+                CapabilitySupport::Native
             } else {
-                CapabilitySupport::Unknown
+                CapabilitySupport::Unsupported
             },
-            "new_session",
+            if matches!(harness, crate::harness::Harness::Claude) {
+                "message"
+            } else if matches!(harness, crate::harness::Harness::Codex) {
+                "harness_session_id"
+            } else {
+                ""
+            },
             None,
         )),
-        rewind: Some(fact(CapabilitySupport::Unsupported, "", None)),
+        rewind: Some(fact(
+            if matches!(harness, crate::harness::Harness::Claude) {
+                CapabilitySupport::Emulated
+            } else {
+                CapabilitySupport::Unsupported
+            },
+            if matches!(harness, crate::harness::Harness::Claude) {
+                "message"
+            } else {
+                ""
+            },
+            None,
+        )),
         checkpoints: Some(fact(CapabilitySupport::Unsupported, "", None)),
     };
     let transcript = CapabilityTranscript {
@@ -5147,6 +5356,17 @@ pub(crate) fn check_context(
             .into_iter()
             .map(|warning| ConfigError::new(warning.path, warning.pointer, warning.message)),
     );
+    if let Some(warning) = crate::window_policy::legacy_window_rule_warning() {
+        warnings.push(warning);
+    }
+    let tree = crate::tree::load_tree(&crate::paths::config_dir()?, None)?;
+    warnings.extend(tree.shadowed.iter().map(|file| {
+        ConfigError::new(
+            file,
+            "",
+            "not used: this name is already defined by your settings or another trusted repository",
+        )
+    }));
     warnings
         .sort_by(|a, b| (&a.path, &a.pointer, &a.message).cmp(&(&b.path, &b.pointer, &b.message)));
     warnings.dedup();
@@ -5410,14 +5630,29 @@ fn stamp_of(path: &Path) -> Option<FileStamp> {
     let metadata = std::fs::metadata(path)
         .or_else(|_| std::fs::symlink_metadata(path))
         .ok()?;
-    Some((
+    Some(file_stamp(&metadata))
+}
+
+fn file_stamp(metadata: &std::fs::Metadata) -> FileStamp {
+    (
         metadata.len(),
         metadata.modified().unwrap_or(std::time::UNIX_EPOCH),
-    ))
+    )
 }
 
 impl SourceStamps {
-    fn record(&mut self, path: &Path) {
+    pub(crate) fn record_dir(&mut self, path: &Path) {
+        self.record(path);
+        self.dirs.insert(path.to_path_buf());
+    }
+
+    pub(crate) fn record_file(&mut self, path: &Path, metadata: &std::fs::Metadata) {
+        self.stamps
+            .entry(path.to_path_buf())
+            .or_insert_with(|| Some(file_stamp(metadata)));
+    }
+
+    pub(crate) fn record(&mut self, path: &Path) {
         self.stamps
             .entry(path.to_path_buf())
             .or_insert_with(|| stamp_of(path));
@@ -5495,7 +5730,58 @@ fn runtime_snapshots() -> &'static RwLock<BTreeMap<ConfigContextKey, RuntimeSnap
     SNAPSHOTS.get_or_init(|| RwLock::new(BTreeMap::new()))
 }
 
+const PROJECT_BUNDLE_TTL: Duration = if cfg!(test) {
+    Duration::ZERO
+} else {
+    Duration::from_secs(15)
+};
+const PROJECT_BUNDLE_CACHE_MAX: usize = 2_048;
+
+type ProjectBundleCache = RwLock<std::collections::HashMap<PathBuf, (Instant, Option<PathBuf>)>>;
+
+static PROJECT_BUNDLE_CACHE: OnceLock<ProjectBundleCache> = OnceLock::new();
+
+pub(crate) fn forget_project_bundle_cache() {
+    if let Some(cache) = PROJECT_BUNDLE_CACHE.get() {
+        cache.write().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
 pub(crate) fn project_config_bundle(cwd: &Path) -> Result<Option<PathBuf>> {
+    project_config_bundle_with_ttl(cwd, PROJECT_BUNDLE_TTL)
+}
+
+fn project_config_bundle_with_ttl(cwd: &Path, ttl: Duration) -> Result<Option<PathBuf>> {
+    if !ttl.is_zero() {
+        let cached = PROJECT_BUNDLE_CACHE
+            .get_or_init(Default::default)
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(cwd)
+            .filter(|(checked, _)| checked.elapsed() < ttl)
+            .map(|(_, root)| root.clone());
+        if let Some(root) = cached {
+            return Ok(root);
+        }
+    }
+    let root = project_config_bundle_uncached(cwd)?;
+    if !ttl.is_zero() {
+        let mut cache = PROJECT_BUNDLE_CACHE
+            .get_or_init(Default::default)
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= PROJECT_BUNDLE_CACHE_MAX {
+            cache.retain(|_, (checked, _)| checked.elapsed() < ttl);
+            if cache.len() >= PROJECT_BUNDLE_CACHE_MAX {
+                cache.clear();
+            }
+        }
+        cache.insert(cwd.to_path_buf(), (Instant::now(), root.clone()));
+    }
+    Ok(root)
+}
+
+fn project_config_bundle_uncached(cwd: &Path) -> Result<Option<PathBuf>> {
     let context = crate::config::config_resolution_cwd(cwd)?;
     let global_root = crate::paths::home_dir()?;
     let Some(bundle) = crate::bundle::find_bundle(&context)
@@ -5503,18 +5789,13 @@ pub(crate) fn project_config_bundle(cwd: &Path) -> Result<Option<PathBuf>> {
     else {
         return Ok(None);
     };
-    let roots = repository_roots(&bundle);
     // a fleet that does not load trusts no repository
     let trusted = runtime_snapshot_for_context(global_config_context()?, REFRESH_DEBOUNCE)
         .is_ok_and(|fleet| {
-            fleet.engine.as_ref().is_some_and(|engine| {
-                engine
-                    .value
-                    .projects
-                    .trusted
-                    .values()
-                    .any(|root| roots.contains(root))
-            })
+            fleet
+                .engine
+                .as_ref()
+                .is_some_and(|engine| engine.value.projects.trusts(&bundle))
         });
     Ok(trusted.then_some(bundle))
 }
@@ -5541,6 +5822,10 @@ pub(crate) fn trust_repository_for_tests(repo: &Path) {
         .concat();
         assert!(git(&args).status.success());
     }
+    if let Some(cache) = REPOSITORY_ROOTS_CACHE.get() {
+        cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+    forget_project_bundle_cache();
     let stdout = git(&["rev-list", "--max-parents=0", "HEAD"]).stdout;
     let root = String::from_utf8_lossy(&stdout)
         .lines()
@@ -5564,15 +5849,112 @@ pub(crate) fn trust_repository_for_tests(repo: &Path) {
     .unwrap();
 }
 
-/// the root commits of the repository holding `bundle`; they never change, so
-/// each repository asks git once per process
-fn repository_roots(bundle: &Path) -> Arc<Vec<String>> {
-    static ROOTS: OnceLock<Mutex<BTreeMap<PathBuf, Arc<Vec<String>>>>> = OnceLock::new();
-    let cache = ROOTS.get_or_init(Default::default);
-    if let Some(roots) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(bundle) {
-        return roots.clone();
+const REPO_ROOTS_POSITIVE_TTL: Duration = Duration::from_secs(3600);
+const REPO_ROOTS_NEGATIVE_TTL: Duration = Duration::from_secs(15);
+#[cfg(not(test))]
+const REPO_ROOTS_DISK_TTL: Duration = Duration::from_secs(24 * 3600);
+
+type RepoRootsCache = BTreeMap<PathBuf, (Instant, Arc<Vec<String>>)>;
+
+static REPOSITORY_ROOTS_CACHE: OnceLock<Mutex<RepoRootsCache>> = OnceLock::new();
+
+/// resolve the shared git common dir without spawning `git`, so every worktree
+/// of a repository shares one cache key.
+fn git_common_dir(repo: &Path) -> Option<PathBuf> {
+    let dot_git = repo.join(".git");
+    if dot_git.is_dir() {
+        return std::fs::canonicalize(&dot_git).ok().or(Some(dot_git));
     }
+    let content = std::fs::read_to_string(&dot_git).ok()?;
+    let raw = content.trim().strip_prefix("gitdir:")?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let gitdir = {
+        let p = PathBuf::from(raw);
+        if p.is_absolute() { p } else { repo.join(p) }
+    };
+    let common = std::fs::read_to_string(gitdir.join("commondir"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|rel| {
+            let p = PathBuf::from(rel);
+            if p.is_absolute() { p } else { gitdir.join(p) }
+        })
+        .unwrap_or(gitdir);
+    std::fs::canonicalize(&common).ok().or(Some(common))
+}
+
+#[cfg(not(test))]
+fn repo_roots_disk_cache_path(key: &Path) -> Option<PathBuf> {
+    let dir = crate::paths::state_dir()
+        .ok()?
+        .join("cache")
+        .join("repo-roots");
+    let hash = crate::crypto::sha256_hex(key.as_os_str().as_encoded_bytes());
+    Some(dir.join(format!("{hash}.txt")))
+}
+
+#[cfg(not(test))]
+fn read_repo_roots_disk_cache(key: &Path) -> Option<Vec<String>> {
+    let path = repo_roots_disk_cache_path(key)?;
+    let meta = std::fs::metadata(&path).ok()?;
+    if meta.modified().ok()?.elapsed().ok()? > REPO_ROOTS_DISK_TTL {
+        return None;
+    }
+    let text = std::fs::read_to_string(&path).ok()?;
+    let roots: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    (!roots.is_empty()).then_some(roots)
+}
+
+#[cfg(not(test))]
+fn write_repo_roots_disk_cache(key: &Path, roots: &[String]) {
+    if roots.is_empty() {
+        return;
+    }
+    let Some(path) = repo_roots_disk_cache_path(key) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let mut payload = roots.join("\n");
+    payload.push('\n');
+    let _ = tm_machine::paths::atomic_write_private(&path, payload.as_bytes());
+}
+
+/// the root commits of the repository holding `bundle`; they never change, so
+/// worktrees share one common-dir key and persist positive results across CLI
+/// and hook invocations instead of walking full git history on every tool call.
+fn repository_roots(bundle: &Path) -> Arc<Vec<String>> {
     let repository = bundle.parent().unwrap_or(bundle);
+    let key = git_common_dir(repository).unwrap_or_else(|| bundle.to_path_buf());
+    let cache = REPOSITORY_ROOTS_CACHE.get_or_init(Default::default);
+    if let Some((at, roots)) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key) {
+        let ttl = if roots.is_empty() {
+            REPO_ROOTS_NEGATIVE_TTL
+        } else {
+            REPO_ROOTS_POSITIVE_TTL
+        };
+        if at.elapsed() < ttl {
+            return roots.clone();
+        }
+    }
+    #[cfg(not(test))]
+    if let Some(cached) = read_repo_roots_disk_cache(&key) {
+        let roots = Arc::new(cached);
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, (Instant::now(), roots.clone()));
+        return roots;
+    }
     let roots = Arc::new(
         std::process::Command::new("git")
             .arg("-C")
@@ -5589,12 +5971,12 @@ fn repository_roots(bundle: &Path) -> Arc<Vec<String>> {
             })
             .unwrap_or_default(),
     );
-    if !roots.is_empty() {
-        cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(bundle.to_path_buf(), roots.clone());
-    }
+    #[cfg(not(test))]
+    write_repo_roots_disk_cache(&key, &roots);
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, (Instant::now(), roots.clone()));
     roots
 }
 
@@ -5628,7 +6010,7 @@ fn global_config_context() -> Result<ConfigContextKey> {
 const REFRESH_DEBOUNCE: Duration = if cfg!(test) {
     Duration::ZERO
 } else {
-    Duration::from_millis(250)
+    Duration::from_secs(2)
 };
 const GLOBAL_REFRESH_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -5672,6 +6054,16 @@ pub fn current_runtime_global_snapshot() -> Result<Arc<EffectiveConfigSnapshot>>
     crate::diag::startup_operation("config_current_global_snapshot", &root, || {
         snapshot_from_refresh(refresh_outcome(context, Duration::ZERO), false)
     })
+}
+
+/// a valid snapshot checked within the last debounce window. perf: locating a
+/// worktree's project runs per session in a listing, and each full check stats
+/// every config file.
+pub fn recent_valid_global_snapshot() -> Result<Arc<EffectiveConfigSnapshot>> {
+    snapshot_from_refresh(
+        refresh_outcome(global_config_context()?, REFRESH_DEBOUNCE),
+        false,
+    )
 }
 
 pub fn runtime_snapshot_at_revision(
@@ -5725,12 +6117,25 @@ pub(crate) fn worktree_setting<T>(get: impl FnOnce(&WorktreeSettings) -> Option<
     get(&snapshot.engine.as_ref()?.value.worktree)
 }
 
-pub fn runtime_global_engine() -> Result<EngineFile> {
-    Ok(runtime_global_snapshot()?
-        .engine
-        .as_ref()
-        .map(|engine| engine.value.clone())
-        .unwrap_or_default())
+/// a zero-copy handle onto the cached global [`EngineFile`] inside an [`EffectiveConfigSnapshot`].
+#[derive(Clone, Debug)]
+pub struct RuntimeGlobalEngine(Arc<EffectiveConfigSnapshot>);
+
+impl std::ops::Deref for RuntimeGlobalEngine {
+    type Target = EngineFile;
+
+    fn deref(&self) -> &Self::Target {
+        static DEFAULT: OnceLock<EngineFile> = OnceLock::new();
+        self.0
+            .engine
+            .as_ref()
+            .map(|engine| &engine.value)
+            .unwrap_or_else(|| DEFAULT.get_or_init(EngineFile::default))
+    }
+}
+
+pub fn runtime_global_engine() -> Result<RuntimeGlobalEngine> {
+    Ok(RuntimeGlobalEngine(runtime_global_snapshot()?))
 }
 
 pub(crate) fn runtime_global_project_roots() -> Result<Vec<PathBuf>> {
@@ -5775,8 +6180,13 @@ pub(crate) fn forget_runtime_global_snapshot_for_test() -> Result<()> {
 fn update_engine<T>(update: impl FnOnce(&mut EngineFile) -> Result<T>) -> Result<T> {
     let path = crate::tree::local_settings_path()?;
     let result = crate::tree::update_local_settings(|patch| {
-        let mut effective = crate::tree::fleet_base()?.engine.clone();
-        crate::tree::merge(&mut effective, serde_json::Value::Object(patch.clone()));
+        let base = crate::tree::fleet_base()?;
+        let mut effective = base.engine.clone();
+        crate::tree::merge(
+            &mut effective,
+            serde_json::Value::Object(patch.clone()),
+            false,
+        );
         let mut engine = tm_machine::config_file::parse::<EngineFile>(effective, &path)?.value;
         let before = serde_json::to_value(&engine)?;
         let result = update(&mut engine)?;
@@ -5789,14 +6199,14 @@ fn update_engine<T>(update: impl FnOnce(&mut EngineFile) -> Result<T>) -> Result
         }
         if let Some(change) = crate::tree::diff(&before, &serde_json::to_value(&engine)?) {
             let mut stored = serde_json::Value::Object(std::mem::take(patch));
-            crate::tree::compose(&mut stored, change);
+            crate::tree::compose(&mut stored, change, &base.engine);
             if let serde_json::Value::Object(stored) = stored {
                 *patch = stored;
             }
         }
         Ok(result)
     })?;
-    refresh_runtime_global_snapshot()?;
+    current_runtime_global_snapshot()?;
     Ok(result)
 }
 
@@ -5806,6 +6216,10 @@ pub fn update_accounts<T>(update: impl FnOnce(&mut AccountsSettings) -> Result<T
 
 pub fn update_network<T>(update: impl FnOnce(&mut NetworkSettings) -> Result<T>) -> Result<T> {
     update_engine(|engine| update(&mut engine.network))
+}
+
+pub fn update_projects<T>(update: impl FnOnce(&mut ProjectsSettings) -> Result<T>) -> Result<T> {
+    update_engine(|engine| update(&mut engine.projects))
 }
 
 pub fn refresh_runtime_snapshot(cwd: &Path) -> Result<Arc<EffectiveConfigSnapshot>> {
@@ -5932,13 +6346,18 @@ fn refresh_outcome(context: ConfigContextKey, max_age: Duration) -> RefreshOutco
         Ok(None) => {}
         Err(failed) => return failed,
     }
+    let is_global = context.project_root.is_none();
     let report = load_from_roots(&context.global_root, context.project_root.as_deref());
-    runtime_snapshots()
+    let outcome = runtime_snapshots()
         .write()
         .expect("runtime config snapshot lock poisoned")
         .entry(context)
         .or_default()
-        .publish(report, checked_at)
+        .publish(report, checked_at);
+    if is_global {
+        forget_project_bundle_cache();
+    }
+    outcome
 }
 
 fn refresh_runtime_context(context: ConfigContextKey) -> Result<Arc<EffectiveConfigSnapshot>> {
@@ -6257,7 +6676,8 @@ struct Loader {
     shadowed_runners: BTreeMap<String, ShadowedRunnerInfo>,
     failed_unmanaged_runners: BTreeMap<String, (PathBuf, String)>,
     sources: SourceStamps,
-    source_bytes: BTreeMap<PathBuf, Vec<u8>>,
+    warning_paths: BTreeSet<PathBuf>,
+    revision_parts: Vec<(String, Vec<u8>)>,
     engine: Option<Sourced<EngineFile>>,
     providers: BTreeMap<String, Sourced<ProviderDefinition>>,
     runners: BTreeMap<String, Sourced<RunnerDefinition>>,
@@ -6267,6 +6687,7 @@ struct Loader {
     effective_agents: BTreeMap<String, String>,
     workflows: BTreeMap<String, Sourced<WorkflowRecord>>,
     effective_workflows: BTreeMap<String, String>,
+    plugins: BTreeMap<ConfigScope, Vec<crate::tree::Plugin>>,
     hooks: Vec<Sourced<tm_policy::hooks::Hook>>,
     engine_explain: Option<EngineExplainSources>,
     engine_overlay_paths: BTreeMap<String, EngineOverlaySource>,
@@ -6284,7 +6705,8 @@ impl Loader {
             shadowed_runners: BTreeMap::new(),
             failed_unmanaged_runners: BTreeMap::new(),
             sources: SourceStamps::default(),
-            source_bytes: BTreeMap::new(),
+            warning_paths: BTreeSet::new(),
+            revision_parts: Vec::new(),
             engine: None,
             providers: BTreeMap::new(),
             runners: BTreeMap::new(),
@@ -6294,6 +6716,7 @@ impl Loader {
             effective_agents: BTreeMap::new(),
             workflows: BTreeMap::new(),
             effective_workflows: BTreeMap::new(),
+            plugins: BTreeMap::new(),
             hooks: Vec::new(),
             engine_explain: None,
             engine_overlay_paths: BTreeMap::new(),
@@ -6315,23 +6738,25 @@ impl Loader {
         if let Ok(settings) = crate::tree::local_settings_path() {
             self.sources.record(&settings);
         }
-        match crate::tree::load_tree(&global_root, Duration::ZERO) {
-            Ok(document) => self.load_document(&document, ConfigScope::Global),
+        let fleet = match crate::tree::load_tree(&global_root, Some(&mut self.sources)) {
+            Ok(document) => {
+                self.load_document(&document, ConfigScope::Global);
+                Some(document)
+            }
             Err(error) => {
-                self.watch(&crate::tree::inputs(&global_root));
                 self.errors.push(ConfigError::new(
                     global_root.join("fleet.ts"),
                     "/",
                     format!("{error:#}"),
-                ))
+                ));
+                None
             }
-        }
+        };
         self.load_principals();
         if let Some(project_root) = self.project_root.clone() {
-            match crate::tree::project(&project_root, Duration::ZERO) {
+            match crate::tree::project(&project_root, fleet.as_deref(), Some(&mut self.sources)) {
                 Ok(document) => self.load_document(&document, ConfigScope::Project),
                 Err(error) => {
-                    self.watch(&crate::tree::inputs(&project_root));
                     self.errors
                         .push(ConfigError::new(&project_root, "/", format!("{error:#}")))
                 }
@@ -6351,31 +6776,14 @@ impl Loader {
         self.load_yaml_dir::<PrincipalDefinition>(&root.join("principals"), ConfigScope::Global);
     }
 
-    fn watch(&mut self, inputs: &[PathBuf]) {
-        for input in inputs {
-            self.sources.record(input);
-            if input.is_dir() {
-                self.sources.dirs.insert(input.clone());
-            }
-        }
-    }
-
     fn load_document(&mut self, document: &crate::tree::Document, scope: ConfigScope) {
-        self.watch(&document.inputs);
-        for input in &document.inputs {
-            if !self.sources.dirs.contains(input)
-                && let Ok(bytes) = std::fs::read(input)
-            {
-                self.source_bytes.insert(input.clone(), bytes);
-            }
-        }
+        self.revision_parts.push((
+            format!("tree:{}", scope.qualifier()),
+            document.stamp.as_bytes().to_vec(),
+        ));
         let fleet = document.fleet_file();
+        self.warning_paths.insert(fleet.clone());
         if scope == ConfigScope::Global {
-            if let Ok(settings) = crate::tree::local_settings_path()
-                && let Ok(bytes) = std::fs::read(&settings)
-            {
-                self.source_bytes.insert(settings, bytes);
-            }
             match tm_machine::config_file::parse::<EngineFile>(document.engine.clone(), &fleet) {
                 Ok(parsed) => {
                     self.engine_explain = Some(EngineExplainSources {
@@ -6400,10 +6808,28 @@ impl Loader {
             self.insert_values::<RunnerDefinition>(&document.runners, &fleet, scope);
         }
         self.insert_values::<PermissionSetDefinition>(&document.permissions, &fleet, scope);
+        for (file, message) in &document.notices {
+            let notice = ConfigError::new(file, "", message.clone());
+            self.push_agent_warning(scope, None, notice);
+        }
         for (id, agent) in &document.agents {
+            let agent_path = document.original(&agent.file);
+            self.warning_paths.insert(agent_path.clone());
+            // one copy for the whole fleet: the global tree has it.
+            if scope == ConfigScope::Project && agent.runs_once() {
+                if !self.agents.contains_key(&format!("global:{id}")) {
+                    let error = ConfigError::new(
+                        agent_path,
+                        "/lifecycle/placement",
+                        "an agent with scope 'network' needs its repository in projects.roots",
+                    );
+                    self.push_agent_warning(scope, Some(id), error);
+                }
+                continue;
+            }
             match tm_machine::config_file::parse::<AgentDefinition>(
                 agent.definition.clone(),
-                &agent.file,
+                &agent_path,
             ) {
                 Ok(definition) => {
                     let qualified_id = format!("{}:{id}", scope.qualifier());
@@ -6413,31 +6839,33 @@ impl Loader {
                             id: id.clone(),
                             qualified_id: qualified_id.clone(),
                             scope,
-                            path: document.original(&agent.file),
+                            path: agent_path,
                             value: AgentRecord {
                                 definition: definition.value,
                                 prompt: agent.instructions.trim().to_string(),
+                                repository: agent.repository.clone(),
                             },
                         },
                     );
                     self.effective_agents.insert(id.clone(), qualified_id);
                 }
                 Err(error) => {
-                    let error =
-                        ConfigError::new(document.original(&agent.file), "/", format!("{error:#}"));
+                    let error = ConfigError::new(agent_path, "/", format!("{error:#}"));
                     self.push_agent_warning(scope, Some(id), error);
                 }
             }
         }
         for (id, command) in &document.scripts {
+            let command_path = document.original(&command.file);
+            self.warning_paths.insert(command_path.clone());
             let definition = match tm_machine::config_file::parse::<WorkflowDefinition>(
                 command.definition.clone(),
-                &command.file,
+                &command_path,
             ) {
                 Ok(definition) => definition.value,
                 Err(error) => {
                     self.errors
-                        .push(ConfigError::new(&command.file, "/", format!("{error:#}")));
+                        .push(ConfigError::new(&command_path, "/", format!("{error:#}")));
                     continue;
                 }
             };
@@ -6475,6 +6903,7 @@ impl Loader {
             );
             self.effective_workflows.insert(id.clone(), qualified_id);
         }
+        self.plugins.insert(scope, document.plugins.clone());
         let hooks = serde_json::json!({ "hooks": document.hooks });
         match tm_policy::hooks::HookFile::from_value(&fleet, hooks) {
             Ok(file) => self.hooks.extend(file.hooks.into_iter().map(|hook| {
@@ -6730,7 +7159,9 @@ impl Loader {
                 return None;
             }
         };
-        self.source_bytes.insert(path.to_path_buf(), bytes.clone());
+        self.warning_paths.insert(path.to_path_buf());
+        self.revision_parts
+            .push((path.to_string_lossy().into_owned(), bytes.clone()));
         match serde_yaml::from_slice::<serde_json::Value>(&bytes)
             .map_err(anyhow::Error::from)
             .and_then(|raw| {
@@ -6884,10 +7315,19 @@ impl Loader {
                 &engine.value.accounts,
                 &engine.path,
             ));
+            let governor = &engine.value.load_governor;
+            let classes = governor
+                .heavy_jobs
+                .iter()
+                .enumerate()
+                .map(|(index, class)| (format!("heavy_jobs/{index}/processes"), &class.processes));
             for (list, rules) in [
-                ("protect", &engine.value.load_governor.protect),
-                ("pass_through", &engine.value.load_governor.pass_through),
-            ] {
+                ("protect".to_string(), &governor.protect),
+                ("pass_through".to_string(), &governor.pass_through),
+            ]
+            .into_iter()
+            .chain(classes)
+            {
                 for (index, rule) in rules.iter().enumerate() {
                     if let Err(message) = rule.compile() {
                         errors.push(ConfigError::new(
@@ -6917,6 +7357,15 @@ impl Loader {
                  name: &str,
                  entry: &MachinePolicyOverride,
                  errors: &mut Vec<ConfigError>| {
+                    for pattern in entry.exec_refusals.keys() {
+                        if let Err(error) = regex::Regex::new(pattern) {
+                            errors.push(ConfigError::new(
+                                &engine.path,
+                                format!("/{section}/{name}/exec_refusals"),
+                                error.to_string(),
+                            ));
+                        }
+                    }
                     let mut validate = |role: Option<&str>, field, value: Option<f64>, maximum| {
                         if let Some(value) = value
                             && (!value.is_finite() || !(0.0..=maximum).contains(&value))
@@ -6945,6 +7394,16 @@ impl Loader {
                             "minimum_home_free_disk_gib",
                             entry.minimum_home_free_disk_gib,
                             1e6,
+                        ),
+                        (
+                            "existing_agent_disk_reserve_percent",
+                            entry.existing_agent_disk_reserve_percent,
+                            100.0,
+                        ),
+                        (
+                            "maximum_external_disk_used_percent",
+                            entry.maximum_external_disk_used_percent,
+                            100.0,
                         ),
                     ] {
                         validate(None, field, value, maximum);
@@ -7015,15 +7474,26 @@ impl Loader {
                 "/windows/mac_dispatcher",
                 "dispatcher path must not be empty",
             );
-            for (name, value) in &engine.value.windows.local_heavy_environment {
-                errors.push_if(
-                    !valid_environment_name(name)
-                    || value.contains('\0')
-                    || matches!(name.as_str(), "TM_WINDOW" | "TM_HEAVY_DATA_DIR"),
-                    &engine.path,
-                        format!("/windows/local_heavy_environment/{name}"),
+            for (path, environment) in [
+                (
+                    "windows/local_heavy_environment",
+                    &engine.value.windows.local_heavy_environment,
+                ),
+                (
+                    "execution/peer_environment",
+                    &engine.value.execution.peer_environment,
+                ),
+            ] {
+                for (name, value) in environment {
+                    errors.push_if(
+                        !valid_environment_name(name)
+                            || value.contains('\0')
+                            || matches!(name.as_str(), "TM_WINDOW" | "TM_HEAVY_DATA_DIR"),
+                        &engine.path,
+                        format!("/{path}/{name}"),
                         "environment requires a valid name, a value without null bytes, and cannot replace window protocol fields",
-                );
+                    );
+                }
             }
             errors.push_if(
                 engine
@@ -7130,16 +7600,21 @@ impl Loader {
                     ));
                 }
             }
-            if let Some(days) = engine.value.search.retention_days
-                && (days == 0 || days > MAX_SEARCH_RETENTION_DAYS)
-            {
-                errors.push(ConfigError::new(
-                    &engine.path,
-                    "/search/retention_days",
-                    format!(
-                        "value must be between 1 and the engine maximum {MAX_SEARCH_RETENTION_DAYS}"
-                    ),
-                ));
+            for (field, days) in [
+                ("retention_days", engine.value.search.retention_days),
+                ("job_retention_days", engine.value.search.job_retention_days),
+            ] {
+                if let Some(days) = days
+                    && (days == 0 || days > MAX_SEARCH_RETENTION_DAYS)
+                {
+                    errors.push(ConfigError::new(
+                        &engine.path,
+                        format!("/search/{field}"),
+                        format!(
+                            "value must be between 1 and the engine maximum {MAX_SEARCH_RETENTION_DAYS}"
+                        ),
+                    ));
+                }
             }
             if let Some(reference) = engine.value.authorization.default_permissions.as_deref()
                 && resolve_definition_ref(reference, ConfigScope::Global, &self.permissions)
@@ -7215,25 +7690,13 @@ impl Loader {
                     ));
                 }
                 errors.push_if(
-                    !(0.0..=1.0).contains(&definition.keep),
-                    group_path,
-                    format!("/runner_groups/{group}"),
-                    format!("keep {} must be from 0 to 1", definition.keep),
-                );
-                errors.push_if(
-                    definition.tiers.iter().any(Vec::is_empty),
-                    group_path,
-                    format!("/runner_groups/{group}"),
-                    "runner group tier must contain at least one runner",
-                );
-                errors.push_if(
-                    definition.tiers.is_empty(),
+                    definition.runners.is_empty(),
                     group_path,
                     format!("/runner_groups/{group}"),
                     "runner group must contain at least one runner",
                 );
                 let mut seen = BTreeSet::new();
-                for runner in definition.members() {
+                for runner in &definition.runners {
                     errors.push_if(
                         !seen.insert(runner),
                         group_path,
@@ -8152,7 +8615,7 @@ impl Loader {
             match permission_id {
                 Some(permission_id) => {
                     errors.push_if(
-                        agent.scope == ConfigScope::Project
+                        agent.authority_scope() == ConfigScope::Project
                             && permission_id.starts_with("global:")
                             && self
                                 .permissions
@@ -8174,7 +8637,7 @@ impl Loader {
                 )),
             }
             errors.push_if(
-                agent.scope == ConfigScope::Project
+                agent.authority_scope() == ConfigScope::Project
                     && (definition.account.is_some()
                         || definition.account_strategy.is_some()
                         || !definition.account_pool.is_empty()),
@@ -8187,7 +8650,10 @@ impl Loader {
                     if path.is_absolute() || path.starts_with("~") =>
                 {
                     errors.push_if(
-                        agent.scope == ConfigScope::Project,
+                        match &agent.value.repository {
+                            Some(checkout) => !path.starts_with(checkout),
+                            None => agent.scope == ConfigScope::Project,
+                        },
                         &agent.path,
                         "/workspace/path",
                         "repository agents cannot name an absolute workspace",
@@ -8662,12 +9128,9 @@ impl Loader {
         if let Some(engine) = self.engine.as_mut() {
             for (group, runner, error) in unresolved_members {
                 if let Some(definition) = engine.value.runner_groups.get_mut(&group) {
-                    for tier in &mut definition.tiers {
-                        tier.retain(|member| member != &runner);
-                    }
-                    definition.tiers.retain(|tier| !tier.is_empty());
+                    definition.runners.retain(|member| member != &runner);
                     errors.push_if(
-                        definition.tiers.is_empty(),
+                        definition.runners.is_empty(),
                         &error.path,
                         error.pointer.clone(),
                         "runner group has no resolvable runner",
@@ -8721,7 +9184,7 @@ impl Loader {
         all_warnings.extend(
             tm_machine::config_file::warnings()
                 .into_iter()
-                .filter(|warning| self.source_bytes.contains_key(&warning.path))
+                .filter(|warning| self.warning_paths.contains(&warning.path))
                 .map(|warning| ConfigError::new(warning.path, warning.pointer, warning.message)),
         );
 
@@ -8742,9 +9205,11 @@ impl Loader {
                 sources: self.sources,
             };
         }
+        self.revision_parts
+            .sort_by(|left, right| left.0.cmp(&right.0));
         let mut digest = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
-        for (path, bytes) in &self.source_bytes {
-            digest.update(path.to_string_lossy().as_bytes());
+        for (key, bytes) in &self.revision_parts {
+            digest.update(key.as_bytes());
             digest.update(&[0]);
             digest.update(bytes);
             digest.update(&[0xff]);
@@ -8778,6 +9243,7 @@ impl Loader {
             effective_agents: self.effective_agents,
             workflows: self.workflows,
             effective_workflows: self.effective_workflows,
+            plugins: self.plugins,
             hooks: self.hooks,
             engine_explain: self.engine_explain,
             shadowed_runner_variants,
@@ -9190,6 +9656,25 @@ pub(crate) fn resolve_enum_value(schema: &RunnerOptionSchema, raw: &str) -> Opti
     }
 }
 
+/// a selected value that allows none of another option's values has no such setting.
+pub(crate) fn drop_unavailable_options(
+    schemas: &BTreeMap<String, RunnerOptionSchema>,
+    selected: &mut BTreeMap<String, OptionValue>,
+) {
+    let unavailable: Vec<&String> = selected
+        .iter()
+        .filter_map(|(id, value)| {
+            let choices = &schemas.get(id)?.values;
+            choices.iter().find(|choice| &choice.value == value)
+        })
+        .flat_map(|choice| &choice.compatible_with)
+        .filter_map(|(other_id, allowed)| allowed.is_empty().then_some(other_id))
+        .collect();
+    for id in unavailable {
+        selected.remove(id);
+    }
+}
+
 pub(crate) fn option_compatibility_errors(
     schemas: &BTreeMap<String, RunnerOptionSchema>,
     selected: &BTreeMap<String, OptionValue>,
@@ -9240,6 +9725,7 @@ fn scope_compatible(action: crate::authorization::Action, scope: &PermissionScop
         | Action::InboxRead
         | Action::InboxWrite
         | Action::MachineAdmin
+        | Action::MachineRemoteAccess
         | Action::AutomationWrite
         | Action::ComputerUse
         | Action::ComputerForeground
@@ -9355,9 +9841,9 @@ fn runner_ids_for_agent(
         let fallback = engine
             .and_then(|engine| engine.value.runner_groups.get(group))
             .ok_or_else(|| format!("unknown runner group `{group}`"))?;
-        for runner in fallback.runners() {
-            if !runners.contains(&runner) {
-                runners.push(runner);
+        for runner in &fallback.runners {
+            if !runners.contains(runner) {
+                runners.push(runner.clone());
             }
         }
     }
@@ -9677,19 +10163,27 @@ grants:
                     RunnerOptionChoice {
                         contributor: false,
                         tags: Vec::new(),
+                        prefer: None,
+                        good_for: Vec::new(),
                         compact_at: None,
                         value: OptionValue::String("claude-sonnet-5-5".to_string()),
                         label: "Sonnet 5.5".to_string(),
                         description: None,
+                        starts_at: None,
+                        new_chat: false,
                         compatible_with: BTreeMap::new(),
                     },
                     RunnerOptionChoice {
                         contributor: false,
                         tags: Vec::new(),
+                        prefer: None,
+                        good_for: Vec::new(),
                         compact_at: None,
                         value: OptionValue::String("opus".to_string()),
                         label: "Opus".to_string(),
                         description: None,
+                        starts_at: None,
+                        new_chat: false,
                         compatible_with: BTreeMap::new(),
                     },
                 ],
@@ -9714,10 +10208,14 @@ grants:
             let choice = |value: &str| RunnerOptionChoice {
                 contributor: false,
                 tags: Vec::new(),
+                prefer: None,
+                good_for: Vec::new(),
                 compact_at: None,
                 value: OptionValue::String(value.to_string()),
                 label: value.to_string(),
                 description: None,
+                starts_at: None,
+                new_chat: false,
                 compatible_with: BTreeMap::new(),
             };
             let schema = RunnerOptionSchema {
@@ -9734,10 +10232,14 @@ grants:
             let sol_choice = |value: &str, label: &str| RunnerOptionChoice {
                 contributor: false,
                 tags: Vec::new(),
+                prefer: None,
+                good_for: Vec::new(),
                 compact_at: None,
                 value: OptionValue::String(value.to_string()),
                 label: label.to_string(),
                 description: None,
+                starts_at: None,
+                new_chat: false,
                 compatible_with: BTreeMap::new(),
             };
             let sols = RunnerOptionSchema {
@@ -9816,6 +10318,29 @@ grants:
         );
         assert!(session_authorization_snapshot(project.path()).is_err());
     }
+
+    #[test]
+    fn project_bundle_cache_populates_and_invalidates_without_deadlocking() {
+        let (_guard, _global) = crate::test_env::EnvGuard::temp_state_home();
+        let project = tempfile::tempdir().expect("project");
+        forget_project_bundle_cache();
+
+        let first = project_config_bundle_with_ttl(project.path(), Duration::from_secs(15))
+            .expect("cold lookup");
+        assert_eq!(first, None);
+
+        std::fs::create_dir_all(project.path().join(".team-machine")).expect("bundle");
+        trust_repository_for_tests(project.path());
+        // trust_repository_for_tests invalidates the cache so the newly trusted bundle resolves immediately.
+        let second = project_config_bundle_with_ttl(project.path(), Duration::from_secs(15))
+            .expect("post-invalidation lookup");
+        let expected = project.path().join(".team-machine");
+        assert_eq!(second.as_deref(), Some(expected.as_path()));
+        let cached = project_config_bundle_with_ttl(project.path(), Duration::from_secs(15))
+            .expect("warm lookup");
+        assert_eq!(cached, second);
+        forget_project_bundle_cache();
+    }
 }
 
 #[cfg(test)]
@@ -9836,7 +10361,7 @@ mod presentation_order_tests {
              \x20   quiet_lending: {idle_ms: 120000, max_ms: 300000}\n\
              machines:\n\
              \x20 defaults: {quiet_exclusive_drain_secs: 300, minimum_home_free_disk_gib: 15}\n\
-             \x20 mac-6: {pool: profiling, quiet_max_ms: 90000}\n\
+             \x20 mac-6: {pool: profiling, quiet_max_ms: 90000, exec_refusals: {simctl: use-lab}}\n\
              \x20 mac-5: {pool: profiling}\n",
         )
         .expect("pool policy");
@@ -9851,6 +10376,10 @@ mod presentation_order_tests {
         assert_eq!(mac_5.pool.as_deref(), Some("profiling"));
         assert_eq!(mac_5.quiet_max_ms, Some(60_000));
         assert!(mac_5.quiet_lending.is_some());
+        let cmd = ["bash".into(), "-lc".into(), "xcrun simctl boot test".into()];
+        assert_eq!(mac_6.check_exec(&cmd).unwrap_err().to_string(), "use-lab");
+        mac_6.check_exec(&["uptime".into()]).unwrap();
+        mac_5.check_exec(&cmd).unwrap();
     }
 }
 
@@ -9922,6 +10451,7 @@ mod provider_capability_tests {
             effective_agents: BTreeMap::new(),
             workflows: BTreeMap::new(),
             effective_workflows: BTreeMap::new(),
+            plugins: BTreeMap::new(),
             hooks: Vec::new(),
             engine_explain: None,
             shadowed_runner_variants: BTreeMap::new(),
@@ -9942,12 +10472,16 @@ mod provider_capability_tests {
                         kind: RunnerOptionKind::Enum,
                         label: "Effort".to_string(),
                         values: vec![RunnerOptionChoice {
+                            prefer: None,
+                            good_for: Vec::new(),
                             contributor: false,
                             tags: Vec::new(),
                             compact_at: None,
                             value: OptionValue::String("high".to_string()),
                             label: "High".to_string(),
                             description: None,
+                            starts_at: None,
+                            new_chat: false,
                             compatible_with: BTreeMap::new(),
                         }],
                     },

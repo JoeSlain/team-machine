@@ -152,11 +152,20 @@ export function diffLinesToPatch(lines: readonly DiffLine[], rawPatch?: string):
 // split large unified patches into <=160-row valid unified chunks while keeping
 // exact old/new line numbers so native diffs stay highlighted and never crash.
 export function splitPatchForNativeDiff(patch: string, maxRows = 160): string[] {
+  return splitPatchIntoPieces(patch, maxRows).map((piece) => piece.patch)
+}
+
+// `continued` marks a piece that starts inside a hunk the piece before it opened.
+export type PatchPiece = { patch: string; continued: boolean }
+
+export function splitPatchIntoPieces(patch: string, maxRows: number): PatchPiece[] {
   const normalized = patch.replace(/\r\n?/g, '\n')
   const lines = normalized.split('\n')
-  if (lines.length <= maxRows) return [normalized]
+  if (lines.length <= maxRows) return [{ patch: normalized, continued: false }]
 
-  const chunks: string[] = []
+  const chunks: PatchPiece[] = []
+  let chunkContinued = false
+  let hunkContinued = false
   let chunkHunks: string[] = []
   let chunkRows = 0
   let hunkOldStart = 1
@@ -172,6 +181,8 @@ export function splitPatchForNativeDiff(patch: string, maxRows = 160): string[] 
   const flushHunk = () => {
     if (!inHunk || hunkLines.length === 0) return
     const header = `@@ -${hunkOldStart},${hunkOldCount} +${hunkNewStart},${hunkNewCount} @@${hunkSuffix}`
+    if (chunkHunks.length === 0) chunkContinued = hunkContinued
+    hunkContinued = true
     chunkHunks.push(`${header}\n${hunkLines.join('\n')}`)
     chunkRows += 1 + hunkLines.length
     hunkOldStart += hunkOldCount
@@ -185,7 +196,7 @@ export function splitPatchForNativeDiff(patch: string, maxRows = 160): string[] 
   const flushChunk = () => {
     flushHunk()
     if (chunkHunks.length === 0) return
-    chunks.push(chunkHunks.join('\n'))
+    chunks.push({ patch: chunkHunks.join('\n'), continued: chunkContinued })
     chunkHunks = []
     chunkRows = 0
   }
@@ -202,6 +213,7 @@ export function splitPatchForNativeDiff(patch: string, maxRows = 160): string[] 
       hunkOldRemaining = match[2] === undefined ? 1 : Number(match[2])
       hunkNewRemaining = match[4] === undefined ? 1 : Number(match[4])
       hunkSuffix = line.slice(match[0].length)
+      hunkContinued = false
       inHunk = hunkOldRemaining > 0 || hunkNewRemaining > 0
       continue
     }
@@ -236,7 +248,7 @@ export function splitPatchForNativeDiff(patch: string, maxRows = 160): string[] 
     }
   }
   flushChunk()
-  return chunks.length ? chunks : [normalized]
+  return chunks.length ? chunks : [{ patch: normalized, continued: false }]
 }
 
 // CodeTab sits beside a ~280-340px sidebar, so UI.Diff's 860px viewport check

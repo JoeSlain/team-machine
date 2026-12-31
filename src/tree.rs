@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
+use crate::config_engine::SourceStamps;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -39,6 +40,16 @@ pub(crate) struct Document {
     pub agents: BTreeMap<String, Agent>,
     #[serde(default)]
     pub automations: BTreeMap<String, Automation>,
+    /// every schedule this tree names; null is one it turns off.
+    #[serde(default)]
+    schedules: BTreeMap<String, Option<Value>>,
+    /// repository definitions left out, by file.
+    #[serde(default)]
+    pub notices: Vec<(PathBuf, String)>,
+    /// repository files whose name the fleet or another repository already defines.
+    #[serde(skip)]
+    pub shadowed: Vec<PathBuf>,
+    pub plugins: Vec<Plugin>,
     pub hooks: Vec<Value>,
     pub rules: BTreeMap<String, PathBuf>,
     pub policy: serde_json::Map<String, Value>,
@@ -46,6 +57,15 @@ pub(crate) struct Document {
     pub channels: BTreeMap<String, Value>,
     pub skills: BTreeMap<String, PathBuf>,
     pub instructions: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub(crate) struct Plugin {
+    pub timeout: u64,
+    pub kinds: BTreeMap<String, String>,
+    pub env: BTreeMap<String, String>,
+    pub file: PathBuf,
+    pub definition: Value,
 }
 
 impl Document {
@@ -57,11 +77,64 @@ impl Document {
             .unwrap_or_else(|| path.to_path_buf())
     }
 
+    /// Add what a trusted repository runs once for the whole fleet. A name this tree
+    /// already defines stays as it is, so a definition can move into a repository
+    /// without running twice or stopping in between.
+    fn adopt(&mut self, checkout: &Path, repository: &Document) {
+        for (id, agent) in &repository.agents {
+            if !agent.runs_once() {
+                continue;
+            }
+            let file = repository.original(&agent.file);
+            if self.agents.contains_key(id) {
+                self.shadowed.push(file);
+                continue;
+            }
+            let mut agent = Agent {
+                file,
+                repository: Some(checkout.to_path_buf()),
+                ..agent.clone()
+            };
+            let workspace = &mut agent.definition["workspace"];
+            let folder = match workspace["kind"].as_str() {
+                Some("project") => Some(checkout.to_path_buf()),
+                Some("path") => workspace["path"]
+                    .as_str()
+                    .map(|path| inside(checkout, path)),
+                _ => None,
+            };
+            if let Some(folder) = folder {
+                *workspace = serde_json::json!({ "kind": "path", "path": folder });
+            }
+            self.agents.insert(id.clone(), agent);
+        }
+        for (name, hook) in &repository.schedules {
+            let Some(hook) = hook else { continue };
+            if self.schedules.contains_key(name) {
+                let file = checkout.join(format!(".team-machine/schedules/{name}.ts"));
+                self.shadowed.push(file);
+                continue;
+            }
+            let mut hook = hook.clone();
+            let folder = inside(checkout, hook["cwd"].as_str().unwrap_or_default());
+            hook["cwd"] = folder.to_string_lossy().into();
+            self.hooks.push(hook.clone());
+            self.schedules.insert(name.clone(), Some(hook));
+        }
+    }
+
     pub(crate) fn fleet_file(&self) -> PathBuf {
         self.origin
             .last()
             .map(|root| root.join("fleet.ts"))
             .unwrap_or_default()
+    }
+
+    fn fresh_clone(&self) -> Self {
+        Self {
+            policy_layer: Default::default(),
+            ..self.clone()
+        }
     }
 
     fn policy_layer(&self) -> tm_policy::Layer {
@@ -81,6 +154,43 @@ pub(crate) struct Agent {
     pub definition: Value,
     pub instructions: String,
     pub skills: Vec<PathBuf>,
+    /// the checkout of the trusted repository that defines it, for one the fleet's tree adopted.
+    #[serde(default)]
+    pub repository: Option<PathBuf>,
+}
+
+impl Agent {
+    /// one copy for the whole fleet, so it belongs to the fleet's tree wherever it is defined.
+    pub(crate) fn runs_once(&self) -> bool {
+        let lifecycle = &self.definition["lifecycle"];
+        lifecycle["placement"] == "network" && lifecycle["activation"] != "project-active"
+    }
+}
+
+/// a path a repository names, from its checkout; `~` expands and `.`/`..` resolve lexically.
+fn inside(checkout: &Path, path: &str) -> PathBuf {
+    let raw = if path.is_empty() || path == "." {
+        checkout.to_path_buf()
+    } else if path.starts_with('~') {
+        PathBuf::from(crate::paths::expand_home(path))
+    } else {
+        checkout.join(path)
+    };
+    normalize_lexical(&raw)
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                let _ = normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    normalized
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -128,6 +238,167 @@ pub(crate) struct ModelListing {
     provider: String,
     label: String,
     enabled: bool,
+    #[serde(default)]
+    efforts: Vec<ModelEffort>,
+    #[serde(default)]
+    starts_at: Option<String>,
+    #[serde(default)]
+    new_chat: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+struct ModelEffort {
+    id: String,
+    label: String,
+    offered: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(crate) enum Setting {
+    Enabled { enabled: bool },
+    Effort { effort: String, offered: bool },
+    Start { starts_at: String },
+    NewChat { new_chat: bool },
+    Agent(AgentChange),
+}
+
+/// what a person changes about an agent in the app, over what its file says.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentChange {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    icon: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    label: Option<String>,
+    /// tried in order
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    who: Option<Vec<crate::launch_shorthand::LaunchSelector>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    effort_level: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    always: Option<bool>,
+}
+
+fn edit_registry(edit: impl FnOnce(&mut Value) -> Result<()>) -> Result<bool> {
+    let _lock = crate::global_context::ContextLock::acquire("git")?;
+    let (path, _) = crate::global_context::edit_tree_path(Path::new(
+        crate::account_credentials::REGISTRY_SOURCE,
+    ))?;
+    let mut registry: Value =
+        crate::paths::read_json_opt(&path)?.unwrap_or_else(|| serde_json::json!({}));
+    edit(&mut registry)?;
+    let bytes = serde_json::to_vec_pretty(&registry)?;
+    if crate::global_context::manifest_path()?.try_exists()? {
+        crate::global_context::publish_registry_change_locked(&[(path, Some(bytes))])?;
+    } else {
+        crate::paths::atomic_write_private(&path, &bytes)?;
+    }
+    forget();
+    Ok(false)
+}
+
+fn set_agent(name: &str, change: AgentChange) -> Result<bool> {
+    anyhow::ensure!(change != AgentChange::default(), "Nothing to change.");
+    let short = |text: &Option<String>| {
+        text.as_ref().is_none_or(|text| {
+            !text.trim().is_empty() && text.len() <= 64 && !text.contains(char::is_control)
+        })
+    };
+    anyhow::ensure!(short(&change.icon), "Choose a symbol or an emoji.");
+    anyhow::ensure!(short(&change.label), "Choose a shorter name.");
+    anyhow::ensure!(
+        change.who.as_ref().is_none_or(|who| !who.is_empty()),
+        "Choose a model."
+    );
+    let Value::Object(change) = serde_json::to_value(change)? else {
+        unreachable!("a struct serializes to an object")
+    };
+    // a bot can be defined on one machine only, so the machine that keeps the settings may not have it
+    anyhow::ensure!(
+        name.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+            && name
+                .chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || "._-".contains(c)),
+        "Unknown agent."
+    );
+    edit_registry(|registry| {
+        let settings = &mut registry["agent_settings"][name];
+        // an effort belongs to the models it was chosen with
+        if change.contains_key("who") {
+            settings["effort_level"] = Value::Null;
+        }
+        for (key, value) in change {
+            settings[key] = value;
+        }
+        Ok(())
+    })
+}
+
+fn set_model(name: &str, change: Setting) -> Result<bool> {
+    edit_registry(|registry| change_model(registry, name, change))
+}
+
+fn change_model(registry: &mut Value, name: &str, change: Setting) -> Result<()> {
+    let listings = models()?;
+    let model = listings.get(name).context("Unknown model.")?;
+    let settings = &mut registry["model_settings"];
+    let item = &mut settings["models"][name];
+    match change {
+        Setting::Enabled { enabled } => {
+            item["enabled"] = enabled.into();
+            if !enabled && model.new_chat {
+                settings["start_model"] = listings
+                    .iter()
+                    .find(|(key, model)| key.as_str() != name && model.enabled)
+                    .map(|(key, _)| Value::String(key.clone()))
+                    .unwrap_or_default();
+            }
+        }
+        Setting::NewChat { new_chat } => {
+            anyhow::ensure!(new_chat && model.enabled, "Choose an offered model.");
+            settings["start_model"] = name.into();
+        }
+        Setting::Start { starts_at } => {
+            anyhow::ensure!(
+                model.efforts.iter().any(|e| e.id == starts_at && e.offered),
+                "Choose an offered effort."
+            );
+            item["starts_at"] = starts_at.into();
+        }
+        Setting::Effort { effort, offered } => {
+            let index = model
+                .efforts
+                .iter()
+                .position(|e| e.id == effort)
+                .context("Unknown effort.")?;
+            let visible = |level: &ModelEffort| {
+                if level.id == effort {
+                    offered
+                } else {
+                    level.offered
+                }
+            };
+            let (_, nearest) = model
+                .efforts
+                .iter()
+                .enumerate()
+                .filter(|(_, level)| visible(level))
+                .min_by_key(|(i, _)| i.abs_diff(index))
+                .context("Keep at least one effort on.")?;
+            if !offered && model.starts_at.as_ref() == Some(&effort) {
+                item["starts_at"] = nearest.id.clone().into();
+            }
+            item["hidden"] = model
+                .efforts
+                .iter()
+                .filter(|e| !visible(e))
+                .map(|e| Value::String(e.id.clone()))
+                .collect();
+        }
+        Setting::Agent(_) => bail!("expected a model setting"),
+    }
+    Ok(())
 }
 
 pub(crate) fn models() -> Result<BTreeMap<String, ModelListing>> {
@@ -140,42 +411,25 @@ pub(crate) fn models() -> Result<BTreeMap<String, ModelListing>> {
         .collect())
 }
 
-/// A tree entry Settings turns on and off: a shipped schedule or any model.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Toggle {
-    Schedule,
-    Model,
-}
-
-impl Toggle {
-    pub(crate) fn parse(folder: &str) -> Option<Self> {
-        match folder {
-            "schedules" => Some(Self::Schedule),
-            "models" => Some(Self::Model),
-            _ => None,
-        }
+pub(crate) fn save_setting(folder: &str, name: &str, change: Setting) -> Result<bool> {
+    if folder == "models" {
+        return set_model(name, change);
     }
-}
-
-/// Writes `// tm <kind> enabled: <bool>` as the last line of the entry's tree file,
-/// creating an override file when the entry is shipped. Returns whether the
-/// change still needs a context publish.
-pub(crate) fn set_enabled(toggle: Toggle, name: &str, enabled: bool) -> Result<bool> {
-    let _lock = crate::global_context::ContextLock::acquire("git")?;
-    let tree = global()?;
-    let (folder, marker, known) = match toggle {
-        Toggle::Schedule => (
-            "schedules",
-            "// tm schedule enabled: ",
-            tree.automations.contains_key(name),
-        ),
-        Toggle::Model => (
-            "models",
-            "// tm model enabled: ",
-            tree.models.contains_key(name),
-        ),
+    if folder == "agents" {
+        let Setting::Agent(change) = change else {
+            bail!("expected an agent setting")
+        };
+        return set_agent(name, change);
+    }
+    let Setting::Enabled { enabled } = change else {
+        bail!("expected an on/off setting")
     };
-    anyhow::ensure!(known, "unknown {} {name}", folder.trim_end_matches('s'));
+    let _lock = crate::global_context::ContextLock::acquire("git")?;
+    anyhow::ensure!(
+        folder == "schedules" && global()?.automations.contains_key(name),
+        "unknown schedule {name}"
+    );
+    let marker = "// tm schedule enabled: ";
     let relative = PathBuf::from(folder).join(format!("{name}.ts"));
     let (path, publish_required) = crate::global_context::edit_tree_path(&relative)?;
     let previous = match fs::read_to_string(&path) {
@@ -235,15 +489,19 @@ pub(crate) fn update_local_settings<T>(
     Ok(result)
 }
 
-/// Fold `change` into a stored merge patch, keeping its removals as `null` so
-/// a value the fleet sets stays removed on this machine.
-pub(crate) fn compose(patch: &mut Value, change: Value) {
+/// Fold `change` into a stored merge patch over `base`. A removal stays as `null` only for a value
+/// the fleet sets; one only this machine had is dropped, since a `null` over nothing is kept as a value.
+pub(crate) fn compose(patch: &mut Value, change: Value, base: &Value) {
     match (patch, change) {
         (Value::Object(patch), Value::Object(change)) => {
             for (key, value) in change {
+                let under = base.get(&key);
                 match (patch.get_mut(&key), value) {
+                    (_, Value::Null) if under.is_none() => {
+                        patch.remove(&key);
+                    }
                     (Some(existing @ Value::Object(_)), value @ Value::Object(_)) => {
-                        compose(existing, value)
+                        compose(existing, value, under.unwrap_or(&Value::Null))
                     }
                     (_, value) => {
                         patch.insert(key, value);
@@ -255,16 +513,18 @@ pub(crate) fn compose(patch: &mut Value, change: Value) {
     }
 }
 
-/// a JSON merge patch (RFC 7386): objects merge key by key, `null` removes a
-/// key, and anything else, arrays included, replaces.
-pub(crate) fn merge(base: &mut Value, over: Value) {
+/// As in compile.ts, only recorded fleet patches treat nulls inside new objects as removals.
+pub(crate) fn merge(base: &mut Value, over: Value, written: bool) {
+    if written && over.is_object() && !base.is_object() {
+        *base = Value::Object(Default::default());
+    }
     match (base, over) {
         (Value::Object(base), Value::Object(over)) => {
             for (key, value) in over {
                 if value.is_null() {
                     base.remove(&key);
                 } else {
-                    merge(base.entry(key).or_insert(Value::Null), value);
+                    merge(base.entry(key).or_insert(Value::Null), value, written);
                 }
             }
         }
@@ -298,30 +558,150 @@ pub(crate) fn diff(before: &Value, after: &Value) -> Option<Value> {
 }
 
 pub(crate) fn global() -> Result<Arc<Document>> {
-    load_tree(&crate::paths::config_dir()?, FRESH)
+    load_tree(&crate::paths::config_dir()?, None)
 }
 
-pub(crate) fn load_tree(root: &Path, max_age: Duration) -> Result<Arc<Document>> {
-    load(
+pub(crate) fn load_tree(
+    root: &Path,
+    mut sources: Option<&mut SourceStamps>,
+) -> Result<Arc<Document>> {
+    let fleet = load(
         &[crate::scripts::defaults_dir()?, root.to_path_buf()],
         Kind::Fleet { local: true },
-        max_age,
-    )
+        "",
+        sources.as_deref_mut(),
+    )?;
+    with_repositories(fleet, sources)
+}
+
+type Adopted = (String, Instant, Arc<Document>);
+static ADOPTED: LazyLock<Mutex<HashMap<Vec<PathBuf>, Adopted>>> = LazyLock::new(Default::default);
+
+/// The fleet's tree with what each trusted repository runs once for the whole fleet,
+/// read from the checkouts in `projects.roots`.
+fn with_repositories(
+    fleet: Arc<Document>,
+    mut sources: Option<&mut SourceStamps>,
+) -> Result<Arc<Document>> {
+    let projects: crate::config_engine::ProjectsSettings = fleet
+        .engine
+        .get("projects")
+        .and_then(|projects| serde_json::from_value(projects.clone()).ok())
+        .unwrap_or_default();
+    if projects.trusted.is_empty() {
+        return Ok(fleet);
+    }
+    let adopted = || ADOPTED.lock().unwrap_or_else(|error| error.into_inner());
+    if sources.is_none()
+        && let Some((stamp, checked, document)) = adopted().get(&fleet.origin)
+        && *stamp == fleet.stamp
+        && checked.elapsed() < FRESH
+    {
+        return Ok(document.clone());
+    }
+    let mut merged = None::<Document>;
+    for root in &projects.roots {
+        let checkout = normalize_lexical(&PathBuf::from(crate::paths::expand_home(
+            &root.to_string_lossy(),
+        )));
+        let bundle = checkout.join(".team-machine");
+        if let Some(sources) = sources.as_deref_mut() {
+            sources.record(&bundle);
+        }
+        if !bundle.is_dir()
+            || crate::bundle::is_same_dir(&bundle, &crate::paths::home_dir()?)
+            || !projects.trusts(&bundle)
+        {
+            continue;
+        }
+        let repository = match project(&bundle, Some(&fleet), sources.as_deref_mut()) {
+            Ok(document) => document,
+            Err(error) => {
+                // its agents and schedules keep running from the last tree that compiled.
+                tracing::warn!("tree: {}: {error:#}", bundle.display());
+                let merged = merged.get_or_insert_with(|| fleet.fresh_clone());
+                merged.notices.push((bundle.clone(), format!("{error:#}")));
+                match last_staged(&bundle)? {
+                    Some(document) => Arc::new(document),
+                    None => continue,
+                }
+            }
+        };
+        if repository.schedules.is_empty() && !repository.agents.values().any(Agent::runs_once) {
+            continue;
+        }
+        let merged = merged.get_or_insert_with(|| fleet.fresh_clone());
+        merged.adopt(&checkout, &repository);
+        merged.inputs.extend(repository.inputs.iter().cloned());
+        merged.stamp = format!("{}+{}", merged.stamp, repository.stamp);
+    }
+    let document = merged.map_or_else(|| fleet.clone(), Arc::new);
+    adopted().insert(
+        fleet.origin.clone(),
+        (fleet.stamp.clone(), Instant::now(), document.clone()),
+    );
+    Ok(document)
+}
+
+/// the newest compiled revision of a repository's tree, kept on disk so a restart
+/// while its files are broken still finds it.
+fn last_staged(bundle: &Path) -> Result<Option<Document>> {
+    let roots = vec![bundle.to_path_buf()];
+    let stage = stage_path(&roots, Kind::Project, &"0".repeat(20))?;
+    let Some(entries) = stage.parent().and_then(|parent| fs::read_dir(parent).ok()) else {
+        return Ok(None);
+    };
+    let newest = entries
+        .filter_map(|entry| Some(entry.ok()?.path()))
+        .filter_map(|path| {
+            let modified = fs::metadata(path.join("document.json"))
+                .ok()?
+                .modified()
+                .ok()?;
+            Some((modified, path))
+        })
+        .max();
+    Ok(newest.and_then(|(_, path)| {
+        hold(&path).ok()?;
+        let mut document = read_staged(&path)?;
+        document.stamp = path.file_name()?.to_string_lossy().into_owned();
+        document.origin = roots;
+        Some(document)
+    }))
 }
 
 pub(crate) fn fleet_base() -> Result<Arc<Document>> {
     load(
         &[crate::scripts::defaults_dir()?, crate::paths::config_dir()?],
         Kind::Fleet { local: false },
-        FRESH,
+        "",
+        None,
     )
 }
 
 /// A project's own tree (`<project>/.team-machine`), compiled alone: a
-/// repository adds agents, commands, events and tool-call guards, never fleet
-/// rules, models or schedules.
-pub(crate) fn project(root: &Path, max_age: Duration) -> Result<Arc<Document>> {
-    load(&[root.to_path_buf()], Kind::Project, max_age)
+/// repository adds agents, commands, schedules, events and tool-call guards, never
+/// fleet rules or models. Its agents name `fleet`'s models.
+pub(crate) fn project(
+    root: &Path,
+    fleet: Option<&Document>,
+    sources: Option<&mut SourceStamps>,
+) -> Result<Arc<Document>> {
+    let models = fleet
+        .iter()
+        .flat_map(|fleet| &fleet.models)
+        .filter(|(_, model)| model["enabled"] == true)
+        .map(|(name, model)| {
+            let model = serde_json::json!({ "provider": model["provider"], "id": model["id"] });
+            (name.clone(), model)
+        })
+        .collect::<serde_json::Map<_, _>>();
+    load(
+        &[root.to_path_buf()],
+        Kind::Project,
+        &serde_json::to_string(&models)?,
+        sources,
+    )
 }
 
 pub(crate) fn project_root_for(cwd: &Path) -> Option<PathBuf> {
@@ -339,10 +719,10 @@ pub(crate) fn policy_layers(cwd: &Path) -> Result<tm_policy::Layers> {
         tracing::warn!("tree: {error:#}; guarding with the last tree that compiled");
         last_good(&[crate::scripts::defaults_dir()?, crate::paths::config_dir()?]).ok_or(error)
     })?;
-    let mut documents = vec![fleet];
+    let mut documents = vec![fleet.clone()];
     let mut broken = None;
     if let Some(root) = project_root_for(cwd) {
-        match project(&root, FRESH) {
+        match project(&root, Some(&fleet), None) {
             Ok(document) => documents.push(document),
             Err(error) => {
                 tracing::warn!("tree: {}: {error:#}; its guards are off", root.display());
@@ -404,17 +784,43 @@ type CacheEntry = Arc<Mutex<Option<Cached>>>;
 const FRESH: Duration = if cfg!(test) {
     Duration::ZERO
 } else {
-    Duration::from_secs(1)
+    Duration::from_secs(15)
 };
-static CACHE: LazyLock<Mutex<HashMap<CacheKey, CacheEntry>>> = LazyLock::new(Default::default);
+static CACHE: LazyLock<std::sync::RwLock<HashMap<CacheKey, CacheEntry>>> =
+    LazyLock::new(Default::default);
 static LAST_GOOD: LazyLock<Mutex<HashMap<Vec<PathBuf>, Arc<Document>>>> =
     LazyLock::new(Default::default);
 
 pub(crate) fn forget() {
     CACHE
+        .write()
+        .unwrap_or_else(|error| error.into_inner())
+        .clear();
+    ADOPTED
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .clear();
+    crate::config_engine::forget_project_bundle_cache();
+}
+
+// each validation has a unique root, so no later revision can replace its entries.
+pub(crate) fn discard_candidate(candidate: &tempfile::TempDir) {
+    let other = |roots: &[PathBuf]| roots.last().is_none_or(|root| root != candidate.path());
+    CACHE
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|(roots, _), _| other(roots));
+    ADOPTED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|roots, _| other(roots));
+    LAST_GOOD
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|roots, _| other(roots));
+    HELD.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|held| !held.stage.starts_with(candidate.path()));
 }
 
 fn last_good(roots: &[PathBuf]) -> Option<Arc<Document>> {
@@ -425,15 +831,12 @@ fn last_good(roots: &[PathBuf]) -> Option<Arc<Document>> {
         .cloned()
 }
 
-/// every file and folder of the tree at `root`: what a load that failed
-/// watches, so repairing any of them retries it
-pub(crate) fn inputs(root: &Path) -> Vec<PathBuf> {
-    crate::scripts::package_dir()
-        .map(|package| Inputs::collect(&[root.to_path_buf()], &package).watched())
-        .unwrap_or_default()
-}
-
-fn load(roots: &[PathBuf], kind: Kind, max_age: Duration) -> Result<Arc<Document>> {
+fn load(
+    roots: &[PathBuf],
+    kind: Kind,
+    models: &str,
+    sources: Option<&mut SourceStamps>,
+) -> Result<Arc<Document>> {
     #[cfg(test)]
     if matches!(kind, Kind::Fleet { .. }) {
         let package = crate::scripts::package_dir()?;
@@ -441,15 +844,24 @@ fn load(roots: &[PathBuf], kind: Kind, max_age: Duration) -> Result<Arc<Document
             crate::test_env::tree_fixture::convert_if_legacy(root);
         }
     }
-    let entry = CACHE
-        .lock()
+    let key = (roots.to_vec(), kind);
+    let existing = CACHE
+        .read()
         .unwrap_or_else(|e| e.into_inner())
-        .entry((roots.to_vec(), kind))
-        .or_default()
-        .clone();
+        .get(&key)
+        .cloned();
+    let entry = existing.unwrap_or_else(|| {
+        CACHE
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key)
+            .or_default()
+            .clone()
+    });
     let mut cached = entry.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((_, document, checked)) = cached.as_ref()
-        && checked.elapsed() < max_age
+        && sources.is_none()
+        && checked.elapsed() < FRESH
     {
         return Ok(document.clone());
     }
@@ -459,10 +871,10 @@ fn load(roots: &[PathBuf], kind: Kind, max_age: Duration) -> Result<Arc<Document
         Kind::Fleet { local: true } => Some(local_settings_path()?),
         _ => None,
     };
-    let inputs = Inputs::collect(roots, &package);
+    let inputs = Inputs::collect(roots, &package, sources);
     // a machine overlay is chosen by label, so a relabel recompiles
     let identity = format!("{}\0{}", machine.id(), machine.label());
-    let stamp = inputs.fingerprint(settings.as_deref(), &package, &identity, kind);
+    let stamp = inputs.fingerprint(settings.as_deref(), &package, &identity, models, kind);
     let watched = inputs.watched();
     if let Some((previous, document, checked)) = cached.as_mut()
         && *previous == stamp
@@ -479,6 +891,9 @@ fn load(roots: &[PathBuf], kind: Kind, max_age: Duration) -> Result<Arc<Document
         Some(document) => document,
         None => {
             let staged_roots = inputs.stage(&stage, &package)?;
+            if kind == Kind::Project {
+                fs::write(stage.join("fleet-models.json"), models)?;
+            }
             let mut document = compile(&staged_roots, &stage, machine.id(), machine.label(), kind)?;
             if let Some(settings) = &settings
                 && settings.exists()
@@ -486,7 +901,7 @@ fn load(roots: &[PathBuf], kind: Kind, max_age: Duration) -> Result<Arc<Document
                 let bytes = fs::read(settings)?;
                 let local: Value = serde_json::from_slice(&bytes)
                     .with_context(|| format!("parse {}", settings.display()))?;
-                merge(&mut document.engine, local);
+                merge(&mut document.engine, local, false);
             }
             tm_machine::paths::atomic_write_private(
                 &stage.join("document.json"),
@@ -496,6 +911,7 @@ fn load(roots: &[PathBuf], kind: Kind, max_age: Duration) -> Result<Arc<Document
             document
         }
     };
+    hold(&stage)?;
     document.stamp = stamp.clone();
     document.inputs = watched;
     document.origin = roots.to_vec();
@@ -517,13 +933,18 @@ struct Inputs {
 }
 
 impl Inputs {
-    fn collect(roots: &[PathBuf], package: &Path) -> Self {
+    fn collect(roots: &[PathBuf], package: &Path, mut sources: Option<&mut SourceStamps>) -> Self {
         let mut files = Vec::new();
         let mut dirs = Vec::new();
         for (index, root) in roots.iter().enumerate() {
             let shipped = root.starts_with(package);
             let mut pending = vec![root.clone()];
             while let Some(directory) = pending.pop() {
+                // a deploy can replace inputs while bun compiles. keep the observations
+                // that selected the staged tree even when compilation fails.
+                if let Some(watch) = sources.as_deref_mut() {
+                    watch.record_dir(&directory);
+                }
                 dirs.push(directory.clone());
                 let Ok(entries) = fs::read_dir(&directory) else {
                     continue;
@@ -543,6 +964,9 @@ impl Inputs {
                             if !shipped
                                 && TREE_EXTENSIONS.iter().any(|ext| name.ends_with(ext)) =>
                         {
+                            if let Some(watch) = sources.as_deref_mut() {
+                                watch.record_file(&path, &metadata);
+                            }
                             files.push((index, path, metadata))
                         }
                         _ => {}
@@ -562,11 +986,13 @@ impl Inputs {
         settings: Option<&Path>,
         package: &Path,
         machine: &str,
+        models: &str,
         kind: Kind,
     ) -> String {
         let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
         ctx.update(package.as_os_str().as_encoded_bytes());
         ctx.update(machine.as_bytes());
+        ctx.update(models.as_bytes());
         ctx.update(format!("{kind:?}").as_bytes());
         for root in &self.roots {
             ctx.update(root.as_os_str().as_encoded_bytes());
@@ -655,7 +1081,35 @@ fn read_staged(stage: &Path) -> Option<Document> {
     serde_json::from_slice(&fs::read(stage.join("document.json")).ok()?).ok()
 }
 
-/// keep the three newest revisions of a tree; a running module may still read an older one.
+struct Held {
+    stage: PathBuf,
+    replaced: Option<Instant>,
+    _folder: fs::File,
+}
+static HELD: Mutex<Vec<Held>> = Mutex::new(Vec::new());
+/// how long paths from a replaced revision may still be in use here
+const REPLACED_HOLD: Duration = Duration::from_secs(60 * 60);
+
+/// Keep a revision on disk while this process uses it: a document hands out plain
+/// paths, so the process holds the folder, not each caller.
+fn hold(stage: &Path) -> Result<()> {
+    let folder = fs::File::open(stage).with_context(|| format!("open {}", stage.display()))?;
+    folder.lock_shared()?;
+    let mut held = HELD.lock().unwrap_or_else(|error| error.into_inner());
+    held.retain_mut(|other| {
+        other.stage != stage
+            && (other.stage.parent() != stage.parent()
+                || other.replaced.get_or_insert_with(Instant::now).elapsed() < REPLACED_HOLD)
+    });
+    held.push(Held {
+        stage: stage.to_path_buf(),
+        replaced: None,
+        _folder: folder,
+    });
+    Ok(())
+}
+
+/// keep the three newest revisions of a tree, and any older one a process still holds.
 fn prune_stages(current: &Path) {
     let Some(parent) = current.parent() else {
         return;
@@ -671,8 +1125,16 @@ fn prune_stages(current: &Path) {
     stages.sort();
     let excess = stages.len().saturating_sub(2);
     for (_, path) in stages.into_iter().take(excess) {
-        let _ = fs::remove_dir_all(&path);
-        let _ = fs::remove_file(path.with_extension("lock"));
+        let lock = path.with_extension("lock");
+        // nobody can stage or load it between these two locks and its removal
+        let Ok(Some(_staging)) = crate::session_id::FileLock::try_acquire(&lock) else {
+            continue;
+        };
+        if fs::File::open(&path)
+            .is_ok_and(|folder| folder.try_lock().is_ok() && fs::remove_dir_all(&path).is_ok())
+        {
+            let _ = fs::remove_file(lock);
+        }
     }
 }
 
@@ -691,7 +1153,9 @@ fn compile(
         .arg(package.join("src").join("compile.ts"))
         .args(["--machine", machine, "--label", label]);
     if kind == Kind::Project {
-        command.arg("--project");
+        command
+            .args(["--project", "--models"])
+            .arg(stage.join("fleet-models.json"));
     }
     // a tree runs with nothing the caller holds: no tokens, no inherited environment
     command
@@ -710,7 +1174,7 @@ fn compile(
     )
     .with_context(|| {
         format!(
-            "could not start Bun ({}) to load the Team Machine tree. Install Bun from https://bun.com/docs/installation",
+            "could not start {} to load the Team Machine tree",
             bun.display()
         )
     })?;
@@ -725,4 +1189,173 @@ fn compile(
         bail!("{}", String::from_utf8_lossy(&output.stderr).trim());
     }
     serde_json::from_slice(&output.stdout).context("read the compiled tree")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cold_load_inserts_into_rwlock_cache_without_deadlocking() {
+        let (_env, _home) = crate::test_env::EnvGuard::isolated_home();
+        let dir = tempfile::tempdir().unwrap();
+        forget();
+        let first = project(dir.path(), None, None).expect("cold tree load succeeds");
+        let second = project(dir.path(), None, None).expect("warm tree load succeeds");
+        assert_eq!(first.roots, second.roots);
+        assert_eq!(first.stamp, second.stamp);
+    }
+
+    #[test]
+    fn a_revision_in_use_outlives_newer_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let stage = |name: &str| {
+            let stage = dir.path().join(name);
+            fs::create_dir_all(&stage).unwrap();
+            fs::write(stage.join("document.json"), "{}").unwrap();
+            std::thread::sleep(Duration::from_millis(5));
+            prune_stages(&stage);
+            stage
+        };
+        let used = stage("used");
+        hold(&used).unwrap();
+        let unused = stage("unused");
+        let kept = ["a", "b", "c"].map(stage);
+        assert!(used.join("document.json").exists());
+        assert!(!unused.exists() && kept.iter().all(|path| path.exists()));
+    }
+
+    #[test]
+    fn a_trusted_repository_adds_what_runs_once_for_the_fleet() {
+        let (_env, home) = crate::test_env::EnvGuard::isolated_home();
+        let write = |path: PathBuf, body: &str| {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, format!("import {{ defineAgent, defineSchedule }} from 'team-machine'\nexport default {body}\n")).unwrap();
+        };
+        let checkout = home.join("repo");
+        let tree = checkout.join(".team-machine");
+        write(
+            tree.join("agents/brain.ts"),
+            "defineAgent({ model: 'sol', scope: 'network', workspace: { path: '~/repo' } })",
+        );
+        write(
+            tree.join("agents/escaped.ts"),
+            "defineAgent({ model: 'sol', scope: 'network', workspace: { path: '../outside' } })",
+        );
+        write(
+            tree.join("agents/taken.ts"),
+            "defineAgent({ model: 'sol', scope: 'network' })",
+        );
+        write(
+            tree.join("agents/greedy.ts"),
+            "defineAgent({ model: 'sol', scope: 'network', permissions: 'admin' })",
+        );
+        write(
+            tree.join("agents/helper.ts"),
+            "defineAgent({ model: 'sol' })",
+        );
+        write(
+            tree.join("schedules/nightly.ts"),
+            "defineSchedule({ every: '1h', cwd: 'ops', command: ['true'] })",
+        );
+        write(
+            tree.join("schedules/kept.ts"),
+            "defineSchedule({ every: '1h', command: ['true'] })",
+        );
+        write(
+            home.join("config/agents/taken.ts"),
+            "defineAgent({ model: 'sol', label: 'Fleet', scope: 'network' })",
+        );
+        write(
+            home.join("config/schedules/kept.ts"),
+            "defineSchedule({ every: '2h', command: ['true'] })",
+        );
+        crate::config_engine::trust_repository_for_tests(&checkout);
+        let snapshot = |cwd: &Path| {
+            forget();
+            crate::config_engine::forget_runtime_global_snapshot_for_test().unwrap();
+            crate::config_engine::runtime_snapshot(cwd).unwrap()
+        };
+        assert!(
+            snapshot(&home).resolve_agent("brain").is_none(),
+            "only listed checkouts are read"
+        );
+        update_local_settings(|settings| {
+            settings["projects"]["roots"] = serde_json::json!([checkout]);
+            Ok(())
+        })
+        .unwrap();
+
+        // the same single agent from anywhere, the repository's own folder included.
+        let anywhere: &Path = &home;
+        for cwd in [anywhere, checkout.as_path()] {
+            let snapshot = snapshot(cwd);
+            assert!(
+                !snapshot.warnings.iter().any(|warning| {
+                    warning.path.ends_with("agents/taken.ts")
+                        || warning.path.ends_with("schedules/kept.ts")
+                }),
+                "a deliberate override warns only in `tm context check`"
+            );
+            let brain = snapshot.resolve_agent("brain").unwrap();
+            assert_eq!(brain.qualified_id, "global:brain");
+            assert_eq!(
+                brain.value.definition.workspace.path.as_deref(),
+                Some(checkout.as_path())
+            );
+            assert_eq!(
+                snapshot
+                    .resolve_agent("taken")
+                    .unwrap()
+                    .value
+                    .definition
+                    .presentation
+                    .label,
+                "Fleet"
+            );
+            assert!(snapshot.ensure_agent_usable("brain").is_ok());
+            assert!(
+                snapshot.ensure_agent_usable("escaped").is_err(),
+                "a repository cannot escape its checkout via .."
+            );
+            assert!(
+                snapshot.ensure_agent_usable("greedy").is_err(),
+                "a repository cannot grant itself admin"
+            );
+            assert_eq!(snapshot.resolve_agent("helper").is_some(), cwd == checkout);
+            let schedule = |id: &str| {
+                let hooks = snapshot
+                    .hooks
+                    .iter()
+                    .filter(|hook| hook.id == id)
+                    .collect::<Vec<_>>();
+                assert_eq!(hooks.len(), 1, "{id} runs once");
+                crate::hooks::runner::options(&hooks[0].value)
+                    .unwrap()
+                    .clone()
+            };
+            assert_eq!(
+                schedule("nightly").cwd.as_deref(),
+                checkout.join("ops").to_str()
+            );
+            assert_eq!(schedule("kept").every.unwrap().0, Duration::from_secs(7200));
+        }
+
+        // a broken edit keeps the agent; the last tree that compiled is on disk.
+        fs::write(tree.join("agents/helper.ts"), "export default nonsense(").unwrap();
+        assert!(snapshot(&home).resolve_agent("brain").is_some());
+    }
+
+    #[test]
+    fn removing_a_setting_leaves_a_null_only_over_the_fleets_value() {
+        let base = serde_json::json!({ "accounts": { "shared": {} } });
+        let mut patch = serde_json::json!({ "names": { "mc-a": "Kitchen", "mc-b": "Desk" } });
+        let change =
+            serde_json::json!({ "accounts": { "shared": null }, "names": { "mc-a": null } });
+        compose(&mut patch, change, &base);
+        assert_eq!(
+            patch,
+            serde_json::json!({ "accounts": { "shared": null }, "names": { "mc-b": "Desk" } })
+        );
+    }
 }

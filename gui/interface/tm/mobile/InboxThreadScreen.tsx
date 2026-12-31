@@ -1,4 +1,5 @@
 import { LoadingSurface } from '~/interface/Loader'
+import { usePageBarInset } from '~/interface/platform/pageBar'
 import {
   Ellipsis,
   FileText,
@@ -11,7 +12,7 @@ import {
 } from '~/interface/icons/lucide'
 import { One, Stack, useRouter, type Href, style } from 'one'
 import { useCallback, useEffect, useMemo } from 'react'
-import { useHeaderHeight, useSafeAreaInsets, useSystemScheme } from 'one'
+import { useSafeAreaInsets, useSystemScheme } from 'one'
 import * as UI from 'one/ui'
 import '../one-ui-menu.css'
 import { appThemes } from '~/theme/themes'
@@ -63,6 +64,7 @@ import { rankedWorkspaceProjectOptions } from './workspacePickerModel'
 import { queueMobileNewChatRequest } from './mobileNewChatRequest'
 import { openMobileChat } from './openMobileChat'
 import { answerDisplayText } from '~/features/tm/secrets/sealSecret'
+import { SecretRequestForm, SecretReveal } from '../secrets/SecretCards'
 import { column, fill, row, singleLine, textSize } from '~/interface/layout'
 
 const mobileInboxThreadScreen = style(column, fill, { backgroundColor: 'var(--color1)' })
@@ -252,7 +254,7 @@ export default function InboxThreadScreen({
   const connection = useTeamMachineConnectionValue()
   const { sites } = useSites()
   const pip = useFloatingPip()
-  const headerHeight = useHeaderHeight()
+  const headerHeight = usePageBarInset()
   const insets = useSafeAreaInsets()
   const headerTint = appThemes[useSystemScheme() === 'dark' ? 'dark' : 'light'].color12
   const router = useRouter()
@@ -710,6 +712,9 @@ function InboxItemCard({
       ) : null}
 
       <InboxItemAttachments groups={attachmentGroups} />
+
+      {unanswered && item.payload?.secret_request ? <SecretRequestForm item={item} /> : null}
+      {item.payload?.secret_shown ? <SecretReveal item={item} /> : null}
 
       {unanswered && options.length > 0 ? (
         <div {...inboxItemAnswerChoices}>

@@ -1,20 +1,22 @@
 ---
-title: Reach your phone away from home
-description: Three ways to keep the phone app connected when you leave your own network.
+title: Connect with Tailscale or Cloudflare
+description: Use the phone and web apps away from home over Tailscale, a Cloudflare tunnel or your own encrypted relay.
 order: 3
 ---
 
-On your home network, `tm app connect` is enough. Away from home, the phone needs another path to your daemon.
+Your phone reaches your machines directly on your home network. Away from home, use Tailscale if you have it. If you don't, use your own Cloudflare account.
 
 ## Tailscale
 
-If both devices are on a Tailscale network, advertise that address:
+Install Tailscale on your phone and on the machine running Team Machine, signed in to the same tailnet. Then run this on the machine and scan the code with the phone:
 
 ```sh
-tm app connect --tailnet
+tm app connect --setup
 ```
 
-Scan the QR code on the phone.
+The code includes your Tailscale address and your local one, so the phone connects at home and away without pairing again. If you paired before installing Tailscale, scan a new code. To leave out the local address, use `tm app connect --tailnet`.
+
+Your machines can reach each other over Tailscale too. See [Add a second machine](/guides/add-a-second-machine).
 
 ## A Cloudflare tunnel
 

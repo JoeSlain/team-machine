@@ -41,9 +41,8 @@ pub fn locate_for_cwd(cwd: &Path, task_id: &str) -> Result<(PathBuf, String)> {
 
 pub(super) fn configured_lane_dirs() -> Result<Vec<PathBuf>> {
     let mut dirs = Vec::new();
-    for project in crate::projects::configured_projects_present(None)? {
-        let root = project.git_root.as_deref().unwrap_or(&project.cwd);
-        let dir = project_dir_for_write(Path::new(root))?;
+    for checkout in crate::projects::configured_checkouts_present()? {
+        let dir = project_dir_for_write(&checkout)?;
         if !dirs.contains(&dir) {
             dirs.push(dir);
         }
@@ -130,13 +129,9 @@ pub fn lane_repo_for_cwd(cwd: &Path, task_id: &str) -> Result<(PathBuf, String)>
     // a watcher only needs the lane's location: the write-path lookup
     // reconciled every record of a configured lane before answering.
     let (dir, id) = locate_for_read(cwd, task_id)?;
-    let here = crate::projects::ProjectRecord::derive(cwd, None).git_root;
-    let configured = crate::projects::configured_projects_present(None)?
+    crate::git::toplevel(cwd)
         .into_iter()
-        .filter_map(|project| project.git_root);
-    here.into_iter()
-        .chain(configured)
-        .map(PathBuf::from)
+        .chain(crate::projects::configured_checkouts_present()?)
         .find(|root| project_cache_dir_for_root(root) == dir)
         .map(|root| (root, id.clone()))
         .with_context(|| {

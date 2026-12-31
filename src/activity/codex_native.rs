@@ -44,6 +44,7 @@ fn decode_item(params: &Json, status: ToolStatus) -> Option<Activity> {
                 args_preview: preview(&cmd),
                 status,
                 result: tool_result_for_item(item, status),
+                description: None,
             })
         }
         "fileChange" | "file_change" => {
@@ -61,6 +62,7 @@ fn decode_item(params: &Json, status: ToolStatus) -> Option<Activity> {
                 args_preview: preview(&target),
                 status,
                 result: tool_result_for_item(item, status),
+                description: None,
             })
         }
         "mcpToolCall" | "mcp_tool_call" | "toolCall" | "tool_call" | "dynamicToolCall"
@@ -89,6 +91,7 @@ fn decode_item(params: &Json, status: ToolStatus) -> Option<Activity> {
                 args_preview: preview(&args),
                 status,
                 result: tool_result_for_item(item, status),
+                description: None,
             })
         }
         "agentMessage" | "agent_message" => {
@@ -217,6 +220,7 @@ mod tests {
                     args_preview: "node test.js".into(),
                     status: ToolStatus::Done,
                     result: Some(ToolResult::Ok { exit_code: Some(0) }),
+                    description: None,
                 }
             );
         }

@@ -48,6 +48,28 @@ pub fn current_or_self(id: &str) -> String {
     current(id).unwrap_or_else(|_| id.to_string())
 }
 
+/// the run that owns what `id` left running: the newest one on this machine. a
+/// successor elsewhere cannot own a process here, so the walk stops before it.
+pub fn process_heir(id: &str) -> String {
+    let mut heir = id.to_string();
+    let Ok(mut record) = session::load_record_readonly(id) else {
+        return heir;
+    };
+    for _ in 0..MAX_HOPS {
+        let Some(next) =
+            committed_link(&record).and_then(|next| session::load_record_readonly(next).ok())
+        else {
+            break;
+        };
+        if next.machine_id != record.machine_id {
+            break;
+        }
+        heir.clone_from(&next.id);
+        record = next;
+    }
+    heir
+}
+
 pub fn is_committed(predecessor: &str, successor: &str) -> bool {
     crate::session::load_record(predecessor)
         .ok()

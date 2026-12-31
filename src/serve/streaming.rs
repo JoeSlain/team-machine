@@ -227,12 +227,6 @@ fn snapshot_term_engine(
         .map(|snapshot| (snapshot.cols, snapshot.rows, snapshot.ansi))
 }
 
-struct WrapperTerminalStateFrame {
-    cols: u16,
-    rows: u16,
-    ansi: Vec<u8>,
-}
-
 pub(super) fn slice_history_page(
     mut buf: Vec<u8>,
     raw_start: u64,
@@ -310,6 +304,9 @@ fn append_terminal_semantic_entry(out: &mut String, entry: &crate::turns::Timeli
             };
             append_terminal_block(out, role, entry.text.as_deref().unwrap_or(""));
         }
+        crate::turns::TimelineKind::Note => {
+            append_terminal_block(out, "note", entry.text.as_deref().unwrap_or(""));
+        }
         crate::turns::TimelineKind::Question => {
             append_terminal_block(out, "question", entry.text.as_deref().unwrap_or(""));
             if let Some(options) = &entry.options {
@@ -339,6 +336,22 @@ fn append_terminal_semantic_entry(out: &mut String, entry: &crate::turns::Timeli
                 _ => format!("tool {}", entry.tool.as_deref().unwrap_or("tool")),
             };
             append_terminal_block(out, &label, entry.args_preview.as_deref().unwrap_or(""));
+        }
+        crate::turns::TimelineKind::Plan => {
+            let steps: Vec<String> = entry
+                .steps
+                .iter()
+                .flatten()
+                .map(|step| {
+                    let mark = match step.status {
+                        crate::activity::PlanStepStatus::Done => 'x',
+                        crate::activity::PlanStepStatus::Active => '>',
+                        crate::activity::PlanStepStatus::Pending => ' ',
+                    };
+                    format!("[{mark}] {}", step.title)
+                })
+                .collect();
+            append_terminal_block(out, "plan", &steps.join("\n"));
         }
         crate::turns::TimelineKind::ActivityGroup => {}
         crate::turns::TimelineKind::FileChange => {
@@ -566,38 +579,14 @@ impl TermState {
             .store(self.head_offset(), std::sync::atomic::Ordering::SeqCst);
     }
 
-    fn wrapper_state(&self) -> Result<WrapperTerminalStateFrame, anyhow::Error> {
+    pub(super) fn live_rest_snapshot(&self) -> Result<TerminalSnapshotResponse, anyhow::Error> {
         let socket = self
             .wrapper_socket_path
             .lock()
             .expect("wrapper_socket_path lock poisoned")
             .clone()
             .context("terminal wrapper socket is unavailable")?;
-        // a REST snapshot is exactly the current screen: it never asks for retained scrollback it would drop, reads one state frame and hangs up.
-        let mut stream =
-            crate::control::open_term_attach(&socket, false, crate::control::TermLiveMode::Raw)?;
-        let state = match crate::control::read_term_attach_frame(&mut stream)? {
-            Some(crate::control::TermAttachFrame::State {
-                cols,
-                rows,
-                scrollback_rows: _,
-                pty_offset: _,
-                ansi,
-            }) => WrapperTerminalStateFrame { cols, rows, ansi },
-            Some(frame) => bail!("terminal attach began with unexpected frame: {frame:?}"),
-            None => bail!("terminal attach ended before state"),
-        };
-        match crate::control::read_term_attach_frame(&mut stream)? {
-            Some(crate::control::TermAttachFrame::Ready) => {}
-            Some(frame) => bail!("terminal attach state followed by unexpected frame: {frame:?}"),
-            None => bail!("terminal attach ended before ready"),
-        }
-
-        Ok(state)
-    }
-
-    pub(super) fn live_rest_snapshot(&self) -> Result<TerminalSnapshotResponse, anyhow::Error> {
-        let state = self.wrapper_state()?;
+        let state = crate::control::terminal_snapshot(&socket)?;
         let mut engine = crate::terminal_engine::TerminalEngine::new(state.rows, state.cols, 0)
             .map_err(anyhow::Error::msg)?;
         engine.feed(&state.ansi);
@@ -809,6 +798,8 @@ pub(super) struct SessionFanout {
     pub(super) record: Arc<StdMutex<SessionRecord>>,
     pub(super) tx: broadcast::Sender<Arc<WsEvent>>,
     pub(super) event_cursor: Arc<StdMutex<EventFileCursor>>,
+    /// a to-do list or helper changed since the last fold. an open chat gets neither as a live frame, so the fold must not wait out its interval.
+    pub(super) fold_now: Arc<std::sync::atomic::AtomicBool>,
     pub(super) refresh_draft: Arc<tokio::sync::Notify>,
     pub(super) term: Arc<TermState>,
     pub(super) _tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -939,6 +930,22 @@ pub(super) enum WsEvent {
         status: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         result: Option<Json>,
+        /// what the agent says this call does.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+    },
+    /// an agent's progress note between its steps.
+    #[serde(rename = "activity.note")]
+    ActivityNote {
+        seq: u64,
+        session_id: String,
+        #[serde(skip_serializing)]
+        origin_machine_id: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        turn_id: Option<String>,
+        source: String,
+        confidence: Confidence,
+        text: String,
     },
     #[serde(rename = "activity.assistant_message")]
     ActivityAssistantMessage {
@@ -956,6 +963,12 @@ pub(super) enum WsEvent {
         /// true while the message is still being generated; an empty streaming snapshot clears the draft for its turn. streaming frames are transient and never enter events.jsonl.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         is_streaming: bool,
+    },
+    /// the one line a working agent is thinking about; empty when it stops. never in events.jsonl.
+    Thinking {
+        seq: u64,
+        session_id: String,
+        text: String,
     },
     #[serde(rename = "activity.question")]
     ActivityQuestion {
@@ -1283,6 +1296,9 @@ impl WsEvent {
             | WsEvent::ActivityToolCall {
                 origin_machine_id, ..
             }
+            | WsEvent::ActivityNote {
+                origin_machine_id, ..
+            }
             | WsEvent::ActivityAssistantMessage {
                 origin_machine_id, ..
             }
@@ -1424,6 +1440,7 @@ impl SessionFanout {
             });
         let event_cursor = Arc::new(StdMutex::new(initial_event_cursor));
         let shared_record = Arc::new(StdMutex::new(record.clone()));
+        let fold_now = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let term = Arc::new(TermState::new(tx.clone()));
         if let Ok(engine) = crate::config_engine::runtime_global_engine() {
             term.set_history_page_bytes(engine.terminal.history_page_kb().saturating_mul(1024));
@@ -1440,12 +1457,17 @@ impl SessionFanout {
             Some(global_tx.clone()),
             seq_counter.clone(),
             TailKind::Events,
-            Some((Arc::clone(&shared_record), Arc::clone(&event_cursor))),
+            Some((
+                Arc::clone(&shared_record),
+                Arc::clone(&event_cursor),
+                Arc::clone(&fold_now),
+            )),
         ));
         let refresh_draft = Arc::new(tokio::sync::Notify::new());
         if let Ok(streaming_path) = crate::paths::streaming_text_path(&record.scope, &record.id) {
             tasks.push(spawn_draft_tailer(
                 streaming_path,
+                crate::activity::thought::file(&record.events_path),
                 record.id.clone(),
                 tx.clone(),
                 seq_counter.clone(),
@@ -1476,6 +1498,7 @@ impl SessionFanout {
             record: shared_record,
             tx,
             event_cursor,
+            fold_now,
             refresh_draft,
             term,
             _tasks: tasks,
@@ -1501,7 +1524,11 @@ pub(super) enum TailKind {
     Summaries,
 }
 
-pub(super) type EventTailContext = (Arc<StdMutex<SessionRecord>>, Arc<StdMutex<EventFileCursor>>);
+pub(super) type EventTailContext = (
+    Arc<StdMutex<SessionRecord>>,
+    Arc<StdMutex<EventFileCursor>>,
+    Arc<std::sync::atomic::AtomicBool>,
+);
 
 const LINE_TAIL_ACTIVE_POLL: Duration = Duration::from_millis(300);
 const LINE_TAIL_IDLE_POLL: Duration = Duration::from_secs(2);
@@ -1644,6 +1671,21 @@ pub(super) fn ws_event_for_row_with_context(
                     args_preview: json_str(&row, "args_preview"),
                     status: json_str(&row, "status"),
                     result: row.get("result").cloned(),
+                    description: row
+                        .get("description")
+                        .and_then(Json::as_str)
+                        .map(str::to_string),
+                });
+            }
+            Some("note") => {
+                return Some(WsEvent::ActivityNote {
+                    seq,
+                    session_id: session_id.to_string(),
+                    origin_machine_id,
+                    turn_id: activity_meta.turn_id,
+                    source: activity_meta.source,
+                    confidence: activity_meta.confidence,
+                    text: json_str(&row, "text"),
                 });
             }
             Some("assistant_message") => {
@@ -1953,6 +1995,7 @@ fn json_optional_string(value: &Json, key: &str) -> Option<String> {
 
 pub(super) fn spawn_draft_tailer(
     path: PathBuf,
+    thought_path: PathBuf,
     session_id: String,
     tx: broadcast::Sender<Arc<WsEvent>>,
     seq: Arc<std::sync::atomic::AtomicU64>,
@@ -1961,11 +2004,13 @@ pub(super) fn spawn_draft_tailer(
     tokio::spawn(async move {
         let mut tail = crate::activity::streaming_text::DraftTail::default();
         let mut published_turn = None;
+        let mut published_thought = String::new();
         let mut refresh_requested = false;
         loop {
             if fanout_real_subscribers(&tx) == 0 {
                 tail = Default::default();
                 published_turn = None;
+                published_thought.clear();
                 refresh_requested = tokio::select! {
                     () = refresh.notified() => true,
                     () = time::sleep(LINE_TAIL_IDLE_POLL) => false,
@@ -2002,6 +2047,15 @@ pub(super) fn spawn_draft_tailer(
                     is_streaming: true,
                 }));
             }
+            let thought = std::fs::read_to_string(&thought_path).unwrap_or_default();
+            if refresh_requested || thought != published_thought {
+                let _ = tx.send(Arc::new(WsEvent::Thinking {
+                    seq: next_seq(&seq),
+                    session_id: session_id.clone(),
+                    text: thought.clone(),
+                }));
+                published_thought = thought;
+            }
             refresh_requested = tokio::select! {
                 () = refresh.notified() => true,
                 () = time::sleep(LINE_TAIL_ACTIVE_POLL) => false,
@@ -2024,7 +2078,7 @@ pub(super) fn spawn_line_tailer(
         // event history is replayed explicitly per subscriber; the live tail starts at the durable cursor so a restart does not rebroadcast every historical row.
         let initial_cursor = event_context
             .as_ref()
-            .map(|(_, cursor)| *cursor.lock().expect("event cursor lock poisoned"))
+            .map(|(_, cursor, _)| *cursor.lock().expect("event cursor lock poisoned"))
             .unwrap_or_default();
         let mut offset = initial_cursor.offset;
         let mut line = Vec::new();
@@ -2038,7 +2092,7 @@ pub(super) fn spawn_line_tailer(
             if size < offset {
                 offset = 0;
                 line_seq = 0;
-                if let Some((_, cursor)) = &event_context {
+                if let Some((_, cursor, _)) = &event_context {
                     *cursor.lock().expect("event cursor lock poisoned") =
                         EventFileCursor::default();
                 }
@@ -2052,7 +2106,15 @@ pub(super) fn spawn_line_tailer(
                     match kind {
                         TailKind::Events => {
                             if let Ok(value) = serde_json::from_str::<Json>(line) {
-                                let record = event_context.as_ref().map(|(record, _)| {
+                                if let Some((_, _, fold_now)) = &event_context
+                                    && (value["type"] == "plan"
+                                        || value["tool"]
+                                            .as_str()
+                                            .is_some_and(crate::activity::stands_alone))
+                                {
+                                    fold_now.store(true, std::sync::atomic::Ordering::Release);
+                                }
+                                let record = event_context.as_ref().map(|(record, _, _)| {
                                     record.lock().expect("fanout record lock poisoned")
                                 });
                                 let context = record.as_ref().map(|record| SessionFrameContext {
@@ -2087,7 +2149,7 @@ pub(super) fn spawn_line_tailer(
                 if line.capacity() > 64 * 1024 {
                     line = Vec::new();
                 }
-                if let Some((_, cursor)) = &event_context {
+                if let Some((_, cursor, _)) = &event_context {
                     *cursor.lock().expect("event cursor lock poisoned") =
                         EventFileCursor { offset, line_seq };
                 }

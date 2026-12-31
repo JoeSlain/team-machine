@@ -1,4 +1,4 @@
-//! `tm machine network <subcommand>`: multi-machine federation control (`plans/remote.md` §7, phase R5).
+//! `tm machine network <subcommand>`: multi-machine federation control.
 //! invite and join pair a participant with a coordinator; status, peers, kick, update, restart-daemon and leave inspect and manage the network. a coordinator pushes this binary to peers (`update`) and restarts their daemons without SSH.
 
 use std::time::Duration;
@@ -106,9 +106,21 @@ pub(crate) fn daemon_machines() -> Result<Vec<MachineInfo>> {
 }
 
 pub(crate) fn daemon_fleet_state() -> Result<crate::fleet_state::FleetState> {
-    let snapshot: crate::fleet_state::FleetState =
-        crate::commands::federated::DaemonClient::load_fleet()?
-            .get_json("/api/machines?state=true")?;
+    daemon_fleet_state_with_timeout(None)
+}
+
+pub(crate) fn daemon_fleet_state_with_timeout(
+    timeout: Option<Duration>,
+) -> Result<crate::fleet_state::FleetState> {
+    let started = std::time::Instant::now();
+    let client = crate::commands::federated::DaemonClient::load_fleet_with_timeout(timeout)?;
+    let path = "/api/machines?state=true";
+    let snapshot: crate::fleet_state::FleetState = match timeout {
+        Some(limit) => {
+            client.get_json_once_with_timeout(path, limit.saturating_sub(started.elapsed()))?
+        }
+        None => client.get_json(path)?,
+    };
     anyhow::ensure!(
         snapshot
             .machines
@@ -132,23 +144,7 @@ fn invite(label: &str, coordinator_url: Option<&str>, no_qr: bool) -> Result<i32
         .parse()
         .with_context(|| format!("serve.info has an unexpected addr `{}`", daemon.addr))?;
     let base = format!("http://{}", crate::serve::loopback_reachable_addr(bound));
-    let candidates = if coordinator_url.is_none() && bound.ip().is_unspecified() {
-        let machine = Machine::load_or_init().context("load machine identity")?;
-        let request = crate::cli::ConnectRequest {
-            simulator: None,
-            setup: false,
-            bind: String::new(),
-            token: None,
-            url: None,
-            tailnet_only: false,
-            lan_only: false,
-            no_qr: true,
-        };
-        crate::commands::connect::candidate_urls(&request, bound.port(), &machine)
-    } else {
-        Vec::new()
-    };
-    let coord = invite_coordinator_url(coordinator_url, bound, &candidates)?;
+    let coord = invite_address(coordinator_url, bound)?;
 
     let client = http_client();
     let mut req = client
@@ -194,6 +190,29 @@ fn invite(label: &str, coordinator_url: Option<&str>, no_qr: bool) -> Result<i32
     Ok(0)
 }
 
+pub(crate) fn invite_address(
+    coordinator_url: Option<&str>,
+    bound: std::net::SocketAddr,
+) -> Result<String> {
+    let candidates = if coordinator_url.is_none() && bound.ip().is_unspecified() {
+        let machine = Machine::load_or_init().context("load machine identity")?;
+        let request = crate::cli::ConnectRequest {
+            simulator: None,
+            setup: false,
+            bind: String::new(),
+            token: None,
+            url: None,
+            tailnet_only: false,
+            lan_only: false,
+            no_qr: true,
+        };
+        crate::commands::connect::candidate_urls(&request, bound.port(), &machine)
+    } else {
+        Vec::new()
+    };
+    invite_coordinator_url(coordinator_url, bound, &candidates)
+}
+
 fn invite_coordinator_url(
     explicit: Option<&str>,
     bound: std::net::SocketAddr,
@@ -211,6 +230,18 @@ fn invite_coordinator_url(
 }
 
 fn join(url: &str, new_key: bool) -> Result<i32> {
+    let network = join_network(url, new_key)?;
+    println!("joined network {}", network.network_id);
+    println!("  coordinator   {}", network.coordinator_url);
+    let machine = Machine::load_or_init()?;
+    println!("  this machine  {} ({})", machine.id(), machine.label());
+    println!();
+    println!("the federation client starts on the next `tm daemon serve`.");
+    println!("if a daemon is already running, restart it to dial the coordinator.");
+    Ok(0)
+}
+
+pub(crate) fn join_network(url: &str, new_key: bool) -> Result<Network> {
     if Network::load()?.is_some() {
         bail!("this machine is already in a network. `tm machine network leave` first.");
     }
@@ -325,13 +356,7 @@ fn join(url: &str, new_key: bool) -> Result<i32> {
     };
     network.persist().context("write network.json")?;
 
-    println!("joined network {network_id}");
-    println!("  coordinator   {coordinator_url}");
-    println!("  this machine  {} ({})", machine.id(), machine.label());
-    println!();
-    println!("the federation client starts on the next `tm daemon serve`.");
-    println!("if a daemon is already running, restart it to dial the coordinator.");
-    Ok(0)
+    Ok(network)
 }
 
 fn status(json: bool) -> Result<i32> {

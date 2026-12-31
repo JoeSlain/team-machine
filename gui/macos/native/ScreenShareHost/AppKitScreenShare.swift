@@ -8,6 +8,10 @@ final class ScreenShareView: NSView, VNCConnectionDelegate {
   var onZoom: ((Bool) -> Void)?
 
   private var host = ""
+  private var tunnelURL = ""
+  private var address = ""
+  private var route = ""
+  private var tunnel: ScreenShareTunnel?
   private var attempt = 0
   private var authentication: LAContext?
   private var credential: ScreenShareCredential?
@@ -43,7 +47,9 @@ final class ScreenShareView: NSView, VNCConnectionDelegate {
     framebufferView?.frame = NSRect(origin: .zero, size: bounds.size)
   }
 
-  func configure(host: String, attempt: Int) {
+  func configure(host: String, address: String, tunnelURL: String, attempt: Int) {
+    self.address = address
+    self.tunnelURL = tunnelURL
     guard host != self.host || attempt != self.attempt else { return }
     self.host = host
     self.attempt = attempt
@@ -68,6 +74,15 @@ final class ScreenShareView: NSView, VNCConnectionDelegate {
     let target = host
     let context = LAContext()
     authentication = context
+    if let typed = ScreenShareKeychain.takeTyped(host: target) {
+      credential = typed
+      onStatus?("connecting", nil)
+      return connect(context: context)
+    }
+    guard ScreenShareKeychain.hasSaved(host: target) else {
+      onStatus?("needsCredential", nil)
+      return
+    }
     onStatus?("authenticating", nil)
     context.evaluatePolicy(.deviceOwnerAuthentication, localizedReason: "Show the screen of \(target)") { [weak self] ok, error in
       DispatchQueue.main.async {
@@ -76,30 +91,43 @@ final class ScreenShareView: NSView, VNCConnectionDelegate {
           self.onStatus?("locked", error?.localizedDescription)
           return
         }
-        guard let credential = ScreenShareKeychain.read(host: target, context: context) else {
+        let stored: ScreenShareCredential?
+        do {
+          stored = try ScreenShareKeychain.read(host: target, context: context)
+        } catch {
+          self.onStatus?("error", "Could not read the saved login: \(error.localizedDescription)")
+          return
+        }
+        guard let credential = stored else {
           self.onStatus?("needsCredential", nil)
           return
         }
         self.credential = credential
         self.onStatus?("connecting", nil)
-        self.connect(host: target, context: context)
+        self.connect(context: context)
       }
     }
   }
 
-  private func connect(host: String, context: LAContext) {
-    DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-      let address = ScreenShareConnection.resolve(host)
-      DispatchQueue.main.async {
-        guard let self, self.authentication === context else { return }
-        guard let address else {
-          self.onStatus?("error", "Could not find \(host) on the tailnet.")
-          return
-        }
-        let connection = ScreenShareConnection.make(address: address, displayLink: false, scalesToFit: true)
+  private func connect(context: LAContext) {
+    guard let url = URL(string: tunnelURL) else {
+      onStatus?("error", "Not connected to Team Machine.")
+      return
+    }
+    let tunnel = ScreenShareTunnel(url: url, address: address)
+    self.tunnel = tunnel
+    tunnel.open { [weak self] result in
+      guard let self, self.tunnel === tunnel, self.authentication === context else { return }
+      switch result {
+      case .success(let endpoint):
+        self.route = endpoint.route
+        let connection = ScreenShareConnection.make(endpoint, displayLink: false, scalesToFit: true)
         self.connection = connection
         connection.delegate = self
         connection.connect()
+      case .failure(let failure):
+        self.disconnect()
+        self.onStatus?(failure.status, failure.message)
       }
     }
   }
@@ -110,6 +138,8 @@ final class ScreenShareView: NSView, VNCConnectionDelegate {
     connection?.delegate = nil
     connection?.disconnect()
     connection = nil
+    tunnel?.close()
+    tunnel = nil
     credential = nil
     showingPicture = false
     scrollView.documentView = nil
@@ -130,7 +160,7 @@ final class ScreenShareView: NSView, VNCConnectionDelegate {
       case .disconnected:
         self.disconnect()
         if let error = state.error as? VNCError, error.isAuthenticationError {
-          self.onStatus?("error", "\(self.host) did not accept this login.")
+          self.onStatus?("error", "\(self.host) did not accept this login. Check the account name and password.")
         } else if let error = state.error {
           self.onStatus?("error", error.localizedDescription)
         } else {
@@ -167,7 +197,7 @@ final class ScreenShareView: NSView, VNCConnectionDelegate {
       view.connection(connection, didUpdateFramebuffer: framebuffer, x: x, y: y, width: width, height: height)
       if !self.showingPicture {
         self.showingPicture = true
-        self.onStatus?("connected", nil)
+        self.onStatus?("connected", self.route)
       }
     }
   }

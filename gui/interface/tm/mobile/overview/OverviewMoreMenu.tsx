@@ -1,9 +1,12 @@
+import { IS_MOBILE } from '~/features/tm/platform'
+import * as One from 'one'
+import { EVERYONE, openPeopleSheet } from '../../access/PeopleSheet'
 import { useSystemScheme } from 'one'
 import * as UI from 'one/ui'
-import { memo, useState } from 'react'
+import { memo } from 'react'
+import { useMenuOpen } from '../../useMenuOpen'
 import '~/theme/one-ui.css'
 import { generatedThemes } from '~/theme/generatedThemes'
-import { overviewRowTitleToggleLabel, toggleOverviewRowTitle, useOverviewRowTitle } from '../../overviewTitlePref'
 import { sessionMenuSections } from '../../sessionMenuSections'
 import type { ConnectSheetMode } from '../ConnectSheet'
 import { menuPopup, renderMenuActions, type MenuAction } from '../../menuActions'
@@ -23,6 +26,7 @@ export const OverviewMoreMenu = memo(function OverviewMoreMenu({
   size,
   variant = 'overview',
   sessionActions,
+  appActions = [],
   hasSendToSessions,
   loadSendToSessions,
   canSendTo,
@@ -39,6 +43,8 @@ export const OverviewMoreMenu = memo(function OverviewMoreMenu({
   size?: number
   variant?: 'overview' | 'chat'
   sessionActions: readonly MenuAction[]
+  // the host's own destinations, ahead of the app's
+  appActions?: readonly MenuAction[]
   hasSendToSessions?: boolean
   loadSendToSessions?: () => readonly OverviewSendToSessionItem[]
   canSendTo?: boolean
@@ -52,10 +58,9 @@ export const OverviewMoreMenu = memo(function OverviewMoreMenu({
   reconnectMenuSubtitle: string
   reconnectMenuTitle: string
 }) {
-  const rowTitle = useOverviewRowTitle()
   const scheme = useSystemScheme()
   // lazy rows are read only while the menu is open
-  const [open, setOpen] = useState(false)
+  const { open, root, trigger } = useMenuOpen()
   const isChat = variant === 'chat'
   const ink = color ?? generatedThemes[scheme].color12
   const triggerSize = { width: size ?? 38, height: size ?? 30 }
@@ -85,8 +90,9 @@ export const OverviewMoreMenu = memo(function OverviewMoreMenu({
       ? CONNECT_MODES.map((item) => ({ id: `connect:${item.mode}`, title: item.title, subtitle: item.subtitle, onSelect: () => onOpenConnect(item.mode) }))
       : []
     const app: MenuAction[] = [
-      { id: 'row-title', title: overviewRowTitleToggleLabel(rowTitle), onSelect: toggleOverviewRowTitle },
+      ...appActions,
       ...(onOpenSettings ? [{ id: 'settings', title: 'Settings', onSelect: onOpenSettings }] : []),
+      ...(IS_MOBILE ? [{ id: 'people', title: 'People', onSelect: () => openPeopleSheet(EVERYONE) }] : []),
       ...(onOpenHelp ? [{ id: 'help', title: 'Help', onSelect: onOpenHelp }] : []),
       ...(onOpenFleet ? [{
         kind: 'submenu' as const,
@@ -105,8 +111,8 @@ export const OverviewMoreMenu = memo(function OverviewMoreMenu({
   }
 
   return (
-    <UI.Menu.Root onOpenChange={setOpen}>
-      <UI.Menu.Trigger aria-label="More" data-testid="overview-more" style={triggerSize}>
+    <UI.Menu.Root {...root}>
+      <UI.Menu.Trigger {...trigger} aria-label="More" data-testid="overview-more" style={triggerSize}>
         <span style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', ...triggerSize }}>
           <svg aria-hidden="true" width={20} height={20} viewBox="0 0 24 24" fill="none" stroke={ink} strokeWidth={2} strokeLinecap="round" strokeLinejoin="round">
             <circle cx={12} cy={12} r={1} />

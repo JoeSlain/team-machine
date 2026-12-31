@@ -1,14 +1,13 @@
-import { type Href, One, type ScrollEvent, Stack, style, systemColor, useRouter, useSafeAreaInsets, useSizeClass, useWindowSize, type SFSymbolName, type VirtualListHandle } from 'one'
+import { type Href, One, Stack, style, systemColor, useRouter, useSafeAreaInsets, useSizeClass, useWindowSize, type SFSymbolName, type VirtualListHandle } from 'one'
 import * as UI from 'one/ui'
 import { iOS } from 'one/ios'
 import { Children, memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentProps } from 'react'
 import { onTabReselect } from '../tabReselect'
 import { assignTask, linkTask, setTaskStatus, updateTask } from '~/features/tasks/taskActions'
-import { useBoardTasks, useTask, useTasks, useTasksByStatus } from '~/features/tasks/useTasks'
-import { useZeroScrollActivity } from '~/features/tm/zero/scrollUpdates'
+import { useBoardTasks, useTask, useTasks } from '~/features/tasks/useTasks'
+import { useZeroListScroll } from '~/features/tm/zero/scrollUpdates'
 import { useTaskNotes } from '~/features/tasks/useTaskNotes'
 import { useTeamMachineCommands, useTeamMachineSessionsSelector, type TeamMachineSessions } from '~/features/tm/store'
-import { useTaskCounts } from '../../useTaskCounts'
 import type { CompactTaskRow, SessionRow, TaskRow, TaskSlotPreview } from '~/features/tm/zeroSchema'
 import {
   CHAT_TASK_FILTERS,
@@ -16,7 +15,6 @@ import {
   TASK_FILTERS,
   TASK_PRIORITIES,
   TASK_STATUSES,
-  finishedOverview,
   openTasksForSession,
   taskSessionLabel as sessionLabel,
   taskSubtitle,
@@ -35,13 +33,14 @@ import { usePipContentBottomInset } from '../../PipControlBand'
 import { Alert } from '~/interface/platform/alert'
 import { relativeTime } from '../../textUtils'
 import type { FlatTaskNode } from '../groupTasks'
-import { NativeChoice } from '~/ui/NativeChoice.ios'
+import { NativeChoice } from '~/ui/NativeChoice.native'
 import { SegmentChoice } from './SegmentChoice.native'
 import { showMiniToast } from '../MiniToast'
 import { queueMobileNewChatRequest } from '../mobileNewChatRequest'
 import { sessionDisplayTitle } from '../../workspaceModel'
 import { openFocusedChat, showShellChats } from './openFocusedChat'
 import { ROW_TITLE_INSET, RowButton, RowLabel, SYMBOL_WIDTH, type RowSymbolColor } from './RowButton.native'
+import { EmptyState } from '../../EmptyState'
 import { HostedSymbol } from '../../HostedSymbol.native'
 import { SlotsSheet } from './SlotsSheet.native'
 import { useTaskSlotPreviews } from '../../useTaskSlotPreviews'
@@ -51,11 +50,12 @@ import { headerKeyItems } from '../../HeaderKey.native'
 import { barSkinOf } from './ShellTabBar.native'
 import { useAppSkinId } from '~/interface/skins/skinPref'
 import { ControlRowButton } from './ControlRow.native'
-import { chartAxis, OverviewChart, OverviewStat, OverviewStats } from './OverviewStats.native'
+import { WidgetSurfaceView } from '../../widgets/WidgetSurfaceView'
 import { nowMs } from '~/features/tm/now'
 import { InsetListRow } from './InsetListRow.native'
 import { column, fill } from '~/interface/layout'
 import { pushWithViewTransition, taskTransitionName, useActiveViewTransition } from './viewTransition'
+import { SheetSides } from '~/interface/platform/SheetSides'
 
 const Swift = iOS
 const ROW_INDENT = 22
@@ -244,28 +244,34 @@ function useOpenTask(preferPush = false) {
 // returns to wherever it was opened from. it reads the live task list.
 export function TaskScreen({ taskId }: { taskId: string }) {
   const openTask = useOpenTask(true)
-  const { task } = useTask(taskId)
+  const { task, result } = useTask(taskId)
   const transitionName = useActiveViewTransition(taskTransitionName(taskId))
   // the bar names nothing: the title runs to four lines in the body, as a
   // message's subject does in Mail.
   return (
     <div {...taskScreenHost} style={transitionName ? { viewTransitionName: transitionName } : undefined}>
-      <TaskDetailView key={taskId} task={task} onOpenTask={openTask} />
+      {!task && result?.type === 'complete'
+        ? <div {...taskMissing}><EmptyState art="search" title="Task not found" message="This task is no longer available." /></div>
+        : <TaskDetailView key={taskId} task={task} onOpenTask={openTask} />}
     </div>
   )
 }
 
 const taskScreenHost = style(column, fill)
+const taskMissing = style(column, fill, { alignItems: 'center', justifyContent: 'center' })
 
 // the task's detail, on its own screen or inside a floating card (onLeaveCard).
 export function TaskDetailView({
   task,
   onOpenTask,
   onLeaveCard,
+  titled = !onLeaveCard,
 }: {
   task?: TaskRow
   onOpenTask: (id: string, zoom?: string) => void
   onLeaveCard?: () => void
+  // a card names the task in its own header, except beside the chat, where it has none
+  titled?: boolean
 }) {
   const [editing, setEditing] = useState({ visit: 0, open: false })
   const openEdit = useCallback(() => setEditing(({ visit }) => ({ visit: visit + 1, open: true })), [])
@@ -285,7 +291,7 @@ export function TaskDetailView({
       {!onLeaveCard && <Stack.Screen options={header} />}
       {task && (
         <TaskDetail
-          task={task} tasks={tasks.rows} sessions={sessions.rows} sessionById={sessionById}
+          task={task} titled={titled} tasks={tasks.rows} sessions={sessions.rows} sessionById={sessionById}
           onOpenTask={onOpenTask} onLeaveCard={onLeaveCard} onEdit={openEdit}
         />
       )}
@@ -438,14 +444,11 @@ const TaskTree = memo(function TaskTree({
     [insets.bottom, insets.top, title],
   )
   const listContentStyle = useMemo(
-    () => ({ paddingLeft: insets.left + 16, paddingRight: insets.right + 16 }),
+    () => ({ paddingLeft: insets.left + 20, paddingRight: insets.right + 20 }),
     [insets.left, insets.right],
   )
   const listRef = useRef<VirtualListHandle>(null)
-  const trackZeroScroll = useZeroScrollActivity(active)
-  const onListScroll = useCallback((event: ScrollEvent) => {
-    trackZeroScroll(event.phase)
-  }, [trackZeroScroll])
+  const onListScroll = useZeroListScroll(active)
   useEffect(() => {
     if (!title) return
     return onTabReselect('tasks', () => {
@@ -462,13 +465,13 @@ const TaskTree = memo(function TaskTree({
       renderItem={renderItem}
       onSelectItem={selectItem}
       onEndReached={onEndReached}
-      onScroll={active ? onListScroll : undefined}
+      onScroll={onListScroll}
       estimatedRowHeight={64}
       contentInset={listContentInset}
       contentStyle={listContentStyle}
       header={(
         <div {...tasksHeader}>
-          {title ? <TasksOverview /> : null}
+          <WidgetSurfaceView surface="tasks" frame="ground" active={active} />
           <div {...tasksControls}>
             {title ? (
               <SegmentChoice
@@ -558,37 +561,12 @@ const TaskTree = memo(function TaskTree({
 
 // tasks and sessions update every few seconds across the fleet; a row takes only
 // its own text and state, so an update re-renders the rows that changed.
-function TasksOverview() {
-  const done = useTasksByStatus('done').rows
-  const overview = useMemo(() => finishedOverview(done, nowMs()), [done])
-  const counts = useTaskCounts()
-  return (
-    <div {...tasksOverview}>
-      <OverviewChart
-        caption={overview.caption}
-        count={overview.finishedLabel}
-        unit={overview.unit}
-        bins={overview.bins}
-        axis={chartAxis(overview.start, nowMs(), true)}
-      />
-      <div {...overviewDivider} />
-      <OverviewStats>
-        <OverviewStat value={counts ? String(counts.in_progress) : '–'} label="In progress" tint={counts?.in_progress ? 'systemBlue' : undefined} />
-        <OverviewStat value={counts ? String(counts.blocked) : '–'} label="Blocked" tint={counts?.blocked ? 'systemOrange' : undefined} />
-        <OverviewStat value={counts ? String(counts.open) : '–'} label="Waiting" />
-      </OverviewStats>
-    </div>
-  )
-}
 
 const tasksHeader = style({ display: 'flex', flexDirection: 'column', gap: 8 })
 // VirtualList already applies contentStyle horizontal padding to the header slot.
 const tasksControls = style({ display: 'flex', flexDirection: 'column' })
 const tasksControlsRow = style({ display: 'flex', flexDirection: 'row', alignItems: 'center', gap: 8 })
 const tasksChoiceFill = style({ flex: 1, minWidth: 0 })
-// the summary sits on the page's ground, its text aligned with InsetListRow's inner padding.
-const tasksOverview = style({ display: 'flex', flexDirection: 'column', gap: 12, paddingInline: 16, paddingBottom: 12 })
-const overviewDivider = style({ height: 0.5, backgroundColor: systemColor.separator })
 
 type TaskListItem = { kind: 'task'; key: string; task: CompactTaskRow; depth: number } | {
   kind: 'slot'
@@ -694,6 +672,7 @@ function TransparentTaskSection({ children, ...props }: ComponentProps<typeof Sw
 
 function TaskDetail({
   task,
+  titled,
   tasks,
   sessions,
   sessionById,
@@ -702,6 +681,7 @@ function TaskDetail({
   onEdit,
 }: {
   task: TaskRow
+  titled: boolean
   tasks: readonly CompactTaskRow[]
   sessions: readonly SessionRow[]
   sessionById: Map<string, SessionRow>
@@ -709,7 +689,6 @@ function TaskDetail({
   onLeaveCard?: () => void
   onEdit: () => void
 }) {
-  const Section = onLeaveCard ? TransparentTaskSection : Swift.Section
   const bottomInset = usePipContentBottomInset()
   const parent = task.parent_id ? tasks.find((candidate) => candidate.id === task.parent_id) : undefined
   const children = useMemo(() => tasks.filter((candidate) => candidate.parent_id === task.id), [task.id, tasks])
@@ -800,26 +779,27 @@ function TaskDetail({
         scrollContentBackground: 'hidden',
         contentMarginsWithEdgesAndLengthAndPlacement: { edges: 'bottom', length: bottomInset, placement: 'scrollContent' },
       } : {
+        scrollContentBackground: 'hidden',
         // UIKit already insets a pushed list under its transparent bar; only add a small breather.
         contentMarginsWithEdgesAndLengthAndPlacement: { edges: 'top', length: 8, placement: 'scrollContent' },
       }}
     >
-      <Section>
-        {onLeaveCard ? null : (
+      <TransparentTaskSection>
+        {titled ? (
           <Swift.Text
             text={task.title}
             swiftStyle={{ textStyle: 'title3', fontWeight: 'semibold', textSelection: 'enabled', listRowSeparator: { visibility: 'hidden', edges: 'top' } }}
           />
-        )}
+        ) : null}
         <Swift.HStack spacing={6} swiftStyle={{ listRowSeparator: { visibility: 'hidden', edges: 'all' } }}>
           <Swift.Image systemName={statusSymbol(task.status)} swiftStyle={{ font: 'subheadline', foregroundColor: STATUS_COLOR[task.status] ?? 'secondary' }} />
           <Swift.Text text={taskSubtitle(task, sessionById)} swiftStyle={{ font: 'subheadline', foregroundColor: 'secondary', lineLimitWithOptionalInt: 1 }} />
         </Swift.HStack>
         {summary ? <Swift.Text text={summary} swiftStyle={{ font: 'subheadline', textSelection: 'enabled' }} /> : null}
         {body ? <ExpandableText text={body} lines={BODY_LINES} /> : null}
-      </Section>
+      </TransparentTaskSection>
       {updates.length > 0 ? (
-        <Section title="Updates">
+        <TransparentTaskSection title="Updates">
           {updates.slice(0, updatesShown).map(({ key, ...update }) => <UpdateRow key={key} {...update} />)}
           {updates.length > updatesShown ? (
             <RowButton
@@ -830,9 +810,9 @@ function TaskDetail({
               onPress={() => setUpdatesShown((shown) => shown + UPDATES_PAGE)}
             />
           ) : null}
-        </Section>
+        </TransparentTaskSection>
       ) : null}
-      <Section>
+      <TransparentTaskSection>
         <NativeChoice label="Status" options={TASK_STATUSES} selection={task.status} onSelect={(status) => setTaskStatus(task.id, status)} />
         <NativeChoice
           label="Priority"
@@ -853,9 +833,9 @@ function TaskDetail({
             onOpen={onOpenTask}
           />
         ) : null}
-      </Section>
+      </TransparentTaskSection>
       {blockers.length > 0 ? (
-        <Section title="Waiting on">
+        <TransparentTaskSection title="Waiting on">
           {blockers.map((id) => (
             <TaskLink
               key={id}
@@ -865,9 +845,9 @@ function TaskDetail({
               onOpen={onOpenTask}
             />
           ))}
-        </Section>
+        </TransparentTaskSection>
       ) : null}
-      <Section title="Actions">
+      <TransparentTaskSection title="Actions">
         {onLeaveCard ? <RowButton label="Edit Task" symbol="pencil" chevron={false} onPress={onEdit} /> : null}
         <RowButton label="Start Agent" subtitle="A new chat with this task as its brief" symbol="sparkles" chevron={false} onPress={startAgent} />
         <RowButton
@@ -885,8 +865,8 @@ function TaskDetail({
           onPress={() => setAdding(({ visit }) => ({ visit: visit + 1, open: true }))}
         />
         <TaskMoreMenu task={task} />
-      </Section>
-      <Section title="People">
+      </TransparentTaskSection>
+      <TransparentTaskSection title="People">
         {people.map(({ id, role, caption, at }) => sessionButton(id, caption, PERSON_SYMBOL[role], at))}
         {assignees.map((name) => (
           <Swift.LabeledContent key={name} label="Assigned" value={name} />
@@ -894,9 +874,9 @@ function TaskDetail({
         {unclaimed ? (
           <Swift.Text text="Nobody has picked this up" swiftStyle={{ foregroundColor: 'secondary' }} />
         ) : null}
-      </Section>
+      </TransparentTaskSection>
       {children.length > 0 || showSlots ? (
-        <Section title="Subtasks">
+        <TransparentTaskSection title="Subtasks">
           {children.map((child) => {
             const zoomId = onLeaveCard ? undefined : `task-detail:${task.id}:child:${child.id}`
             return (
@@ -931,10 +911,10 @@ function TaskDetail({
               onPress={() => openSlots()}
             />
           ) : null}
-        </Section>
+        </TransparentTaskSection>
       ) : null}
       {dependents.length > 0 ? (
-        <Section title="Waiting on this task">
+        <TransparentTaskSection title="Waiting on this task">
           {dependents.map((candidate) => (
             <TaskLink
               key={candidate.id}
@@ -944,7 +924,7 @@ function TaskDetail({
               onOpen={onOpenTask}
             />
           ))}
-        </Section>
+        </TransparentTaskSection>
       ) : null}
     </Swift.List>
     <Swift.Sheet
@@ -954,6 +934,7 @@ function TaskDetail({
       presentationDragIndicator="visible"
       presentationContentInteraction="scrolls"
     >
+      <SheetSides />
       <Swift.NavigationStack
         style={{ flex: 1 }}
         swiftStyle={{ navigationTitleWithText: 'Send to Agent', navigationBarTitleDisplayMode: 'inline' }}

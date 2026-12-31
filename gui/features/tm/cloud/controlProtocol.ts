@@ -4,7 +4,7 @@ import { isCloudRouteEnvelope } from "../encryption/routeEnvelope";
 
 export const CLOUD_CONTROL_VERSION = 1 as const;
 export const CLOUD_COMMAND_SUITE = "XChaCha20-Poly1305-HKDF-SHA256" as const;
-export const CLOUD_MACHINE_LEASE_INTERVAL_MS = 15_000;
+export const CLOUD_MACHINE_LEASE_INTERVAL_MS = 45_000;
 
 // spawn carries eight 256KB files; vault saves carry base64 credential envelopes.
 export function cloudCommandPayloadMaxBytes(kind: unknown): number {
@@ -40,15 +40,20 @@ export type CloudCommandKind =
   | "worktree-authority"
   | "workflow-start"
   | "workflow-status"
+  | "machine-rename"
+  | "machine-update"
+  | "model-setting-save"
   | "speech-config-save"
   | "fleet-policy-append"
   | "account-credential-save"
+  | "messenger-post"
   | "agent-stop"
   | "agent-start"
   | "landing-check"
   | "accounts"
   | "account-status"
   | "local-servers-scan"
+  | "plugin-action"
   | "capability-request"
   | "machine-capability-request"
   | "fleet-membership"
@@ -540,15 +545,20 @@ function cloudCommandKind(value: unknown): value is CloudCommandKind {
     "worktree-authority",
     "workflow-start",
     "workflow-status",
+    "machine-rename",
+    "machine-update",
+    "model-setting-save",
     "speech-config-save",
     "fleet-policy-append",
     "account-credential-save",
+    "messenger-post",
     "agent-stop",
     "agent-start",
     "landing-check",
     "accounts",
     "account-status",
     "local-servers-scan",
+    "plugin-action",
     "capability-request",
     "machine-capability-request",
     "fleet-membership",
@@ -635,9 +645,13 @@ export function cloudCommandReturnsResult(kind: CloudCommandKind): boolean {
     "worktree-review",
     "workflow-start",
     "workflow-status",
+    "machine-rename",
+    "machine-update",
+    "model-setting-save",
     "speech-config-save",
     "fleet-policy-append",
     "account-credential-save",
+    "messenger-post",
     "agent-stop",
     "agent-start",
     "landing-check",

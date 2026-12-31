@@ -744,6 +744,11 @@ pub(super) async fn local_spawn(
             status: StatusCode::SERVICE_UNAVAILABLE,
             message: full.to_string(),
         })?;
+    if let Some(name) = body.chat_name.as_deref()
+        && (body.slug.is_some() || name.trim().is_empty() || name.contains('\0'))
+    {
+        return Err(ApiError::bad_request("expected a chat name or a slug"));
+    }
     if let Some(slug) = body.slug.as_deref() {
         let normalized = crate::title::slugify_explicit(slug).ok_or_else(|| {
             ApiError::bad_request(format!(
@@ -853,6 +858,7 @@ pub(super) async fn local_spawn(
         .launch
         .slug
         .as_deref()
+        .or(body.launch.chat_name.as_deref())
         .and_then(crate::title::slugify_explicit)
         && let Some(stopped) =
             crate::session::person_stop_holding(&crate::events::ActionActor::from(&actor), &slug)
@@ -1080,6 +1086,12 @@ fn cloud_respawn_body(body: &crate::commands::respawn::RespawnDaemonRequest) -> 
     {
         value["cwd"] = serde_json::Value::String(cwd.clone());
     }
+    if let Some(event_seq) = body.fork_before {
+        value["fork_before"] = event_seq.into();
+    }
+    if let Some(held) = body.at_turn_end {
+        value["at_turn_end"] = serde_json::to_value(held).expect("held respawn");
+    }
     if let Some(target) = &body.target_machine {
         value["target_machine"] = serde_json::Value::String(target.clone());
     }
@@ -1139,6 +1151,9 @@ mod cloud_respawn_body_tests {
             cwd: None,
             stop_first: false,
             target_machine: None,
+            fork_before: None,
+            at_turn_end: None,
+            return_early: false,
         }
     }
 
@@ -1485,6 +1500,12 @@ pub(super) async fn execute_local_respawn(
         .map_err(|error| ApiError::internal(error.to_string()))?
         .map_err(|error| ApiError::bad_request(format!("{error:#}")));
     }
+    if let Some(held) = body.at_turn_end {
+        return tokio::task::spawn_blocking(move || held_respawn::hold(&id, body, actor, held))
+            .await
+            .map_err(|error| ApiError::internal(error.to_string()))?
+            .map_err(|error| ApiError::bad_request(format!("{error:#}")));
+    }
     let gate =
         hold_launch_gate(state).map_err(|error| ApiError::bad_request(format!("{error:#}")))?;
     if let Some(target) = body
@@ -1823,57 +1844,28 @@ pub(super) async fn agent_adoption_handler(
     if state.agent_demand.lock().await.contains(&agent) {
         return Err(ApiError::bad_request("agent has a pending start request"));
     }
-    let projection = crate::fleet::Client::new(state.fleet_registry.clone())
-        .snapshot(&crate::fleet::SnapshotRequest {
-            version: crate::fleet::VERSION,
-            deadline_ms: session::now_ms().saturating_add(4_000),
-            machines: None,
-            sessions: crate::fleet::SessionBounds {
-                limit_per_machine: crate::fleet::MAX_SESSIONS_PER_MACHINE,
-                cursor: None,
-                session_id: None,
-            },
-            include_self: true,
-            allow_truncated: false,
-            metadata: crate::fleet::MetadataBounds {
-                accounts: false,
-                messages_per_session: 0,
-            },
+    let owner = if let Some(snapshot) = network_owner_snapshot(&state, true).await? {
+        projected_agent_sessions(&snapshot)
+            .into_iter()
+            .find(|entry| entry.agent == agent && entry.id != id)
+            .map(|entry| entry.id.to_owned())
+    } else {
+        let local_agent = agent.clone();
+        let local = tokio::task::spawn_blocking(move || {
+            crate::agent_holder::live_holder_sessions(&local_agent)
         })
-        .await;
-    match projection {
-        // adoption binds only network agents, so a stale peer's last rows are exact.
-        Ok(projection) => {
-            let conflict = agent_owners_in_snapshot(&projection)?
-                .into_iter()
-                .find(|entry| entry.agent == agent && entry.id != id);
-            if let Some(owner) = conflict {
-                return Err(ApiError::bad_request(format!(
-                    "profile `{agent}` is already owned by {}",
-                    owner.id
-                )));
-            }
-        }
-        // with the cloud writer off there is no projection; local holders and peer mirrors are the whole proof.
-        Err(error)
-            if error.code == crate::fleet::FleetErrorCode::CloudUnconfigured
-                && !crate::cloud_outbox::is_configured() =>
-        {
-            let local_agent = agent.clone();
-            let local = tokio::task::spawn_blocking(move || {
-                crate::agent_holder::live_holder_sessions(&local_agent)
-            })
-            .await
-            .map_err(|error| ApiError::internal(format!("read local owners: {error}")))?
-            .map_err(|error| ApiError::internal(format!("read local owners: {error:#}")))?;
-            if let Some(owner) = local.iter().find(|record| record.id != id) {
-                return Err(ApiError::bad_request(format!(
-                    "profile `{agent}` is already owned by {}",
-                    owner.id
-                )));
-            }
-        }
-        Err(error) => return Err(fleet_error_to_api(error)),
+        .await
+        .map_err(|error| ApiError::internal(format!("read local owners: {error}")))?
+        .map_err(|error| ApiError::internal(format!("read local owners: {error:#}")))?;
+        local
+            .into_iter()
+            .find(|record| record.id != id)
+            .map(|record| record.id)
+    };
+    if let Some(owner) = owner {
+        return Err(ApiError::bad_request(format!(
+            "profile `{agent}` is already owned by {owner}"
+        )));
     }
     // owner replies update the mirror before the identity lock releases, so a second adoption cannot race the projection's lag.
     for peer in state.peers.read().await.values() {
@@ -2117,10 +2109,18 @@ pub(super) async fn worktree_spawn_handler(
         .fingerprint(&id)
         .map_err(|error| ApiError::internal(format!("encode spawn request: {error}")))?;
     let projects = combined_projects(&state).await;
-    let worktree = match crate::worktrees::find_worktree(&id, &projects, &[]) {
-        Some(worktree) => worktree,
-        None => find_peer_inventory_worktree(&state, &id)
+    let mut worktree = crate::worktrees::find_worktree(&id, &projects, &[]);
+    if worktree.is_none() {
+        worktree = find_peer_inventory_worktree(&state, &id).await;
+    }
+    let (path, worktree_machine_id) = match worktree {
+        Some(worktree) => (worktree.path, worktree.machine_id),
+        // an agent can work in a folder no saved project covers, as standing agents do.
+        None => gather_live_sessions(&state, SessionKindFilter::All)
             .await
+            .into_iter()
+            .find(|session| session.worktree_id.as_deref() == Some(id.as_str()))
+            .map(|session| (session.cwd, session.machine_id))
             .ok_or_else(|| ApiError::not_found(format!("no worktree {id}")))?,
     };
     laps.lap("worktree_lookup");
@@ -2146,7 +2146,7 @@ pub(super) async fn worktree_spawn_handler(
         carried_files: Vec::new(),
         carried_paths: Vec::new(),
         actor,
-        cwd: Some(worktree.path),
+        cwd: Some(path),
         parent_id,
         spawner_id,
         privilege_origin: None,
@@ -2171,9 +2171,7 @@ pub(super) async fn worktree_spawn_handler(
         task_record: None,
         launch_token: None,
     };
-    let machine_id = worktree
-        .machine_id
-        .unwrap_or_else(|| state.machine_id.to_string());
+    let machine_id = worktree_machine_id.unwrap_or_else(|| state.machine_id.to_string());
     // replay is still an authenticated action: check current grants before custody.
     crate::commands::spawn::authorize_spawn_target(
         &spawn_request_from_spec(&spec),

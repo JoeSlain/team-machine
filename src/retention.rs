@@ -478,6 +478,26 @@ fn flush_session_log_exit_times(updates: &[SessionLogExitUpdate]) -> Result<()> 
     })
 }
 
+const ORPHAN_SESSION_LOG_SENTINEL: u64 = i64::MAX as u64;
+
+fn warn_unreadable_session_log_once(
+    raw_path: &str,
+    cache_revision: &Option<Vec<u8>>,
+    id: &str,
+    error: &anyhow::Error,
+) {
+    type WarnedKey = (String, Option<Vec<u8>>);
+    static WARNED: LazyLock<Mutex<HashSet<WarnedKey>>> =
+        LazyLock::new(|| Mutex::new(HashSet::new()));
+    let mut warned = WARNED.lock().unwrap_or_else(|e| e.into_inner());
+    if warned.len() >= 4096 {
+        warned.clear();
+    }
+    if warned.insert((raw_path.to_owned(), cache_revision.clone())) {
+        tracing::warn!(session_id = id, %error, "retaining logs without a readable session record");
+    }
+}
+
 fn session_log_victims(
     live: &HashSet<String>,
     policy: &RetentionPolicy,
@@ -533,7 +553,40 @@ fn session_log_victims(
         let record = match session::load_record(id) {
             Ok(record) => record,
             Err(error) => {
-                tracing::warn!(session_id = id, %error, "retaining logs without a readable session record");
+                let run_path = path.with_file_name(format!("{id}.run.log"));
+                let events = local_log_snapshot(&path)?;
+                let run = local_log_snapshot(&run_path)?;
+                if events.is_none() && run.is_none() {
+                    with_inventory(|db| {
+                        db.execute(
+                            "DELETE FROM session_logs WHERE path = ?1 AND cache_revision IS ?2",
+                            params![raw_path, cache_revision],
+                        )?;
+                        Ok(())
+                    })?;
+                    continue;
+                }
+                let fresh = [&events, &run]
+                    .into_iter()
+                    .flatten()
+                    .any(|log| now_ms.saturating_sub(log.mtime_ms) < policy.unused_log_grace_ms);
+                if fresh {
+                    continue;
+                }
+                warn_unreadable_session_log_once(&raw_path, &cache_revision, id, &error);
+                if error.downcast_ref::<session::SessionNotFound>().is_some()
+                    && cached_exited != Some(ORPHAN_SESSION_LOG_SENTINEL)
+                {
+                    exit_updates.push(SessionLogExitUpdate {
+                        path: raw_path.clone(),
+                        cache_revision: cache_revision.clone(),
+                        exited_at_ms: Some(ORPHAN_SESSION_LOG_SENTINEL),
+                    });
+                    if exit_updates.len() == 64 {
+                        flush_session_log_exit_times(&exit_updates)?;
+                        exit_updates.clear();
+                    }
+                }
                 continue;
             }
         };
@@ -1348,6 +1401,7 @@ fn apply_plan(plan: &RetentionPlan, yield_to_quiet: bool) -> Result<bool> {
                 fs::remove_file(&log.path)
                     .with_context(|| format!("remove {}", log.path.display()))?;
             }
+            remove_session_log_helpers(&events_path, &victim.session_id);
             let record = session::load_record(&victim.session_id)?;
             with_inventory(|db| {
                 db.execute(
@@ -1359,6 +1413,49 @@ fn apply_plan(plan: &RetentionPlan, yield_to_quiet: bool) -> Result<bool> {
         }
     }
     retention_outcome(&errors, true)
+}
+
+const SESSION_LOG_HELPER_SUFFIXES: &[&str] = &[
+    ".events.delivery-receipts",
+    ".events.cleanup.log",
+    ".events.timeline-cursor.json",
+    ".events.causes.lock",
+    ".events.causes.json",
+    ".events.recent-sends",
+    ".events.budget-notified.json",
+    ".artifact-sync.log",
+    ".codex-app-server.log",
+    ".stream.jsonl",
+    ".thought",
+    ".sidecar.log",
+    // remove the history lock last while the exclusive lock fd is still held.
+    ".events.history.lock",
+];
+
+fn remove_session_log_helpers(events_path: &Path, session_id: &str) {
+    let Some(dir) = events_path.parent() else {
+        return;
+    };
+    let outputs = crate::activity::tool_output::directory(events_path);
+    if let Err(error) = fs::remove_dir_all(&outputs)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(path = %outputs.display(), %error, "remove tool outputs");
+    }
+    for suffix in SESSION_LOG_HELPER_SUFFIXES {
+        let helper = dir.join(format!("{session_id}{suffix}"));
+        match fs::remove_file(&helper) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::debug!(
+                    path = %helper.display(),
+                    %error,
+                    "failed to remove session log helper"
+                );
+            }
+        }
+    }
 }
 
 fn retention_outcome(errors: &[String], completed: bool) -> Result<bool> {
@@ -1689,6 +1786,16 @@ esac
                 }
                 let run = events.with_file_name(format!("{id}.run.log"));
                 fs::write(&run, b"runner output").unwrap();
+                for suffix in [
+                    ".events.delivery-receipts",
+                    ".events.cleanup.log",
+                    ".events.timeline-cursor.json",
+                    ".events.causes.lock",
+                    ".events.causes.json",
+                    ".artifact-sync.log",
+                ] {
+                    fs::write(events.with_file_name(format!("{id}{suffix}")), b"helper").unwrap();
+                }
                 for path in [&events, &run] {
                     fs::File::open(path)
                         .unwrap()
@@ -1794,6 +1901,28 @@ esac
                         .exists(),
                     index != 0
                 );
+                for suffix in [
+                    ".events.delivery-receipts",
+                    ".events.cleanup.log",
+                    ".events.timeline-cursor.json",
+                    ".events.causes.lock",
+                    ".events.causes.json",
+                    ".events.history.lock",
+                    ".artifact-sync.log",
+                ] {
+                    if suffix == ".events.history.lock" && index != 0 {
+                        continue;
+                    }
+                    assert_eq!(
+                        record
+                            .events_path
+                            .with_file_name(format!("{}{suffix}", record.id))
+                            .exists(),
+                        index != 0,
+                        "helper {suffix} for {}",
+                        record.id
+                    );
+                }
             }
             let narrowed = records.last().unwrap();
             assert!(narrowed.pty_log_path.exists());
@@ -2164,6 +2293,51 @@ esac
                     .unwrap();
                 assert_eq!(invalidated.len(), 1);
                 assert_eq!(invalidated[0].session_id, fresh_id);
+
+                // orphan logs without a session record cache the sentinel after the grace window,
+                // and deleted orphan files drop their stale inventory row immediately.
+                let orphan_id = "orphan-log-session";
+                let orphan_events = crate::paths::events_path(scope, orphan_id).unwrap();
+                fs::write(&orphan_events, "{}\n").unwrap();
+                let deleted_id = "deleted-orphan-session";
+                let deleted_events = crate::paths::events_path(scope, deleted_id).unwrap();
+                with_inventory(|db| {
+                    insert_session_log(db, &orphan_events)?;
+                    insert_session_log(db, &deleted_events)?;
+                    Ok(())
+                })
+                .unwrap();
+                let victims = session_log_victims(&live, &policy, now_ms + 600_000, false)
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    !victims
+                        .iter()
+                        .any(|v| v.session_id == orphan_id || v.session_id == deleted_id)
+                );
+                let orphan_exited: Option<i64> = with_inventory(|db| {
+                    db.query_row(
+                        "SELECT exited_at_ms FROM session_logs WHERE path = ?1",
+                        [orphan_events.to_string_lossy().as_ref()],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map(|v| v.flatten())
+                    .map_err(Into::into)
+                })
+                .unwrap();
+                assert_eq!(orphan_exited, Some(i64::MAX));
+                let deleted_row: Option<String> = with_inventory(|db| {
+                    db.query_row(
+                        "SELECT path FROM session_logs WHERE path = ?1",
+                        [deleted_events.to_string_lossy().as_ref()],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(Into::into)
+                })
+                .unwrap();
+                assert!(deleted_row.is_none());
             });
         }
     }
@@ -2176,6 +2350,7 @@ esac
             kind: crate::windows::WindowKind::Quiet,
             cores: 0,
             resource_sized: false,
+            requires_console: false,
             movable: false,
             service: false,
             independent: None,
@@ -2186,6 +2361,8 @@ esac
             members: Vec::new(),
             session: None,
             command: "tm window run quiet -- probe".into(),
+            job_kind: String::new(),
+            expected_memory_mib: None,
             argv: Some(vec![
                 "tm".into(),
                 "window".into(),
@@ -2198,9 +2375,12 @@ esac
             borrowed_quiet: false,
             command_started_ms: Some(crate::events::now_ms()),
             waiting_for: None,
+            quiet_blocker: None,
             quiet_wait: None,
             noise_wait: false,
+            alone_since_ms: None,
             unavailable: false,
+            quiet_deferred: false,
             yielded: 0,
             min_cpu_idle_percent: None,
             max_gpu_busy_percent: None,

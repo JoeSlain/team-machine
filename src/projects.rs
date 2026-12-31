@@ -1,4 +1,4 @@
-//! projects: the top-level product object (`plans/remote.md` §4b, `plans/apps.md` §3). a project is derived from a working directory, never hand-created. identity is rename-stable: the id keys on the repo's root commit plus machine, not its path; outside git it falls back to the canonical cwd + machine. `git_root` / `branch` / `head` are current state, not identity. `scope` (nearest-`.git` basename, `src/scope.rs`) stays as the compatibility field.
+//! projects: the top-level product object. a project is derived from a working directory, never hand-created. identity is rename-stable: the id keys on the repo's root commit plus machine, not its path; outside git it falls back to the canonical cwd + machine. `git_root` / `branch` / `head` are current state, not identity. `scope` (nearest-`.git` basename, `src/scope.rs`) stays as the compatibility field.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -228,11 +228,20 @@ pub struct MappedCheckout {
 
 impl ProjectIdentity {
     pub fn derive(cwd: &Path) -> Option<Self> {
+        Self::for_launch(cwd, false)
+    }
+
+    pub(crate) fn for_launch(cwd: &Path, fresh_worktree: bool) -> Option<Self> {
         let canonical = std::fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
         let toplevel = crate::git::toplevel(&canonical)?;
-        let root_commit = crate::git::root_commit(&toplevel)?;
-        let from_worktree =
-            crate::git::primary_worktree(&toplevel).is_some_and(|primary| primary != toplevel);
+        let primary = crate::git::primary_worktree(&toplevel).filter(|path| *path != toplevel);
+        // a linked checkout can still hold the previous history after a rewrite.
+        let root_commit = primary
+            .as_deref()
+            .filter(|_| fresh_worktree)
+            .and_then(crate::git::root_commit)
+            .or_else(|| crate::git::root_commit(&toplevel))?;
+        let from_worktree = primary.is_some();
         let relpath = if from_worktree {
             String::new()
         } else {
@@ -333,7 +342,9 @@ pub(crate) fn map_spawn_cwd_onto_local_checkout(
             "a checkout of the project (root {root}) on this machine could not be read, so it is not proven absent; retry the launch; mapping_refusal={diagnostic}"
         );
     }
-    bail!("no checkout of the project (root {root}) on this machine; mapping_refusal={diagnostic}")
+    bail!(
+        "no checkout of the project (root {root}) on this machine (if history changed, update projects.trusted in fleet/30-runtime.yaml); mapping_refusal={diagnostic}"
+    )
 }
 
 #[derive(Debug)]
@@ -367,9 +378,7 @@ fn checkout_proving_claimed_root(
             if !path.is_dir() {
                 return None;
             }
-            let toplevel = crate::git::toplevel_observed(&path, &mut |result| {
-                diagnostic.observe("toplevel", &path, &["rev-parse", "--show-toplevel"], result);
-            })?;
+            let toplevel = crate::git::toplevel(&path)?;
             let root = crate::git::primary_worktree_observed(&toplevel, &mut |result| {
                 diagnostic.observe(
                     "primary",
@@ -538,6 +547,11 @@ fn diagnostic_fact(value: &str) -> serde_json::Value {
     serde_json::json!({ "value": &value[..end], "truncated": end != value.len() })
 }
 
+/// one id for a project across every machine's checkout, for project data the fleet shares (widgets).
+pub fn fleet_project_id(project: &ProjectRecord) -> String {
+    project_id(project.root_commit.as_deref(), &project.cwd, None)
+}
+
 /// the stable project id: root commit + machine in a repo (rename-stable), else canonical cwd + machine. the machine dimension keeps clones on different machines distinct.
 fn project_id(root_commit: Option<&str>, canonical_cwd: &str, machine_id: Option<&str>) -> String {
     let machine = machine_id.unwrap_or("local");
@@ -665,6 +679,48 @@ pub(crate) fn configured_projects_present(machine_id: Option<&str>) -> Result<Ve
     configured_projects_from_global_engine(machine_id, RootScan::Present)
 }
 
+/// where each configured project's primary checkout is, skipping absent roots like
+/// [`configured_projects_present`]. it reads no branch, HEAD or first commit, which a task lookup
+/// would otherwise ask Git for in every project.
+pub(crate) fn configured_checkouts_present() -> Result<Vec<PathBuf>> {
+    let mut checkouts = Vec::new();
+    for raw in configured_project_roots()?
+        .iter()
+        .filter(|path| !path.trim().is_empty())
+    {
+        let path = PathBuf::from(crate::paths::expand_home(raw));
+        match std::fs::metadata(&path) {
+            Ok(metadata) if metadata.is_dir() => {}
+            Ok(_) => bail!("configured project is not a directory: {}", path.display()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("inspect configured project {}", path.display()));
+            }
+        }
+        // one retry, as in [`ProjectRecord::derive`]: a stalled read is not a missing repository
+        let root = crate::git::toplevel(&path)
+            .or_else(|| crate::git::toplevel(&path))
+            .and_then(|root| match crate::git::primary_worktree(&root) {
+                Some(primary) if primary != root => crate::git::toplevel(&primary),
+                _ => Some(root),
+            })
+            .ok_or_else(|| rejected_by_git(&path))?;
+        if !checkouts.contains(&root) {
+            checkouts.push(root);
+        }
+    }
+    Ok(checkouts)
+}
+
+fn rejected_by_git(path: &Path) -> anyhow::Error {
+    anyhow::anyhow!(
+        "git rejected configured project {}: {}",
+        path.display(),
+        rejection_reason(path, &["rev-parse", "--show-toplevel"])
+    )
+}
+
 /// the configured projects Git can read here, for callers whose own work does
 /// not depend on every project. a root that is absent, unreadable or rejected
 /// by Git is skipped with a note on stderr naming it and Git's reason, so a
@@ -700,7 +756,7 @@ pub(crate) fn configured_project_for_path(
         .context("load configured projects")?
         .projects
         .roots
-        .into_iter()
+        .iter()
         .map(|root| {
             let path = crate::paths::expand_home(&root.to_string_lossy());
             ProjectRecord::derive_for_inventory(Path::new(&path), machine_id)
@@ -745,7 +801,7 @@ fn configured_project_roots() -> Result<Vec<String>> {
         .context("load configured projects")?
         .projects
         .roots
-        .into_iter()
+        .iter()
         .map(|root| root.to_string_lossy().into_owned())
         .collect())
 }
@@ -870,11 +926,7 @@ fn projects_from_paths(
                     path.display(),
                     rejection_reason(&path, &["rev-parse", "--show-toplevel"])
                 ),
-                RootScan::Complete | RootScan::Present => bail!(
-                    "git rejected configured project {}: {}",
-                    path.display(),
-                    rejection_reason(&path, &["rev-parse", "--show-toplevel"])
-                ),
+                RootScan::Complete | RootScan::Present => return Err(rejected_by_git(&path)),
             }
         } else if !out.iter().any(|row| row.project_id == project.project_id) {
             out.push(project);
@@ -1015,6 +1067,7 @@ mod tests {
             provider_limit_wedge: None,
             awaiting_since_ms: None,
             latest_summary: None,
+            last_error: None,
             activity_status: None,
             last_action: None,
             last_action_ts_ms: None,
@@ -1141,14 +1194,19 @@ mod tests {
         init_repo(&repo);
         git(&repo, &["worktree", "add", "../linked"]);
         let linked = dir.path().join("linked");
+        git(&repo, &["checkout", "--orphan", "rewritten"]);
+        git(&repo, &["commit", "-qm", "new root"]);
 
         let identity = ProjectIdentity::derive(&linked).expect("identity inside worktree");
         assert!(identity.from_worktree);
         assert_eq!(identity.relpath, "");
 
         let primary_project = ProjectRecord::derive_for_inventory(&linked, Some("mc-peer"));
-        let mapped = identity
-            .map_checkout(std::slice::from_ref(&primary_project))
+        let projects = std::slice::from_ref(&primary_project);
+        assert!(identity.map_checkout(projects).is_none());
+        let fresh = ProjectIdentity::for_launch(&linked, true).unwrap();
+        let mapped = fresh
+            .map_checkout(projects)
             .expect("worktree maps to primary");
         assert_eq!(
             mapped.cwd,

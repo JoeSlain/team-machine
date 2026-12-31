@@ -12,11 +12,21 @@ import { launchChromium } from './playwright-launch'
 // starts this checkout's web dev server when it is not up, opens the board's
 // hidden route on demo data at 3x and crops each case by data-testid.
 const BOARDS: Record<string, { route: string; ids: string[] }> = {
-  chip: { route: '/dev/chip', ids: ['chip-working', 'chip-idle', 'chip-waiting'] },
+  chip: { route: '/dev/chip', ids: ['chip-working', 'chip-idle', 'chip-waiting', 'chip-fast', 'chip-ultrafast'] },
   rows: { route: '/dev/chat', ids: ['rows-collapsed', 'rows-open', 'rows-note'] },
   chat: { route: '/dev/chat', ids: ['chat-typical'] },
+  says: { route: '/dev/chat', ids: ['says-live', 'says-open', 'said-phone', 'said-desktop'] },
   plan: { route: '/dev/chat', ids: ['rows-plan'] },
+  goal: { route: '/dev/chat', ids: ['goal-live', 'goal-done'] },
+  asks: { route: '/dev/chat', ids: ['ask-plan', 'ask-command'] },
+  helpers: { route: '/dev/chat', ids: ['rows-helpers'] },
   handoff: { route: '/dev/chat', ids: ['rows-handoff'] },
+  markdown: { route: '/dev/markdown', ids: ['markdown-code'] },
+  empty: { route: '/dev/empty', ids: ['empty-chats', 'empty-feed', 'empty-search', 'empty-code'] },
+  widgets: {
+    route: '/dev/widgets',
+    ids: ['widget-tiny', 'widget-small', 'widget-medium', 'widget-large', 'beta-medium', 'page-releases', 'page-releases-landing', 'page-releases-runtime', 'page-beta', 'page-beta-waiting-for-an-answer', 'page-beta-crashes-in-24h', 'state-fresh', 'state-partial', 'state-stale', 'state-down', 'state-failing', 'state-offline', 'state-waiting'],
+  },
 }
 
 const { values, positionals } = parseArgs({
@@ -76,7 +86,7 @@ if (!(await listening())) {
     cwd: gui,
     detached: true,
     stdio: ['ignore', openSync(log, 'a'), openSync(log, 'a')],
-    env: { ...process.env, ONE_PUBLIC_TM_DEMO: '1' },
+    env: { ...process.env, ONE_PUBLIC_TM_DEMO: '1', TM_CAPTURE_SERVER: '1' },
   })
   child.unref()
   writeFileSync(served, JSON.stringify({ pid: child.pid, framework }))

@@ -1,4 +1,5 @@
-import { Stack, useHeaderHeight, useIsFocused, style } from 'one'
+import { Stack, useIsFocused, style } from 'one'
+import { usePageBarInset } from '~/interface/platform/pageBar'
 import { usePipHidden } from '~/interface/tm/FloatingPip'
 import { ShareFileViewer } from '~/interface/tm/ShareFileViewer'
 import { useShareFileViewerRoute } from '~/interface/tm/useShareFileViewerRoute'
@@ -14,7 +15,7 @@ export default function ShareFileViewerNativeRoute() {
   const isFocused = useIsFocused()
   usePipHidden(isFocused && !!shareId)
   // the bar is translucent and the viewer runs beneath it, so the text starts below it.
-  const headerHeight = useHeaderHeight()
+  const headerHeight = usePageBarInset()
 
   if (!item) return null
 

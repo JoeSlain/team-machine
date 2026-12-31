@@ -1,26 +1,38 @@
-import { useCallback, useMemo, useState } from 'react'
-import {
-  OVERVIEW_ALL_ID,
-  filterOverview,
-  overviewWorkspaces,
-  type OverviewCard,
-} from './overviewModel'
+import { useCallback, useEffect, useMemo, useRef } from 'react'
+import { useStableCallback } from './useStableCallback'
+import { useMovedUnder } from './mobile/multiSelection'
+import { overviewParents, type OverviewCard } from './overviewModel'
 import {
   DEFAULT_COLLAPSED_GROUP_IDS,
-  condensedOverviewCards,
   overviewListItemKey,
   sectionedOverviewItems,
   sessionChildrenCollapseId,
   withAttentionMarks,
   withAttentionSection,
+  withFoldedNeeds,
 } from './overviewGridNativeModel'
-import type { OverviewGridProps, OverviewListItem, OverviewListSlotItem } from './overviewGridNativeTypes'
+import type { OverviewGridProps, OverviewListItem } from './overviewGridNativeTypes'
 import { useHeldOverviewCards } from './useHeldOverviewCards'
 import { searchOverview } from './overviewSearchModel'
 import { useHeldValue } from './mobile/useStableMenuActions'
 import { useAttentionPlacement } from './attentionPref'
+import { filterChats, hasChatFilters, readChatFacets, type ChatFilters } from './chatFacets'
+import { useChatGrouping } from './chatView'
+import { groupItemsByFacet } from './overviewFacetGroups'
+import { putAwayBefore, usePutAwayDays } from './putAwayPref'
+import { nowMs } from '~/features/tm/now'
+import { useSharedLinks } from '~/features/tm/access/links'
+import { sharedOverviewItems } from './sharedOverviewItems'
+import { uiState } from './uiState'
 
-const EMPTY_WORKSPACES: ReturnType<typeof overviewWorkspaces> = []
+const isIds = (stored: unknown): stored is string[] => Array.isArray(stored) && stored.every((id) => typeof id === 'string')
+// a bot starts folded and stays as the person leaves it, across restarts of the app and the bot
+const openBots = uiState<string[]>('openBots', [], isIds)
+const useOpenBots = openBots.use
+// so do groups and the chats under a chat
+const collapsedGroups = uiState<string[]>('collapsedGroups', [...DEFAULT_COLLAPSED_GROUP_IDS], isIds)
+const useCollapsedGroups = collapsedGroups.use
+const toggled = (ids: string[], id: string) => (ids.includes(id) ? ids.filter((other) => other !== id) : [...ids, id])
 
 function sameOverviewListItem(a: OverviewListItem, b: OverviewListItem): boolean {
   if (a === b) return true
@@ -32,11 +44,14 @@ function sameOverviewListItem(a: OverviewListItem, b: OverviewListItem): boolean
         a.card === o.card &&
         a.hasChildren === o.hasChildren &&
         a.childrenCollapsed === o.childrenCollapsed &&
+        a.childCount === o.childCount &&
+        a.needs === o.needs &&
         a.jobs === o.jobs &&
         a.dimmed === o.dimmed &&
         a.opacity === o.opacity &&
         a.attention === o.attention &&
-        a.attentionMark === o.attentionMark
+        a.attentionMark === o.attentionMark &&
+        a.showProject === o.showProject
       )
     }
     case 'child': {
@@ -45,7 +60,10 @@ function sameOverviewListItem(a: OverviewListItem, b: OverviewListItem): boolean
         a.card === o.card &&
         a.hasChildren === o.hasChildren &&
         a.childrenCollapsed === o.childrenCollapsed &&
+        a.childCount === o.childCount &&
+        a.needs === o.needs &&
         a.depth === o.depth &&
+        a.underBot === o.underBot &&
         a.jobs === o.jobs &&
         a.attentionMark === o.attentionMark
       )
@@ -57,30 +75,15 @@ function sameOverviewListItem(a: OverviewListItem, b: OverviewListItem): boolean
         a.name === o.name &&
         a.themeName === o.themeName &&
         a.projectId === o.projectId &&
+        a.owner === o.owner &&
         a.workspaceGroupKey === o.workspaceGroupKey &&
         a.collapsed === o.collapsed &&
         a.count === o.count
       )
     }
-    case 'slot': {
+    case 'shared': {
       const o = b as typeof a
-      return (
-        a.id === o.id &&
-        a.laneId === o.laneId &&
-        a.number === o.number &&
-        a.depth === o.depth &&
-        a.title === o.title &&
-        a.detail === o.detail &&
-        a.paused === o.paused &&
-        a.pausedCount === o.pausedCount &&
-        a.group === o.group &&
-        a.effort === o.effort &&
-        a.more === o.more
-      )
-    }
-    case 'spacer': {
-      const o = b as typeof a
-      return a.id === o.id && a.height === o.height
+      return a.id === o.id && a.title === o.title && a.detail === o.detail && a.retry === o.retry
     }
     case 'workflow': {
       const o = b as typeof a
@@ -137,157 +140,118 @@ function stabilizeOverviewListItems(
   return allSame ? (previous as OverviewListItem[]) : next
 }
 
+const withoutProjects = (collapsed: ReadonlySet<string>): ReadonlySet<string> =>
+  new Set([...collapsed].filter((id) => !/^(name|project|pinned):/.test(id)))
+
+const NO_FILTERS: ChatFilters = {}
+
 type UseOverviewGridDataParams = Pick<
   OverviewGridProps,
   | 'cards'
   | 'recentlyClosedCards'
   | 'stuckCards'
-  | 'filter'
+  | 'filters'
   | 'searchQuery'
-  | 'onFilterChange'
   | 'orderResetKey'
-  | 'selectedMachineIds'
   | 'emptyProjects'
-  | 'slotLanes'
   | 'attention'
-> & {
-  needWorkspaces?: boolean
-}
+>
 
 export function useOverviewGridData({
   cards,
   recentlyClosedCards = [],
   stuckCards = [],
-  filter: filterProp,
+  filters = NO_FILTERS,
   searchQuery = '',
-  onFilterChange,
   orderResetKey,
-  selectedMachineIds,
   emptyProjects = [],
-  slotLanes,
   attention,
-  needWorkspaces = true,
 }: UseOverviewGridDataParams) {
-  const [internalFilter, setInternalFilter] = useState<string>(OVERVIEW_ALL_ID)
-  const filter = filterProp !== undefined ? filterProp : internalFilter
-  const setFilter = onFilterChange ?? setInternalFilter
   // one held order shared with the web grid: it holds slots in a ref, so a
   // re-sort costs one commit instead of a second pass to store the new order.
   const heldCards = useHeldOverviewCards(cards, orderResetKey)
 
-  const [collapsedGroupIds, setCollapsedGroupIds] = useState(DEFAULT_COLLAPSED_GROUP_IDS)
-  const toggleGroupCollapsed = useCallback((id: string) => {
-    setCollapsedGroupIds((previous) => {
-      const next = new Set(previous)
-      if (next.has(id)) next.delete(id)
-      else next.add(id)
-      return next
-    })
-  }, [])
+  const collapsedIds = useCollapsedGroups()
+  const collapsedGroupIds = useMemo<ReadonlySet<string>>(() => new Set(collapsedIds), [collapsedIds])
+  const toggleGroupCollapsed = useCallback((id: string) => collapsedGroups.set(toggled(collapsedGroups.get(), id)), [])
+  const opened = useOpenBots()
+  const botBySession = useMemo(() => {
+    const parents = overviewParents(heldCards)
+    return new Map(heldCards.flatMap((card) => (card.bot && !parents.get(card.sessionId) ? [[card.sessionId, card.bot] as const] : [])))
+  }, [heldCards])
   const toggleSessionChildren = useCallback((id: string) => {
-    toggleGroupCollapsed(sessionChildrenCollapseId(id))
-  }, [toggleGroupCollapsed])
+    const bot = botBySession.get(id)
+    if (!bot) return toggleGroupCollapsed(sessionChildrenCollapseId(id))
+    openBots.set(toggled(openBots.get(), bot))
+  }, [botBySession, toggleGroupCollapsed])
+  const foldedBots = [...botBySession].filter(([, bot]) => !opened.includes(bot)).map(([id]) => sessionChildrenCollapseId(id)).join('\n')
+  const foldedIds = useMemo<ReadonlySet<string>>(
+    () => (foldedBots ? new Set([...collapsedGroupIds, ...foldedBots.split('\n')]) : collapsedGroupIds),
+    [collapsedGroupIds, foldedBots],
+  )
 
-  const computeWorkspaces = needWorkspaces || filterProp === undefined
-  const condensedCards = useMemo(
-    () => (computeWorkspaces ? condensedOverviewCards(heldCards) : heldCards),
-    [computeWorkspaces, heldCards],
+  const movedUnder = useMovedUnder()
+  const openMovedParent = useStableCallback((parentId: string) => {
+    if (foldedIds.has(sessionChildrenCollapseId(parentId))) toggleSessionChildren(parentId)
+  })
+  const shownMove = useRef(movedUnder)
+  useEffect(() => {
+    if (!movedUnder || shownMove.current === movedUnder) return
+    shownMove.current = movedUnder
+    openMovedParent(movedUnder.parentId)
+  }, [movedUnder, openMovedParent])
+
+  const isFiltered = !!hasChatFilters(filters)
+  const readFacet = useMemo(() => readChatFacets(heldCards, attention), [attention, heldCards])
+  const filterCards = useCallback(
+    (cards: OverviewCard[]) => (isFiltered ? filterChats(cards, filters, readFacet) : cards),
+    [filters, isFiltered, readFacet],
   )
-  const workspaces = useMemo(
-    () => (computeWorkspaces ? overviewWorkspaces(condensedCards) : EMPTY_WORKSPACES),
-    [computeWorkspaces, condensedCards],
-  )
-  // the parent owns a controlled filter across machines, including empty intersections.
-  const activeFilter =
-    filterProp === undefined &&
-    filter !== OVERVIEW_ALL_ID &&
-    !workspaces.some((workspace) => workspace.id === filter)
-      ? OVERVIEW_ALL_ID
-      : filter
-  const filtered = useMemo(() => filterOverview(heldCards, activeFilter), [activeFilter, heldCards])
-  const allowedMachines = useMemo(
-    () => selectedMachineIds?.length ? new Set(selectedMachineIds) : null,
-    [selectedMachineIds],
-  )
-  const filterAuxiliary = useCallback((cards: OverviewCard[]) => {
-    if (!allowedMachines && activeFilter === OVERVIEW_ALL_ID) return cards
-    return cards.filter((card) => {
-      const machineId = card.machine?.machine_id
-      return (!allowedMachines || !machineId || allowedMachines.has(machineId)) &&
-        (activeFilter === OVERVIEW_ALL_ID || card.workspaceGroupKey === activeFilter)
-    })
-  }, [activeFilter, allowedMachines])
-  const closed = useMemo(() => filterAuxiliary(recentlyClosedCards), [filterAuxiliary, recentlyClosedCards])
-  const stuck = useMemo(() => filterAuxiliary(stuckCards), [filterAuxiliary, stuckCards])
+  const filtered = useMemo(() => filterCards(heldCards), [filterCards, heldCards])
+  const closed = useMemo(() => filterCards(recentlyClosedCards), [filterCards, recentlyClosedCards])
+  const stuck = useMemo(() => filterCards(stuckCards), [filterCards, stuckCards])
   const visible = useMemo(() => searchOverview(filtered, searchQuery), [filtered, searchQuery])
   const visibleRecentlyClosed = useMemo(() => searchOverview(closed, searchQuery), [closed, searchQuery])
   const visibleStuckCards = useMemo(() => searchOverview(stuck, searchQuery), [stuck, searchQuery])
-  // a search or workspace filter narrows to sessions, so empty-project
+  // a search or filter narrows to sessions, so empty-project
   // headers only show on the unfiltered board.
   const visibleEmptyProjects = useMemo(
-    () => (searchQuery.trim() || activeFilter !== OVERVIEW_ALL_ID ? [] : emptyProjects),
-    [activeFilter, emptyProjects, searchQuery],
+    () => (searchQuery.trim() || isFiltered ? [] : emptyProjects),
+    [emptyProjects, isFiltered, searchQuery],
   )
   // a search shows every group open
-  const effectiveCollapsed = searchQuery.trim() ? undefined : collapsedGroupIds
+  const effectiveCollapsed = searchQuery.trim() ? undefined : foldedIds
   const attentionPlacement = useAttentionPlacement()
+  const grouping = useChatGrouping()
+  const putAwayDays = usePutAwayDays()
+  const sharedLinks = useSharedLinks()
   const visibleAttention = useMemo(() => {
     if (!attention?.length || searchQuery.trim()) return undefined
-    const allowed = new Set(filterAuxiliary(attention.map((entry) => entry.card)).map((card) => card.sessionId))
+    if (!isFiltered) return attention
+    const allowed = new Set(filtered.map((card) => card.sessionId))
     return attention.filter((entry) => allowed.has(entry.card.sessionId))
-  }, [attention, filterAuxiliary, searchQuery])
+  }, [attention, filtered, isFiltered, searchQuery])
   const held = useHeldValue<{ items: OverviewListItem[]; collapsed?: ReadonlySet<string>; toggled: boolean }>((previous) => {
-    const items = sectionedOverviewItems(
+    let items = sectionedOverviewItems(
       visible,
       visibleRecentlyClosed,
       visibleStuckCards,
-      effectiveCollapsed,
-      visibleEmptyProjects,
+      // a project folded in the other grouping still has its chats in this one
+      grouping !== 'project' && effectiveCollapsed ? withoutProjects(effectiveCollapsed) : effectiveCollapsed,
+      grouping === 'project' ? visibleEmptyProjects : [],
+      putAwayBefore(putAwayDays, nowMs()),
     )
+    items = withFoldedNeeds(items, attention ?? [])
     let nextItems = items
-    if (activeFilter === OVERVIEW_ALL_ID && !searchQuery.trim() && !selectedMachineIds?.length) {
-      // a lane's next open seat sits under its lead's chat; running workers
-      // already show as chats, and configuring the seat reveals the one after.
-      const slotsByLead = new Map<string, Omit<OverviewListSlotItem, 'depth'>>()
-      for (const { lane, rule, series, allSeats, occupied, paused, leadSession } of slotLanes ?? []) {
-        if (!leadSession) continue
-        const firstOpen = Math.trunc(occupied)
-        const next = allSeats[firstOpen]
-        if (!next && !paused) continue
-        const holdDetail = next && (next.state === 'blocked' || next.state === 'waiting') ? next.detail : undefined
-        slotsByLead.set(leadSession.id, {
-          type: 'slot',
-          id: lane.id,
-          laneId: lane.id,
-          number: next?.number ?? 1,
-          title: paused ? undefined : next?.series?.task.title,
-          detail: paused ? undefined : holdDetail,
-          paused,
-          pausedCount: paused ? Math.max(rule.max ?? 0, series.length) || undefined : undefined,
-          group: rule.group || undefined,
-          effort: next?.series?.effort || rule.effort || undefined,
-          more: Math.max(0, allSeats.length - firstOpen - 1),
-        })
-      }
-      if (slotsByLead.size) {
-        const depth = (item: OverviewListItem) => (item.type === 'child' ? item.depth : item.type === 'card' ? 0 : -1)
-        const placed: OverviewListItem[] = []
-        for (let index = 0; index < items.length; index++) {
-          const item = items[index]
-          placed.push(item)
-          const slot = (item.type === 'card' || item.type === 'child') && slotsByLead.get(item.card.sessionId)
-          if (!slot) continue
-          const leadDepth = depth(item)
-          while (index + 1 < items.length && depth(items[index + 1]) > leadDepth) placed.push(items[++index])
-          placed.push({ ...slot, depth: leadDepth + 1 })
-        }
-        nextItems = placed
-      }
-    }
-    if (visibleAttention) {
+    if (grouping !== 'project') {
+      nextItems = groupItemsByFacet(withAttentionMarks(nextItems, visibleAttention ?? []), grouping, heldCards, readFacet, effectiveCollapsed)
+    } else if (visibleAttention) {
       nextItems = attentionPlacement === 'inline'
         ? withAttentionMarks(nextItems, visibleAttention)
         : withAttentionSection(nextItems, visibleAttention, effectiveCollapsed)
+    }
+    if (sharedLinks.length && !isFiltered) {
+      nextItems = [...nextItems, ...sharedOverviewItems(sharedLinks, effectiveCollapsed, searchQuery)]
     }
     return {
       items: previous ? stabilizeOverviewListItems(previous.items, nextItems) : nextItems,
@@ -295,18 +259,14 @@ export function useOverviewGridData({
       // this change opened or closed a group, so the list animates it
       toggled: !!previous && previous.collapsed !== effectiveCollapsed,
     }
-  }, [activeFilter, attentionPlacement, effectiveCollapsed, visibleAttention, visibleRecentlyClosed, visible, visibleStuckCards, searchQuery, selectedMachineIds, slotLanes, visibleEmptyProjects])
+  }, [attention, attentionPlacement, effectiveCollapsed, grouping, heldCards, isFiltered, readFacet, putAwayDays, sharedLinks, visibleAttention, visibleRecentlyClosed, visible, visibleStuckCards, searchQuery, visibleEmptyProjects])
   const listItems = held.items
 
   return {
-    activeFilter,
     heldCards,
     listItems,
     groupToggled: held.toggled,
-    rosterCount: condensedCards.length,
-    setFilter,
     toggleGroupCollapsed,
     toggleSessionChildren,
-    workspaces,
   }
 }

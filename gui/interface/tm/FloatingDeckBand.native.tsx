@@ -8,7 +8,7 @@ import { Portal } from '~/interface/platform/overlayPortals'
 import { recordPacedDiagnosticEvent } from '~/features/tm/diagnostics'
 import { useTeamMachineCommands } from '~/features/tm/store'
 import { deliverReply } from './replyDelivery'
-import { PipControlBand } from './PipControlBand'
+import { PipContentBar, PipControlBand } from './PipControlBand.native'
 import { DONE_MESSAGE, STOP_HERE_MESSAGE, YOU_DO_IT_MESSAGE } from './composerReactions'
 import { PipReplyComposer } from './PipReplyComposer.native'
 import { useSharedMobileComposerEngagement } from './SharedMobileComposer'
@@ -26,6 +26,7 @@ import {
   DECK_COMPOSER_SIDE_INSET,
   deckExpandedFrame,
   sharedItemReply,
+  type CardSide,
   type FloatingPipStackPosition,
   type PipDeckActions,
 } from './floatingPipStack'
@@ -40,6 +41,7 @@ export const PipDeckHiddenContext = createContext(false)
 export const FloatingDeckBand = memo(function FloatingDeckBand({
   screen,
   dockInsets,
+  beside,
   pos,
   stackKey,
   stackCount,
@@ -48,10 +50,12 @@ export const FloatingDeckBand = memo(function FloatingDeckBand({
   onArchive,
   onClearAll,
   onRestoreLast,
+  onBeside,
   cardId,
 }: {
   screen: Screen
   dockInsets: Insets
+  beside?: CardSide
   pos: FloatingPipStackPosition
   stackKey: number
   stackCount: number
@@ -60,10 +64,11 @@ export const FloatingDeckBand = memo(function FloatingDeckBand({
   onArchive: (id: string, durable: boolean) => void
   onClearAll?: () => void
   onRestoreLast?: () => void
+  onBeside?: (id: string) => void
   cardId: string
 }) {
   const commands = useTeamMachineCommands()
-  const ef = useMemo(() => deckExpandedFrame(screen, dockInsets), [screen, dockInsets])
+  const ef = useMemo(() => deckExpandedFrame(screen, dockInsets, beside), [screen, dockInsets, beside])
   const closeCard = useCallback(() => onArchive(cardId, false), [onArchive, cardId])
   // sideways throws page the deck; the X runs the drop. no downward throw.
   const { rowPan, archive: close } = useFloatingPipRow({
@@ -257,6 +262,10 @@ export const FloatingDeckBand = memo(function FloatingDeckBand({
     return { opacity: multiply(subtract(1, effectiveMorph), leaving) }
   }, [archiveKey, archiveProgress, effectiveMorph, stackCount, stackKey])
   const bandRef = useGesture(rowPan)
+  const { onOpen, openLabel, onDownload, onSave, saved, browser } = actions
+  const barActions = useMemo(() => deckActionsCompact(screen) ? undefined : (
+    <PipControlBand bar onCopy={copyText === undefined ? undefined : copy} onOpen={onOpen} openLabel={openLabel} onDownload={onDownload} onSave={onSave} saved={saved} browser={browser} />
+  ), [browser, copy, copyText, onDownload, onOpen, onSave, openLabel, saved, screen])
   const actionsHost = pipDeckHost(stackKey, 'actions')
 
   return (
@@ -281,6 +290,7 @@ export const FloatingDeckBand = memo(function FloatingDeckBand({
             onSave={actions.onSave}
             saved={actions.saved}
             onOpenChat={chatSessionId ? openChat : undefined}
+            onBeside={onBeside && (() => onBeside(cardId))}
             onClearAll={onClearAll}
             browser={actions.browser}
           />
@@ -294,12 +304,13 @@ export const FloatingDeckBand = memo(function FloatingDeckBand({
           morphProgress={effectiveMorph}
           // inside the card, at the bottom of its content (see DECK_COMPOSER_CARD_INSET).
           lift={screen.h - (ef.y + ef.h) + DECK_COMPOSER_CARD_INSET}
-          sideInset={DECK_COMPOSER_SIDE_INSET}
-          frameLeftInset={dockInsets.left}
-          frameRightInset={dockInsets.right}
+          sideInset={beside ? DECK_COMPOSER_CARD_INSET : DECK_COMPOSER_SIDE_INSET}
+          frameLeftInset={beside ? ef.x : dockInsets.left}
+          frameRightInset={beside ? screen.w - ef.x - ef.w : dockInsets.right}
           sessionId={actions.replyOnly ? cardId : chatSessionId}
           session={reply ? undefined : chatSession}
           replyReady={actions.replyReady}
+          restActions={barActions}
           onSend={sendReply}
           onApprove={actions.approvalMessage ? approve : undefined}
           onReject={actions.rejectionMessage ? reject : undefined}
@@ -307,7 +318,11 @@ export const FloatingDeckBand = memo(function FloatingDeckBand({
           onYouDoIt={actions.replyOnly ? undefined : youDoIt}
           onStopHere={actions.replyOnly ? undefined : stopHere}
         />
-      ) : null}
+      ) : deckHidden || !barActions ? null : (
+        <Portal hostName={pipDeckHost(stackKey, 'reply')} name={pipDeckHost(stackKey, 'reply')}>
+          <div className="tm-pip-deck-band" style={{ pointerEvents: 'box-none' as never }} motion={bandMotion}><PipContentBar>{barActions}</PipContentBar></div>
+        </Portal>
+      )}
     </>
   )
 })

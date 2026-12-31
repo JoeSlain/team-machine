@@ -6,9 +6,10 @@ pub(super) async fn task_mirror_loop(
 ) {
     let mut interval = time::interval(TASK_MIRROR_INTERVAL);
     interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
+    let slot_cache = Arc::new(std::sync::Mutex::new(SlotSnapshotCache::default()));
     loop {
         interval.tick().await;
-        mirror_tasks_to_sync(&state, &slots).await;
+        mirror_tasks_to_sync(&state, &slots, &slot_cache).await;
     }
 }
 
@@ -512,10 +513,147 @@ async fn reconciled_task_dirs(state: &AppState) -> Option<TaskMirrorDirs> {
     .ok()
 }
 
+#[derive(Default)]
+struct SlotSnapshotCache {
+    local_rule_lanes: std::collections::BTreeSet<(PathBuf, String)>,
+    dirs: std::collections::HashMap<PathBuf, CachedSlotDir>,
+}
+
+type MaterializedTerminalMap =
+    std::collections::HashMap<PathBuf, ((u64, u128), Arc<crate::tasks::TaskRecord>)>;
+
+struct CachedSlotDir {
+    entries: Arc<Vec<crate::tasks::MirrorEntry>>,
+    rows: Arc<Vec<Arc<crate::tasks::TaskRecord>>>,
+    /// Terminal records materialized for `task_slots`, keyed by file path +
+    /// fingerprint so an unrelated open-task edit reuses them without re-reading
+    /// or re-parsing closed markdown files from disk.
+    materialized: MaterializedTerminalMap,
+}
+
+/// Builds `task_slots` snapshots off the Tokio executor, materializing only
+/// terminal records `task_slots` actually reads (slot-rule tasks, ancestors and
+/// blockers of open tasks, terminal pieces of open series under slot lanes, and
+/// claimed terminal children of slot lanes) and reusing unchanged scans/files.
+fn build_slot_scans(
+    scans: &[(PathBuf, Arc<Vec<crate::tasks::MirrorEntry>>)],
+    local_rule_lanes: std::collections::BTreeSet<(PathBuf, String)>,
+    cache: &mut SlotSnapshotCache,
+) -> Vec<crate::task_slots::Snapshot> {
+    let local_rules_changed = cache.local_rule_lanes != local_rule_lanes;
+    if local_rules_changed {
+        cache.local_rule_lanes = local_rule_lanes;
+    }
+    let active_dirs: HashSet<&PathBuf> = scans.iter().map(|(dir, _)| dir).collect();
+    cache.dirs.retain(|dir, _| active_dirs.contains(dir));
+
+    let mut slot_scans = Vec::with_capacity(scans.len());
+    for (dir, entries) in scans {
+        if !local_rules_changed
+            && let Some(cached) = cache.dirs.get(dir)
+            && Arc::ptr_eq(&cached.entries, entries)
+        {
+            slot_scans.push((dir.clone(), Arc::clone(&cached.rows)));
+            continue;
+        }
+
+        let prev_materialized = cache
+            .dirs
+            .remove(dir)
+            .map(|cached| cached.materialized)
+            .unwrap_or_default();
+        let mut by_id: std::collections::HashMap<&str, &crate::tasks::MirrorEntry> =
+            std::collections::HashMap::with_capacity(entries.len());
+        let mut slot_lane_ids: HashSet<&str> = HashSet::new();
+        for entry in entries.iter() {
+            by_id.insert(entry.id(), entry);
+            if entry.has_slot_rule()
+                || cache
+                    .local_rule_lanes
+                    .contains(&(dir.clone(), entry.id().to_string()))
+            {
+                slot_lane_ids.insert(entry.id());
+            }
+        }
+
+        let mut open_count = 0usize;
+        let mut open_series_ids: HashSet<&str> = HashSet::new();
+        let mut referenced_ids: HashSet<String> = HashSet::new();
+        for entry in entries.iter() {
+            let Some(record) = entry.as_full() else {
+                continue;
+            };
+            open_count += 1;
+            if record.slot_rule().is_none()
+                && record
+                    .parent_id
+                    .as_deref()
+                    .is_some_and(|parent| slot_lane_ids.contains(parent))
+            {
+                open_series_ids.insert(record.id.as_str());
+            }
+            for blocker in record.blockers() {
+                referenced_ids.insert(blocker);
+            }
+            let mut ancestor = record.parent_id.as_deref();
+            while let Some(id) = ancestor {
+                if !referenced_ids.insert(id.to_string()) {
+                    break;
+                }
+                ancestor = by_id.get(id).and_then(|parent| parent.parent_id());
+            }
+        }
+
+        let mut rows = Vec::with_capacity(open_count + 32);
+        let mut next_materialized = std::collections::HashMap::new();
+        for entry in entries.iter() {
+            if let Some(record) = entry.as_full() {
+                rows.push(Arc::clone(record));
+                continue;
+            }
+            let needed = entry.has_slot_rule()
+                || slot_lane_ids.contains(entry.id())
+                || referenced_ids.contains(entry.id())
+                || entry.parent_id().is_some_and(|parent| {
+                    open_series_ids.contains(parent)
+                        || (slot_lane_ids.contains(parent) && entry.claimed_by().is_some())
+                });
+            if !needed {
+                continue;
+            }
+            let version = entry.version();
+            let kept = version.and_then(|(path, at)| {
+                let (seen, record) = prev_materialized.get(path)?;
+                (*seen == at).then(|| Arc::clone(record))
+            });
+            let Some(record) = kept.or_else(|| entry.materialize().ok()) else {
+                continue;
+            };
+            if let Some((path, at)) = version {
+                next_materialized.insert(path.to_path_buf(), (at, Arc::clone(&record)));
+            }
+            rows.push(record);
+        }
+
+        let rows = Arc::new(rows);
+        cache.dirs.insert(
+            dir.clone(),
+            CachedSlotDir {
+                entries: Arc::clone(entries),
+                rows: Arc::clone(&rows),
+                materialized: next_materialized,
+            },
+        );
+        slot_scans.push((dir.clone(), rows));
+    }
+    slot_scans
+}
+
 /// reconciles task caches into Zero, releasing dead-session claims and pruning vanished tasks
 async fn mirror_tasks_to_sync(
     state: &AppState,
     slots: &watch::Sender<Vec<crate::task_slots::Snapshot>>,
+    slot_cache: &Arc<std::sync::Mutex<SlotSnapshotCache>>,
 ) {
     // skip git fetch during quiet windows; slots still refresh
     if crate::windows::quiet_active() {
@@ -537,8 +675,6 @@ async fn mirror_tasks_to_sync(
         .ok()
         .and_then(Result::ok)
         .map(Arc::new);
-    let mut keep: Vec<String> = Vec::new();
-    let mut cloud_keep: Vec<String> = Vec::new();
     let mut scan_complete = true;
     let revoked: std::collections::HashSet<String> =
         tokio::task::spawn_blocking(crate::cloud_fleet::revoked_machine_ids)
@@ -546,8 +682,6 @@ async fn mirror_tasks_to_sync(
             .unwrap_or_default()
             .into_iter()
             .collect();
-    // project only the newest copy per id across lanes; cloud authority stays with the owning lane
-    let mut owns_cloud_row: HashSet<String> = HashSet::new();
     let mut scans = Vec::new();
     for (dir, project, in_inventory) in inventory
         .into_iter()
@@ -558,7 +692,7 @@ async fn mirror_tasks_to_sync(
         let revoked = revoked.clone();
         let lease_machine = self_machine.clone();
         let scanned = tokio::task::spawn_blocking(move || {
-            crate::tasks::scan_and_release_dead_claims(
+            crate::tasks::scan_and_release_dead_claims_entries(
                 &dir,
                 project.as_deref(),
                 &crate::tasks::holder_liveness,
@@ -567,8 +701,8 @@ async fn mirror_tasks_to_sync(
             )
         })
         .await;
-        let records = match scanned {
-            Ok(records) => records,
+        let entries = match scanned {
+            Ok(entries) => entries,
             Err(error) => {
                 // skip prune when a scan failed so missing rows are not deleted
                 tracing::warn!("task mirror: a task dir scan failed ({error}); skipping prune");
@@ -577,53 +711,58 @@ async fn mirror_tasks_to_sync(
             }
         };
         if in_inventory {
-            scans.push((task_dir, records));
+            scans.push((task_dir, entries));
         }
     }
     if slots.receiver_count() > 0 {
-        slots.send_replace(scans.clone());
+        let scans_for_slots = scans.clone();
+        let cache_for_slots = Arc::clone(slot_cache);
+        if let Ok(slot_scans) = tokio::task::spawn_blocking(move || {
+            let local_rule_lanes = crate::task_slots::local_rule_lanes();
+            let mut cache = cache_for_slots
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            build_slot_scans(&scans_for_slots, local_rule_lanes, &mut cache)
+        })
+        .await
+        {
+            slots.send_replace(slot_scans);
+        }
     }
     let closed_days = config
         .as_ref()
         .map_or(0, |config| config.tasks.mirror_closed_days);
     let closed_cutoff_ms = (closed_days > 0)
         .then(|| crate::events::now_ms().saturating_sub(closed_days.saturating_mul(86_400_000)));
-    let mut newest: std::collections::HashMap<&str, &Arc<crate::tasks::TaskRecord>> =
-        std::collections::HashMap::new();
-    for (_, records) in &scans {
-        for record in records.iter() {
-            if record.is_cloud_authority() {
-                owns_cloud_row.insert(record.id.clone());
-            }
-            match newest.entry(record.id.as_str()) {
-                std::collections::hash_map::Entry::Occupied(mut held) => {
-                    if record.updated_at > held.get().updated_at {
-                        held.insert(record);
-                    }
-                }
-                std::collections::hash_map::Entry::Vacant(slot) => {
-                    slot.insert(record);
-                }
+    // project only the newest copy per id across lanes; cloud authority stays with the owning lane
+    let capacity = scans.iter().map(|(_, entries)| entries.len()).sum();
+    let mut newest = MirroredTasks::with_capacity(capacity);
+    for (_, entries) in &scans {
+        for entry in entries.iter() {
+            let (latest, owned) = newest.entry(entry.id()).or_insert((entry, false));
+            *owned |= entry.is_cloud_authority();
+            if entry.updated_at() > latest.updated_at() {
+                *latest = entry;
             }
         }
     }
     let mut ancestors = HashSet::new();
-    for record in newest
+    for entry in newest
         .values()
-        .copied()
-        .filter(|record| !record.status.is_terminal())
+        .map(|&(entry, _)| entry)
+        .filter(|entry| !entry.status().is_terminal())
     {
-        let mut parent = record.parent_id.as_deref();
+        let mut parent = entry.parent_id();
         while let Some(id) = parent.filter(|id| ancestors.insert(*id)) {
-            parent = newest
-                .get(id)
-                .copied()
-                .and_then(|record| record.parent_id.as_deref());
+            parent = newest.get(id).and_then(|&(entry, _)| entry.parent_id());
         }
     }
     let hot = launch_tasks(&newest);
     let mut counts = crate::sync::writer::TaskCounts::default();
-    for record in newest.values() {
+    for &(entry, _) in newest.values() {
+        let Some(record) = entry.as_full() else {
+            continue;
+        };
         match record.status {
             crate::tasks::TaskStatus::Open => counts.open += 1,
             crate::tasks::TaskStatus::InProgress => counts.in_progress += 1,
@@ -640,38 +779,41 @@ async fn mirror_tasks_to_sync(
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(counts);
     // keep closed ancestors while open children need their titles
     if let Some(cutoff) = closed_cutoff_ms {
-        newest.retain(|id, record| {
-            !record.status.is_terminal() || record.updated_at >= cutoff || ancestors.contains(id)
+        newest.retain(|id, (entry, _)| {
+            !entry.status().is_terminal() || entry.updated_at() >= cutoff || ancestors.contains(id)
         });
     }
     let task_cloud_authority = state.sync_writer.task_cloud_authority();
+    let mut keep = Vec::with_capacity(newest.len());
+    let mut cloud_keep = Vec::with_capacity(newest.len());
     let mut pending = Vec::new();
     {
         let projected = state.task_projection_fingerprints.lock().await;
-        for record in newest.values() {
-            keep.push(record.id.clone());
-            let owned = owns_cloud_row.contains(&record.id);
+        for &(entry, owned) in newest.values() {
+            keep.push(entry.id().to_string());
             if owned {
-                cloud_keep.push(record.id.clone());
+                cloud_keep.push(entry.id().to_string());
             }
             let authoritative = owned && task_cloud_authority;
             let flags = crate::sync::writer::TaskListFlags {
-                active_ancestor: ancestors.contains(record.id.as_str()),
-                hot: hot.contains(record.id.as_str()),
+                active_ancestor: ancestors.contains(entry.id()),
+                hot: hot.contains(entry.id()),
             };
-            // parse cache preserves Arc pointer equality for unchanged task files
-            if projected.get(&record.id).is_some_and(|held| {
-                Arc::ptr_eq(&held.record, record)
+            if projected.get(entry.id()).is_some_and(|held| {
+                held.key.matches_entry(entry)
                     && held.authoritative == authoritative
                     && held.flags == flags
             }) {
                 continue;
             }
-            pending.push((*record, authoritative, flags));
+            pending.push((entry, authoritative, flags));
         }
     }
-    for (record, authoritative, flags) in pending {
-        let fingerprint = serde_json::to_vec(&**record).ok().map(|encoded| {
+    for (entry, authoritative, flags) in pending {
+        let Ok(record) = entry.materialize() else {
+            continue;
+        };
+        let fingerprint = serde_json::to_vec(&*record).ok().map(|encoded| {
             use std::hash::{Hash, Hasher};
             let mut hasher = std::collections::hash_map::DefaultHasher::new();
             encoded.hash(&mut hasher);
@@ -684,7 +826,7 @@ async fn mirror_tasks_to_sync(
             state
                 .sync_writer
                 .write_task_upsert_with_authority(
-                    record,
+                    &record,
                     Some(&self_machine),
                     authoritative,
                     Some(flags),
@@ -693,7 +835,7 @@ async fn mirror_tasks_to_sync(
             continue;
         };
         let projection = TaskProjection {
-            record: Arc::clone(record),
+            key: ProjectedTaskKey::from_entry(entry),
             authoritative,
             flags,
             fingerprint,
@@ -710,7 +852,7 @@ async fn mirror_tasks_to_sync(
         if state
             .sync_writer
             .write_task_upsert_with_authority(
-                record,
+                &record,
                 Some(&self_machine),
                 authoritative,
                 Some(flags),
@@ -725,12 +867,11 @@ async fn mirror_tasks_to_sync(
         }
     }
     if scan_complete {
-        let retained: HashSet<_> = keep.iter().collect();
         state
             .task_projection_fingerprints
             .lock()
             .await
-            .retain(|id, _| retained.contains(id));
+            .retain(|id, _| newest.contains_key(id.as_str()));
         state
             .sync_writer
             .write_tasks_prune(&keep, &cloud_keep)
@@ -1238,23 +1379,21 @@ fn owner_waiting(record: &crate::tasks::TaskRecord) -> bool {
     })
 }
 
+type MirroredTasks<'a> = HashMap<&'a str, (&'a crate::tasks::MirrorEntry, bool)>;
+
 /// active tasks shown before any list is opened (in-motion work, two-level slot children, and ancestors)
-fn launch_tasks<'a>(
-    newest: &HashMap<&'a str, &'a Arc<crate::tasks::TaskRecord>>,
-) -> HashSet<&'a str> {
-    let parent_of = |id: &str| {
-        newest
-            .get(id)
-            .and_then(|record| record.parent_id.as_deref())
-    };
+fn launch_tasks<'a>(newest: &MirroredTasks<'a>) -> HashSet<&'a str> {
+    let parent_of = |id: &str| newest.get(id).and_then(|&(entry, _)| entry.parent_id());
     let lanes: HashSet<&str> = newest
         .values()
+        .filter_map(|&(entry, _)| entry.as_full())
         .filter(|record| !record.status.is_terminal() && record.slot_rule().is_some())
         .map(|record| record.id.as_str())
         .collect();
     let mut hot = HashSet::new();
     for record in newest
         .values()
+        .filter_map(|&(entry, _)| entry.as_full())
         .filter(|record| !record.status.is_terminal())
     {
         let parent = record.parent_id.as_deref();
@@ -1337,6 +1476,8 @@ pub(super) struct TasksListQuery {
     pub(super) assignee: Option<String>,
     /// JSON array of labels; every label must match.
     pub(super) labels: Option<String>,
+    /// Words the id, title and body must all hold between them; set `bodies` too.
+    pub(super) search: Option<String>,
     #[serde(default)]
     pub(super) all_projects: bool,
     #[serde(default)]
@@ -1348,6 +1489,8 @@ pub(super) struct TasksListQuery {
     /// Include each task's field_marks; left out of listings by default.
     #[serde(default)]
     field_marks: bool,
+    /// Return only this many rows, first in list order; needs `cwd` and no `title` or `open`.
+    limit: Option<usize>,
     /// Count other project lanes only for an empty text listing.
     #[serde(default)]
     pub(super) other_project_count: bool,
@@ -1416,6 +1559,9 @@ pub(super) async fn tasks_list_handler(
                 .id
                 .clone()
                 .map(|id| std::sync::Arc::new(std::collections::BTreeSet::from([id]))),
+            words: crate::tasks::TaskFilter::search_words(
+                query.search.as_deref().unwrap_or_default(),
+            ),
             ..crate::tasks::TaskFilter::everything()
         };
         let response = tokio::task::spawn_blocking(move || -> anyhow::Result<serde_json::Value> {
@@ -1424,6 +1570,7 @@ pub(super) async fn tasks_list_handler(
                 query.all_projects,
                 query.global,
                 filter.clone(),
+                query.limit.filter(|_| query.title.is_none() && !query.open),
             )?;
             listing.tasks.retain(|task| {
                 query.id.as_deref().is_none_or(|id| task.id == id)
@@ -1434,6 +1581,7 @@ pub(super) async fn tasks_list_handler(
                     && !(query.open && task.status.is_terminal())
             });
             let other_project_count = if query.other_project_count
+                && filter.words.is_empty()
                 && listing.tasks.is_empty()
                 && (query.global || !query.all_projects)
             {
@@ -1499,9 +1647,7 @@ pub(super) async fn tasks_list_handler(
                     .is_none_or(|label| task.labels.iter().any(|l| l == label))
                 && !(query.open && task.status.is_terminal())
         });
-        all.sort_by(|a: &crate::tasks::TaskRecord, b| {
-            b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id))
-        });
+        all.sort_by(crate::tasks::TaskRecord::cmp_newest_first);
         all
     })
     .await
@@ -2430,4 +2576,116 @@ fn require_task_store(
         crate::authorization::Action::TaskWrite,
         &crate::authorization::Resource::machine(state.machine_id.as_ref()),
     )
+}
+
+#[cfg(test)]
+mod slot_snapshot_cache_tests {
+    use super::*;
+
+    fn write_task_file(dir: &std::path::Path, id: &str, yaml: &str) {
+        std::fs::write(dir.join(format!("{id}.md")), format!("---\n{yaml}\n---\n")).unwrap();
+    }
+
+    #[test]
+    fn slot_snapshot_cache_skips_unrelated_closed_children_and_reuses_unchanged_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        // open epic with an unrelated closed child (must never be materialized)
+        write_task_file(root, "t-epic", "id: t-epic\ntitle: Epic\nstatus: open");
+        write_task_file(
+            root,
+            "t-epic-closed",
+            "id: t-epic-closed\ntitle: Closed epic child\nstatus: done\nparent_id: t-epic",
+        );
+
+        // closed ancestor chain above a slot lane (must be materialized for placement inheritance)
+        write_task_file(
+            root,
+            "t-grandparent",
+            "id: t-grandparent\ntitle: Grandparent\nstatus: done",
+        );
+        write_task_file(
+            root,
+            "t-parent",
+            "id: t-parent\ntitle: Parent\nstatus: done\nparent_id: t-grandparent",
+        );
+
+        // open slot lane with a closed past series (skip) and an open series with a closed piece (keep)
+        write_task_file(
+            root,
+            "t-lane",
+            "id: t-lane\ntitle: Lane\nstatus: open\nparent_id: t-parent\nextra:\n  slots:\n    lead: lead\n    limit: 1\n    group: g\n    effort: standard",
+        );
+        write_task_file(
+            root,
+            "t-closed-series",
+            "id: t-closed-series\ntitle: Past series\nstatus: done\nparent_id: t-lane",
+        );
+        write_task_file(
+            root,
+            "t-blocker",
+            "id: t-blocker\ntitle: Done blocker\nstatus: done",
+        );
+        write_task_file(
+            root,
+            "t-open-series",
+            "id: t-open-series\ntitle: Active series\nstatus: open\nparent_id: t-lane\nfield_marks:\n  'blocker_added:t-blocker': 1",
+        );
+        write_task_file(
+            root,
+            "t-done-piece",
+            "id: t-done-piece\ntitle: Done piece\nstatus: done\nparent_id: t-open-series",
+        );
+
+        let entries = crate::tasks::scan_and_release_dead_claims_entries(
+            root,
+            None,
+            &|_| crate::tasks::HolderLiveness::Live,
+            None,
+            &|_| false,
+        );
+        let scans = vec![(root.to_path_buf(), Arc::clone(&entries))];
+        let mut cache = SlotSnapshotCache::default();
+        let first = build_slot_scans(&scans, std::collections::BTreeSet::new(), &mut cache);
+        let ids: std::collections::BTreeSet<&str> =
+            first[0].1.iter().map(|t| t.id.as_str()).collect();
+
+        assert!(ids.contains("t-epic"));
+        assert!(ids.contains("t-lane"));
+        assert!(ids.contains("t-open-series"));
+        assert!(ids.contains("t-grandparent"));
+        assert!(ids.contains("t-parent"));
+        assert!(ids.contains("t-blocker"));
+        assert!(ids.contains("t-done-piece"));
+        assert!(!ids.contains("t-epic-closed"));
+        assert!(!ids.contains("t-closed-series"));
+
+        // unchanged scan Arc hits the O(1) pointer fast path
+        let second = build_slot_scans(&scans, std::collections::BTreeSet::new(), &mut cache);
+        assert!(Arc::ptr_eq(&first[0].1, &second[0].1));
+
+        // delete the closed piece file from disk and rebuild with a fresh Vec Arc:
+        // cached fingerprint must reuse the Arc<TaskRecord> without re-reading disk.
+        let piece_before = first[0]
+            .1
+            .iter()
+            .find(|t| t.id == "t-done-piece")
+            .cloned()
+            .unwrap();
+        std::fs::remove_file(root.join("t-done-piece.md")).unwrap();
+        let fresh_entries = Arc::new((*entries).clone());
+        let third = build_slot_scans(
+            &[(root.to_path_buf(), fresh_entries)],
+            std::collections::BTreeSet::new(),
+            &mut cache,
+        );
+        let piece_after = third[0]
+            .1
+            .iter()
+            .find(|t| t.id == "t-done-piece")
+            .cloned()
+            .unwrap();
+        assert!(Arc::ptr_eq(&piece_before, &piece_after));
+    }
 }

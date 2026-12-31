@@ -3,6 +3,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useState, type 
 import { useSafeAreaInsets, style } from 'one'
 import * as UI from 'one/ui'
 import { inferLanguageFromPath } from 'one/code'
+import { DIFF_THEME } from '~/interface/tm/diffTheme'
 import { Download } from '~/interface/icons/lucide'
 import type { ShareItem } from '~/features/tm/types'
 import type { InboxItemRow, MachineRow } from '~/features/tm/zeroSchema'
@@ -16,6 +17,7 @@ import { downloadOrShareItem } from '~/features/share/shareDownload'
 import { useMentionMarkdown } from './MentionText'
 import { markdownToPlainText } from './markdownText'
 import { MarkdownPreview } from './MarkdownPreview'
+import { withDocumentImages } from './shareUrls'
 import { ShareFormProvider, useShareForm } from './interactiveMarkdown/ShareFormContext'
 import { ShareSubmitFooter } from './interactiveMarkdown/ShareSubmitFooter'
 import { shareContentDigest } from './interactiveMarkdown/digest'
@@ -76,9 +78,6 @@ const shareDiffMetadata = style(textSize[2], {
   fontFamily: 'var(--f-family-mono)',
   color: 'var(--color10)',
   backgroundColor: 'var(--color2)',
-  borderColor: 'var(--color4)',
-  borderWidth: 1,
-  borderStyle: 'solid',
   borderRadius: 10,
   padding: 12,
   whiteSpace: 'pre-wrap',
@@ -408,7 +407,7 @@ export const ShareFileViewer = memo(function ShareFileViewer({
   contentBottomInset?: number
   onScrollOffsetChange?: (offset: number) => void
   bg?: string
-  onChromeChange?: (chrome: ShareFileChrome) => void
+  onChromeChange?: (chrome: ShareFileChrome | undefined) => void
   videoPlaybackRef?: Ref<VideoPlaybackHandle>
   videoCover?: boolean
   isOffline?: boolean
@@ -468,10 +467,17 @@ export const ShareFileViewer = memo(function ShareFileViewer({
     [text, isMarkdown, item.title, onChromeChange],
   )
   const title = heading?.title
+  const chrome = useMemo(
+    () => title === undefined && content === undefined ? undefined : { title, copyText: content },
+    [content, title],
+  )
   useLayoutEffect(() => {
-    onChromeChange?.({ title, copyText: content })
-  }, [content, onChromeChange, title])
-  const markdown = useMentionMarkdown(isMarkdown ? heading?.body ?? text ?? '' : '')
+    onChromeChange?.(chrome)
+  }, [chrome, onChromeChange])
+  const mentioned = useMentionMarkdown(isMarkdown ? heading?.body ?? text ?? '' : '')
+  // sharing a single document captures its pictures. a folder's document names files beside it.
+  const imageBase = item.sourceShareId ? viewUrl : undefined
+  const markdown = useMemo(() => withDocumentImages(mentioned, imageBase), [mentioned, imageBase])
   const hasInteractiveMarkdown =
     isMarkdown && !!content && INTERACTIVE_MARKDOWN_TAG_RE.test(content)
   // an image opens into the conversation's whole image set, at itself. resolved
@@ -815,7 +821,7 @@ const ShareDiffBlock = memo(function ShareDiffBlock({
                 language={inferLanguageFromPath(section.path || fileName)}
                 layout="auto"
                 showLineNumbers
-                theme={scheme}
+                theme={DIFF_THEME[scheme]}
               />
             ))
           ) : (

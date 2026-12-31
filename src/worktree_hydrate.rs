@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
 
 pub(crate) const LOCKFILE_NAMES: &[&str] = &[
     "bun.lock",
@@ -39,6 +40,29 @@ struct HydrationCounts {
     comparison_files: u64,
     comparison_bytes: u64,
     comparison_us: u64,
+}
+
+#[cfg(target_os = "macos")]
+impl HydrationCounts {
+    fn merge(&mut self, other: Self) {
+        self.discovered = self.discovered.saturating_add(other.discovered);
+        self.ignored = self.ignored.saturating_add(other.ignored);
+        self.entries = self.entries.saturating_add(other.entries);
+        self.file_bytes = self.file_bytes.saturating_add(other.file_bytes);
+        self.disk_checks = self.disk_checks.saturating_add(other.disk_checks);
+        self.copy_stat_ns = self.copy_stat_ns.saturating_add(other.copy_stat_ns);
+        self.disk_resolve_ns = self.disk_resolve_ns.saturating_add(other.disk_resolve_ns);
+        self.disk_check_ns = self.disk_check_ns.saturating_add(other.disk_check_ns);
+        self.file_clone_ns = self.file_clone_ns.saturating_add(other.file_clone_ns);
+        self.file_copy_ns = self.file_copy_ns.saturating_add(other.file_copy_ns);
+        self.directory_metadata_ns = self
+            .directory_metadata_ns
+            .saturating_add(other.directory_metadata_ns);
+        self.comparison_pairs = self.comparison_pairs.saturating_add(other.comparison_pairs);
+        self.comparison_files = self.comparison_files.saturating_add(other.comparison_files);
+        self.comparison_bytes = self.comparison_bytes.saturating_add(other.comparison_bytes);
+        self.comparison_us = self.comparison_us.saturating_add(other.comparison_us);
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -344,6 +368,200 @@ pub(crate) enum HydrationPhase {
     Remaining,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CachedTreeEstimate {
+    tree_oid: String,
+    block: u64,
+    tracked_bytes: u64,
+    has_include: bool,
+}
+
+fn tree_estimate_cache_path(repo: &Path, timeout: Duration) -> Option<PathBuf> {
+    let mut command = tm_machine::git::command("git");
+    command
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("-C")
+        .arg(repo)
+        .args(["rev-parse", "--git-common-dir"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let common = crate::session_resources::run_command_with_timeout(command, timeout)
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            let p = PathBuf::from(s);
+            if p.is_absolute() { p } else { repo.join(p) }
+        })
+        .unwrap_or_else(|| repo.to_path_buf());
+    let canonical = fs::canonicalize(&common).unwrap_or(common);
+    let key = crate::federation::sha256_hex(canonical.as_os_str().as_bytes());
+    let dir = crate::paths::state_dir().ok()?.join("worktree-size-cache");
+    Some(dir.join(format!("{key}.json")))
+}
+
+fn resolve_local_tree_oid(repo: &Path, base: &str, timeout: Duration) -> Option<String> {
+    let mut command = tm_machine::git::command("git");
+    command
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("{base}^{{tree}}"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let out = crate::session_resources::run_command_with_timeout(command, timeout).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let oid = String::from_utf8(out.stdout).ok()?.trim().to_string();
+    (matches!(oid.len(), 40 | 64) && oid.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then_some(oid)
+}
+
+fn is_blob_mode(mode: &str) -> bool {
+    matches!(mode, "100644" | "100755" | "120000")
+}
+
+/// update a cached tree-size estimate via `diff-tree` + `cat-file --batch-check` on only the
+/// changed blobs so worktree creation avoids reading all 70k+ blob sizes with `ls-tree -r -t -l`.
+fn incremental_tree_estimate(
+    repo: &Path,
+    cached: &CachedTreeEstimate,
+    target_tree: &str,
+    block: u64,
+    timeout: Duration,
+) -> Option<(u64, bool)> {
+    use std::io::Seek;
+
+    let mut diff_cmd = tm_machine::git::command("git");
+    diff_cmd
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "diff-tree",
+            "-r",
+            "-t",
+            "--raw",
+            "--no-renames",
+            "-z",
+            &cached.tree_oid,
+            target_tree,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let diff = crate::session_resources::run_command_with_timeout(diff_cmd, timeout).ok()?;
+    if !diff.status.success() {
+        return None;
+    }
+
+    struct DiffEntry<'a> {
+        old_mode: &'a str,
+        new_mode: &'a str,
+        old_oid: &'a str,
+        new_oid: &'a str,
+        path: &'a [u8],
+    }
+
+    let mut tokens = diff
+        .stdout
+        .split(|byte| *byte == 0)
+        .filter(|t| !t.is_empty());
+    let mut entries = Vec::new();
+    let mut needed_oids = BTreeSet::<&str>::new();
+    while let Some(meta_bytes) = tokens.next() {
+        let path = tokens.next()?;
+        let meta = std::str::from_utf8(meta_bytes).ok()?.strip_prefix(':')?;
+        let mut fields = meta.split_ascii_whitespace();
+        let old_mode = fields.next()?;
+        let new_mode = fields.next()?;
+        let old_oid = fields.next()?;
+        let new_oid = fields.next()?;
+        let _status = fields.next()?;
+        if is_blob_mode(old_mode) {
+            needed_oids.insert(old_oid);
+        }
+        if is_blob_mode(new_mode) {
+            needed_oids.insert(new_oid);
+        }
+        entries.push(DiffEntry {
+            old_mode,
+            new_mode,
+            old_oid,
+            new_oid,
+            path,
+        });
+    }
+    if needed_oids.len() > 10_000 {
+        return None;
+    }
+
+    let mut sizes = HashMap::<String, u64>::with_capacity(needed_oids.len());
+    if !needed_oids.is_empty() {
+        let mut input = tempfile::tempfile().ok()?;
+        let ordered: Vec<&str> = needed_oids.into_iter().collect();
+        for oid in &ordered {
+            writeln!(input, "{oid}").ok()?;
+        }
+        input.rewind().ok()?;
+        let mut cat_cmd = tm_machine::git::command("git");
+        cat_cmd
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .env("GIT_OPTIONAL_LOCKS", "0")
+            .arg("-C")
+            .arg(repo)
+            .args(["cat-file", "--batch-check=%(objectsize)"])
+            .stdin(Stdio::from(input))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let cat = crate::session_resources::run_command_with_timeout(cat_cmd, timeout).ok()?;
+        if !cat.status.success() {
+            return None;
+        }
+        let stdout = std::str::from_utf8(&cat.stdout).ok()?;
+        let mut lines = stdout.lines();
+        for oid in &ordered {
+            let size: u64 = lines.next()?.trim().parse().ok()?;
+            sizes.insert((*oid).to_string(), size);
+        }
+    }
+
+    let allocated = |size: u64| size.div_ceil(block).saturating_mul(block) as i128;
+    let mut bytes = cached.tracked_bytes as i128;
+    let mut has_include = cached.has_include;
+    for entry in entries {
+        if entry.old_mode != "000000" {
+            bytes -= block as i128;
+            if is_blob_mode(entry.old_mode) {
+                bytes -= allocated(*sizes.get(entry.old_oid)?);
+            }
+        }
+        if entry.new_mode != "000000" {
+            bytes += block as i128;
+            if is_blob_mode(entry.new_mode) {
+                bytes += allocated(*sizes.get(entry.new_oid)?);
+            }
+        }
+        if entry.path == b".worktreeinclude" {
+            has_include = entry.new_mode != "000000";
+        }
+    }
+    Some((bytes.max(block as i128) as u64, has_include))
+}
+
 /// estimates peak writes before publishing: tracked blobs are already written by git; same-volume hydration shares their data blocks but allocates metadata per cloned entry. setup commands and concurrent writers stay subject to the runtime floor checks.
 pub(crate) fn estimate_creation_bytes(
     repo: &Path,
@@ -358,30 +576,72 @@ pub(crate) fn estimate_creation_bytes(
         .context("find worktree destination for size estimate")?;
     let block = fs::metadata(existing)?.blksize().max(1);
     let allocated = |size: u64| size.div_ceil(block).saturating_mul(block);
-    let tree = sized_tree_listing(
-        repo,
-        &["ls-tree", "-r", "-t", "-l", "-z", base],
-        crate::git_operations::git_budget(),
-    )
-    .context("cannot estimate worktree checkout")?;
-    let mut bytes = allocated(tree.len() as u64).saturating_add(block);
-    let mut has_include = false;
-    for row in tree.split(|byte| *byte == 0).filter(|row| !row.is_empty()) {
-        let tab = row
-            .iter()
-            .position(|byte| *byte == b'\t')
-            .context("invalid git tree entry")?;
-        let header = std::str::from_utf8(&row[..tab])?;
-        let size = header
-            .split_whitespace()
-            .nth(3)
-            .context("missing git tree size")?;
-        bytes = bytes.saturating_add(block);
-        if size != "-" {
-            bytes = bytes.saturating_add(allocated(size.parse()?));
+    let budget = crate::git_operations::git_budget();
+    let cache_path = tree_estimate_cache_path(repo, budget);
+    let tree_oid = resolve_local_tree_oid(repo, base, budget);
+    let cached = cache_path
+        .as_ref()
+        .and_then(|path| fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice::<CachedTreeEstimate>(&bytes).ok());
+
+    let (mut bytes, has_include) = if let (Some(oid), Some(hit)) = (&tree_oid, &cached)
+        && hit.block == block
+        && hit.tree_oid == *oid
+    {
+        (hit.tracked_bytes, hit.has_include)
+    } else if let (Some(oid), Some(hit)) = (&tree_oid, &cached)
+        && hit.block == block
+        && let Some((updated, inc)) = incremental_tree_estimate(repo, hit, oid, block, budget)
+    {
+        if let Some(path) = &cache_path {
+            let _ = crate::paths::atomic_write_json_private(
+                path,
+                &CachedTreeEstimate {
+                    tree_oid: oid.clone(),
+                    block,
+                    tracked_bytes: updated,
+                    has_include: inc,
+                },
+            );
         }
-        has_include |= &row[tab + 1..] == b".worktreeinclude";
-    }
+        (updated, inc)
+    } else {
+        let tree = sized_tree_listing(repo, &["ls-tree", "-r", "-t", "-l", "-z", base], budget)
+            .context("cannot estimate worktree checkout")?;
+        let mut tracked_bytes = allocated(tree.len() as u64).saturating_add(block);
+        let mut inc = false;
+        for row in tree.split(|byte| *byte == 0).filter(|row| !row.is_empty()) {
+            let tab = row
+                .iter()
+                .position(|byte| *byte == b'\t')
+                .context("invalid git tree entry")?;
+            let header = std::str::from_utf8(&row[..tab])?;
+            let size = header
+                .split_whitespace()
+                .nth(3)
+                .context("missing git tree size")?;
+            tracked_bytes = tracked_bytes.saturating_add(block);
+            if size != "-" {
+                tracked_bytes = tracked_bytes.saturating_add(allocated(size.parse()?));
+            }
+            inc |= &row[tab + 1..] == b".worktreeinclude";
+        }
+        if let (Some(path), Some(oid)) = (
+            &cache_path,
+            tree_oid.or_else(|| resolve_local_tree_oid(repo, base, budget)),
+        ) {
+            let _ = crate::paths::atomic_write_json_private(
+                path,
+                &CachedTreeEstimate {
+                    tree_oid: oid,
+                    block,
+                    tracked_bytes,
+                    has_include: inc,
+                },
+            );
+        }
+        (tracked_bytes, inc)
+    };
     if no_hydrate || !has_include {
         return Ok(bytes);
     }
@@ -594,9 +854,42 @@ fn hydrate_selected(
     // staging dirs drop before this guard, so the close runs after their fds are shut.
     let _release_handles = HydrationHandleGuard { root: target };
     let mut report = HydrateReport::default();
-    if share_tracked && same_volume(donor, target) {
-        share_tracked_files(donor, target, &mut report);
-    }
+    let sharing =
+        share_tracked && same_volume(donor, target) && exclude_hydration_staging(target).is_ok();
+    std::thread::scope(|scope| {
+        let mut refresh = None;
+        if sharing {
+            let configured = crate::config_engine::worktree_setting(|cfg| cfg.share_budget_secs);
+            let budget = Duration::from_secs(configured.map_or(20, |secs| u64::from(secs.get())));
+            let deadline = Instant::now() + budget;
+            share_tracked_files(donor, target, &mut report, deadline);
+            // only tracked stat data changes. refresh it alongside ignored paths, joining before setup sees the tree.
+            if !report.shared_tracked.is_empty() {
+                refresh = std::thread::Builder::new()
+                    .spawn_scoped(scope, move || {
+                        if let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
+                            let _ = crate::git_operations::run_git_with_timeout(
+                                target,
+                                &["update-index", "-q", "--refresh"],
+                                remaining,
+                            );
+                        }
+                    })
+                    .ok();
+            }
+        }
+        hydrate_included(donor, target, phase, report, sharing, refresh)
+    })
+}
+
+fn hydrate_included(
+    donor: &Path,
+    target: &Path,
+    phase: HydrationPhase,
+    mut report: HydrateReport,
+    staging_excluded: bool,
+    refresh: Option<std::thread::ScopedJoinHandle<'_, ()>>,
+) -> Result<HydrateReport> {
     let include_path = target.join(".worktreeinclude");
     let Ok(text) = fs::read_to_string(&include_path) else {
         return Ok(report);
@@ -619,7 +912,9 @@ fn hydrate_selected(
             });
         }
     };
-    exclude_hydration_staging(target)?;
+    if !staging_excluded {
+        exclude_hydration_staging(target)?;
+    }
     let declared_roots = phase != HydrationPhase::Remaining;
     report.deferred = phase == HydrationPhase::Creation
         && patterns
@@ -677,6 +972,10 @@ fn hydrate_selected(
     }
     // resolve source identity before copying dependencies: an unreadable head found later wastes earlier copies.
     let same_source = if selected.iter().any(|(_, required)| *required) {
+        // git diff would otherwise rehash all shared files again against the old index.
+        if let Some(refresh) = refresh {
+            let _ = refresh.join();
+        }
         source_trees_match(donor, target)?
     } else {
         true
@@ -933,6 +1232,28 @@ fn choose_bun_cache<'a>(
         .map(|(path, _)| *path)
 }
 
+/// resolves the builder root for `heavy_data_dir`: avoids doubling `builders/builders` when `heavy` is already a `builders` subdirectory on its volume, while still appending `builders` if `heavy` itself is a filesystem mount root.
+fn builder_root_for_heavy(heavy: &Path) -> PathBuf {
+    if heavy.file_name() == Some(std::ffi::OsStr::new("builders")) {
+        match fs::canonicalize(heavy) {
+            Ok(real) => {
+                if let Some(parent) = real.parent()
+                    && let (Ok(real_dev), Ok(parent_dev)) =
+                        (dev_for_path(&real), dev_for_path(parent))
+                    && real_dev == parent_dev
+                {
+                    return heavy.to_path_buf();
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return heavy.to_path_buf();
+            }
+            Err(_) => {}
+        }
+    }
+    heavy.join("builders")
+}
+
 /// a cache on another volume makes `bun install` copy every file. prefer the heavy-data cache, then one beside the worktree root, then one beside the git common dir; override a cross-volume cache when any shares the worktree's volume.
 pub(crate) fn same_volume_bun_cache(target: &Path) -> Option<PathBuf> {
     let tree_dev = dev_for_path(target).ok()?;
@@ -948,9 +1269,12 @@ pub(crate) fn same_volume_bun_cache(target: &Path) -> Option<PathBuf> {
     let mut owned = Vec::new();
     if let Some(policy) = &policy {
         if let Some(heavy) = &policy.heavy_data_dir {
-            owned.push(heavy.join("builders").join("bun-cache"));
+            owned.push(builder_root_for_heavy(heavy).join("bun-cache"));
         }
         if let Some(root) = &policy.worktree_root {
+            if let Some(parent) = root.parent() {
+                owned.push(builder_root_for_heavy(parent).join("bun-cache"));
+            }
             owned.push(root.join(".bun-cache"));
         }
     }
@@ -1556,16 +1880,20 @@ fn workspace_link_candidates(dir: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for entry in entries {
         let path = entry.path();
-        let is_real_dir = fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_dir());
-        if entry.file_name().to_string_lossy().starts_with('@') && is_real_dir {
+        if entry.file_type().is_ok_and(|kind| kind.is_symlink()) {
+            out.push(path);
+        } else if entry.file_name().as_bytes().starts_with(b"@")
+            && fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_dir())
+        {
             let Ok(scoped) = fs::read_dir(&path) else {
                 continue;
             };
-            let mut children: Vec<_> = scoped.filter_map(|child| child.ok()).collect();
+            let mut children: Vec<_> = scoped
+                .flatten()
+                .filter(|child| child.file_type().is_ok_and(|kind| kind.is_symlink()))
+                .collect();
             children.sort_by_key(|child| child.file_name());
             out.extend(children.into_iter().map(|child| child.path()));
-        } else {
-            out.push(path);
         }
     }
     out
@@ -1578,9 +1906,6 @@ fn prune_stale_link(
     display: &str,
     report: &mut HydrateReport,
 ) {
-    if !fs::symlink_metadata(link).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        return;
-    }
     let Ok(raw) = fs::read_link(link) else {
         return;
     };
@@ -1594,9 +1919,17 @@ fn prune_stale_link(
         Err(error) if error.kind() == io::ErrorKind::NotFound => Some(Stale::Dead(format!(
             "dead link (target {raw} does not resolve)"
         ))),
-        Ok(resolved) if donor_root.is_some_and(|donor| resolved.starts_with(donor)) => Some(
-            Stale::Donor(format!("points into the donor checkout ({raw})"), resolved),
-        ),
+        Ok(resolved)
+            if donor_root.is_some_and(|donor| {
+                resolved.starts_with(donor)
+                    && !(tree.worktree.starts_with(donor) && resolved.starts_with(tree.worktree))
+            }) =>
+        {
+            Some(Stale::Donor(
+                format!("points into the donor checkout ({raw})"),
+                resolved,
+            ))
+        }
         Ok(_) => None,
         Err(_) => None,
     };
@@ -1746,10 +2079,9 @@ fn prune_shadowed_package(
     name: &Path,
     report: &mut HydrateReport,
 ) {
-    if let Some(version) = package_version(path)
-        && let Some((ancestor, ancestor_version)) = ancestor_package_version(tree, level, name)
-        && version == ancestor_version
+    if let Some((ancestor, version)) = ancestor_package_version(tree, level, name)
         && let Some(manifest) = package_manifest(path)
+        && manifest.get("version").and_then(|v| v.as_str()) == Some(version.as_str())
         && nested_copy_is_redundant(tree, path, &ancestor, &manifest)
     {
         let published = tree.published_path(path);
@@ -2198,6 +2530,107 @@ fn should_skip_node_modules_lockfile(relative: &str, donor: &Path, target: &Path
     Ok(lockfile_digest(donor, parent)? != lockfile_digest(target, parent)?)
 }
 
+fn is_bun_workspace_version_line(trimmed: &str) -> bool {
+    let Some(rest) = trimmed.strip_prefix("\"version\"") else {
+        return false;
+    };
+    let Some(rest) = rest.trim_start().strip_prefix(':') else {
+        return false;
+    };
+    let value = rest.trim();
+    let value = value.strip_suffix(',').unwrap_or(value).trim_end();
+    let Some(inner) = value.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return false;
+    };
+    // bun writes plain semver. keep escapes and multi-field lines verbatim.
+    !inner.contains(['"', '\\'])
+}
+
+// workspace release commits rewrite only `"version"` lines under `"workspaces"` in bun.lock,
+// leaving node_modules identical (workspaces are symlinked). Strip those depth-3 lines while
+// preserving `"packages"`, `"catalog"`, `"overrides"`, and depth-4 dependency entries.
+fn hash_bun_lockfile(hasher: &mut aws_lc_rs::digest::Context, buf: &[u8]) {
+    let Ok(text) = std::str::from_utf8(buf) else {
+        hasher.update(buf);
+        return;
+    };
+    let mut depth: usize = 0;
+    let mut in_workspaces = false;
+    let mut in_block_comment = false;
+    let mut remaining = buf;
+    for line in text.split_inclusive('\n') {
+        remaining = &remaining[line.len()..];
+        let trimmed = line.trim();
+        if in_workspaces
+            && depth == 3
+            && !in_block_comment
+            && is_bun_workspace_version_line(trimmed)
+        {
+            continue;
+        }
+        hasher.update(line.as_bytes());
+        let bytes = line.as_bytes();
+        let mut i = 0;
+        let mut in_string = false;
+        let mut escaped = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if in_block_comment {
+                if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                    in_block_comment = false;
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                continue;
+            }
+            if in_string {
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    in_string = false;
+                }
+                i += 1;
+                continue;
+            }
+            if b == b'/' && i + 1 < bytes.len() {
+                if bytes[i + 1] == b'/' {
+                    break;
+                }
+                if bytes[i + 1] == b'*' {
+                    in_block_comment = true;
+                    i += 2;
+                    continue;
+                }
+            }
+            match b {
+                b'"' => in_string = true,
+                b'{' | b'[' => {
+                    depth += 1;
+                    if b == b'{' && depth == 2 {
+                        in_workspaces = line[..i]
+                            .trim()
+                            .strip_prefix("\"workspaces\"")
+                            .is_some_and(|rest| rest.trim() == ":");
+                    }
+                }
+                b'}' | b']' => {
+                    depth = depth.saturating_sub(1);
+                    if in_workspaces && depth == 1 {
+                        // the entire closing line is already hashed, including any following key.
+                        hasher.update(remaining);
+                        return;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+}
+
 fn lockfile_digest(root: &Path, parent: &Path) -> Result<String> {
     let mut hasher = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
     // workspace installs inherit the nearest lockfile; an independent install with its own lockfile keeps that scope.
@@ -2217,7 +2650,11 @@ fn lockfile_digest(root: &Path, parent: &Path) -> Result<String> {
             let mut buf = Vec::new();
             file.read_to_end(&mut buf)
                 .with_context(|| format!("read lockfile {}", path.display()))?;
-            hasher.update(&buf);
+            if *name == "bun.lock" {
+                hash_bun_lockfile(&mut hasher, &buf);
+            } else {
+                hasher.update(&buf);
+            }
         }
         if found {
             break;
@@ -2356,9 +2793,6 @@ pub fn populate_install_cache(
     validate_input: impl Fn() -> Result<()>,
 ) -> Vec<String> {
     let mut warnings = Vec::new();
-    if relatives.is_empty() {
-        return warnings;
-    }
     let (root, repo_key) = match install_cache_scope(worktree) {
         Ok(Some(scope)) => scope,
         Ok(None) => return warnings,
@@ -2368,16 +2802,16 @@ pub fn populate_install_cache(
         }
     };
     for relative in relatives {
-        if let Err(error) = validate_input() {
-            warnings.push(format!("could not cache install: {error:#}"));
-            break;
-        }
         if !is_node_modules_dir(relative) {
             continue;
         }
         let src = worktree.join(relative);
         if !src.is_dir() {
             continue;
+        }
+        if let Err(error) = validate_input() {
+            warnings.push(format!("could not cache install: {error:#}"));
+            break;
         }
         let parent = Path::new(relative).parent().unwrap_or(Path::new(""));
         let digest = match lockfile_digest(worktree, parent) {
@@ -2629,9 +3063,6 @@ fn relativize_cached_install_links(cached: &Path, source: &Path) {
 }
 
 fn relativize_cached_link(link: &Path, source_root: &Path, entry_root: &Path) {
-    if !fs::symlink_metadata(link).is_ok_and(|meta| meta.file_type().is_symlink()) {
-        return;
-    }
     let Ok(raw) = fs::read_link(link) else {
         return;
     };
@@ -2759,36 +3190,28 @@ fn environment_copy_temp(dst: &Path) -> PathBuf {
 /// tracked files below this stay as git wrote them: clone, compare and rename cost more than the blocks they share. in a large checkout, files at or above it are 431 of 33k tracked files and 558 of 832 MiB.
 const SHARED_TRACKED_MIN_BYTES: u64 = 256 * 1024;
 
-const SHARE_STAGE: &str = ".tm-hydrate-share";
-
 /// replaces each large tracked file with a clone of the donor's file when byte-identical to what git wrote, so same-volume trees share blocks. the clone is compared after it is taken, so a racing donor edit leaves git's file in place. mode and mtime stay git's; any failure keeps git's file and never fails hydration. sharing is an optimization the launch waits on, so it stops at a time budget (each replace took over a second on a loaded external drive). files not reached keep git's copy.
-fn share_tracked_files(donor: &Path, target: &Path, report: &mut HydrateReport) {
-    // clones are staged in one hidden directory, never beside the tracked file: a status mid-pass lists no temp and no failure leaves one in a source directory.
-    if exclude_hydration_staging(target).is_err() {
+fn share_tracked_files(donor: &Path, target: &Path, report: &mut HydrateReport, deadline: Instant) {
+    let _timing = HydrationTrace::step("share_tracked", None);
+    let Ok(stage) = tempfile::Builder::new()
+        .prefix(".tm-hydrate-share-")
+        .tempdir_in(target)
+    else {
         return;
-    }
-    let stage = target.join(SHARE_STAGE);
-    let _ = fs::remove_dir_all(&stage);
-    if fs::create_dir(&stage).is_err() {
+    };
+    let Ok((disk, block)) = hydration_disk_guard(stage.path()) else {
         return;
-    }
-    share_tracked_into(donor, target, &stage, report);
-    let _ = fs::remove_dir_all(&stage);
-}
-
-fn share_tracked_into(donor: &Path, target: &Path, stage: &Path, report: &mut HydrateReport) {
-    let configured = crate::config_engine::worktree_setting(|cfg| cfg.share_budget_secs);
-    let budget = Duration::from_secs(configured.map_or(20, |secs| u64::from(secs.get())));
-    let deadline = Instant::now() + budget;
+    };
     let output = match crate::git_operations::run_git_with_timeout(
         target,
         &["ls-files", "-s", "-z"],
-        budget,
+        deadline.saturating_duration_since(Instant::now()),
     ) {
         Ok(output) if output.status.success() => output,
         _ => return,
     };
-    for entry in output.stdout.split(|byte| *byte == 0) {
+    let mut buffers = [vec![0_u8; 1 << 18], vec![0_u8; 1 << 18]];
+    for (index, entry) in output.stdout.split(|byte| *byte == 0).enumerate() {
         if std::time::Instant::now() >= deadline {
             report
                 .warnings
@@ -2817,7 +3240,21 @@ fn share_tracked_into(donor: &Path, target: &Path, stage: &Path, report: &mut Hy
         {
             continue;
         }
-        match share_tracked_file(&src, &dst, &dst_meta, stage) {
+        let temp = stage.path().join(index.to_string());
+        let shared = (|| -> Result<bool> {
+            cow_clone_guarded(&src, &temp, &disk, block, false)?;
+            if !files_identical(&temp, &dst, &mut buffers)? {
+                return Ok(false);
+            }
+            fs::set_permissions(&temp, dst_meta.permissions())?;
+            File::options()
+                .write(true)
+                .open(&temp)?
+                .set_times(fs::FileTimes::new().set_modified(dst_meta.modified()?))?;
+            fs::rename(&temp, &dst)?;
+            Ok(true)
+        })();
+        match shared {
             Ok(true) => {
                 report.shared_tracked_bytes += dst_meta.len();
                 report.shared_tracked.push(relative.to_string());
@@ -2828,53 +3265,13 @@ fn share_tracked_into(donor: &Path, target: &Path, stage: &Path, report: &mut Hy
                 .push(format!("kept git's copy of {relative}: {error:#}")),
         }
     }
-    if report.shared_tracked.is_empty() {
-        return;
-    }
-    // the clones carry new inodes and ctimes: refresh so git does not rehash them on every status. the optional refresh shares the copy budget.
-    if let Some(remaining) = deadline.checked_duration_since(Instant::now()) {
-        let _ = crate::git_operations::run_git_with_timeout(
-            target,
-            &["update-index", "-q", "--refresh"],
-            remaining,
-        );
-    }
 }
 
-fn share_tracked_file(
-    src: &Path,
-    dst: &Path,
-    dst_meta: &fs::Metadata,
-    stage: &Path,
-) -> Result<bool> {
-    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-    // the stage is this pass's own empty directory and a clone refuses an existing path, so nothing the project owns is replaced.
-    let temp = stage.join(NEXT_TEMP.fetch_add(1, Ordering::Relaxed).to_string());
-    let shared = (|| -> Result<bool> {
-        cow_clone(src, &temp, false)?;
-        if !files_identical(&temp, dst)? {
-            return Ok(false);
-        }
-        fs::set_permissions(&temp, dst_meta.permissions())?;
-        File::options()
-            .write(true)
-            .open(&temp)?
-            .set_times(fs::FileTimes::new().set_modified(dst_meta.modified()?))?;
-        fs::rename(&temp, dst)?;
-        Ok(true)
-    })();
-    if !matches!(shared, Ok(true)) {
-        let _ = fs::remove_file(&temp);
-    }
-    shared
-}
-
-fn files_identical(left: &Path, right: &Path) -> Result<bool> {
-    let mut left = io::BufReader::with_capacity(1 << 20, File::open(left)?);
-    let mut right = io::BufReader::with_capacity(1 << 20, File::open(right)?);
-    let (mut a, mut b) = (vec![0_u8; 1 << 16], vec![0_u8; 1 << 16]);
+fn files_identical(left: &Path, right: &Path, [a, b]: &mut [Vec<u8>; 2]) -> Result<bool> {
+    let mut left = File::open(left)?;
+    let mut right = File::open(right)?;
     loop {
-        let read = left.read(&mut a)?;
+        let read = left.read(a)?;
         if read == 0 {
             return Ok(right.read(&mut b[..1])? == 0);
         }
@@ -3263,6 +3660,41 @@ fn is_skipped_cache_entry(name: &str) -> bool {
     name == ".cache" || name.starts_with(".vite")
 }
 
+#[cfg(target_os = "macos")]
+const MACOS_PARALLEL_CLONE_MIN_CHILDREN: usize = 16;
+// apfs serializes clonefile catalog locks past 3 concurrent writers; 3 overlaps walks and clones (~2.4x faster) without kernel lock thrash.
+#[cfg(target_os = "macos")]
+const MACOS_PARALLEL_CLONE_WORKERS: usize = 3;
+
+#[cfg(target_os = "macos")]
+struct InFlightBytesGuard<'a> {
+    counter: Option<&'a AtomicU64>,
+    bytes: u64,
+}
+
+#[cfg(target_os = "macos")]
+impl<'a> InFlightBytesGuard<'a> {
+    fn acquire(counter: Option<&'a AtomicU64>, bytes: u64) -> (Self, u64) {
+        let total = if let Some(counter) = counter {
+            counter
+                .fetch_add(bytes, Ordering::AcqRel)
+                .saturating_add(bytes)
+        } else {
+            bytes
+        };
+        (Self { counter, bytes }, total)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for InFlightBytesGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(counter) = self.counter {
+            counter.fetch_sub(self.bytes, Ordering::AcqRel);
+        }
+    }
+}
+
 /// clones child by child, leaving build caches behind: a single directory clone would carry gigabytes of cache that diverges on first write.
 fn clone_node_modules_without_caches(
     src: &Path,
@@ -3287,30 +3719,86 @@ fn clone_node_modules_without_caches(
         .collect::<io::Result<Vec<_>>>()?;
     entries.sort_by_key(|entry| entry.file_name());
 
-    let mut is_same_volume = same_volume(src, dst);
-
+    let mut children = Vec::with_capacity(entries.len());
     for entry in entries {
         let name = entry.file_name();
         let name_str = name.to_string_lossy();
+        if name_str.starts_with(".tm-retired-") {
+            continue;
+        }
         if is_skipped_cache_entry(&name_str) {
             report.warnings.push(format!(
                 "skipped {relative}/{name_str}: build cache, rebuilt on demand"
             ));
             continue;
         }
-        let child_src = entry.path();
-        let child_dst = dst.join(&name);
-        let res = if is_same_volume {
-            match cow_clone(&child_src, &child_dst, true) {
+        children.push((entry.path(), dst.join(&name)));
+    }
+
+    let mut is_same_volume = same_volume(src, dst);
+
+    #[cfg(target_os = "macos")]
+    let remaining_for_copy: Option<Vec<usize>> =
+        if is_same_volume && children.len() > MACOS_PARALLEL_CLONE_MIN_CHILDREN {
+            let workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(1)
+                .min(MACOS_PARALLEL_CLONE_WORKERS)
+                .min(children.len() / 4)
+                .max(1);
+            if workers > 1 {
+                Some(clone_node_modules_children_parallel(
+                    &children, &disk, block, workers,
+                )?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+    #[cfg(target_os = "macos")]
+    if let Some(remaining) = remaining_for_copy {
+        for index in remaining {
+            let (child_src, child_dst) = &children[index];
+            if let Err(error) = recursive_copy_guarded(child_src, child_dst, &disk, block) {
+                return Err(error).with_context(|| {
+                    format!("clone {} -> {}", child_src.display(), child_dst.display())
+                });
+            }
+        }
+    } else {
+        clone_node_modules_children_sequential(&children, &disk, block, &mut is_same_volume)?;
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    clone_node_modules_children_sequential(&children, &disk, block, &mut is_same_volume)?;
+
+    // after the children, so a read-only source directory is writable while we fill it.
+    let _timing = HydrationOperation::start(|c| &mut c.directory_metadata_ns);
+    fs::set_permissions(dst, meta.permissions())
+        .with_context(|| format!("chmod {}", dst.display()))?;
+    Ok(())
+}
+
+fn clone_node_modules_children_sequential(
+    children: &[(PathBuf, PathBuf)],
+    disk: &crate::windows::WorktreeDiskGuard,
+    block: u64,
+    is_same_volume: &mut bool,
+) -> Result<()> {
+    for (child_src, child_dst) in children {
+        let res = if *is_same_volume {
+            match cow_clone_guarded(child_src, child_dst, disk, block, true) {
                 Ok(()) => Ok(()),
                 Err(err) if is_cross_device_error(&err) => {
-                    is_same_volume = false;
-                    recursive_copy(&child_src, &child_dst)
+                    *is_same_volume = false;
+                    recursive_copy_guarded(child_src, child_dst, disk, block)
                 }
                 Err(err) => Err(err),
             }
         } else {
-            recursive_copy(&child_src, &child_dst)
+            recursive_copy_guarded(child_src, child_dst, disk, block)
         };
         if let Err(error) = res {
             // the partial tree stays for the caller, which discards its staging in the background; removing it here would block setup.
@@ -3319,11 +3807,107 @@ fn clone_node_modules_without_caches(
             });
         }
     }
-    // after the children, so a read-only source directory is writable while we fill it.
-    let _timing = HydrationOperation::start(|c| &mut c.directory_metadata_ns);
-    fs::set_permissions(dst, meta.permissions())
-        .with_context(|| format!("chmod {}", dst.display()))?;
     Ok(())
+}
+
+// APFS clonefile serializes subtree metadata walks and kernel clones on a single thread; fanning out top-level node_modules children across bounded workers overlaps independent subtrees while accounting for combined in-flight headroom.
+#[cfg(target_os = "macos")]
+fn clone_node_modules_children_parallel(
+    children: &[(PathBuf, PathBuf)],
+    disk: &crate::windows::WorktreeDiskGuard,
+    block: u64,
+    workers: usize,
+) -> Result<Vec<usize>> {
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let cross_device = AtomicBool::new(false);
+    let in_flight = AtomicU64::new(0);
+    let first_error: Mutex<Option<(usize, anyhow::Error)>> = Mutex::new(None);
+    let deferred_copy: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    let parent_phase = HYDRATION_OBSERVATION.with(|slot| slot.get().map(|obs| obs.phase));
+
+    let worker_counts: Vec<Option<HydrationCounts>> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    if let Some(phase) = parent_phase {
+                        HYDRATION_OBSERVATION.with(|slot| {
+                            slot.set(Some(HydrationObservation {
+                                phase,
+                                counts: HydrationCounts::default(),
+                                reported_at: Instant::now(),
+                            }));
+                        });
+                    }
+                    loop {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        if index >= children.len() {
+                            break;
+                        }
+                        let (child_src, child_dst) = &children[index];
+                        match cow_clone_guarded_in_flight(
+                            child_src,
+                            child_dst,
+                            disk,
+                            block,
+                            true,
+                            Some(&in_flight),
+                        ) {
+                            Ok(()) => {}
+                            Err(err) if is_cross_device_error(&err) => {
+                                cross_device.store(true, Ordering::Release);
+                                stop.store(true, Ordering::Release);
+                                deferred_copy.lock().unwrap().push(index);
+                                break;
+                            }
+                            Err(err) => {
+                                stop.store(true, Ordering::Release);
+                                let err = err.context(format!(
+                                    "clone {} -> {}",
+                                    child_src.display(),
+                                    child_dst.display()
+                                ));
+                                let mut guard = first_error.lock().unwrap();
+                                if guard.as_ref().is_none_or(|(prev, _)| index < *prev) {
+                                    *guard = Some((index, err));
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    HYDRATION_OBSERVATION.with(|slot| slot.take().map(|obs| obs.counts))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|handle| handle.join().expect("hydration clone worker panicked"))
+            .collect()
+    });
+
+    for counts in worker_counts.into_iter().flatten() {
+        observe_hydration(|total| total.merge(counts));
+    }
+
+    if let Some((_, error)) = first_error.into_inner().unwrap() {
+        return Err(error);
+    }
+
+    if !cross_device.load(Ordering::Acquire) {
+        return Ok(Vec::new());
+    }
+
+    let mut remaining = deferred_copy.into_inner().unwrap();
+    let unstarted = next.load(Ordering::Acquire).min(children.len());
+    remaining.extend(unstarted..children.len());
+    remaining.sort_unstable();
+    remaining.dedup();
+    Ok(remaining)
 }
 
 fn cow_clone(src: &Path, dst: &Path, copy_if_unsupported: bool) -> Result<()> {
@@ -3338,21 +3922,22 @@ fn cow_clone_guarded(
     block: u64,
     copy_if_unsupported: bool,
 ) -> Result<()> {
-    #[cfg(not(target_os = "linux"))]
-    let _ = copy_if_unsupported;
-    let meta = hydration_source_metadata(src)?;
-    observe_hydration_entry(&meta);
-    check_hydration_allocation(disk, block)?;
-    if meta.file_type().is_symlink() {
-        let target = fs::read_link(src).with_context(|| format!("read link {}", src.display()))?;
-        std::os::unix::fs::symlink(&target, dst)?;
-        return Ok(());
+    #[cfg(target_os = "macos")]
+    {
+        cow_clone_guarded_in_flight(src, dst, disk, block, copy_if_unsupported, None)
     }
-    if meta.is_dir() {
-        #[cfg(target_os = "macos")]
-        return clone_directory_tree(src, dst, disk, block);
-        #[cfg(not(target_os = "macos"))]
-        {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let meta = hydration_source_metadata(src)?;
+        observe_hydration_entry(&meta);
+        check_hydration_allocation(disk, block)?;
+        if meta.file_type().is_symlink() {
+            let target =
+                fs::read_link(src).with_context(|| format!("read link {}", src.display()))?;
+            std::os::unix::fs::symlink(&target, dst)?;
+            return Ok(());
+        }
+        if meta.is_dir() {
             fs::create_dir(dst).with_context(|| format!("mkdir {}", dst.display()))?;
             for entry in fs::read_dir(src)? {
                 let entry = entry?;
@@ -3367,36 +3952,61 @@ fn cow_clone_guarded(
             finish_directory_clone(src, dst, &meta)?;
             return Ok(());
         }
+        if !meta.is_file() {
+            bail!("unsupported hydration source: {}", src.display());
+        }
+        #[cfg(target_os = "linux")]
+        {
+            match linux_clone(src, dst) {
+                Err(error)
+                    if copy_if_unsupported
+                        && error.downcast_ref::<io::Error>().is_some_and(|error| {
+                            matches!(
+                                error.raw_os_error(),
+                                Some(libc::EOPNOTSUPP) | Some(libc::ENOTTY)
+                            )
+                        }) =>
+                {
+                    // unsupported reflinks still need complete bytes: the copy path admits their full allocation and refuses changed donors.
+                    recursive_copy_guarded(src, dst, disk, block)
+                }
+                result => result,
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = copy_if_unsupported;
+            bail!("copy-on-write clone is not supported on this platform");
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn cow_clone_guarded_in_flight(
+    src: &Path,
+    dst: &Path,
+    disk: &crate::windows::WorktreeDiskGuard,
+    block: u64,
+    _copy_if_unsupported: bool,
+    in_flight: Option<&AtomicU64>,
+) -> Result<()> {
+    let meta = hydration_source_metadata(src)?;
+    observe_hydration_entry(&meta);
+    // the macOS subtree estimate includes the directory itself.
+    if meta.is_dir() {
+        return clone_directory_tree(src, dst, disk, block, in_flight);
+    }
+    let (_reservation, total_estimate) = InFlightBytesGuard::acquire(in_flight, block);
+    check_hydration_allocation(disk, total_estimate)?;
+    if meta.file_type().is_symlink() {
+        let target = fs::read_link(src).with_context(|| format!("read link {}", src.display()))?;
+        std::os::unix::fs::symlink(&target, dst)?;
+        return Ok(());
     }
     if !meta.is_file() {
         bail!("unsupported hydration source: {}", src.display());
     }
-    #[cfg(target_os = "macos")]
-    {
-        macos_clonefile(src, dst)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        match linux_clone(src, dst) {
-            Err(error)
-                if copy_if_unsupported
-                    && error.downcast_ref::<io::Error>().is_some_and(|error| {
-                        matches!(
-                            error.raw_os_error(),
-                            Some(libc::EOPNOTSUPP) | Some(libc::ENOTTY)
-                        )
-                    }) =>
-            {
-                // unsupported reflinks still need complete bytes: the copy path admits their full allocation and refuses changed donors.
-                recursive_copy_guarded(src, dst, disk, block)
-            }
-            result => result,
-        }
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        bail!("copy-on-write clone is not supported on this platform");
-    }
+    macos_clonefile(src, dst)
 }
 
 // linux has no directory reflink, so the traversal restores permissions and times a recursive clone would carry.
@@ -3440,6 +4050,7 @@ fn clone_directory_tree(
     dst: &Path,
     disk: &crate::windows::WorktreeDiskGuard,
     block: u64,
+    in_flight: Option<&AtomicU64>,
 ) -> Result<()> {
     let mut entries = 1u64;
     let mut pending = vec![src.to_path_buf()];
@@ -3461,7 +4072,9 @@ fn clone_directory_tree(
             entries += 1;
         }
     }
-    check_hydration_allocation(disk, block.saturating_mul(entries))?;
+    let estimate = block.saturating_mul(entries);
+    let (_reservation, total_estimate) = InFlightBytesGuard::acquire(in_flight, estimate);
+    check_hydration_allocation(disk, total_estimate)?;
     macos_clonefile_tree(src, dst)?;
     observe_hydration(|counts| counts.disk_checks += 1);
     let _timing = HydrationOperation::start(|c| &mut c.disk_check_ns);
@@ -4181,7 +4794,7 @@ mod tests {
         fs::create_dir(nm.join("@scope/real-package")).unwrap();
         symlink("missing", nm.join("@scope/real-package/nested-dead")).unwrap();
 
-        let target = root.path().join("target");
+        let target = donor.join("target");
         add_worktree(&donor, &target, "branch-target");
         fs::remove_dir_all(target.join("packages/donor-only")).unwrap();
 
@@ -4237,11 +4850,9 @@ mod tests {
             "repointed link should stay relative, got {}",
             raw.display()
         );
-        assert!(
-            !fs::canonicalize(&repointed)
-                .unwrap()
-                .starts_with(fs::canonicalize(&donor).unwrap()),
-            "repointed link must not resolve into the donor checkout"
+        assert_eq!(
+            fs::canonicalize(&repointed).unwrap(),
+            fs::canonicalize(target.join("packages/foo")).unwrap()
         );
         assert_eq!(
             report.repointed_links,
@@ -4740,5 +5351,245 @@ mod tests {
             text.contains("sub/b.txt"),
             "listing missing sub/b.txt: {text}"
         );
+    }
+
+    #[test]
+    fn estimate_creation_bytes_caches_and_tracks_incremental_tree_deltas() {
+        crate::test_env::with_temp_team_machine_home(|home| {
+            let repo = home.join("repo");
+            let target = home.join("wt-target");
+            fs::create_dir_all(&repo).unwrap();
+            let git = |args: &[&str]| {
+                let status = std::process::Command::new("git")
+                    .arg("-C")
+                    .arg(&repo)
+                    .args(args)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "git {args:?} failed");
+            };
+            git(&["init", "-q", "-b", "main"]);
+            git(&["config", "user.email", "test@example.com"]);
+            git(&["config", "user.name", "Test"]);
+            fs::write(repo.join("keep.txt"), vec![b'a'; 100]).unwrap();
+            fs::write(repo.join("drop.txt"), vec![b'b'; 9000]).unwrap();
+            fs::write(repo.join("grow.txt"), vec![b'c'; 100]).unwrap();
+            git(&["add", "."]);
+            git(&["commit", "-q", "-m", "v1"]);
+
+            let block = fs::metadata(home).unwrap().blksize().max(1);
+            let v1_cold = estimate_creation_bytes(&repo, &repo, &target, "HEAD", true).unwrap();
+            let cache_path = tree_estimate_cache_path(&repo, Duration::from_secs(10)).unwrap();
+            assert!(cache_path.is_file(), "cold call should populate tree cache");
+
+            // exact tree hit returns the cached value identically.
+            let v1_hit = estimate_creation_bytes(&repo, &repo, &target, "HEAD", true).unwrap();
+            assert_eq!(v1_hit, v1_cold);
+
+            // v2 adds a directory + file + .worktreeinclude, modifies grow.txt, deletes drop.txt.
+            fs::create_dir_all(repo.join("nested")).unwrap();
+            fs::write(repo.join("nested/new.txt"), vec![b'd'; 5000]).unwrap();
+            fs::write(repo.join("grow.txt"), vec![b'c'; 12000]).unwrap();
+            fs::write(repo.join(".worktreeinclude"), "local.env\n").unwrap();
+            fs::remove_file(repo.join("drop.txt")).unwrap();
+            git(&["add", "-A"]);
+            git(&["commit", "-q", "-m", "v2"]);
+
+            let v2_delta = estimate_creation_bytes(&repo, &repo, &target, "HEAD", true).unwrap();
+            let cached_after: CachedTreeEstimate =
+                serde_json::from_slice(&fs::read(&cache_path).unwrap()).unwrap();
+            assert!(
+                cached_after.has_include,
+                "delta path must detect newly added .worktreeinclude"
+            );
+
+            // compare against a fresh cold scan after clearing the cache.
+            fs::remove_file(&cache_path).unwrap();
+            let v2_cold = estimate_creation_bytes(&repo, &repo, &target, "HEAD", true).unwrap();
+            assert!(
+                v2_delta.abs_diff(v2_cold) <= block,
+                "incremental delta {v2_delta} differed from cold {v2_cold} by more than 1 block ({block})"
+            );
+        });
+    }
+
+    #[test]
+    fn bun_lock_digest_ignores_workspace_version_bumps_only() {
+        let a = tempfile::tempdir().unwrap();
+        let b = tempfile::tempdir().unwrap();
+        let make = |ws_ver: &str, dep_ver: &str, pkg_ver: &str| {
+            format!(
+                r#"{{
+  "lockfileVersion": 1,
+  "workspaces": {{
+    "": {{
+      "name": "root",
+      "dependencies": {{
+        "version": "{dep_ver}",
+      }},
+    }},
+    "packages/cli": {{
+      "name": "cli",
+      "version": "{ws_ver}",
+      "bin": {{ "cli": "./bin.js" }},
+    }},
+  }},
+  "packages": {{
+    "version": ["version@{pkg_ver}", "", {{}}, "sha512-abc"],
+  }},
+}}
+"#
+            )
+        };
+        let differs = |left: &str, right: &str| {
+            fs::write(a.path().join("bun.lock"), left).unwrap();
+            fs::write(b.path().join("bun.lock"), right).unwrap();
+            should_skip_node_modules_lockfile("node_modules", a.path(), b.path()).unwrap()
+        };
+        let base = make("0.1.4308", "^1.0.0", "1.0.0");
+        assert!(!differs(&base, &make("0.1.4312", "^1.0.0", "1.0.0")));
+        assert!(differs(&base, &make("0.1.4312", "^2.0.0", "1.0.0")));
+        assert!(differs(&base, &make("0.1.4312", "^1.0.0", "1.0.1")));
+
+        let compact = r#"{
+  "workspaces": {"": {}}, "catalogs": {"local": {
+    "version": "^1.0.0",
+  }}
+}"#;
+        assert!(differs(compact, &compact.replace("^1", "^2")));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn parallel_node_modules_clone_preserves_entries_warnings_counts_and_errors() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let _policy = neutral_policy();
+        let root = tempfile::tempdir().unwrap();
+        let src = root.path().join("src_node_modules");
+        let dst = root.path().join("dst_node_modules");
+        fs::create_dir_all(&src).unwrap();
+
+        // > MACOS_PARALLEL_CLONE_MIN_CHILDREN so the parallel macOS path runs.
+        for index in 0..20 {
+            let pkg = src.join(format!("pkg-{index:02}"));
+            fs::create_dir_all(pkg.join("dist")).unwrap();
+            fs::write(
+                pkg.join("package.json"),
+                format!("{{\"name\":\"p{index}\"}}\n"),
+            )
+            .unwrap();
+            fs::write(
+                pkg.join("dist/index.js"),
+                format!("export default {index};\n"),
+            )
+            .unwrap();
+        }
+        fs::write(src.join("root-file.txt"), "top\n").unwrap();
+        symlink("pkg-00", src.join("pkg-link")).unwrap();
+        fs::create_dir_all(src.join(".cache/sub")).unwrap();
+        fs::write(src.join(".cache/sub/big.bin"), "cache\n").unwrap();
+        fs::create_dir_all(src.join(".vite-deps")).unwrap();
+        fs::write(src.join(".vite-deps/a.js"), "vite\n").unwrap();
+        fs::create_dir_all(src.join(".tm-retired-123")).unwrap();
+        fs::write(src.join(".tm-retired-123/old.js"), "old\n").unwrap();
+
+        let previous_obs = HYDRATION_OBSERVATION.with(|slot| {
+            slot.replace(Some(HydrationObservation {
+                phase: "test",
+                counts: HydrationCounts::default(),
+                reported_at: Instant::now(),
+            }))
+        });
+        let mut report = HydrateReport::default();
+        let res = clone_node_modules_without_caches(&src, &dst, "node_modules", &mut report);
+        let counts = HYDRATION_OBSERVATION
+            .with(|slot| slot.replace(previous_obs))
+            .map(|obs| obs.counts)
+            .unwrap();
+        res.expect("parallel clone");
+
+        // Warnings stay in deterministic sorted order and caches/retired dirs stay out.
+        assert_eq!(
+            report.warnings,
+            vec![
+                "skipped node_modules/.cache: build cache, rebuilt on demand".to_string(),
+                "skipped node_modules/.vite-deps: build cache, rebuilt on demand".to_string(),
+            ]
+        );
+        assert!(!dst.join(".cache").exists());
+        assert!(!dst.join(".vite-deps").exists());
+        assert!(!dst.join(".tm-retired-123").exists());
+        assert_eq!(
+            fs::read_to_string(dst.join("root-file.txt")).unwrap(),
+            "top\n"
+        );
+        assert_eq!(
+            fs::read_link(dst.join("pkg-link")).unwrap(),
+            Path::new("pkg-00")
+        );
+        for index in 0..20 {
+            let pkg = dst.join(format!("pkg-{index:02}"));
+            assert_eq!(
+                fs::read_to_string(pkg.join("dist/index.js")).unwrap(),
+                format!("export default {index};\n")
+            );
+        }
+        // Root dir (1) + 20 packages * (pkg dir + dist dir + 2 files = 4) + 1 file + 1 symlink = 83.
+        assert_eq!(counts.entries, 83);
+        assert_eq!(counts.file_bytes, 4);
+        // Root check (1) + 20 dirs * 2 checks (40) + 1 file (1) + 1 symlink (1) = 43.
+        assert_eq!(counts.disk_checks, 43);
+        assert!(counts.file_clone_ns > 0);
+
+        // Read-only source directory permissions are applied after children finish.
+        let ro_src = root.path().join("ro_src");
+        let ro_dst = root.path().join("ro_dst");
+        fs::create_dir_all(&ro_src).unwrap();
+        for index in 0..18 {
+            fs::write(ro_src.join(format!("f-{index:02}")), "x").unwrap();
+        }
+        fs::set_permissions(&ro_src, fs::Permissions::from_mode(0o555)).unwrap();
+        let mut ro_report = HydrateReport::default();
+        let ro_res =
+            clone_node_modules_without_caches(&ro_src, &ro_dst, "node_modules", &mut ro_report);
+        let _ = fs::set_permissions(&ro_src, fs::Permissions::from_mode(0o755));
+        let _ = fs::set_permissions(&ro_dst, fs::Permissions::from_mode(0o755));
+        ro_res.expect("read-only parallel clone");
+        assert!(ro_dst.join("f-17").is_file());
+
+        // An unsupported FIFO inside one child propagates an error naming that child.
+        let bad_src = root.path().join("bad_src");
+        let bad_dst = root.path().join("bad_dst");
+        fs::create_dir_all(&bad_src).unwrap();
+        for index in 0..20 {
+            let pkg = bad_src.join(format!("pkg-{index:02}"));
+            fs::create_dir_all(&pkg).unwrap();
+            fs::write(pkg.join("a.txt"), "ok").unwrap();
+        }
+        let fifo = bad_src.join("pkg-10/pipe");
+        let fifo_c = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) }, 0);
+        let mut bad_report = HydrateReport::default();
+        let err =
+            clone_node_modules_without_caches(&bad_src, &bad_dst, "node_modules", &mut bad_report)
+                .expect_err("FIFO must fail hydration");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("pkg-10") && msg.contains("unsupported hydration source"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
+    fn builder_root_for_heavy_avoids_doubling_builders_subdir() {
+        let root = tempfile::tempdir().unwrap();
+        let volume_like = root.path().join("external");
+        let builders_dir = volume_like.join("builders");
+        fs::create_dir_all(&builders_dir).unwrap();
+        assert_eq!(builder_root_for_heavy(&volume_like), builders_dir);
+        assert_eq!(builder_root_for_heavy(&builders_dir), builders_dir);
+        let missing_builders = root.path().join("not-yet/builders");
+        assert_eq!(builder_root_for_heavy(&missing_builders), missing_builders);
     }
 }

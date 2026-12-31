@@ -1,13 +1,12 @@
 import { LoadingSurface, PlaceholderLines } from '~/interface/Loader'
+import { usePageBarInset } from '~/interface/platform/pageBar'
 import {
   Check,
   ChevronDown,
-  ChevronLeft,
   ChevronRight,
   FileDiff,
   GitCommitHorizontal,
   Earth,
-  RefreshCw,
   Users,
 } from '~/interface/icons/lucide'
 import { One, Stack, type Href, useIsFocused, useRouter, style } from 'one'
@@ -23,7 +22,6 @@ import type { SessionRow } from '~/features/tm/zeroSchema'
 import { useProjects } from '~/features/workspace/useWorkspace'
 import { IS_ANDROID } from '~/features/tm/platform'
 import { changeSetFilesToFiles } from '~/features/workspace/changeModel'
-import { GlassIconButton } from '~/interface/tm/GlassIconButton'
 import {
   MobileFileDiffEmpty,
   MobileFileDiffHeader,
@@ -31,10 +29,8 @@ import {
 } from '~/interface/tm/MobileFileDiff'
 import { sessionDisplaySlug } from '../workspaceModel'
 import { MetaSeparator } from '../MetaSeparator'
-import { MobileAnimatedHeader, mobileHeaderTotalHeight } from './MobileAnimatedHeader'
-import { MobilePaneHeaderTitle } from './MobileHeaderTitleContent'
-import { MOBILE_BACK_CARET_SIZE, MOBILE_BACK_CHIP_SIZE } from './mobileVisualTokens'
-import { navigateBack } from './navBack'
+import { usePipBottomAvoidance } from '../FloatingPip'
+import { BOTTOM_CONTROL_ROW_HEIGHT } from './bottomControlRow'
 import { useSessionPreview } from './useSessionPreview'
 import { column, fill, lines, quietScroll, row, scrollY, singleLine, smallButton, textSize } from '~/interface/layout'
 
@@ -73,10 +69,6 @@ const sessionDiffContent = style(column, {
   borderColor: 'var(--color4)',
   borderStyle: 'solid',
 })
-
-const diffHeaderTitle = style(row, { alignItems: 'center', gap: 8, minWidth: 0 })
-
-const diffHeaderSubtitle = style(textSize[2], singleLine, { color: 'var(--color10)', paddingLeft: 46 })
 
 const sessionDiffScreenBox = style(column, {
   position: 'absolute',
@@ -236,7 +228,6 @@ const emptySectionDescription = style(textSize[2], {
   lineHeight: '18px',
 })
 
-const TITLE_HEIGHT = 66
 const ACTION_BAR_HEIGHT = 106
 const APPROVAL_TEXT = 'The user approved this session Git work, including its child agents.'
 
@@ -279,13 +270,11 @@ export const SessionDiffScreen = memo(function SessionDiffScreen({
     [activity?.sessions, sessionById]
   )
   const childCount = Math.max(0, (activity?.sessions.length ?? 1) - 1)
-  const headerHeight = mobileHeaderTotalHeight({
-    topInset: insets.top + 6,
-    titleHeight: TITLE_HEIGHT,
-    subHeaderHeight: 0,
-    subHeaderGap: 0,
-    contentGap: 8,
-  })
+  usePipBottomAvoidance(BOTTOM_CONTROL_ROW_HEIGHT, focused)
+  const headerHeight = usePageBarInset()
+  const subtitle = session
+    ? `${sessionDisplaySlug(session)}${childCount ? ` + ${childCount} ${childCount === 1 ? 'child' : 'children'}` : ''}`
+    : undefined
 
   const refreshGit = useCallback(() => {
     One.Haptics.selection()
@@ -300,9 +289,7 @@ export const SessionDiffScreen = memo(function SessionDiffScreen({
     (commit: ApiSessionGitCommit) => {
       One.Haptics.selection()
       const query = commit.project_id ? `?projectId=${encodeURIComponent(commit.project_id)}` : ''
-      const href = One.platform === 'ios'
-        ? `/session/${encodeURIComponent(sessionId)}/commit/${encodeURIComponent(commit.sha)}${query}`
-        : `/tasks/commit/${encodeURIComponent(commit.sha)}${query}`
+      const href = `/session/${encodeURIComponent(sessionId)}/commit/${encodeURIComponent(commit.sha)}${query}`
       router.push(href as Href)
     },
     [router, sessionId]
@@ -406,35 +393,10 @@ export const SessionDiffScreen = memo(function SessionDiffScreen({
         </div>
       </div>
 
-      <MobileAnimatedHeader
-        collapsible={false}
-        topInset={insets.top + 6}
-        titleHeight={TITLE_HEIGHT}
-        rowPaddingHorizontal={12}
-        rowGap={10}
-        subHeaderHeight={0}
-        subHeaderGap={0}
-        titleLeftContent={
-          <div {...diffHeaderTitle}>
-            <GlassIconButton testID="session-diff-back" label="Back" onPress={() => navigateBack(router)} size={MOBILE_BACK_CHIP_SIZE}>
-              <ChevronLeft size={MOBILE_BACK_CARET_SIZE} color="color11" />
-            </GlassIconButton>
-            <MobilePaneHeaderTitle title="Git activity" />
-          </div>
-        }
-        titleSubtitleContent={
-          session ? (
-            <span {...diffHeaderSubtitle}>
-              {sessionDisplaySlug(session)}{childCount ? ` + ${childCount} ${childCount === 1 ? 'child' : 'children'}` : ''}
-            </span>
-          ) : null
-        }
-        titleRightContent={
-          <GlassIconButton label="Refresh Git activity" onPress={refreshGit} size={MOBILE_BACK_CHIP_SIZE}>
-            <RefreshCw size={MOBILE_BACK_CARET_SIZE} color="color11" />
-          </GlassIconButton>
-        }
-      />
+      <Stack.Screen options={{ title: 'Git activity', headerSubtitle: subtitle }} />
+      <Stack.Toolbar placement="right">
+        <Stack.Toolbar.Button icon="arrow.clockwise" onClick={refreshGit}>Refresh</Stack.Toolbar.Button>
+      </Stack.Toolbar>
 
       {IS_ANDROID ? (
         <div {...sessionDiffScreenBox} style={{ paddingBottom: Math.max(insets.bottom, 10) }}>

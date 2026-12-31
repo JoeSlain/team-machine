@@ -41,6 +41,8 @@ pub struct ClaudeHookPayload {
     /// the tool call's working directory, feeding policy rules with a `cwd` filter.
     #[serde(default)]
     pub cwd: Option<String>,
+    #[serde(default)]
+    pub permission_mode: Option<String>,
     /// present on `Stop` when it was already continued by a previous Stop-hook decision; the bridge must never block while this is set, or it loops forever.
     #[serde(default)]
     pub stop_hook_active: bool,
@@ -52,6 +54,8 @@ pub struct ClaudeHookPayload {
     pub agent_id: Option<String>,
     #[serde(default)]
     pub error: Option<Json>,
+    #[serde(default)]
+    pub tool_response: Option<Json>,
     #[serde(default)]
     pub error_details: Option<Json>,
 }
@@ -107,12 +111,28 @@ impl ClaudeNativeAdapter {
             return out;
         }
 
+        // the plan is what the person reads and approves, so it is a message, not a tool row.
+        if tool == "ExitPlanMode" {
+            return input
+                .get("plan")
+                .and_then(Json::as_str)
+                .filter(|plan| payload.hook_event_name == "PreToolUse" && !plan.trim().is_empty())
+                .map(|plan| Activity::AssistantMessage {
+                    text: plan.trim().to_string(),
+                    model: None,
+                    effort: None,
+                })
+                .into_iter()
+                .collect();
+        }
+
         let mut out = vec![Activity::ToolCall {
             call_id: payload.tool_use_id.clone(),
             tool: tool.to_string(),
             args_preview: super::args_preview(&tool_input_preview(input)),
             status,
             result,
+            description: super::call_description(input),
         }];
 
         // a successful edit yields a `file_change` row only on `PostToolUse` (applied); without snapshots the op is best-effort (`High`, no diff), but Edit/MultiEdit/NotebookEdit refuse a missing file so success is `Modified`, and only `Write` stays `unknown`.
@@ -131,6 +151,28 @@ impl ClaudeNativeAdapter {
             });
         }
         out
+    }
+
+    /// what the finished call printed. a failed call reports its output as the error.
+    pub(super) fn hook_output(payload: &ClaudeHookPayload) -> Option<(&str, String)> {
+        let tool = payload.tool_name.as_deref()?;
+        // the app opens files and edits itself.
+        if tool == "Read" || FILE_EDIT_TOOLS.contains(&tool) || super::is_question_tool(tool) {
+            return None;
+        }
+        let printed = match payload.hook_event_name.as_str() {
+            "PostToolUse" => payload.tool_response.as_ref()?,
+            "PostToolUseFailure" => payload.error.as_ref()?,
+            _ => return None,
+        };
+        let text = match (printed["stdout"].as_str(), printed["stderr"].as_str()) {
+            (Some(out), Some(err)) if !out.is_empty() && !err.is_empty() => {
+                format!("{}\n{err}", out.trim_end())
+            }
+            (Some(out), Some(err)) => format!("{out}{err}"),
+            _ => super::tool_output::plain_text(printed)?,
+        };
+        Some((payload.tool_use_id.as_deref()?, text))
     }
 
     pub fn decode_transcript_rows<'a, I>(lines: I) -> Vec<Activity>
@@ -172,6 +214,7 @@ fn decode_transcript_record(record: &Json, out: &mut Vec<Activity>) {
     }
 }
 
+/// what the person or another agent sent, when this transcript row is a message.
 /// a provider quota refusal of this session's own turn. both are required: `isApiErrorMessage` on an assistant record (an agent that cats a log or quotes a banner yields user/tool-result records, which a terminal-text matcher cannot exclude), and a quota phrase (the flag alone also covers transient failures like a dropped connection or `529 Overloaded`, which must not pause an account).
 /// auth failures also carry the flag but are not decoded here: `claude_auth_status` measures signed-out accounts.
 fn decode_account_quota_refusal(record: &Json, message: Option<&Json>, out: &mut Vec<Activity>) {
@@ -202,6 +245,16 @@ fn decode_account_quota_refusal(record: &Json, message: Option<&Json>, out: &mut
 }
 
 fn decode_assistant_record(record: &Json, out: &mut Vec<Activity>) {
+    // claude marks the thinking it writes for the person watching.
+    if record["thinkingDisplay"] == "updates" {
+        let blocks = record["message"]["content"].as_array();
+        out.extend(blocks.into_iter().flatten().filter_map(|block| {
+            let text = block["thinking"].as_str()?.trim();
+            (!text.is_empty()).then(|| Activity::Note {
+                text: text.to_string(),
+            })
+        }));
+    }
     let message = record.get("message");
     decode_account_quota_refusal(record, message, out);
     let usage = message.and_then(|message| message.get("usage"));
@@ -321,9 +374,35 @@ fn user_message_text(message: Option<&Json>) -> Option<String> {
     Some(joined.trim().to_string())
 }
 
-/// the only attachment surfaced is a `queued_command` with a human `prompt` typed while the agent was busy; the transcript is its only source. other command modes (`task-notification`) are machine wrappers filtered by `is_system_wrapper`.
+/// claude checks a `/goal` after each turn. a `sentinel` record only sets or drops the goal, and a dropped one also reads as met.
+fn decode_goal_check(record: &Json, attachment: &Json, out: &mut Vec<Activity>) {
+    if attachment["sentinel"] == true {
+        return;
+    }
+    out.push(Activity::ToolCall {
+        call_id: record["uuid"].as_str().map(str::to_string),
+        tool: super::GOAL_TOOL.to_string(),
+        args_preview: super::args_preview(
+            &serde_json::json!({
+                "checks": attachment["iterations"],
+                "met": attachment["met"] == true,
+                "reason": attachment["reason"].as_str().unwrap_or_default().chars().take(1_500).collect::<String>(),
+            })
+            .to_string(),
+        ),
+        status: ToolStatus::Done,
+        result: Some(ToolResult::Ok { exit_code: None }),
+        description: None,
+    });
+}
+
+/// surfaced attachments are a goal check and a `queued_command` with a human `prompt` typed while the agent was busy; the transcript is their only source. other command modes (`task-notification`) are machine wrappers filtered by `is_system_wrapper`.
 fn decode_attachment_record(record: &Json, out: &mut Vec<Activity>) {
     let attachment = record.get("attachment");
+    if let Some(goal) = attachment.filter(|attachment| attachment["type"] == "goal_status") {
+        decode_goal_check(record, goal, out);
+        return;
+    }
     if attachment
         .and_then(|a| a.get("type"))
         .and_then(Json::as_str)
@@ -481,6 +560,7 @@ mod tests {
             let payload = ClaudeHookPayload {
                 tool_use_id: None,
                 hook_event_name: "PreToolUse".into(),
+                permission_mode: None,
                 transcript_path: None,
                 tool_name: Some("AskUserQuestion".into()),
                 tool_input: Some(serde_json::json!({
@@ -500,6 +580,7 @@ mod tests {
                 last_assistant_message: None,
                 agent_id: None,
                 error: None,
+                tool_response: None,
                 error_details: None,
             };
 

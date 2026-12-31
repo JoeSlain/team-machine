@@ -183,7 +183,7 @@ pub fn preview_matches_filter(
 /// Where a summary segment was drawn from — lets a client tap a
 /// summary sentence and expand it back to its source. Best-effort: a
 /// segment may carry no source (it still renders, just isn't
-/// tappable). See `remote.md` §6.
+/// tappable).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, utoipa::ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SegmentSource {
@@ -254,7 +254,7 @@ pub struct SummaryChunk {
     #[serde(default)]
     pub body: String,
     /// Ordered segments of this summary, each optionally linked back to
-    /// the source range it was drawn from (`remote.md` §6). `body` is
+    /// the source range it was drawn from. `body` is
     /// the flat join of these. Empty for chunks produced before this
     /// field existed — clients fall back to `body`.
     #[serde(default)]
@@ -640,21 +640,8 @@ fn write_markdown_mirror(record: &crate::session::SessionRecord, log: &ChunkLog)
 }
 
 pub fn chunks_path(scope: &str, session_id: &str) -> Result<PathBuf> {
-    Ok(chunks_path_from_summary_path(&paths::summary_path(
-        scope, session_id,
-    )?))
-}
-
-pub fn chunks_path_read_only(scope: &str, session_id: &str) -> Result<PathBuf> {
-    paths::validate_scope(scope)?;
-    paths::validate_session_id(session_id)?;
-    Ok(chunks_path_from_summary_path(
-        &paths::state_dir()?
-            .join("scopes")
-            .join(scope)
-            .join("summaries")
-            .join(format!("{session_id}.md")),
-    ))
+    let paths = paths::session_record_paths(scope, session_id)?;
+    Ok(chunks_path_from_summary_path(&paths.summary))
 }
 
 pub fn chunks_path_from_summary_path(summary_path: &Path) -> PathBuf {
@@ -663,15 +650,6 @@ pub fn chunks_path_from_summary_path(summary_path: &Path) -> PathBuf {
 
 pub fn latest_preview(scope: &str, session_id: &str) -> Result<Option<SummaryPreview>> {
     let path = chunks_path(scope, session_id)?;
-    latest_preview_at(&path)
-}
-
-pub fn latest_preview_read_only(scope: &str, session_id: &str) -> Result<Option<SummaryPreview>> {
-    let path = chunks_path_read_only(scope, session_id)?;
-    latest_preview_at(&path)
-}
-
-fn latest_preview_at(path: &Path) -> Result<Option<SummaryPreview>> {
     let mut file = match File::open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),

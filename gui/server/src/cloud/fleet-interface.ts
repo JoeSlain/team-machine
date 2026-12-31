@@ -220,6 +220,7 @@ export type FleetCapabilityFetchKind =
   | 'session_turns'
   | 'session_output'
   | 'session_changes'
+  | 'session_secret'
   | 'session_transcript_detail'
   | 'session_transcript'
   | 'session_conversation_export'
@@ -1243,9 +1244,12 @@ function mapFetchRequest(input: CapabilityFetchRequest): {
         queryOf(args, ['last', 'offset', 'limit', 'since_ms', 'user_messages_only']),
       )
     case 'session_output':
-      return sessionFetch(sessionTarget(), 'output', queryOf(args, []))
+      return sessionFetch(sessionTarget(), 'output', queryOf(args, ['call_id', 'seen']))
     case 'session_changes':
       return sessionFetch(sessionTarget(), 'changes', queryOf(args, []))
+    case 'session_secret':
+      assertExactArgs(args, ['id'])
+      return sessionFetch(sessionTarget(), `secrets/${encodeURIComponent(requiredID(args, 'id'))}`, '')
     case 'session_timeline':
       return sessionFetch(sessionTarget(), 'timeline', queryOf(args, ['since_seq', 'limit', 'aux_cursor']))
     case 'session_context':
@@ -2031,7 +2035,11 @@ function isCloudCommandKind(value: unknown): value is CloudCommandKind {
     'worktree-release',
     'worktree-remove',
     'worktree-authority',
+    'machine-rename',
+    'machine-update',
+    'model-setting-save',
     'account-credential-save',
+    'messenger-post',
     'agent-stop',
     'agent-start',
     'landing-check',
@@ -2099,6 +2107,7 @@ function parseCapabilityFetchRequest(value: unknown, nowMs: number): CapabilityF
     'session_turns',
     'session_output',
     'session_changes',
+    'session_secret',
     'session_transcript_detail',
     'session_transcript',
     'session_conversation_export',

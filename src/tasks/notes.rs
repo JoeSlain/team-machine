@@ -31,77 +31,28 @@ fn marker_text(id: &str) -> String {
     format!("team-machine task notes {id}")
 }
 
-fn git_log(lane: &GitTaskLane, id: &str) -> Result<BTreeMap<String, String>> {
-    let object = marker(lane, id)?;
-    let lookup = git_output(lane, &["notes", "--ref=team-machine", "list", &object])?;
-    if !lookup.status.success() {
-        let error = String::from_utf8_lossy(&lookup.stderr);
-        anyhow::ensure!(
-            error.contains("no note found for object"),
-            "read task notes: {error}"
-        );
-        return Ok(BTreeMap::new());
-    }
-    let oid = String::from_utf8(lookup.stdout)?;
-    // git notes show invokes git show, which loads unrelated repository data.
-    let text = git_input_untrimmed(lane, &["cat-file", "blob", oid.trim()], b"")?;
-    parse_log(&text)
-}
-
-fn git_logs(
-    lane: &GitTaskLane,
-    records: &[&TaskRecord],
-) -> BTreeMap<String, BTreeMap<String, String>> {
-    if records.len() > 1 {
-        match batch_git_logs(lane, records) {
-            Ok(logs) => return logs,
-            Err(error) => tracing::debug!("batch task notes read failed: {error:#}"),
-        }
-    }
-    records
-        .iter()
-        .filter_map(|record| match git_log(lane, &record.id) {
-            Ok(log) => Some((record.id.clone(), log)),
-            Err(error) => {
-                tracing::debug!(task_id = %record.id, "task notes read failed: {error:#}");
-                None
-            }
-        })
-        .collect()
-}
-
-fn batch_git_logs(
-    lane: &GitTaskLane,
-    records: &[&TaskRecord],
-) -> Result<BTreeMap<String, BTreeMap<String, String>>> {
-    let listing = git_input(lane, &["notes", "--ref=team-machine", "list"], b"")?;
-    let objects = listing
-        .lines()
-        .map(|line| {
-            let (blob, marker) = line.split_once(' ').context("parse task note object")?;
-            Ok((marker, blob))
-        })
-        .collect::<Result<BTreeMap<_, _>>>()?;
-    let Some((sample, _)) = objects.first_key_value() else {
-        return Ok(BTreeMap::new());
-    };
-    let algorithm = match sample.len() {
-        40 => &aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY,
-        64 => &aws_lc_rs::digest::SHA256,
-        _ => bail!("unexpected task note object format"),
-    };
+/// each task's raw log at a notes commit or ref, read by one git process. a note is asked for by
+/// its path under either hash and any fanout, so a read never lists every note in the ref.
+fn logs_at(lane: &GitTaskLane, tip: &str, ids: &[&str]) -> Result<BTreeMap<String, String>> {
+    const PATHS: usize = 8;
     let mut requests = String::new();
-    let mut matching = Vec::new();
-    for record in records {
-        let marker = crate::crypto::git_blob_hash(marker_text(&record.id).as_bytes(), algorithm);
-        if let Some(blob) = objects.get(marker.as_str()) {
-            requests.push_str(blob);
-            requests.push('\n');
-            matching.push(record.id.clone());
+    for id in ids {
+        for algorithm in [
+            &aws_lc_rs::digest::SHA1_FOR_LEGACY_USE_ONLY,
+            &aws_lc_rs::digest::SHA256,
+        ] {
+            let object = crate::crypto::git_blob_hash(marker_text(id).as_bytes(), algorithm);
+            for depth in 0..PATHS / 2 {
+                requests.push_str(tip);
+                requests.push(':');
+                for level in 0..depth {
+                    requests.push_str(&object[level * 2..level * 2 + 2]);
+                    requests.push('/');
+                }
+                requests.push_str(&object[depth * 2..]);
+                requests.push('\n');
+            }
         }
-    }
-    if matching.is_empty() {
-        return Ok(BTreeMap::new());
     }
     let output = git_input_untrimmed(
         lane,
@@ -110,46 +61,60 @@ fn batch_git_logs(
     )?;
     let mut remaining = output.as_str();
     let mut logs = BTreeMap::new();
-    for id in matching {
-        let (header, rest) = remaining
-            .split_once('\n')
-            .context("read task notes header")?;
-        let size = header
-            .strip_prefix("blob ")
-            .and_then(|value| value.parse::<usize>().ok())
-            .with_context(|| format!("cannot read task notes for {id}: {header}"))?;
-        let (text, rest) = rest
-            .split_at_checked(size)
-            .context("read task notes blob")?;
-        remaining = rest
-            .strip_prefix('\n')
-            .context("read task notes delimiter")?;
-        logs.insert(id, parse_log(text)?);
+    for id in ids {
+        for _ in 0..PATHS {
+            let (header, rest) = remaining
+                .split_once('\n')
+                .context("read task notes header")?;
+            remaining = rest;
+            if header.ends_with(" missing") {
+                continue;
+            }
+            let size = header
+                .strip_prefix("blob ")
+                .and_then(|value| value.parse::<usize>().ok())
+                .with_context(|| format!("cannot read task notes for {id}: {header}"))?;
+            let (text, rest) = remaining
+                .split_at_checked(size)
+                .context("read task notes blob")?;
+            remaining = rest
+                .strip_prefix('\n')
+                .context("read task notes delimiter")?;
+            logs.entry(id.to_string())
+                .or_insert_with(|| text.to_string());
+        }
     }
     anyhow::ensure!(remaining.is_empty(), "unexpected extra task notes output");
     Ok(logs)
 }
 
-/// The log at an immutable notes commit. git notes refuses refs outside refs/notes/, so
-/// this walks the fanout the notes tree may use for the marker.
-fn snapshot_log(lane: &GitTaskLane, tip: &str, id: &str) -> Result<BTreeMap<String, String>> {
-    let object = marker(lane, id)?;
-    for depth in 0..=3 {
-        let mut path = String::new();
-        for level in 0..depth {
-            path.push_str(&object[level * 2..level * 2 + 2]);
-            path.push('/');
-        }
-        path.push_str(&object[depth * 2..]);
-        if let Some(blob) = git_stdout(
-            lane,
-            &["rev-parse", "--verify", "--quiet", &format!("{tip}:{path}")],
-        )? {
-            let text = git_stdout(lane, &["cat-file", "blob", &blob])?.unwrap_or_default();
-            return parse_log(&text);
-        }
+fn git_logs(
+    lane: &GitTaskLane,
+    records: &[&TaskRecord],
+) -> BTreeMap<String, BTreeMap<String, String>> {
+    let ids: Vec<_> = records.iter().map(|record| record.id.as_str()).collect();
+    let texts = logs_at(lane, NOTES_REF, &ids).unwrap_or_else(|error| {
+        tracing::debug!("task notes read failed: {error:#}");
+        BTreeMap::new()
+    });
+    texts
+        .into_iter()
+        .filter_map(|(id, text)| match parse_log(&text) {
+            Ok(log) => Some((id, log)),
+            Err(error) => {
+                tracing::debug!(task_id = %id, "task notes read failed: {error:#}");
+                None
+            }
+        })
+        .collect()
+}
+
+/// one task's log at the notes ref or an immutable notes commit.
+fn log_at(lane: &GitTaskLane, tip: &str, id: &str) -> Result<BTreeMap<String, String>> {
+    match logs_at(lane, tip, &[id])?.remove(id) {
+        Some(text) => parse_log(&text),
+        None => Ok(BTreeMap::new()),
     }
-    Ok(BTreeMap::new())
 }
 
 pub(super) fn archive_entries_removed(lane: &GitTaskLane, old: &str, new: &str) -> Result<bool> {
@@ -230,14 +195,19 @@ pub(crate) struct TaskNote {
     pub text: String,
 }
 
+fn note_time(id: &str) -> u64 {
+    id.split(':')
+        .next()
+        .and_then(|part| part.parse().ok())
+        .unwrap_or(0)
+}
+
 impl TaskNote {
     pub(crate) fn new(id: &str, text: String) -> Self {
-        let at = id
-            .split(':')
-            .next()
-            .and_then(|part| part.parse().ok())
-            .unwrap_or(0);
-        Self { at, text }
+        Self {
+            at: note_time(id),
+            text,
+        }
     }
 }
 
@@ -280,6 +250,17 @@ pub(super) fn read_many<'a>(
         .as_ref()
         .map(|lane| git_logs(lane, &archived))
         .unwrap_or_default();
+    if let Some(lane) = &lane
+        && let Some(remote) = lane.remote.as_deref()
+        && archived
+            .iter()
+            .any(|record| moved_since_fetch(lane, remote, record, logs.get(&record.id)))
+    {
+        match fetch_moved(lane, remote) {
+            Ok(()) => logs = git_logs(lane, &archived),
+            Err(error) => tracing::debug!("task notes fetch failed: {error:#}"),
+        }
+    }
     for record in archived {
         let log = if lane.is_some() {
             merge_archived(
@@ -294,6 +275,32 @@ pub(super) fn read_many<'a>(
         notes.insert(record.id.clone(), log);
     }
     Ok(notes)
+}
+
+/// a writer moves a note from the row to its notes ref, so every other machine sees the row name a
+/// note its own ref lacks until it fetches. only a note moved since the last fetch is worth one.
+fn moved_since_fetch(
+    lane: &GitTaskLane,
+    remote: &str,
+    record: &TaskRecord,
+    log: Option<&BTreeMap<String, String>>,
+) -> bool {
+    const CLOCK_SKEW_MS: u64 = 5_000;
+    let fetched = notes_fetch_marker_age(lane, remote)
+        .map(|age| now_ms().saturating_sub(age.as_millis() as u64));
+    record.field_marks.iter().any(|(key, moved)| {
+        key.strip_prefix(TASK_NOTE_FLUSHED_PREFIX)
+            .is_some_and(|id| log.is_none_or(|log| !log.contains_key(id)))
+            && fetched.is_none_or(|fetched| moved + CLOCK_SKEW_MS >= fetched)
+    })
+}
+
+fn fetch_moved(lane: &GitTaskLane, remote: &str) -> Result<()> {
+    let _deadline = TaskWriteDeadline::fresh(Duration::from_secs(10));
+    fetch_notes_oneshot(lane, remote)?;
+    reconcile_notes(lane, remote, &notes_shard(remote)?.1)?;
+    mark_notes_fetch(lane, remote);
+    Ok(())
 }
 
 fn merge_archived(
@@ -322,34 +329,20 @@ pub(super) fn machine_tag() -> String {
         .unwrap_or_default()
 }
 
-fn eligible(id: &str, machine: &str, now: u64) -> bool {
-    let mut parts = id.split(':');
-    let timestamp = parts
-        .next()
-        .and_then(|part| part.parse::<u64>().ok())
-        .unwrap_or(0);
-    let _nonce = parts.next();
-    let writer = parts.next().unwrap_or("");
-    if !machine.is_empty() && writer == machine {
+fn own_note(id: &str, machine: &str) -> bool {
+    !machine.is_empty() && id.split(':').nth(2) == Some(machine)
+}
+
+fn eligible(id: &str, machine: &str, now: u64, delay: u64) -> bool {
+    let Some(age) = now.saturating_sub(note_time(id)).checked_sub(delay) else {
+        return false;
+    };
+    if own_note(id, machine) {
         return true;
     }
     let digest = crate::crypto::sha256(format!("{machine}:{id}").as_bytes());
     let stagger = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) as u64 % 300_000;
-    now.saturating_sub(timestamp) >= 600_000 + stagger
-}
-
-fn write_git(
-    lane: &GitTaskLane,
-    record: &TaskRecord,
-    machine: &str,
-) -> Result<BTreeMap<String, String>> {
-    let log = git_log(lane, &record.id)?;
-    let entries: BTreeMap<_, _> = pending(record)
-        .into_iter()
-        .filter(|(id, _)| log.contains_key(id) || eligible(id, machine, now_ms()))
-        .collect();
-    append_git(lane, &record.id, &entries)?;
-    Ok(entries)
+    age >= 600_000 + stagger
 }
 
 fn archived_ids(record: &TaskRecord) -> impl Iterator<Item = &str> {
@@ -369,16 +362,17 @@ pub(super) fn copy_archive(
     record: &TaskRecord,
 ) -> Result<()> {
     let _deadline = TaskWriteDeadline::fresh(TASK_GIT_NETWORK_TIMEOUT);
-    let mut log = git_log(source, &record.id)?;
-    if archived_ids(record).any(|id| !log.contains_key(id))
-        && let Some(remote) = source.remote.as_deref()
-    {
-        fetch_notes_oneshot(source, remote)?;
-        let (tip, _) = reconcile_notes(source, remote, &notes_shard(remote)?.1)?;
-        if let Some(tip) = tip {
-            log = snapshot_log(source, &tip, &record.id)?;
+    // the source remote's log is the archive's manifest: the row names only its newest flushed notes.
+    let log = match source.remote.as_deref() {
+        Some(remote) => {
+            fetch_notes_oneshot(source, remote)?;
+            match reconcile_notes(source, remote, &notes_shard(remote)?.1)?.0 {
+                Some(tip) => log_at(source, &tip, &record.id)?,
+                None => BTreeMap::new(),
+            }
         }
-    }
+        None => log_at(source, NOTES_REF, &record.id)?,
+    };
     let remote = destination
         .remote
         .as_deref()
@@ -389,29 +383,27 @@ pub(super) fn copy_archive(
 pub(super) fn complete_archive(
     destination: &GitTaskLane,
     record: &TaskRecord,
-    mut source: BTreeMap<String, String>,
+    mut entries: BTreeMap<String, String>,
 ) -> Result<BTreeMap<String, String>> {
+    let missing: Vec<_> = archived_ids(record)
+        .filter(|id| !entries.contains_key(*id))
+        .collect();
+    if missing.is_empty() {
+        return Ok(entries);
+    }
     // a task moved before archive copying was introduced can already have
     // part of its archive in the destination it is returning to.
-    let mut existing = if archived_ids(record).any(|id| !source.contains_key(id)) {
-        git_log(destination, &record.id)?
-    } else {
-        BTreeMap::new()
-    };
-    archived_ids(record)
-        .map(|id| {
-            let text = source
-                .remove(id)
-                .or_else(|| existing.remove(id))
-                .with_context(|| {
-                    format!(
-                        "archive for task {} is missing note {id} in both lanes",
-                        record.id
-                    )
-                })?;
-            Ok((id.to_owned(), text))
-        })
-        .collect()
+    let mut existing = log_at(destination, NOTES_REF, &record.id)?;
+    for id in missing {
+        let text = existing.remove(id).with_context(|| {
+            format!(
+                "archive for task {} is missing note {id} in both lanes",
+                record.id
+            )
+        })?;
+        entries.insert(id.to_owned(), text);
+    }
+    Ok(entries)
 }
 
 pub(super) fn verify_archive(
@@ -420,7 +412,7 @@ pub(super) fn verify_archive(
     task_id: &str,
     entries: &BTreeMap<String, String>,
 ) -> Result<()> {
-    let log = snapshot_log(lane, tip, task_id)?;
+    let log = log_at(lane, tip, task_id)?;
     anyhow::ensure!(
         entries.iter().all(|(id, text)| log.get(id) == Some(text)),
         "notes commit {tip} does not hold the expected archive for task {task_id}"
@@ -433,6 +425,7 @@ pub(super) fn append_git(
     lane: &GitTaskLane,
     task_id: &str,
     entries: &BTreeMap<String, String>,
+    writer: Option<&str>,
 ) -> Result<()> {
     if entries.is_empty() {
         return Ok(());
@@ -449,7 +442,7 @@ pub(super) fn append_git(
             let old = rev_parse_optional(lane, NOTES_REF)?;
             let log = old
                 .as_deref()
-                .map(|oid| snapshot_log(lane, oid, task_id))
+                .map(|oid| log_at(lane, oid, task_id))
                 .transpose()?
                 .unwrap_or_default();
             let mut lines = String::new();
@@ -459,6 +452,9 @@ pub(super) fn append_git(
                         existing == text,
                         "conflicting task note {id} on task {task_id}"
                     );
+                    continue;
+                }
+                if writer.is_some_and(|machine| !eligible(id, machine, now_ms(), 0)) {
                     continue;
                 }
                 lines.push_str(&serde_json::to_string(&Entry {
@@ -535,7 +531,35 @@ fn mark_flushed(current: &mut TaskRecord, entries: &BTreeMap<String, String>) ->
             changed = true;
         }
     }
+    bound_flushed_marks(&mut current.field_marks);
     changed
+}
+
+/// how many flushed-note tombstones a row keeps, newest flush first, so a row stays far
+/// under the cloud record limit however many notes its task gets.
+const FLUSHED_MARKS_KEPT: usize = 256;
+
+/// the notes log is the archive's manifest; a row keeps tombstones only for its newest
+/// flushed notes. a stale copy that re-pends an older note re-flushes it under the same id
+/// and text, which the log already holds.
+pub(super) fn bound_flushed_marks(marks: &mut BTreeMap<String, u64>) {
+    let flushed = || {
+        marks
+            .iter()
+            .filter(|(key, _)| key.starts_with(TASK_NOTE_FLUSHED_PREFIX))
+    };
+    let Some(excess) = flushed()
+        .count()
+        .checked_sub(FLUSHED_MARKS_KEPT)
+        .filter(|excess| *excess > 0)
+    else {
+        return;
+    };
+    let mut flushed: Vec<_> = flushed().map(|(key, mark)| (*mark, key.clone())).collect();
+    flushed.select_nth_unstable(excess);
+    for (_, key) in &flushed[..excess] {
+        marks.remove(key);
+    }
 }
 
 fn finish(dir: &Path, record: &TaskRecord, entries: &BTreeMap<String, String>) -> Result<()> {
@@ -563,58 +587,64 @@ pub(super) fn flush(
     remote: &str,
     inputs: Option<&LaneInputs>,
 ) -> Result<bool> {
-    let mut snapshot = match inputs {
-        Some(inputs) => scan_inputs_files(dir, inputs, &has_pending)?,
-        None => scan_files_with(dir, true, None, &Cell::new(false), &has_pending)?,
-    };
-    snapshot.sort_by_cached_key(|record| {
-        std::cmp::Reverse(
-            record
-                .extra
-                .iter()
-                .filter(|(key, _)| key.starts_with(TASK_NOTE_PREFIX))
-                .filter_map(|(_, value)| value.as_str())
-                .map(str::len)
-                .sum::<usize>(),
-        )
-    });
-    let machine = machine_tag();
-    let records: Vec<_> = snapshot
+    let snapshot = match inputs {
+        Some(inputs) => {
+            scan_inputs_files(dir, inputs, &CachedTask::has_pending_notes, &has_pending)?
+        }
+        None => scan_files_listed_matching(
+            dir,
+            true,
+            None,
+            &Cell::new(false),
+            &CachedTask::has_pending_notes,
+            &has_pending,
+        )?
         .into_iter()
-        .filter(|record| {
-            pending(record)
-                .keys()
-                .any(|id| eligible(id, &machine, now_ms()))
-        })
-        .take(16)
-        .collect();
+        .map(Arc::unwrap_or_clone)
+        .collect(),
+    };
+    let machine = machine_tag();
+    let cloud = cloud_key(lane).is_some();
+    let now = now_ms();
+    let mut records = Vec::new();
+    for record in snapshot {
+        let entries = pending(&record);
+        let bytes = entries
+            .iter()
+            .map(|(id, text)| id.len() + text.len())
+            .sum::<usize>();
+        // a git append rewrites the whole log. long-running tasks already publish each note in the shared row.
+        let batch = cloud
+            && !record.status.is_terminal()
+            && bytes < 16 * 1024
+            && archived_ids(&record).nth(FLUSHED_MARKS_KEPT - 1).is_some();
+        let delay = if batch { 3_600_000 } else { 0 };
+        if entries.keys().any(|id| eligible(id, &machine, now, delay)) {
+            records.push((bytes, record, entries));
+        }
+    }
     if records.is_empty() {
         return Ok(false);
     }
+    records.sort_by_key(|(bytes, ..)| std::cmp::Reverse(*bytes));
+    records.truncate(16);
     if records
         .iter()
-        .flat_map(pending)
-        .any(|(id, _)| eligible(&id, &machine, now_ms()) && !id.ends_with(&format!(":{machine}")))
+        .flat_map(|(_, _, entries)| entries.keys())
+        .any(|id| !own_note(id, &machine) && eligible(id, &machine, now, 0))
     {
         fetch_notes_oneshot(lane, remote)?;
         sync_notes_for_lane(lane, remote)?;
     }
-    let mut saved = Vec::new();
-    for record in records {
-        let entries = write_git(lane, &record, &machine)?;
-        if !entries.is_empty() {
-            saved.push((record, entries));
-        }
-    }
-    if saved.is_empty() {
-        return Ok(false);
+    for (_, record, entries) in &records {
+        append_git(lane, &record.id, entries, Some(&machine))?;
     }
     let Some(confirmed) = sync_notes_for_lane(lane, remote)? else {
         return Ok(true);
     };
     // the checkout and its tracking refs can move after the push returns.
-    for (record, entries) in saved {
-        let log = snapshot_log(lane, &confirmed, &record.id)?;
+    for (_, record, entries) in records {
+        let log = log_at(lane, &confirmed, &record.id)?;
         let kept: BTreeMap<_, _> = entries
             .into_iter()
             .filter(|(id, text)| log.get(id) == Some(text))
@@ -627,7 +657,7 @@ pub(super) fn flush(
 }
 
 pub(super) fn flush_file(dir: &Path, record: &TaskRecord) -> Result<()> {
-    if pending(record).is_empty() {
+    if !has_pending(record) {
         return Ok(());
     }
     let _lock = lock_task_file(dir, "task-log-sync")?;

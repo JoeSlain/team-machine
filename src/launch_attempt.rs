@@ -494,7 +494,7 @@ pub(crate) fn lock_session_custody(id: &str) -> Result<fs::File> {
     use std::os::fd::AsRawFd;
     paths::validate_session_id(id)?;
     let dir = paths::state_dir()?.join("resume-custody");
-    fs::create_dir_all(&dir)?;
+    fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
     let file = fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -512,7 +512,7 @@ pub(crate) fn begin_for_session(token: &str, id: Option<&str>) -> Result<Pending
     validate_token(token)?;
     let _lock = lock_session_custody(id)?;
     let directory = paths::state_dir()?.join("resume-custody").join(id);
-    fs::create_dir_all(&directory)?;
+    fs::create_dir_all(&directory).with_context(|| format!("create {}", directory.display()))?;
     let marker = directory.join(token);
     let created = create_new(&marker, &token)?;
     let result = begin(token);
@@ -592,6 +592,13 @@ fn age_orphaned_pending(token: &str, path: &Path) -> Result<Attempt> {
     let current = read_path(path)?;
     if is_reserved(token)? || !current.is_pending() {
         return Ok(current);
+    }
+    // the executor names its session before the launch thread settles this receipt, and a
+    // wrapper torn down at startup can take that thread with it.
+    if let Some(session_id) = crate::execution_receipt::session_of(token)? {
+        let started = Attempt::Started { session_id };
+        write_attempt(path, &started)?;
+        return Ok(started);
     }
     // a launch that can still start is resolved by its live record alone: the archive-wide absence proof takes tens of seconds on a long-lived machine, and held under this lock it stalls `register_wrapper` past the launch's announcement deadline.
     let may_still_start = !launch_proven_gone(&current, path);

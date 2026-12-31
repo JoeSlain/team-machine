@@ -21,6 +21,8 @@ pub struct Config {
     #[serde(default)]
     pub speech: SpeechConfig,
     #[serde(default)]
+    pub voice: VoiceConfig,
+    #[serde(default)]
     pub session: SessionConfig,
     #[serde(default)]
     pub worktree: WorktreeConfig,
@@ -162,8 +164,21 @@ pub(crate) fn resolve_codex_home_path(raw: &str) -> Result<String> {
 /// cheap/fast model (e.g. deepseek-v4 via pi).
 #[derive(Debug, Clone, Serialize, Deserialize, Default, schemars::JsonSchema)]
 pub struct ResumeConfig {
+    /// Optional age limit (in seconds since exit) after which resuming a closed
+    /// session asks for confirmation. Unset (the default) never requires
+    /// confirmation based on age.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirm_after_secs: Option<u64>,
+    /// Optional per-provider override for `confirm_after_secs` (keyed by
+    /// provider or harness name, e.g. `codex` or `claude`). A `null` entry
+    /// disables age confirmation for that provider even when
+    /// `confirm_after_secs` is set.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub confirm_after_secs_by_provider: BTreeMap<String, Option<u64>>,
+    /// When true, non-human actors are refused when relaunching or respawning a
+    /// finished session. Defaults to false (opt-in).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refuse_finished_relaunch: bool,
     /// Model URI for the matcher:
     ///   "sidecar:<cli>[/<model>]" | "api://<provider>/<model>".
     /// `sidecar:pi/deepseek/deepseek-v4` runs `pi -p` headless against
@@ -182,6 +197,17 @@ pub struct ResumeConfig {
     /// leading `~` and `$HOME`. Merged over the inherited environment.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub env: BTreeMap<String, String>,
+}
+
+impl ResumeConfig {
+    pub fn confirm_after_secs_for(&self, provider: Option<&str>) -> Option<u64> {
+        if let Some(provider) = provider
+            && let Some(override_secs) = self.confirm_after_secs_by_provider.get(provider)
+        {
+            return *override_secs;
+        }
+        self.confirm_after_secs
+    }
 }
 
 fn default_true() -> bool {
@@ -343,8 +369,6 @@ pub struct SessionConfig {
     pub idle_reap_minutes: u64,
     #[serde(default)]
     pub idle_compact_minutes: u64,
-    #[serde(default)]
-    pub idle_nudge_minutes: u64,
     /// Idle time before telling a session that its finish was refused. Omit to skip the reminder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finish_refused_idle_ms: Option<u64>,
@@ -366,7 +390,6 @@ impl Default for SessionConfig {
         Self {
             idle_reap_minutes: 0,
             idle_compact_minutes: 0,
-            idle_nudge_minutes: 0,
             finish_refused_idle_ms: None,
             idle_refusal_limit: None,
             terminal_close_grace: default_terminal_close_grace(),
@@ -671,6 +694,14 @@ impl Default for CloudflareConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct VoiceConfig {
+    /// Program and arguments run for each voice conversation, speaking framed text
+    /// and audio on stdin and stdout.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub command: Vec<String>,
+}
+
 #[derive(
     Debug,
     Clone,
@@ -698,6 +729,9 @@ pub struct SpeechConfig {
     pub language: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub custom_dictionary: Vec<String>,
+    /// `<provider>/<model>` that fixes punctuation and filler after dictation; unset leaves it as heard.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_model: Option<String>,
 }
 
 impl SpeechConfig {
@@ -941,10 +975,14 @@ impl Config {
             && let Some(file) = tunnel.pin_file.as_deref()
         {
             let path = tunnel_pin_path(file)?;
-            tunnel.pin = fs::read_to_string(&path)
-                .with_context(|| format!("read {}", path.display()))?
-                .trim()
-                .to_string();
+            // the tunnel refuses every connection without a PIN; nothing else needs one
+            tunnel.pin = match fs::read_to_string(&path) {
+                Ok(pin) => pin.trim().to_string(),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(error) => {
+                    return Err(error).with_context(|| format!("read {}", path.display()));
+                }
+            };
         }
         apply_artifact_overrides(&mut config.artifacts, overrides);
         Ok(config)

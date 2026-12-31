@@ -63,6 +63,12 @@ pub fn run_launch_token(token: &str, repair: bool, as_record: bool) -> Result<i3
         });
     }
     if !as_record && let Some(receipt) = crate::execution_receipt::read(token)? {
+        if repair
+            && receipt.finished_at_ms.is_some()
+            && crate::launch_attempt::peek(token)?.is_some()
+        {
+            crate::launch_attempt::settle(token, std::time::Duration::ZERO)?;
+        }
         return crate::execution_receipt::print(&receipt);
     }
     // pending preparation cannot be resolved by reading unrelated history
@@ -375,7 +381,7 @@ pub(crate) fn cancel_inflight_launch(
             settle_origin_receipt(&receipt, "abandoned", None);
             Ok(TokenCancel::Fenced)
         }
-        LaunchVerdict::Pending | LaunchVerdict::Unknown => anyhow::bail!(
+        LaunchVerdict::Pending(_) | LaunchVerdict::Unknown => anyhow::bail!(
             "launch {token} is still preparing on {} and could not be fenced",
             receipt.machine
         ),
@@ -390,7 +396,7 @@ fn cancel_from_target_answer(
     use crate::launch_receipt::LaunchVerdict;
     match LaunchVerdict::from_lookup(value) {
         LaunchVerdict::Session(session_id) => Ok(TokenCancel::Session(session_id)),
-        LaunchVerdict::Pending => anyhow::bail!(
+        LaunchVerdict::Pending(_) => anyhow::bail!(
             "launch {token} is preparing on {}, so it cannot be fenced and is not cancelled; once `tm show {token}` names its session, stop that session",
             receipt.machine
         ),

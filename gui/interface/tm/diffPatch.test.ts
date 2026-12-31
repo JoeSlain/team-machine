@@ -4,6 +4,7 @@ import {
   patchHasHunks,
   resolveCodeDiffLayout,
   splitPatchForNativeDiff,
+  splitPatchIntoPieces,
   splitUnifiedPatchFiles,
 } from './diffPatch'
 
@@ -93,6 +94,11 @@ for (const chunk of splitBig) {
 }
 assert(splitBig[0]!.startsWith('@@ -10,'), `first chunk keeps starting line: ${splitBig[0]!.slice(0, 30)}`)
 assert(splitBig[1]!.includes('+169,'), `second chunk advances new line number: ${splitBig[1]!.slice(0, 30)}`)
+
+assert(
+  splitPatchIntoPieces(bigPatch, 160).map((piece) => piece.continued).join() === 'false,true,true',
+  'only pieces that start inside a hunk are marked as continuing it',
+)
 
 const formatPatchBody = Array.from({ length: 165 }, (_, idx) => ` line ${idx}`)
 const formatPatch = [

@@ -1,7 +1,7 @@
 ---
 title: "tm session"
 description: "Manage a session (resume, respawn, pause, handoff, rename, inbox)"
-order: 15
+order: 16
 ---
 
 ```text
@@ -53,7 +53,6 @@ Options:
       --no-enter              Type the text without pressing Enter
       --option-index <INDEX>  Answer with the pending question option at this zero-based index
       --option-label <LABEL>  Answer with the pending question option whose label matches exactly
-      --wake-cold             Deliver even when the target has been idle over an hour and its prompt cache is cold
   -h, --help                  Print help
 ```
 
@@ -71,7 +70,6 @@ Arguments:
 Options:
       --machine <MACHINE_ID>  Require the session to belong to this federated machine
       --no-enter              Type the slash command without pressing Enter
-      --wake-cold             Deliver even when the target has been idle over an hour and its prompt cache is cold
   -h, --help                  Print help
 ```
 
@@ -112,7 +110,6 @@ Options:
       --passive            Record the durable handoff only; don't inject as a prompt into the recipient
       --native             Spawn a fresh session that resumes the original provider session (claude --resume or codex resume) and restores its uncommitted work, with the summary as the first message. Needs no recipient.
       --stop-source        Stop the source session after the handoff is delivered (cascades to its sub-agents). Skipped when the handoff could not be delivered.
-      --wake-cold          Deliver even when the recipient has been idle over an hour and its prompt cache is cold
   -h, --help               Print help
 ```
 
@@ -131,7 +128,7 @@ Commands:
   read      Mark an item read
   show      Show one item in full; a person running it marks it read
   throttle  Coalesce automated messages into one delivery per window
-  wait      Wait for an answer to a question shared with --no-wait
+  wait      Wait for the answer to an open question
   withdraw  Withdraw your own open question, settling it with a reason and no answer
   help      Print this message or the help of the given subcommand(s)
 
@@ -265,7 +262,7 @@ Options:
 ## tm session inbox wait
 
 ```text
-Wait for an answer to a question shared with --no-wait
+Wait for the answer to an open question
 
 Usage: tm session inbox wait [OPTIONS] <ITEM_ID>
 
@@ -462,6 +459,7 @@ Options:
       --json                          Print the resume or move result as JSON
       --who <SELECTOR>                Try these groups or models with effort in order (repeat or comma-separate)
       --settle-request <REQUEST_ID>   Finish this confirmed respawn request on its owning machine: complete custody, commit the successor link and slug, and retire the predecessor. Launches nothing
+      --retry-request <REQUEST_ID>    Retry an unconfirmed move from the source machine with the original arguments and handoff
       --confirm-model-change          Confirm a lower-tier or unranked replacement model
       --resume                        Keep the provider's conversation. Changing accounts for agy requires a fresh --handoff
       --idle                          Start idle. The brief and handoff stay pending, and the replacement starts no turn until its first send, which delivers them
@@ -536,7 +534,6 @@ Arguments:
 Options:
   -m, --message <TEXT>  What to tell the session on wake
       --in <DURATION>   Wake after this long instead of now (max 12h)
-      --wake-cold       Deliver even when the target has been idle over an hour and its prompt cache is cold
       --json            Emit the result as JSON
   -h, --help            Print help
 ```

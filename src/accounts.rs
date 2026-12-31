@@ -40,6 +40,9 @@ pub(crate) trait AccountConfiguration {
     fn default_routing_strategy(&self) -> Option<AccountRoutingStrategy> {
         None
     }
+    fn uses_api_key(&self, _provider: &AccountProvider, _account: &str) -> bool {
+        false
+    }
     /// probing spends provider turns (muse spends one per account), so only production launches opt in.
     fn refresh_stale_pool_on_launch(&self) -> bool {
         false
@@ -47,6 +50,14 @@ pub(crate) trait AccountConfiguration {
 }
 
 impl AccountConfiguration for crate::config_engine::EffectiveConfigSnapshot {
+    fn uses_api_key(&self, provider: &AccountProvider, account: &str) -> bool {
+        self.engine
+            .as_ref()
+            .and_then(|engine| engine.value.accounts.providers.get(provider.as_str()))
+            .and_then(|settings| settings.accounts.get(account))
+            .is_some_and(|account| account.api_key)
+    }
+
     fn configured_models(&self, provider: &AccountProvider) -> Option<Vec<Option<String>>> {
         use crate::config_engine::{OptionValue, RunnerOptionKind};
 
@@ -723,6 +734,8 @@ pub struct AccountStatusSnapshot {
     pub credits_balance: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub available_usage_resets: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_reset_expires_at_ms: Option<u64>,
     /// explicit codex permission to use included quota, with nonempty windows
     /// and no independent limit. percentages alone cannot answer a refusal.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -759,6 +772,7 @@ impl AccountStatusSnapshot {
             available_model_week_percent: BTreeMap::new(),
             credits_balance: None,
             available_usage_resets: None,
+            usage_reset_expires_at_ms: None,
             subscription_usage_allowed: None,
             primary_reset_at_ms: None,
             secondary_reset_at_ms: None,
@@ -792,6 +806,9 @@ pub struct AccountStatusView {
     pub model_quota_refusals: Vec<AccountModelQuotaRefusal>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled_agents: Vec<String>,
+    /// signs in with an API key, so it bills per use and has no plan limits.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub api_key: bool,
 }
 
 impl From<AccountStatusSnapshot> for AccountStatusView {
@@ -805,6 +822,7 @@ impl From<AccountStatusSnapshot> for AccountStatusView {
             signed_in,
             model_quota_refusals: Vec::new(),
             disabled_agents: Vec::new(),
+            api_key: false,
             snapshot,
         }
     }
@@ -846,6 +864,18 @@ pub(crate) fn account_status_views(
                     })
                     .collect();
             }
+            let prefix = format!("{base}:");
+            view.model_quota_refusals
+                .extend(state.model_refusals.keys().filter_map(|key| {
+                    let model = key.strip_prefix(&prefix)?;
+                    let refusal =
+                        standing_model_refusal(&state, &provider, &view.snapshot.account, model)?;
+                    Some(AccountModelQuotaRefusal {
+                        model: Some(model.to_string()),
+                        observed_at_ms: refusal.observed_at_ms,
+                        reset_at_ms: None,
+                    })
+                }));
             Ok(view)
         })
         .collect()
@@ -870,6 +900,9 @@ struct AccountState {
     /// accounts whose own session was just refused for quota. Not a status: one refusal is evidence about one request, so routing reads it as exhausted until reset without storing it as health.
     #[serde(default)]
     quota_refusals: BTreeMap<String, QuotaRefusal>,
+    /// models a login's plan refused outright, keyed `provider:account:model`; one stands until the account's saved credential changes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    model_refusals: BTreeMap<String, ModelRefusal>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     account_quota_clears: BTreeMap<String, AccountQuotaClears>,
     #[serde(skip)]
@@ -921,6 +954,15 @@ pub(crate) struct QuotaRefusal {
     /// the model this refusal covers for per-model providers (agy); `None` is the default model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) model: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+struct ModelRefusal {
+    observed_at_ms: u64,
+    message: String,
+    /// the saved credential's `updated_at_ms` when refused; a new login clears the refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    credential_updated_at_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
@@ -1170,7 +1212,7 @@ fn direct_env_account<C: AccountConfiguration + ?Sized>(
     // child/automatic launches route around operator exclusions; a person launch
     // keeps its own home.
     if !allow_paused {
-        let state = AccountState::load()?;
+        let state = AccountState::load_for(cfg)?;
         for account in configured_account_names(cfg, provider) {
             if is_operator_excluded(&state, provider, &account, agent)
                 && cfg
@@ -1338,7 +1380,7 @@ fn resolve_policy<C: AccountConfiguration + ?Sized + Sync>(
             )
         }));
     }
-    let mut state = AccountState::load()?;
+    let mut state = AccountState::load_for(cfg)?;
     // retarget the sticky preference at the first resolvable member if the preferred account was dropped.
     if !pool.iter().any(|account| account == policy.account.trim())
         && let Some(first) = pool
@@ -1372,8 +1414,8 @@ fn resolve_policy<C: AccountConfiguration + ?Sized + Sync>(
             && let Ok(statuses) = refresh_account_list(cfg, provider, stale, true)
         {
             crate::commands::account::share_measurements_background(statuses);
-            state =
-                AccountState::load().context("reload account state after stale-pool refresh")?;
+            state = AccountState::load_for(cfg)
+                .context("reload account state after stale-pool refresh")?;
         }
     }
     // a quota refusal deprioritizes but must never make a launch impossible, which is why it is not a status. prefer members neither refused, paused nor signed out; when all are refused, refused accounts stay as last resort. paused members stay dropped, so an all-paused pool still fails closed.
@@ -1486,7 +1528,7 @@ fn resolve_policy<C: AccountConfiguration + ?Sized + Sync>(
             )
         })?
     } else {
-        let mut state = AccountState::load()?;
+        let mut state = AccountState::load_for(cfg)?;
         choose_account(
             &mut state,
             provider,
@@ -1929,19 +1971,21 @@ pub(crate) enum PoolPace {
     Unmeasured,
     Paused,
     Measured {
-        /// 1 when the pool outlasts its next return of capacity, falling toward 0 as it runs dry sooner.
-        headroom: f64,
+        /// when capacity returns over when the pool runs dry; below 1 it outlasts its reset, infinite when spent.
         ratio: f64,
         horizon_ms: u64,
     },
 }
 
-impl PoolPace {
-    pub(crate) fn headroom(self) -> f64 {
+impl Serialize for PoolPace {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
-            Self::Unmeasured => 1.0,
-            Self::Paused => 0.0,
-            Self::Measured { headroom, .. } => headroom,
+            Self::Unmeasured => serializer.serialize_none(),
+            Self::Paused => serializer.serialize_str("paused"),
+            Self::Measured { ratio, .. } if ratio.is_infinite() => {
+                serializer.serialize_str("spent")
+            }
+            Self::Measured { ratio, .. } => serializer.serialize_f64(*ratio),
         }
     }
 }
@@ -1950,11 +1994,11 @@ pub(crate) fn pool_pace_now<C: AccountConfiguration + ?Sized>(
     cfg: &C,
     provider: &AccountProvider,
 ) -> PoolPace {
-    let state = AccountState::load().unwrap_or_default();
-    pool_headroom(cfg, provider, &state, crate::events::now_ms())
+    let state = AccountState::load_for(cfg).unwrap_or_default();
+    pool_pace(cfg, provider, &state, crate::events::now_ms())
 }
 
-fn pool_headroom<C: AccountConfiguration + ?Sized>(
+fn pool_pace<C: AccountConfiguration + ?Sized>(
     cfg: &C,
     provider: &AccountProvider,
     state: &AccountState,
@@ -2021,7 +2065,7 @@ fn pool_headroom<C: AccountConfiguration + ?Sized>(
         .filter(|reset| *reset > now && readings > 0)
         .map(|reset| reset - now)
     else {
-        // a pool with every account out of quota and no weekly reading has no headroom; counting it unmeasured sent launches to a spent provider.
+        // a pool with every account out of quota and no weekly reading has nothing to spare; counting it unmeasured sent launches to a spent provider.
         return if any_serving {
             PoolPace::Unmeasured
         } else {
@@ -2030,14 +2074,12 @@ fn pool_headroom<C: AccountConfiguration + ?Sized>(
     };
     if remaining <= 0.0 {
         return PoolPace::Measured {
-            headroom: 0.0,
             ratio: f64::INFINITY,
             horizon_ms: horizon,
         };
     }
     let ratio = burn * horizon as f64 / remaining;
     PoolPace::Measured {
-        headroom: (1.0 / ratio).min(1.0),
         ratio,
         horizon_ms: horizon,
     }
@@ -2120,8 +2162,15 @@ fn usage_weighted_pick(
         scores
             .into_iter()
             .map(|score| {
+                // any positive score keeps at least one pick per cycle: a
+                // scaled weight that rounds to zero would drop an eligible
+                // account from the rotation entirely.
                 score.map_or(1, |score| {
-                    (score / highest * f64::from(max_weight)).round() as u8
+                    if score > 0.0 {
+                        ((score / highest * f64::from(max_weight)).round() as u8).max(1)
+                    } else {
+                        0
+                    }
                 })
             })
             .collect()
@@ -2289,7 +2338,8 @@ enum AccountStatusEvidence {
 fn status_evidence(snapshot: &AccountStatusSnapshot) -> AccountStatusEvidence {
     match snapshot.source.as_deref() {
         Some("manual") => AccountStatusEvidence::Manual,
-        Some("agy_auth_file" | "agy_credential" | LOCAL_SIGN_IN_SOURCE)
+        // a free listing proves the key, never that its balance can pay for work.
+        Some("agy_auth_file" | "agy_credential" | "api_key" | LOCAL_SIGN_IN_SOURCE)
             if snapshot.last_success_ms.is_some() =>
         {
             AccountStatusEvidence::LocalCredential
@@ -2301,7 +2351,7 @@ fn status_evidence(snapshot: &AccountStatusSnapshot) -> AccountStatusEvidence {
         Some(
             "refresh" | "claude_auth_status" | "claude_statusline" | "claude_usage_ax"
             | "codex_app_server" | "codex_refresh" | "muse_subscription" | LOCAL_SIGN_IN_SOURCE
-            | "agy_auth_file" | "agy_usage" | "grok_billing",
+            | "agy_auth_file" | "agy_usage" | "api_key" | "grok_billing",
         ) => AccountStatusEvidence::ProbeFailure,
         Some("session_output") => AccountStatusEvidence::SessionOutput,
         Some("claude_oauth_token") => AccountStatusEvidence::InstalledCredential,
@@ -2506,7 +2556,8 @@ fn status_for(
 pub(crate) fn cached_statuses_for_providers<C: AccountConfiguration + ?Sized>(
     cfg: &C,
 ) -> BTreeMap<String, Vec<AccountStatusSnapshot>> {
-    let state = AccountState::load().unwrap_or_default();
+    let mut state = AccountState::load_cached().unwrap_or_default();
+    std::sync::Arc::make_mut(&mut state).pause_undecided_keys(cfg);
     let mut out = BTreeMap::new();
     for provider_name in cfg.configured_provider_names() {
         let Ok(provider) = AccountProvider::parse(&provider_name) else {
@@ -2524,7 +2575,9 @@ pub(crate) fn cached_statuses_for_provider<C: AccountConfiguration + ?Sized>(
     cfg: &C,
     provider: &AccountProvider,
 ) -> Vec<AccountStatusSnapshot> {
-    cached_provider_statuses(cfg, provider, &AccountState::load().unwrap_or_default())
+    let mut state = AccountState::load_cached().unwrap_or_default();
+    std::sync::Arc::make_mut(&mut state).pause_undecided_keys(cfg);
+    cached_provider_statuses(cfg, provider, &state)
 }
 
 fn cached_provider_statuses<C: AccountConfiguration + ?Sized>(
@@ -2578,6 +2631,32 @@ fn refusal_scope(provider: &AccountProvider, model: Option<&str>) -> String {
         .unwrap_or_default()
 }
 
+fn model_refusal_key(provider: &AccountProvider, account: &str, model: &str) -> String {
+    format!("{}:{model}", status_key(provider, account))
+}
+
+fn standing_model_refusal<'a>(
+    state: &'a AccountState,
+    provider: &AccountProvider,
+    account: &str,
+    model: &str,
+) -> Option<&'a ModelRefusal> {
+    state
+        .model_refusals
+        .get(&model_refusal_key(provider, account, model))
+        .filter(|refusal| {
+            refusal.credential_updated_at_ms
+                == crate::account_credentials::credential_updated_at_ms(provider, account)
+        })
+}
+
+/// the provider's refusal when `account`'s plan refused `model` since its saved credential last changed.
+pub(crate) fn account_model_refusal(provider: &str, account: &str, model: &str) -> Option<String> {
+    let provider = AccountProvider::parse(provider).ok()?;
+    let state = AccountState::load_cached().ok()?;
+    standing_model_refusal(&state, &provider, account, model).map(|refusal| refusal.message.clone())
+}
+
 fn state_path() -> Result<std::path::PathBuf> {
     Ok(crate::paths::state_dir()?
         .join("accounts")
@@ -2612,6 +2691,66 @@ impl AccountState {
             })
         });
         true
+    }
+
+    fn load_cached() -> Result<std::sync::Arc<Self>> {
+        let path = state_path()?;
+        let stamp = account_file_stamp(&path);
+        let cache = ACCOUNT_STATE_CACHE.get_or_init(|| std::sync::Mutex::new(None));
+        if let Ok(guard) = cache.lock()
+            && let Some((cached_path, cached_stamp, cached_state)) = guard.as_ref()
+            && *cached_path == path
+            && *cached_stamp == stamp
+        {
+            return Ok(std::sync::Arc::clone(cached_state));
+        }
+        let state = std::sync::Arc::new(Self::load()?);
+        let post_stamp = account_file_stamp(&path);
+        if post_stamp == stamp
+            && let Ok(mut guard) = cache.lock()
+        {
+            *guard = Some((path, post_stamp, std::sync::Arc::clone(&state)));
+        }
+        Ok(state)
+    }
+
+    /// an API key bills per use, so its account counts as paused until someone unpauses it.
+    fn pause_undecided_keys<C: AccountConfiguration + ?Sized>(&mut self, cfg: &C) {
+        for provider in cfg.configured_provider_names() {
+            let Ok(provider) = AccountProvider::parse(&provider) else {
+                continue;
+            };
+            for account in cfg.configured_account_names(&provider) {
+                let decided = self
+                    .pause_decisions
+                    .get(&status_key(&provider, &account))
+                    .is_some_and(|decision| decision.at_ms > 0);
+                if decided || !cfg.uses_api_key(&provider, &account) {
+                    continue;
+                }
+                adopt_pause_decision(
+                    self,
+                    &provider,
+                    PauseDecision {
+                        provider: provider.as_str().to_string(),
+                        account,
+                        paused: true,
+                        // any real decision is newer, and this one never leaves the machine.
+                        at_ms: 1,
+                        local: true,
+                        disabled_agents: Vec::new(),
+                        disabled_agents_at_ms: 0,
+                    },
+                    true,
+                );
+            }
+        }
+    }
+
+    fn load_for<C: AccountConfiguration + ?Sized>(cfg: &C) -> Result<Self> {
+        let mut state = Self::load()?;
+        state.pause_undecided_keys(cfg);
+        Ok(state)
     }
 
     fn load() -> Result<Self> {
@@ -2722,7 +2861,59 @@ impl AccountState {
             TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         std::fs::write(&temp, bytes).with_context(|| format!("write {}", temp.display()))?;
-        std::fs::rename(&temp, &path).with_context(|| format!("replace {}", path.display()))
+        std::fs::rename(&temp, &path).with_context(|| format!("replace {}", path.display()))?;
+        if let Some(cache) = ACCOUNT_STATE_CACHE.get()
+            && let Ok(mut guard) = cache.lock()
+        {
+            *guard = None;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct AccountFileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+type AccountStateCacheEntry = (
+    std::path::PathBuf,
+    Option<AccountFileStamp>,
+    std::sync::Arc<AccountState>,
+);
+
+static ACCOUNT_STATE_CACHE: std::sync::OnceLock<std::sync::Mutex<Option<AccountStateCacheEntry>>> =
+    std::sync::OnceLock::new();
+
+fn account_file_stamp(path: &std::path::Path) -> Option<AccountFileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(AccountFileStamp {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+            ctime: meta.ctime(),
+            ctime_nsec: meta.ctime_nsec(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Some(AccountFileStamp {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
     }
 }
 
@@ -2849,10 +3040,20 @@ pub(crate) fn account_env_for_home(
     env
 }
 
+// an isolated daemon must never expand a fresh profile into the operator's login home.
+pub(crate) static ISOLATED_HOME: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+pub(crate) fn login_home() -> Result<PathBuf> {
+    ISOLATED_HOME
+        .get()
+        .cloned()
+        .map_or_else(crate::paths::login_home_dir, Ok)
+}
+
 pub(crate) fn expand_configured_account_home(raw: &str) -> Result<String> {
     let raw = raw.trim();
     if raw == "~" || raw.starts_with("~/") || raw.contains("$HOME") {
-        let login = crate::paths::login_home_dir()?;
+        let login = login_home()?;
         let rest = raw.strip_prefix('~').unwrap_or(raw);
         let home = login.to_string_lossy();
         return if rest == raw {
@@ -3022,7 +3223,7 @@ fn account_has_measured_capacity<C: AccountConfiguration + ?Sized>(
 }
 
 pub(crate) fn pools_have_routing_capacity<C: AccountConfiguration + ?Sized>(cfg: &C) -> bool {
-    let Ok(state) = AccountState::load() else {
+    let Ok(state) = AccountState::load_for(cfg) else {
         return false;
     };
     let now_ms = crate::events::now_ms();
@@ -3117,7 +3318,10 @@ fn attach_snapshot_identity<C: AccountConfiguration + ?Sized>(
     snapshot
 }
 
-fn account_identity_from_home(provider: &AccountProvider, home: &str) -> Option<AccountIdentity> {
+pub(crate) fn account_identity_from_home(
+    provider: &AccountProvider,
+    home: &str,
+) -> Option<AccountIdentity> {
     if !crate::scripts::has_account_harness(provider.as_str()) {
         return None;
     }
@@ -3193,7 +3397,7 @@ fn account_statuses_inner<C: AccountConfiguration + ?Sized>(
     account: Option<&str>,
     continuation: bool,
 ) -> Result<Vec<AccountStatusSnapshot>> {
-    let state = AccountState::load().unwrap_or_default();
+    let state = AccountState::load_for(cfg).unwrap_or_default();
     let names = match account {
         Some(account) => vec![configured_account(cfg, provider, account)?],
         None => configured_account_names(cfg, provider),
@@ -3286,7 +3490,7 @@ pub(crate) fn launch_account_reset_at_ms(
 ) -> Option<u64> {
     let provider = AccountProvider::parse(&metadata.provider).ok()?;
     let account = metadata.name.as_deref()?;
-    let state = AccountState::load().ok()?;
+    let state = AccountState::load_cached().ok()?;
     if is_quota_refused(&state, &provider, account, model)
         && let Some(reset_at_ms) = state
             .quota_refusals
@@ -3306,7 +3510,7 @@ pub(crate) fn launch_account_provider_limit(
 ) -> Option<(String, Option<u64>, u64)> {
     let provider = AccountProvider::parse(&metadata.provider).ok()?;
     let account = metadata.name.as_deref()?;
-    let state = AccountState::load().ok()?;
+    let state = AccountState::load_cached().ok()?;
     if is_quota_refused(&state, &provider, account, model)
         && let Some(refusal) = state
             .quota_refusals
@@ -3351,7 +3555,7 @@ pub(crate) fn launch_account_provider_limit(
 pub(crate) fn launch_account_status(metadata: &LaunchAccountMetadata) -> Option<AccountStatus> {
     let provider = AccountProvider::parse(&metadata.provider).ok()?;
     let account = metadata.name.as_deref()?;
-    AccountState::load()
+    AccountState::load_cached()
         .ok()
         .map(|state| status_for(&state, &provider, account).status)
 }
@@ -3367,10 +3571,15 @@ pub(crate) fn launch_account_quota_recovered(
     let Some(account) = metadata.name.as_deref() else {
         return false;
     };
-    let Ok(state) = AccountState::load() else {
+    let Ok(state) = AccountState::load_cached() else {
         return false;
     };
-    if !status_row_covers(&provider, model) || is_quota_refused(&state, &provider, account, model) {
+    if !status_row_covers(&provider, model)
+        || is_quota_refused(&state, &provider, account, model)
+        || model.is_some_and(|model| {
+            standing_model_refusal(&state, &provider, account, model).is_some()
+        })
+    {
         return false;
     }
     let mut snapshot = status_for(&state, &provider, account);
@@ -3433,6 +3642,7 @@ pub(crate) fn set_account_status<C: AccountConfiguration + ?Sized>(
             available_model_week_percent: BTreeMap::new(),
             credits_balance: None,
             available_usage_resets: None,
+            usage_reset_expires_at_ms: None,
             primary_reset_at_ms: None,
             secondary_reset_at_ms: None,
             secondary_window_ms: None,
@@ -3473,6 +3683,7 @@ pub(crate) fn invalidate_restored_account_status(
         reset.available_model_week_percent = BTreeMap::new();
         reset.credits_balance = None;
         reset.available_usage_resets = None;
+        reset.usage_reset_expires_at_ms = None;
         reset.subscription_usage_allowed = None;
         reset.primary_reset_at_ms = None;
         reset.secondary_reset_at_ms = None;
@@ -3707,6 +3918,7 @@ struct AccountStatusDetails {
     available_model_week_percent: BTreeMap<String, f64>,
     credits_balance: Option<f64>,
     available_usage_resets: Option<u64>,
+    usage_reset_expires_at_ms: Option<u64>,
     subscription_usage_allowed: Option<bool>,
     primary_reset_at_ms: Option<u64>,
     secondary_reset_at_ms: Option<u64>,
@@ -3734,6 +3946,7 @@ fn account_snapshot(
         available_model_week_percent: details.available_model_week_percent,
         credits_balance: details.credits_balance,
         available_usage_resets: details.available_usage_resets,
+        usage_reset_expires_at_ms: details.usage_reset_expires_at_ms,
         subscription_usage_allowed: details.subscription_usage_allowed,
         primary_reset_at_ms: details.primary_reset_at_ms,
         secondary_reset_at_ms: details.secondary_reset_at_ms,
@@ -4360,6 +4573,26 @@ fn record_account_quota_refusal(
     }
     let observed_at_ms = crate::events::now_ms();
     let message = message.trim();
+    // the plan refused one named model: the login keeps serving the others.
+    if crate::harness_filter::is_account_model_refusal(message) {
+        // a refusal of a model picked inside the session says nothing about the launched one.
+        let Some(model) =
+            model.filter(|model| message.split(['`', '\'']).any(|name| name == *model))
+        else {
+            return Ok(());
+        };
+        let refusal = QuotaRefusal {
+            provider_event,
+            observed_at_ms,
+            message: screen_reason(message).chars().take(200).collect(),
+            reset_at_ms: None,
+            model: Some(model.to_string()),
+        };
+        if store_quota_refusal(provider, account, refusal.clone())?.is_some() {
+            crate::commands::account::share_quota_refusal(provider.as_str(), account, refusal);
+        }
+        return Ok(());
+    }
     // an unknown reset has a bounded hold; legacy installed-credential rows keep a short retry window since no probe measured them.
     let reset_at_ms = parse_claude_reset_line(message, observed_at_ms)
         .or_else(|| parse_quota_reset_at(message, observed_at_ms))
@@ -4395,6 +4628,26 @@ pub(crate) fn store_quota_refusal(
 ) -> Result<Option<bool>> {
     if !quota_refusal_has_evidence(provider, &refusal) {
         return Ok(None);
+    }
+    if crate::harness_filter::is_account_model_refusal(&refusal.message) {
+        let Some(model) = refusal.model else {
+            return Ok(None);
+        };
+        // stamped with this machine's copy of the credential, so a new login here clears it.
+        let stored = ModelRefusal {
+            observed_at_ms: refusal.observed_at_ms,
+            message: refusal.message,
+            credential_updated_at_ms: crate::account_credentials::credential_updated_at_ms(
+                provider, account,
+            ),
+        };
+        return AccountState::locked_update(|state| {
+            let fresh = standing_model_refusal(state, provider, account, &model).is_none();
+            state
+                .model_refusals
+                .insert(model_refusal_key(provider, account, &model), stored);
+            Some(fresh)
+        });
     }
     AccountState::locked_update(|state| {
         let model = refusal_model(provider, refusal.model.as_deref());
@@ -4818,6 +5071,7 @@ fn refresh_by_harness(
             available_model_week_percent: usage.available_model_week_percent,
             credits_balance: usage.credits_balance,
             available_usage_resets: usage.available_usage_resets,
+            usage_reset_expires_at_ms: usage.usage_reset_expires_at_ms,
             subscription_usage_allowed: usage.subscription_usage_allowed,
             primary_reset_at_ms: usage.primary_reset_at_ms,
             secondary_reset_at_ms: usage.secondary_reset_at_ms,
@@ -5215,15 +5469,71 @@ mod tests {
 
     const TEST_ROUTING_RESERVE_PERCENT: f64 = 10.0;
 
+    #[test]
+    fn round_robin_keeps_low_scored_accounts_in_rotation() {
+        let provider = AccountProvider::named("claude");
+        let mut state = AccountState::default();
+        for account in ["cam", "personal", "second"] {
+            state.statuses.insert(
+                status_key(&provider, account),
+                status_with_usage(account, AccountStatus::Active, Some(80.0), Some(80.0)),
+            );
+        }
+        let policy = AccountPolicy {
+            account: "personal".to_string(),
+            strategy: AccountRoutingStrategy::RoundRobin,
+            pool: vec![
+                "personal".to_string(),
+                "cam".to_string(),
+                "second".to_string(),
+            ],
+        };
+        let scores = BTreeMap::from([
+            ("cam".to_string(), 90.0),
+            ("personal".to_string(), 10.0),
+            ("second".to_string(), 12.0),
+        ]);
+        let usage = RoutingUsage {
+            scores: Some(&scores),
+            ..TEST_ROUTING_USAGE
+        };
+        let picked: std::collections::BTreeSet<String> = (0..7)
+            .map(|_| {
+                choose_account(
+                    &mut state,
+                    &provider,
+                    "test",
+                    &policy,
+                    &normalized_pool(&policy),
+                    true,
+                    TEST_ROUTING_RESERVE_PERCENT,
+                    true,
+                    None,
+                    usage,
+                )
+                .account
+            })
+            .collect();
+        assert_eq!(
+            picked,
+            ["cam", "personal", "second"].map(String::from).into()
+        );
+    }
+
     #[derive(Default)]
     struct TestAccountConfig {
         codex_homes: BTreeMap<String, String>,
         active_account_file: Option<PathBuf>,
         default_account: Option<String>,
         usage_credits_enabled: Option<bool>,
+        api_key_account: Option<String>,
     }
 
     impl AccountConfiguration for TestAccountConfig {
+        fn uses_api_key(&self, _provider: &AccountProvider, account: &str) -> bool {
+            self.api_key_account.as_deref() == Some(account)
+        }
+
         fn usage_bias(&self) -> Option<&AccountUsageBiasSettings> {
             Some(&TEST_USAGE_BIAS)
         }
@@ -6363,6 +6673,66 @@ done
             "schema: 1\naccounts: {quota_refusal_ttl_ms: 60000}\n",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn agents_never_spend_an_api_key_until_someone_enables_its_account() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let mut env = crate::test_env::EnvGuard::new();
+        env.set_var("TM_HOME", tmp.path().join("abhome"));
+        for key in [
+            "TM_CODEX_ACCOUNT",
+            "TM_CODEX_HOME",
+            "CODEX_HOME",
+            "CODEX_ACTIVE_ACCOUNT",
+        ] {
+            env.remove_var(key);
+        }
+        let home = tmp.path().join("employer");
+        std::fs::create_dir_all(&home).unwrap();
+        let mut cfg = codex_cfg(&[("employer", home.as_path())]);
+        cfg.default_account = Some("employer".to_string());
+        cfg.api_key_account = Some("employer".to_string());
+        let provider = AccountProvider::named("codex");
+        let launch = |person: bool| {
+            resolve_launch_account(
+                &cfg,
+                &provider,
+                None,
+                &BTreeMap::new(),
+                &LaunchAccountRequest::default(),
+                person,
+                false,
+            )
+        };
+        let shown = || cached_statuses_for_provider(&cfg, &provider)[0].status;
+
+        // nobody has decided, on a machine that has never saved account state.
+        launch(false).expect_err("an agent must not start on the key");
+        assert_eq!(shown(), AccountStatus::Paused);
+        launch(true).expect("a person always can");
+
+        // choosing which agents may use it is not a decision to spend.
+        change_account_disabled_agents(
+            &cfg,
+            &provider,
+            "employer",
+            &["worker".into()],
+            None,
+            false,
+        )
+        .unwrap();
+        launch(false).expect_err("still undecided");
+        assert!(
+            pause_decision_table()
+                .unwrap()
+                .iter()
+                .all(|row| !row.paused)
+        );
+
+        change_account_pause(&cfg, &provider, "employer", false, None, false).unwrap();
+        launch(false).expect("enabled");
+        assert_ne!(shown(), AccountStatus::Paused);
     }
 
     #[test]
@@ -7531,166 +7901,6 @@ done
     }
 
     #[test]
-    fn muse_profile_identity_tracks_only_its_own_credential() {
-        let tmp = tempfile::tempdir().unwrap();
-        let tm_home = tmp.path().join("tm");
-        fs::create_dir_all(&tm_home).unwrap();
-        let mut guard = crate::test_env::EnvGuard::new();
-        guard.set_var("TM_HOME", &tm_home);
-        let provider = AccountProvider::named("muse");
-        let mut homes = BTreeMap::new();
-        for (name, storage, email) in [
-            ("personal", "file", "personal@example.com"),
-            ("work", "keychain", "old-work@example.com"),
-        ] {
-            let home = tmp.path().join(name);
-            fs::create_dir_all(home.join("config/muse")).unwrap();
-            fs::write(
-                home.join("config/muse/auth.json"),
-                serde_json::json!({"providers": {"meta": {
-                    "storage": storage, "user_email": email
-                }}})
-                .to_string(),
-            )
-            .unwrap();
-            homes.insert(name.to_string(), home.to_string_lossy().into_owned());
-        }
-        let cfg = MuseConfig {
-            homes,
-            refresh_stale_pool: false,
-        };
-        let mut state = AccountState::default();
-        let mut cached = status_from_source("work", AccountStatus::Active, "manual");
-        cached.provider = "muse".to_string();
-        state
-            .statuses
-            .insert(status_key(&provider, "work"), cached.clone());
-        state.save().unwrap();
-        let rows = account_statuses(&cfg, &provider, None).unwrap();
-        assert_eq!(
-            rows[0].identity.as_ref().unwrap().email.as_deref(),
-            Some("personal@example.com")
-        );
-        assert!(
-            rows[1].identity.is_none(),
-            "keychain metadata cannot identify the credential a file-pinned profile uses"
-        );
-        assert_eq!(rows[1].status, AccountStatus::SignedOut);
-
-        fs::write(
-            tmp.path().join("work/config/muse/auth.json"),
-            serde_json::json!({"providers": {"meta": {
-                "user_email": "new-work@example.com", "api_key": "synthetic-work"
-            }}})
-            .to_string(),
-        )
-        .unwrap();
-        let rows = account_statuses(&cfg, &provider, None).unwrap();
-        assert_eq!(
-            rows[1].identity.as_ref().unwrap().email.as_deref(),
-            Some("new-work@example.com")
-        );
-        assert_eq!(
-            rows[0].identity.as_ref().unwrap().email.as_deref(),
-            Some("personal@example.com")
-        );
-        assert_eq!(rows[1].status, AccountStatus::Active);
-
-        fs::remove_file(tmp.path().join("work/config/muse/auth.json")).unwrap();
-        let row = account_statuses(&cfg, &provider, Some("work"))
-            .unwrap()
-            .remove(0);
-        assert_eq!(row.status, AccountStatus::SignedOut);
-        assert!(row.identity.is_none());
-
-        cached.status = AccountStatus::Paused;
-        state.statuses.insert(status_key(&provider, "work"), cached);
-        state.save().unwrap();
-        let row = account_statuses(&cfg, &provider, Some("work"))
-            .unwrap()
-            .remove(0);
-        assert_eq!(row.status, AccountStatus::Paused);
-    }
-
-    /// a profile whose `auth.json` marks the keychain backend lost its own credential, so muse.ts reports it signed out; a file-backed profile is untouched.
-    #[test]
-    fn keychain_migrated_muse_profile_reports_and_relogs_in() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let home = tmp.path().join("work");
-        let auth = home.join("config/muse/auth.json");
-        fs::create_dir_all(auth.parent().unwrap()).unwrap();
-        let original = serde_json::json!({"providers": {"meta": {
-            "storage": "keychain", "user_email": "old@example.com"
-        }}})
-        .to_string();
-        fs::write(&auth, &original).unwrap();
-        let provider = AccountProvider::named("muse");
-        let snapshot =
-            signed_out_snapshot(&provider, "work", &home).expect("a keychain-marked profile");
-        assert_eq!(snapshot.status, AccountStatus::SignedOut);
-        assert_eq!(snapshot.source.as_deref(), Some(LOCAL_SIGN_IN_SOURCE));
-        assert_eq!(snapshot_signed_in(&snapshot), Some(false));
-        assert!(!status_is_measured(&snapshot));
-        assert!(status_is_authoritative(&snapshot));
-        let routed =
-            with_routing_status(snapshot.clone(), TEST_ROUTING_RESERVE_PERCENT, false, true);
-        assert_eq!(routed.status, AccountStatus::SignedOut);
-
-        let bin = tmp.path().join("provider-bin");
-        fs::create_dir(&bin).unwrap();
-        for (name, script) in [
-            (
-                "tm",
-                format!(
-                    "#!/bin/sh\n[ \"$*\" = 'account env muse work' ] || exit 40\nprintf 'export MUSE_AUTH_PATH=\"%s\"\\n' '{}'\n",
-                    auth.display()
-                ),
-            ),
-            (
-                "muse",
-                "#!/bin/sh\n[ \"$1\" = login ] && [ \"$TM_NO_WRAP\" = 1 ] && \
-                 [ ! -e \"$MUSE_AUTH_PATH\" ] || exit 41\n\
-                 printf 'new synthetic login' > \"$MUSE_AUTH_PATH\"\n"
-                    .to_string(),
-            ),
-        ] {
-            let path = bin.join(name);
-            fs::write(&path, script).unwrap();
-            fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let reason = snapshot.last_error.unwrap();
-        let command = reason.split_once("Re-login with: ").unwrap().1;
-        let output = std::process::Command::new("/bin/sh")
-            .args(["-c", command])
-            .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        assert_eq!(fs::read_to_string(&auth).unwrap(), "new synthetic login");
-        let backups: Vec<_> = fs::read_dir(auth.parent().unwrap())
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .filter(|path| {
-                path.file_name()
-                    .unwrap()
-                    .to_string_lossy()
-                    .starts_with("auth.json.keychain.")
-            })
-            .collect();
-        assert_eq!(backups.len(), 1);
-        assert_eq!(fs::read_to_string(&backups[0]).unwrap(), original);
-
-        fs::write(
-            &auth,
-            r#"{"providers":{"meta":{"storage":"file","user_email":"a@example.com"}}}"#,
-        )
-        .unwrap();
-        assert!(signed_out_snapshot(&provider, "work", &home).is_none());
-    }
-
-    #[test]
     fn quota_banners_parse_absolute_and_countdown_resets() {
         let banner = "API error 429 [request_id=x]: Subscription quota exhausted. \
                       Your usage window resets at 2026-09-21T00:00:00Z. (rate_limit_error)";
@@ -8080,47 +8290,6 @@ done
         BTreeMap::from([("AGY_HOME".to_string(), home.to_string_lossy().into_owned())])
     }
 
-    #[test]
-    fn agy_refresh_reads_identity_and_active_or_spent_usage_without_a_turn() {
-        for (weekly, expected) in [
-            (50.0, AccountStatus::Active),
-            (0.0, AccountStatus::QuotaExceeded),
-        ] {
-            let dir = tempfile::tempdir().unwrap();
-            let team_machine_home = dir.path().join("abhome");
-            std::fs::create_dir_all(team_machine_home.join("accounts")).unwrap();
-            let home = dir.path().join("agy-home");
-            write_agy_home(&home, true);
-            write_agy_usage(&home, 0.6, weekly / 100.0);
-            let mut _guard = crate::test_env::EnvGuard::new();
-            _guard.set_var("TM_HOME", &team_machine_home);
-            install_fake_agy(&dir, &mut _guard, "printf 'ok\\n'\n");
-
-            let provider = AccountProvider::named("agy");
-            let identity = account_identity_from_home(&provider, &home.to_string_lossy())
-                .expect("agy identity");
-            assert_eq!(identity.email.as_deref(), Some("agy@example.com"));
-            assert_eq!(identity.subject.as_deref(), Some("google-sub-1"));
-            let snapshot =
-                refresh_agy_account("personal", agy_env(&home), weekly > 0.0).expect("agy refresh");
-            assert_eq!(snapshot.status, expected);
-            assert_eq!(snapshot.source.as_deref(), Some("agy_usage"));
-            assert_eq!(snapshot_signed_in(&snapshot), Some(true));
-            assert_eq!(snapshot.available_primary_percent, Some(60.0));
-            assert_eq!(snapshot.available_secondary_percent, Some(weekly));
-            let reset = crate::timeutil::parse_rfc3339_ms("2026-11-07T02:55:35Z");
-            assert_eq!(snapshot.secondary_reset_at_ms, reset);
-            if weekly == 0.0 {
-                assert_eq!(snapshot.reset_at_ms, reset);
-            }
-            assert!(home.join("usage-args").exists(), "the refresh reads /usage");
-            assert!(
-                !home.join("probe-args").exists(),
-                "a refresh with nothing to revalidate must not spend a turn"
-            );
-        }
-    }
-
     /// a fake `agy` first on PATH: a `/usage` read appends argv to `$AGY_HOME/usage-args` and prints `usage.json`; any other call is a turn, appending argv to `probe-args`, then runs `body`.
     fn install_fake_agy(
         dir: &tempfile::TempDir,
@@ -8442,5 +8611,44 @@ done
         .unwrap()
         .unwrap();
         assert!(person.metadata.name.is_some());
+    }
+
+    #[test]
+    fn account_state_load_cached_reuses_unchanged_and_reloads_on_replace() {
+        let (_guard, _temp) = crate::test_env::EnvGuard::temp_state_home();
+        let initial = AccountState::load_cached().unwrap();
+        let initial_again = AccountState::load_cached().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&initial, &initial_again));
+
+        let mut updated = AccountState::default();
+        updated
+            .paused_accounts
+            .insert("claude:work".into(), AccountStatus::Active);
+        updated.save().unwrap();
+
+        let after_save = AccountState::load_cached().unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&initial, &after_save));
+        assert!(after_save.paused_accounts.contains_key("claude:work"));
+        let after_save_again = AccountState::load_cached().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&after_save, &after_save_again));
+
+        // simulate an external process atomically replacing state.json without touching our cache.
+        let path = state_path().unwrap();
+        let mut external = AccountState::default();
+        external
+            .paused_accounts
+            .insert("codex:personal".into(), AccountStatus::Active);
+        let tmp = path.with_extension("json.external-tmp");
+        std::fs::write(&tmp, serde_json::to_vec(&external).unwrap()).unwrap();
+        std::fs::rename(&tmp, &path).unwrap();
+
+        let after_external = AccountState::load_cached().unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&after_save, &after_external));
+        assert!(
+            after_external
+                .paused_accounts
+                .contains_key("codex:personal")
+        );
+        assert!(!after_external.paused_accounts.contains_key("claude:work"));
     }
 }

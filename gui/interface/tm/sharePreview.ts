@@ -1,4 +1,4 @@
-import { useEffect, useState, useSyncExternalStore } from 'react'
+import { startTransition, useEffect, useState, useSyncExternalStore } from 'react'
 import { cloudConnectionMode, subscribeCloudConnectionMode, fetchActiveCloudResourceJSON } from '~/features/tm/cloud/cloudConnectionRuntime'
 import { TeamMachineHttpError } from '~/features/tm/apiError'
 import type { ShareItem, TeamMachineConnection } from '~/features/tm/types'
@@ -95,7 +95,9 @@ export function useSharePreview(item: ShareItem | undefined, connection: TeamMac
       if (!response.ok) throw new Error(`HTTP ${response.status}`)
       return response.json() as Promise<SharePreview>
     }).then(
-      (value) => { if (active) setFetched({ key, value }) },
+      // a list out of view, such as an unselected tab, takes its preview in the background so
+      // it is already drawn when it comes into view
+      (value) => { if (active) startTransition(() => setFetched({ key, value })) },
       () => {},
     )
     return () => { active = false }
@@ -121,12 +123,12 @@ export function useShareFolderPreview(item: ShareItem | undefined, connection: T
     pending.then(
       (value) => {
         putCapped(resolvedFolders, key, value, 128)
-        if (active) setFetched({ key, value })
+        if (active) startTransition(() => setFetched({ key, value }))
       },
       (error) => {
         folders.delete(key)
         if (isPermanentPreviewMissError(error)) putCapped(resolvedFolders, key, [], 128)
-        if (active) setFetched({ key, value: [] })
+        if (active) startTransition(() => setFetched({ key, value: [] }))
       },
     )
     return () => { active = false }

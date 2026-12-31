@@ -19,7 +19,7 @@ import {
   runnerOptionOverridesForValues,
   runnerOptionOverridesWithChange,
 } from './runnerOptions'
-import { runnerSpeedOptions, sessionServiceTier } from './sessionSpeed'
+import { runnerApprovalOptions, runnerSpeedOptions, sessionServiceTier } from './sessionSpeed'
 import { recordLaunchTargetUse, useLaunchTargetRecents } from './spawnRecents'
 import type {
   AgentLaunchTargetOption,
@@ -34,6 +34,7 @@ export type SpawnProfile = {
   effort?: string
   harness?: string
   serviceTier: string
+  approval?: string
 }
 
 export type SpawnDraft = {
@@ -43,7 +44,7 @@ export type SpawnDraft = {
   agent?: AgentSpawnKind
   mode?: AgentSpawnMode
   compactAt?: number
-  selectionsByAgent: Record<string, { model?: string; effort?: string; serviceTier?: string; harness?: string }>
+  selectionsByAgent: Record<string, { model?: string; effort?: string; serviceTier?: string; approval?: string; harness?: string }>
   createTree: boolean
   branch: string
   path: string
@@ -61,6 +62,7 @@ export type ResolvedSpawnDraft = {
   runner?: ApiRunner
   account?: string
   speedOptions: ReturnType<typeof runnerSpeedOptions>
+  approvalOptions: ReturnType<typeof runnerApprovalOptions>
   intent?: ApiLaunchSpec
   replacementIntent?: ApiLaunchSpec
 }
@@ -115,6 +117,7 @@ export function emptySpawnDraft(): SpawnDraft {
 // draft choices always win, the seed only fills what was not touched.
 export type SpawnDraftSeed = {
   runnerId?: string
+  provider?: string
   model?: string
   effort?: string
   harness?: string
@@ -177,11 +180,14 @@ export function resolveSpawnDraft(
     ?? providers[0]
   )?.id
   const sourceProvider = catalog.runners.runners.find((runner) => runner.id === seed?.runnerId)
-    ?.presentation.provider
+    ?.presentation.provider ?? seed?.provider
   const seedProvider = sourceProvider && providerIds.has(sourceProvider) ? sourceProvider : undefined
+  const preferred = catalog.runners.runners.find(runner => runner.options?.model?.values.some(choice => choice.new_chat))
+  const preferredProvider = preferred?.presentation.provider
   const selectedLaunchTarget =
     launchTargets.find((target) => target.id === draft.launchTargetId)
     ?? (seedProvider ? launchTargets.find((target) => target.id === `agent:${seedProvider}`) : undefined)
+    ?? (preferredProvider && !draft.agent ? launchTargets.find(target => target.id === `agent:${preferredProvider}`) : undefined)
     ?? recentTargetIds.map((id) => launchTargets.find((target) => target.id === smartRoutingTargetId(id))).find(Boolean)
     ?? launchTargets.find((target) => target.id === `agent:${draft.agent ?? defaultProvider}`)
     ?? launchTargets[0]
@@ -205,7 +211,8 @@ export function resolveSpawnDraft(
   const explicitSelection = draft.selectionsByAgent[agent] ?? {}
   const seededSelection = seedProvider === agent ? seed : undefined
   const storedSelection = {
-    model: explicitSelection.model ?? seededSelection?.model,
+    model: explicitSelection.model ?? seededSelection?.model
+      ?? (preferredProvider === agent ? preferred?.options.model?.values.find(choice => choice.new_chat)?.value as string | undefined : undefined),
     effort: explicitSelection.effort ?? seededSelection?.effort,
     serviceTier: explicitSelection.serviceTier ?? seededSelection?.serviceTier,
     harness: explicitSelection.harness ?? seededSelection?.harness,
@@ -234,10 +241,13 @@ export function resolveSpawnDraft(
         ? recommended?.selection?.modelId
         : modelOptions[0]?.id
   const effortOptions = agent ? launchEfforts(catalog, agent, model) : []
+  const start = catalog.runners.runners.find(runner => runner.presentation.provider === agent
+    && runner.options?.model?.values.some(choice => choice.value === model))?.options.model.values.find(choice => choice.value === model)?.starts_at
   const effort = selectedRecipe
     ? selectedRecipe.effort
     : effortOptions.some((option) => option.id === storedSelection.effort)
       ? storedSelection.effort
+      : start && effortOptions.some(option => option.id === start) ? start
       : effortOptions.some((option) => option.id === recommended?.selection?.reasoning)
         ? recommended?.selection?.reasoning
         : effortOptions[0]?.id
@@ -256,6 +266,10 @@ export function resolveSpawnDraft(
   const runner = selectedLaunchTarget?.kind === 'group' ? undefined : resolved?.route
   const speedOptions = runnerSpeedOptions(runner, { ...runner?.defaults, ...(model ? { model } : {}), ...(effort ? { effort } : {}) })
   const serviceTier = speedOptions.find((option) => option.id === storedSelection.serviceTier)?.id ?? 'default'
+  const approvalOptions = runnerApprovalOptions(runner, { ...runner?.defaults })
+  const defaultApproval = runner?.defaults.approval
+  const approval = approvalOptions.find((option) => option.id === explicitSelection.approval)?.id
+    ?? (typeof defaultApproval === 'string' ? defaultApproval : undefined)
   const profile: SpawnProfile = {
     agent,
     mode: draft.mode ?? runner?.mode ?? 'control',
@@ -263,6 +277,7 @@ export function resolveSpawnDraft(
     effort,
     harness: storedSelection.harness ?? resolved?.selection?.harnessId ?? runner?.adapter,
     serviceTier,
+    approval,
   }
   let compatibleOverrides: Record<string, string | boolean> = {}
   if (runner && model !== undefined) {
@@ -288,6 +303,7 @@ export function resolveSpawnDraft(
         model,
         effort,
         'service-tier': runner.options?.['service-tier'] ? compatibleValues['service-tier'] : undefined,
+        approval: runner.options?.approval ? approval : undefined,
       })
     : undefined
   // only Claude/Codex harnesses take a shell target. a named non-hook runner
@@ -318,6 +334,7 @@ export function resolveSpawnDraft(
       : undefined
   const intent = baseIntent && executionTarget ? { ...baseIntent, executionTarget } : baseIntent
   const choseRunner = draft.launchTargetId || explicitSelection.serviceTier !== undefined
+    || explicitSelection.approval !== undefined
 
   return {
     ...common,
@@ -326,6 +343,7 @@ export function resolveSpawnDraft(
     runner,
     account: selectedLaunchTarget?.account,
     speedOptions,
+    approvalOptions,
     intent,
     replacementIntent: choseRunner ? intent : selectedProfile ? { agent: selectedProfile.id } : {},
   }
@@ -374,6 +392,7 @@ export function patchDraftProfile(
         model: patch.model === undefined ? current.model : patch.model || undefined,
         effort: patch.effort === undefined ? current.effort : patch.effort || undefined,
         serviceTier: patch.serviceTier ?? current.serviceTier,
+        approval: patch.approval ?? current.approval,
         harness: patch.agent !== undefined && patch.harness === undefined
           ? undefined
           : patch.harness === undefined ? current.harness : patch.harness || undefined,

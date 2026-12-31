@@ -7,7 +7,6 @@ import {
   groupMembersPreview,
   moveFallback,
   orderedEffortLevels,
-  slotEffortTag,
   suggestedNextFallback,
   type WhoFallbackEntry,
 } from './launchWho'
@@ -87,8 +86,8 @@ const catalog: ApiAgentCatalog = {
     },
   ],
   groups: [
-    { id: 'lg', tiers: [['codex', 'claude']], keep: 1 },
-    { id: 'md', tiers: [['codex']], keep: 1 },
+    { id: 'lg', runners: ['codex', 'claude'] },
+    { id: 'md', runners: ['codex'] },
   ],
   effort_levels: ['light', 'standard', 'hard', 'max'],
 }
@@ -149,6 +148,5 @@ describe('launchWho', () => {
       'Hard',
       'Max',
     ])
-    expect(slotEffortTag('standard')).toBe('Std')
   })
 })

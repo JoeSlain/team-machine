@@ -1,5 +1,6 @@
 import type { ActivityStatus } from '~/features/tm/types'
 import type { ApiAgent } from '~/features/tm/api'
+import { botSettings, type BotEdits } from '~/features/tm/botSettingsModel'
 import type {
   MachineRow,
   ProjectRow,
@@ -110,6 +111,8 @@ export type OverviewCard = {
   // a parked agent's ended session, kept in its section dimmed with resume
   // instead of dropping into recently closed.
   isParked?: boolean
+  // the standing agent this session runs, when there is one copy of it to keep
+  bot?: string
   // a close that has not landed after its grace period.
   isStuck?: boolean
 }
@@ -313,26 +316,36 @@ export type OverviewAgentPresentation = {
   pinned: boolean
   icon?: string
   parentProfileId?: string
+  bot?: boolean
 }
 export type OverviewAgentPresentations = ReadonlyMap<string, OverviewAgentPresentation>
 const NO_AGENT_PRESENTATIONS: OverviewAgentPresentations = new Map()
 
 export function overviewAgentPresentations(
-  catalogs: readonly { agent_catalog: { agents: readonly ApiAgent[] } }[]
+  catalogs: readonly { agent_catalog: { agents: readonly ApiAgent[] } }[],
+  edits: BotEdits = new Map(),
 ): OverviewAgentPresentations {
   const out = new Map<string, OverviewAgentPresentation>()
   for (const row of catalogs) {
     for (const agent of row.agent_catalog.agents) {
       if (out.has(agent.id)) continue
+      const { label, icon, always } = botSettings(agent, edits)
       out.set(agent.id, {
-        label: agent.presentation.label,
-        pinned: agent.lifecycle.activation === 'always' || agent.presentation.pinned,
-        icon: agent.presentation.icon?.trim() || undefined,
+        label,
+        pinned: always || agent.presentation.pinned,
+        icon: icon || undefined,
         parentProfileId: agent.parent_profile_id ?? undefined,
+        bot: isBot(agent),
       })
     }
   }
   return out
+}
+
+// a bot is one standing agent, for the fleet or a machine or simply not offered as a new
+// chat; every other agent is a role that many chats take
+export function isBot(agent: ApiAgent): boolean {
+  return agent.lifecycle.placement !== 'project' || !agent.presentation.create_session
 }
 
 const NO_TASKS: readonly TaskAssignmentRow[] = []
@@ -448,7 +461,8 @@ function overviewDisplay(
 
 export function refreshOverviewCard(card: OverviewCard, session: SessionRow, viewedAt: number | undefined): OverviewCard {
   if (session === card.session) return card
-  const fixedTitle = card.pinned
+  // these wear their agent's name, which a session update does not carry
+  const fixedTitle = card.pinned || !!card.bot
   return {
     ...card,
     ...overviewDisplay(
@@ -521,7 +535,7 @@ export function buildOverview(
       projectNameForSession(session, checkoutProject, tree),
       tree ? treeDisplayName(tree) : undefined
     )
-    const branch = overviewTreeLabel(checkoutProject, tree)
+    const branch = overviewTreeLabel(checkoutProject, tree, session.worktree_id && !worktrees.length)
     // the row already shows the slug, so a branch named only after it adds nothing
     const treeLabel = branch.slice(branch.lastIndexOf('/') + 1) === sessionDisplaySlug(session) ? '' : branch
     const agent = session.agent ? agents.get(session.agent) : undefined
@@ -535,7 +549,7 @@ export function buildOverview(
     const card = cachedCard(
       session,
       [
-        title, pinned, agent?.icon, agent?.label, parentProfileId, parentProfileLabel, projectId, projectName, workspaceGroupKey, workspaceLabel, treeLabel,
+        title, pinned, agent?.bot, agent?.icon, agent?.label, parentProfileId, parentProfileLabel, projectId, projectName, workspaceGroupKey, workspaceLabel, treeLabel,
         machine?.machine_id, machine?.label, machineShortLabel, multiMachine, hasUnseenMessage,
         marks.isParked, marks.isStuck, ...sessionTasks,
       ],
@@ -545,6 +559,7 @@ export function buildOverview(
           ...marks,
           pinned,
           profileIcon: agent?.icon,
+          bot: agent?.bot ? session.agent ?? undefined : undefined,
           parentProfile: parentProfileId
             ? { id: parentProfileId, label: parentProfileLabel ?? parentProfileId.replace(/^[^:]+:/, '') }
             : undefined,
@@ -639,8 +654,12 @@ function overviewWorkspaceLabel(projectName?: string, treeName?: string) {
 }
 
 export function profileSessionTitle(session: SessionRow, agents: OverviewAgentPresentations): string {
-  const profile = session.agent ? agents.get(session.agent) : undefined
-  return profile?.pinned ? profile.label : sessionDisplaySlug(session)
+  if (session.agent) {
+    const profile = agents.get(session.agent)
+    const profileSlug = session.agent.slice(session.agent.indexOf(':') + 1)
+    if ((profile?.pinned || profile?.bot) && (!session.slug || session.slug === profileSlug)) return profile.label
+  }
+  return sessionDisplaySlug(session)
 }
 
 export function sessionHeaderIdentity(
@@ -651,7 +670,7 @@ export function sessionHeaderIdentity(
 ): { title: string; treeLabel: string } {
   return {
     title: profileSessionTitle(session, agents),
-    treeLabel: overviewTreeLabel(projectForSession(session, projects, worktrees), treeForSession(session, worktrees)),
+    treeLabel: overviewTreeLabel(projectForSession(session, projects, worktrees), treeForSession(session, worktrees), session.worktree_id && !worktrees.length),
   }
 }
 
@@ -662,7 +681,9 @@ export function shortWorktreeBranch(branch: string) {
   return branch.replace(GENERATED_BRANCH_SUFFIX, '')
 }
 
-function overviewTreeLabel(project: ProjectRow | undefined, tree: WorktreeRow | undefined) {
+function overviewTreeLabel(project: ProjectRow | undefined, tree: WorktreeRow | undefined, syncing: unknown) {
+  // before the worktrees sync there is no branch to name; 'main' would flash and move the title
+  if (syncing) return ''
   return shortWorktreeBranch((tree ? treeDisplayName(tree) : project?.branch)?.trim() || 'main')
 }
 
@@ -865,6 +886,25 @@ export function holdOverviewOrder(
   return [...held.filter((card) => card.pinned), ...held.filter((card) => !card.pinned)]
 }
 
+// the order to hold next. a card that left keeps its place behind the card it followed, so one
+// that comes back (an undone close, a cleared filter) returns to where it was.
+export function commitOverviewOrder(
+  held: OverviewCard[],
+  prevOrder: string[],
+  resolveSlot: (id: string) => string = (id) => id,
+): string[] {
+  const shown = new Set(held.map((card) => card.sessionId))
+  const goneAfter = new Map<string, string[]>()
+  let last = ''
+  for (const id of new Set(prevOrder.map(resolveSlot))) {
+    if (shown.has(id)) last = id
+    else goneAfter.set(last, [...(goneAfter.get(last) ?? []), id])
+  }
+  const order = [...(goneAfter.get('') ?? [])]
+  for (const id of shown) order.push(id, ...(goneAfter.get(id) ?? []))
+  return order
+}
+
 // a card is "active" when its session is working or waiting on the user
 // — the set the "Active only" board filter keeps. idle sessions are hidden.
 export function isActiveOverviewCard(card: OverviewCard): boolean {
@@ -875,60 +915,9 @@ export function isActiveOverviewCard(card: OverviewCard): boolean {
   )
 }
 
-export const OVERVIEW_ALL_ID = 'all'
-
-export type OverviewWorkspace = {
-  id: string
-  name: string
-  themeName: RepoThemeName
-  count: number
-}
-
-// distinct workspaces present among the cards, for the filter pill. ordered alpha
-// (matching the card seed order) so the menu and the board agree. the caller adds
-// the synthetic "All" option on top.
-export function overviewWorkspaces(cards: OverviewCard[]): OverviewWorkspace[] {
-  const map = new Map<string, OverviewWorkspace>()
-  for (const card of cards) {
-    if (card.pinned) continue
-    const id = overviewWorkspaceId(card)
-    const existing = map.get(id)
-    if (existing) {
-      existing.count += 1
-      continue
-    }
-    map.set(id, {
-      id,
-      name: card.projectName || 'No project',
-      themeName: card.themeName,
-      count: 1,
-    })
-  }
-  return Array.from(map.values()).sort((a, b) => a.name.localeCompare(b.name))
-}
-
-export function filterOverview(cards: OverviewCard[], workspaceId: string): OverviewCard[] {
-  if (workspaceId === OVERVIEW_ALL_ID) return cards
-  const directMatches = new Set<string>()
-  for (const card of cards) {
-    if (overviewWorkspaceId(card) === workspaceId || card.projectId === workspaceId) {
-      directMatches.add(card.sessionId)
-    }
-  }
-  const keptIds = retainOverviewFamilies(cards, directMatches)
-  return cards.filter((card) => card.pinned || keptIds.has(card.sessionId))
-}
-
 export function overviewWorkspaceId(card: Pick<OverviewCard, 'workspaceGroupKey'>): string {
   return card.workspaceGroupKey
 }
-
-// ── Machine filter ──────────────────────────────────────────────────────────
-// The overview header's second lane: one chip per machine that hosts a live
-// session, showing its agent count + sampled CPU idle, memory and disk. Machine chips are a
-// multi-select: no selections means every machine; one or more selections show
-// their union. It composes with the workspace filter (both AND on the board)
-// rather than clearing it.
 
 export type MachineIdleStatus = 'gray' | 'yellow' | 'red' | 'unknown'
 
@@ -1156,49 +1145,16 @@ export function sessionAccountName(session?: {
   return name || undefined
 }
 
-export type OverviewAccount = {
-  id: string
-  name: string
-  count: number
-}
-
-// distinct accounts present among the cards, for the filter menu. Sessions with
-// no launch record (a plain shell, a pre-rotation row) simply do not appear:
-// "no account" is not something you filter a board down to.
-export function sameCardFilterMeta(a: OverviewCard, b: OverviewCard): boolean {
-  if (a === b) return true
-  return (
-    a.sessionId === b.sessionId &&
-    a.pinned === b.pinned &&
-    a.workspaceGroupKey === b.workspaceGroupKey &&
-    a.projectName === b.projectName &&
-    a.themeName === b.themeName &&
-    a.session.machine_id === b.session.machine_id &&
-    sessionCompany(a.session) === sessionCompany(b.session) &&
-    sessionModel(a.session) === sessionModel(b.session) &&
-    sessionAccountName(a.session) === sessionAccountName(b.session)
-  )
-}
-
-export function overviewSessionAccounts(cards: readonly OverviewCard[]): OverviewAccount[] {
-  const counts = new Map<string, number>()
-  for (const card of cards) {
-    const name = sessionAccountName(card.session)
-    if (!name) continue
-    counts.set(name, (counts.get(name) ?? 0) + 1)
-  }
-  return Array.from(counts.entries())
-    .map(([id, count]) => ({ id, name: id, count }))
-    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
-}
-
 export function overviewParents(cards: readonly OverviewCard[]): Map<string, string | undefined> {
   const parentById = new Map<string, string | undefined>()
+  const bots = new Set(cards.flatMap((card) => (card.bot ? [card.sessionId] : [])))
   for (const card of cards) {
     const sessionParent = card.session.parent_id?.trim() || undefined
+    // a bot leaves the chat that started it for the Bots section, unless that chat is a bot too
+    const leads = !!card.bot && !bots.has(sessionParent ?? '')
     // respect the session's actual parent_id so detaching a profile session moves it to root;
     // only parked sessions and parentless pins force root placement.
-    const keepParent = !card.isParked && (!card.pinned || !!card.parentProfile?.id)
+    const keepParent = !leads && !card.isParked && (!card.pinned || !!card.bot || !!card.parentProfile?.id)
     parentById.set(card.sessionId, keepParent ? sessionParent : undefined)
   }
   return parentById
@@ -1247,76 +1203,6 @@ export function retainOverviewFamilies(
     }
   }
   return keptIds
-}
-
-export function filterOverviewByMachines(
-  cards: OverviewCard[],
-  selectedMachineIds: readonly string[]
-): OverviewCard[] {
-  if (selectedMachineIds.length === 0) return cards
-  const selected = new Set(selectedMachineIds)
-  const directMachineMatches = new Set<string>()
-  for (const card of cards) {
-    const machineId = card.session.machine_id
-    if (machineId && selected.has(machineId)) {
-      directMachineMatches.add(card.sessionId)
-    }
-  }
-  const keptIds = retainOverviewFamilies(cards, directMachineMatches)
-
-  return cards.filter((card) => card.pinned || keptIds.has(card.sessionId))
-}
-
-// ── the board's view filter ────────────────────────────────────────────────
-// two INDEPENDENT lenses that AND together on the board: one project (single
-// select, OVERVIEW_ALL_ID means every project) and a machine set (empty means
-// every machine). they stay separate because the multi-machine question — "what
-// is happening on my other machines" — cuts across projects, so folding machines
-// into the project pill would make the fleet view unreachable.
-
-export type OverviewFilter = {
-  workspaceId: string
-  machineIds: readonly string[]
-}
-
-export const OVERVIEW_FILTER_ALL: OverviewFilter = {
-  workspaceId: OVERVIEW_ALL_ID,
-  machineIds: [],
-}
-
-export function overviewFilterIsAll(filter: OverviewFilter): boolean {
-  return filter.workspaceId === OVERVIEW_ALL_ID && filter.machineIds.length === 0
-}
-
-// drop a selection whose subject left the board — a workspace whose last session
-// ended, a machine that went offline — so a stale pick can never silently blank
-// the board with no way back. returns the SAME object when nothing changed, so
-// the render path can depend on its identity.
-export function pruneOverviewFilter(
-  filter: OverviewFilter,
-  workspaces: readonly OverviewWorkspace[],
-  machines: readonly OverviewMachine[]
-): OverviewFilter {
-  const workspaceId =
-    filter.workspaceId !== OVERVIEW_ALL_ID &&
-    !workspaces.some((workspace) => workspace.id === filter.workspaceId)
-      ? OVERVIEW_ALL_ID
-      : filter.workspaceId
-  const available = new Set(machines.map((machine) => machine.machineId))
-  const machineIds = filter.machineIds.filter((id) => available.has(id))
-  if (workspaceId === filter.workspaceId && machineIds.length === filter.machineIds.length) {
-    return filter
-  }
-  return { workspaceId, machineIds }
-}
-
-export function toggleOverviewMachine(filter: OverviewFilter, machineId: string): OverviewFilter {
-  return {
-    ...filter,
-    machineIds: filter.machineIds.includes(machineId)
-      ? filter.machineIds.filter((id) => id !== machineId)
-      : [...filter.machineIds, machineId],
-  }
 }
 
 // the composer's target. a send whose target is uncertain must fail loudly,

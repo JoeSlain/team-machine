@@ -58,6 +58,7 @@ export interface HarnessVersionResult {
 }
 
 export interface HarnessLoginInput {
+  browser?: boolean
   ctx: ScriptContext
   account: string
   home: string
@@ -72,6 +73,8 @@ export type HarnessLoginResult =
       env?: Record<string, string>
       envRemove?: string[]
       cwd?: string
+      browserOrigin?: string
+      browserArgs?: string[]
     }
   | {
       /** Sign-in completed directly inside the script. */
@@ -96,6 +99,7 @@ export type HarnessCredentialsAction =
   | 'describe'
   | 'read'
   | 'validate'
+  | 'fromKey'
   | 'checkRestore'
   | 'afterRestore'
   | 'cleanupKeychain'
@@ -107,7 +111,7 @@ export interface HarnessCredentialsInput {
   home?: string
   /** Relative credential path (for 'validate' or 'describe'). */
   file?: string
-  /** Base64-encoded plaintext bytes (for 'validate' or 'checkRestore'). */
+  /** Base64-encoded plaintext bytes (for 'validate' or 'checkRestore'), or the API key itself (for 'fromKey'). */
   contentBase64?: string
   /** Primary credential file path (for 'checkRestore' or 'afterRestore'). */
   primaryFile?: string
@@ -124,12 +128,13 @@ export interface HarnessCredentialsResult {
   companionFiles?: string[]
   /** Keychain items associated with this account home. */
   keychainItems?: HarnessKeychainItemSpec[]
-  /** Read primary credential file (for 'read'). */
+  /** The primary credential file: the one stored (for 'read') or the one an accepted API key makes (for 'fromKey'). */
   primary?: HarnessCredentialBlob
-  /** Read companion credential files (for 'read'). */
+  /** Its companion credential files (for 'read' or 'fromKey'). */
   companions?: HarnessCredentialBlob[]
   /** Plaintext validation outcome (for 'validate'). */
   valid?: boolean
+  /** Why the credential or the API key was refused (for 'validate' or 'fromKey'). */
   error?: string
   /** Non-empty when restore should be skipped cleanly (for 'checkRestore'). */
   skipReason?: string
@@ -218,6 +223,8 @@ export interface HarnessUsageResult {
   availableModelWeekPercent?: Record<string, number>
   creditsBalance?: number
   availableUsageResets?: number
+  /** When the first of those resets expires. */
+  usageResetExpiresAtMs?: number
   subscriptionUsageAllowed?: boolean
   primaryResetAtMs?: number
   secondaryResetAtMs?: number
@@ -226,6 +233,24 @@ export interface HarnessUsageResult {
   lastError?: string
   /** Evidence source label for the status snapshot. */
   source: string
+}
+
+export interface HarnessUseResetInput {
+  ctx: ScriptContext
+  account: string
+  env: Record<string, string>
+  /** One id per tap, repeated on a retry so it can never spend two resets. */
+  attempt: string
+}
+
+export type HarnessUseResetOutcome = 'reset' | 'nothing_to_reset' | 'none_left'
+
+export interface HarnessAskInput {
+  ctx: ScriptContext
+  env: Record<string, string>
+  model: string
+  system: string
+  text: string
 }
 
 /**
@@ -238,6 +263,57 @@ export interface HarnessMaintenance {
   version(input: HarnessVersionInput): MaybePromise<HarnessVersionResult>
 }
 
+export interface HarnessConversationForkBefore {
+  /** New native conversation id to write the sliced transcript under. */
+  targetId: string
+  /** Trimmed user message text to cut immediately before. */
+  text: string
+  /** Recorded timestamp (ms since epoch) of that user message, to disambiguate duplicate texts. */
+  tsMs: number
+}
+
+export interface HarnessConversationInput {
+  ctx: ScriptContext
+  /** Session id for error messages. */
+  sessionId: string
+  /** Native provider conversation or thread id. */
+  id: string
+  /** Provider home directory override; omit for default profile. */
+  home?: string
+  /** Session working directory. */
+  cwd: string
+  /** True when reading a move/carry source (requires primary conversation files to exist). */
+  source: boolean
+  /** Optional target working directory to rekey cwd-scoped relative paths. */
+  targetCwd?: string
+  /** Optional manifest paths to rewrite from cwd to targetCwd during cross-machine import. */
+  rewritePaths?: string[]
+  /** When set, write a forked copy of the saved conversation sliced before this user message. */
+  forkBefore?: HarnessConversationForkBefore
+}
+
+export interface HarnessConversationFile {
+  /** Absolute file path on disk. */
+  path: string
+  /** Path relative to `home`, rekeyed for `targetCwd` when provided. */
+  relativePath: string
+}
+
+export interface HarnessConversationResult {
+  /** Effective provider home root that `relativePath` sits under. */
+  home: string
+  /** Whether a saved conversation can resume under a different account of the same provider. */
+  canSwitchAccount: boolean
+  /** Whether conversation file paths depend on the session working directory. */
+  cwdScoped?: boolean
+  /** True when the provider executed a requested `forkBefore` cut. */
+  forked?: boolean
+  /** Discovered conversation files on disk. */
+  files: HarnessConversationFile[]
+  /** Manifest paths rewritten for `targetCwd` when `rewritePaths` was supplied. */
+  rewrittenPaths?: string[]
+}
+
 export interface HarnessScript extends HarnessMaintenance {
   /** Recovery hint shown when manual sign-in is needed (e.g. "claude auth login"). */
   loginHint?: string
@@ -245,8 +321,14 @@ export interface HarnessScript extends HarnessMaintenance {
   credentials(input: HarnessCredentialsInput): MaybePromise<HarnessCredentialsResult>
   signedIn(input: HarnessSignedInInput): MaybePromise<HarnessSignedInResult>
   prepareHome(input: HarnessPrepareHomeInput): MaybePromise<HarnessPrepareHomeResult>
+  /** Locate and rekey saved native conversation files for move, fork, and account switch. */
+  conversation?(input: HarnessConversationInput): MaybePromise<HarnessConversationResult>
   /** Measure the account's subscription usage; absent when the provider has no probe. */
   usage?(input: HarnessUsageInput): MaybePromise<HarnessUsageResult>
+  /** Spend one unused reset to refill the account's limits; absent when the provider has none. */
+  useReset?(input: HarnessUseResetInput): MaybePromise<HarnessUseResetOutcome>
+  /** One short answer from a model with no tools, project or saved chat; absent when the provider has no such call. */
+  ask?(input: HarnessAskInput): MaybePromise<string>
 }
 
 export interface HookSession {

@@ -2,7 +2,6 @@
 //! drains blocks a write forever, and a holder blocked in one never reaches
 //! the teardown that ends its command and releases its grant.
 
-use std::io::Write;
 use std::sync::OnceLock;
 use std::sync::mpsc::{Sender, SyncSender, channel, sync_channel};
 use std::time::Duration;
@@ -21,8 +20,10 @@ fn writer() -> &'static Sender<Note> {
             let mut stderr = std::io::stderr();
             for note in receiver {
                 match note {
-                    Note::Line(line) => {
-                        let _ = writeln!(stderr, "{line}");
+                    Note::Line(mut line) => {
+                        // a child can switch shared stderr to nonblocking after startup.
+                        line.push('\n');
+                        let _ = crate::control::write_all_to_pty(&mut stderr, line.as_bytes());
                     }
                     Note::Flush(done) => {
                         let _ = done.send(());

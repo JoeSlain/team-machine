@@ -1,11 +1,11 @@
 import { execFile, execFileSync, spawnSync } from 'node:child_process'
 import { chmodSync, closeSync, copyFileSync, createReadStream, existsSync, fstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { homedir, hostname } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { parseArgs, promisify } from 'node:util'
-import { checkoutPhoneSource, iosBundleId, placePhoneJob, plistValue, readPhoneBuild } from './ios-v3-build.ts'
-import { fetchPhoneCommits, isGitAncestor, phoneDecision, phoneDeviceUnavailable, phoneUnreachableExitCode, remoteHeads, syncPhoneFramework } from './ios-v3-phone-paths.ts'
+import { checkoutPhoneSource, iosBundleId, placePhoneJob, plistValue, pruneBuildSymbols, readPhoneBuild } from './ios-v3-build.ts'
+import { AppAdvanced, fetchPhoneCommits, isGitAncestor, macDeviceServiceExitCode, phoneDecision, phoneDeviceUnavailable, phoneUnreachableExitCode, remoteHeads, syncPhoneFramework, unavailableExitCode } from './ios-v3-phone-paths.ts'
 import { readJournal } from './one-diagnostics-journal.ts'
 
 const args = process.argv.slice(2)
@@ -32,9 +32,6 @@ if (values['collect-profiler']) {
   process.exit(collectProfiler(resolve(values['state-dir']), device))
 }
 
-// the Team Machine app lane; alerts note it and mail whoever holds the lead slug now
-const phoneLaneTask = 't-mx06hs7u-111r0'
-const phoneLead = 'team-machine-lead'
 const explicitCrashTarget = values['crash-target']
 if (!values['state-dir'] || !values['framework-repo'] || !values['framework-branch'] ||
   !values['app-repo'] || !values.device || !values.profile) {
@@ -43,11 +40,14 @@ if (!values['state-dir'] || !values['framework-repo'] || !values['framework-bran
 const { device, profile } = values
 const dir = resolve(values['state-dir'])
 const buildLogPath = (build: string) => join(dir, `build-${build}.log`)
+const service = join(homedir(), 'Library', 'Application Support', 'Team Machine', 'iphone-v3-updater')
+const updatesLog = join(service, 'updates.log')
 const framework = { repo: resolve(values['framework-repo']), branch: values['framework-branch'], tree: join(dir, 'framework') }
 const app = { repo: resolve(values['app-repo']), branch: 'main', tree: join(dir, 'app') }
 const label = 'dev.tamagui.agentbus.v3.updater'
 const retryDelayMs = 3 * 60_000
 const deliveryStallMs = 35 * 60_000
+const skiaHoldMaxMs = 60 * 60_000
 const out = join(dir, 'build')
 const prepared = join(dir, 'prepared')
 const stateFile = join(dir, 'state.json')
@@ -60,9 +60,33 @@ async function readBranch(source: typeof app) {
   const [sha] = await remoteHeads(source.repo, source.branch)
   return sha
 }
+// an unmounted external volume leaves /Volumes/<name> missing or a plain folder on the boot disk;
+// creating the state there fails (or fills the boot disk), so wait quietly, noting each episode once.
+const volume = /^\/Volumes\/[^/]+/.exec(dir)?.[0]
+if (volume) {
+  const unmounted = join(service, 'volume-unmounted')
+  const mounted = (() => {
+    try {
+      return statSync(volume).dev !== statSync('/Volumes').dev
+    } catch {
+      return false
+    }
+  })()
+  if (!mounted) {
+    if (!existsSync(unmounted)) {
+      mkdirSync(service, { recursive: true, mode: 0o700 })
+      writeFileSync(unmounted, `${new Date().toISOString()}\n`)
+      console.error(`${volume} is not mounted; the updater waits for it`)
+    }
+    process.exit(0)
+  }
+  if (existsSync(unmounted)) {
+    rmSync(unmounted)
+    console.error(`${volume} is mounted again; resuming`)
+  }
+}
 mkdirSync(dir, { recursive: true, mode: 0o700 })
 if (values['install-agent']) {
-  const service = join(homedir(), 'Library', 'Application Support', 'Team Machine', 'iphone-v3-updater')
   mkdirSync(service, { recursive: true, mode: 0o700 })
   const script = join(service, 'ios-v3-watch.ts')
   copyFileSync(join(import.meta.dir, 'ios-v3-updater.ts'), `${script}.new`)
@@ -83,7 +107,7 @@ if (values['install-agent']) {
   ].filter((entry, index, list) => entry && list.indexOf(entry) === index).join(':')
   const agent = {
     ProgramArguments: [
-      process.execPath, '--no-env-file', script,
+      join(homedir(), '.bun/bin/bun'), '--no-env-file', script,
       '--state-dir', dir, '--framework-repo', framework.repo, '--framework-branch', framework.branch,
       '--app-repo', app.repo, '--device', device, '--profile', resolve(profile),
       ...(explicitCrashTarget ? ['--crash-target', explicitCrashTarget] : []),
@@ -92,8 +116,8 @@ if (values['install-agent']) {
     EnvironmentVariables: { PATH: agentPath },
     RunAtLoad: true,
     StartInterval: 10,
-    StandardOutPath: join(service, 'updates.log'),
-    StandardErrorPath: join(service, 'updates.log'),
+    StandardOutPath: updatesLog,
+    StandardErrorPath: updatesLog,
   }
   // the phone takes native builds only, so there is no OTA worker
   const plist = join(agents, `${label}.plist`)
@@ -116,7 +140,7 @@ type InstalledOTA = {
 }
 
 type PushClock = { sha: string; observedAt: number; pushedAt?: number }
-type DeliveryProblem = 'refs' | 'framework' | 'build' | 'stall'
+type DeliveryProblem = 'refs' | 'framework' | 'build' | 'delivery' | 'stall' | 'device-service' | 'contrast'
 type State = {
   observed?: string
   observedAt?: number
@@ -133,10 +157,12 @@ type State = {
   lastDiagnosticsAt?: number
   seenCrashes?: string[]
   pinRetry?: { advertised: string; observedAt: number; after: number }
+  skiaCheck?: { sha: string; published: boolean; nextCheckAt?: number; heldSince?: number }
   frameworkPin?: { app: string; source: string }
   pushClock?: PushClock
   deliveryAlerts?: Partial<Record<DeliveryProblem, string>>
   unreachable?: { since: number; native?: true; reported?: true }
+  deviceService?: { hungSince: number; restartedAt?: number }
   lastGood?: { build: string; sources: string; installedOTA?: InstalledOTA }
   installCrashes?: number[]
   reportedRenderErrorAt?: number
@@ -163,7 +189,8 @@ function collectProfiler(stateDir: string, udid: string): number {
     ], { stdio: 'inherit', timeout: 12_000 })
     const journal = join(temp, 'journal.jsonl')
     if (copyFromDevice('Documents/team-machine-diagnostics.jsonl', journal).status !== 0) {
-      return phoneDeviceUnavailable(udid) ? phoneUnreachableExitCode : 0
+      const unavailable = phoneDeviceUnavailable(udid)
+      return unavailable ? unavailableExitCode(unavailable) : 0
     }
     const snapshots: string[] = []
     const launches: string[] = []
@@ -219,19 +246,27 @@ function collectProfiler(stateDir: string, udid: string): number {
   }
 }
 
-// every alert lands as a lane note (durable, seen by whoever holds the lane) and as mail to the live lead
-function alertPhoneLane(text: string, label: string) {
-  spawnSync('tm', ['task', 'update', phoneLaneTask, '--note', text], { encoding: 'utf8', env: gitEnv, timeout: 15_000 })
-  const sendErrors: string[] = []
-  for (const target of explicitCrashTarget ? [explicitCrashTarget, phoneLead] : [phoneLead]) {
-    const sent = spawnSync('tm', ['send', '--unverified', target, '--urgent', text], { encoding: 'utf8', env: gitEnv, timeout: 15_000 })
-    if (sent.status === 0) {
-      console.log(`Reported ${label} -> ${target} and ${phoneLaneTask}`)
-      return
-    }
-    sendErrors.push(`${target}: exit ${sent.status ?? 'err'} ${(sent.stderr || sent.stdout || '').trim()}`)
+function alertPhoneLane(text: string, crash?: string) {
+  const { appLane } = require(join(process.env.TM_HOME ?? join(homedir(), '.team-machine'), 'config/lib/app-lane.ts'))
+  const tm = (...args: string[]) => spawnSync('tm', args, { encoding: 'utf8', env: gitEnv, timeout: 15_000 })
+  const note = () => {
+    const result = tm('task', 'update', appLane, '--note', text)
+    if (result.status !== 0) console.error('Could not note', appLane, result.stderr || result.error || result.status)
+    return result.status === 0
   }
-  console.error(`${label}: noted on ${phoneLaneTask}; mail failed: ${sendErrors.join('; ') || 'no live lead'}`)
+  const noted = crash && note()
+  const task = tm('task', 'show', appLane, '--no-notes', '--json')
+  const owner: string | null = task.status === 0 ? JSON.parse(task.stdout).claimed_by : null
+  for (const target of new Set([crash && explicitCrashTarget, owner])) {
+    if (!target) continue
+    const sent = tm('send', '--unverified', target, ...(crash ? ['--urgent'] : []), text)
+    if (sent.status === 0) {
+      console.log('Reported', crash ?? 'delivery issue', '->', target)
+      return true
+    }
+    console.error('Phone alert could not reach', target, sent.stderr || sent.error || sent.status)
+  }
+  return crash ? noted : note()
 }
 
 function findSymbolBinary(uuid?: string, fallbackBinary?: string): string | undefined {
@@ -278,33 +313,23 @@ async function githubPushTime(source: typeof app, sha: string) {
   }
 }
 
-function reportDeliveryIssue(message: string) {
-  const sent = spawnSync('tm', ['send', '--unverified', phoneLead, message], {
-    env: gitEnv, encoding: 'utf8', timeout: 15_000,
-  })
-  if (sent.status === 0) return true
-  spawnSync('tm', ['task', 'update', 't-mx1a1q4s-1l1o0', '--note', message], {
-    env: gitEnv, encoding: 'utf8', timeout: 15_000,
-  })
-  console.error(`Delivery alert could not reach ${phoneLead}: ${sent.stderr || sent.error || sent.status}`)
-  return false
-}
-
 function reportDeliveryProblem(kind: DeliveryProblem, key: string, message: string) {
   console.error(message)
-  if (state.deliveryAlerts?.[kind] === key || !reportDeliveryIssue(message)) return
+  if (state.deliveryAlerts?.[kind] === key || !alertPhoneLane(message)) return
   const alerts = state.deliveryAlerts ??= {}
   alerts[kind] = key
   save()
 }
 
-function logDelivery(event: 'build-installed', sources: string, at: number, clock: PushClock, details: string) {
+function logDelivery(event: 'build-installed', sources: string, at: number, clock: PushClock, details: string, heldUntil = 0) {
   const start = clock.pushedAt ?? clock.observedAt
   const elapsed = (at - start) / 1000
   const time = new Date(start).toISOString()
-  const message = `Phone delivery ${event} ${details} sources="${sources}" trigger=${clock.sha} ${clock.pushedAt === undefined ? 'first-observed' : 'push'}=${time} delivered=${new Date(at).toISOString()} elapsed=${elapsed.toFixed(1)}s`
+  const held = Math.max(0, (heldUntil - start) / 1000)
+  const message = `Phone delivery ${event} ${details} sources="${sources}" trigger=${clock.sha} ${clock.pushedAt === undefined ? 'first-observed' : 'push'}=${time} delivered=${new Date(at).toISOString()} elapsed=${elapsed.toFixed(1)}s${held ? ` cooldown=${held.toFixed(1)}s` : ''}`
   console.log(message)
-  if (elapsed > 20 * 60) reportDeliveryIssue(message)
+  // the install cooldown is deliberate; only the time after it can be slow.
+  if (elapsed - held > 20 * 60) alertPhoneLane(message)
 }
 
 function recordReachability(reachable: boolean, pendingNative = false) {
@@ -323,10 +348,34 @@ function recordReachability(reachable: boolean, pendingNative = false) {
     save()
     const message = `iPhone unavailable for delivery since ${new Date(unreachable.since).toISOString()}`
     console.error(message)
-    reportDeliveryIssue(message)
+    alertPhoneLane(message)
   } else {
     save()
   }
+}
+
+// devicectl stalls for a few minutes and recovers on its own; one restart clears a lasting hang.
+const deviceServiceGraceMs = 10 * 60_000
+
+function recordDeviceService(answering: boolean) {
+  if (answering) {
+    if (state.deviceService === undefined) return
+    delete state.deviceService
+    save()
+    return
+  }
+  const now = Date.now()
+  const hung = state.deviceService ??= { hungSince: now }
+  save()
+  if (now - (hung.restartedAt ?? hung.hungSince) < deviceServiceGraceMs) return
+  if (hung.restartedAt === undefined) {
+    hung.restartedAt = now
+    save()
+    const restart = spawnSync('launchctl', ['kickstart', '-k', `user/${process.getuid!()}/com.apple.CoreDevice.CoreDeviceService`], { encoding: 'utf8', timeout: 30_000 })
+    console.error(`restarted CoreDeviceService after devicectl stopped answering at ${new Date(hung.hungSince).toISOString()}: exit ${restart.status} ${restart.stderr.trim()}`)
+    return
+  }
+  reportDeliveryProblem('device-service', String(hung.hungSince), `${hostname()}'s CoreDeviceService stopped answering devicectl at ${new Date(hung.hungSince).toISOString()} and still does ${Math.round((now - hung.restartedAt) / 60_000)} minutes after the watcher restarted it, so no build can reach the phone; the phone is not at fault.`)
 }
 
 function summarizeCrash(raw: string, file: string, savedPath: string, preservedBinary?: string): string | null {
@@ -625,12 +674,16 @@ function readJournalRows(file: string): { tsMs: number; details?: { message?: st
   return readFileSync(file, 'utf8').split('\n').filter(Boolean).map((line) => JSON.parse(line))
 }
 
-function symbolicateRenderError(stack: string) {
+function installedBuildUUID() {
   const binary = join(installedApp, 'PeachCoreHost')
-  const uuid = existsSync(binary)
-    ? spawnSync('dwarfdump', ['--uuid', binary], { encoding: 'utf8', timeout: 5_000 }).stdout.match(/UUID: ([0-9A-F-]{36})/i)?.[1]
-    : undefined
-  const maps = uuid && join(out, 'ios', `OneJavaScriptSourceMaps-${uuid.toUpperCase()}.json`)
+  if (!existsSync(binary)) return
+  const result = spawnSync('dwarfdump', ['--uuid', binary], { encoding: 'utf8', timeout: 5_000 })
+  return result.stdout?.match(/UUID: ([0-9A-F-]{36})/i)?.[1]?.toUpperCase()
+}
+
+function symbolicateRenderError(stack: string) {
+  const uuid = installedBuildUUID()
+  const maps = uuid && join(out, 'ios', `OneJavaScriptSourceMaps-${uuid}.json`)
   if (!maps || !existsSync(maps)) return stack
   const stackFile = join(dir, 'render-error-stack.log')
   writeFileSync(stackFile, stack, { mode: 0o600 })
@@ -663,8 +716,9 @@ async function checkInstalledHealth() {
     const journal = await readJournal(previous)
     // a JS host reload also emits ota.launch. only a new native process rotates the journal.
     const launch = launches.find(row => row.tsMs > journal.lastEventAt)
-    const lifecycle = journal.lastLifecycle()
-    if (launch && journal.start >= installedAt && journal.lastEventAt >= reportedAt && lifecycle !== 3) {
+    // only a run that ends while the app is active is unexpected: swiping it away, or iOS clearing it, ends one
+    // that is inactive, resuming or in the background, and a crash there still leaves an .ips report.
+    if (launch && journal.start >= installedAt && journal.lastEventAt >= reportedAt && journal.lastLifecycle() === 1) {
       const lifetimeMs = Math.max(0, journal.lastEventAt - journal.start)
       const gapS = Math.round((launch.tsMs - journal.start) / 1000)
       alertPhoneLane(
@@ -672,13 +726,11 @@ async function checkInstalledHealth() {
         'unexpected relaunch',
       )
       // Bun's crash handler can exit before iOS writes an .ips report; count active foreground deaths as crashes.
-      if (lifecycle === 1) {
-        const recorded = state.installCrashes ?? []
-        if (!recorded.includes(journal.lastEventAt)) {
-          state.installCrashes = [...recorded, journal.lastEventAt].sort((a, b) => a - b)
-        }
-        if (lifetimeMs < 15_000) startupCrash = true
+      const recorded = state.installCrashes ?? []
+      if (!recorded.includes(journal.lastEventAt)) {
+        state.installCrashes = [...recorded, journal.lastEventAt].sort((a, b) => a - b)
       }
+      if (lifetimeMs < 15_000) startupCrash = true
     }
     state.reportedRelaunchAt = latest.tsMs
     save()
@@ -735,7 +787,10 @@ async function collectDiagnostics() {
     'run', '--here', '--window', 'narrow', '--wait', '--param', 'wait=false', '--param', `scope=${deviceScope}`,
     '--max', '28s', '--wait-timeout', '30s', '--', process.execPath, '--no-env-file', import.meta.path,
     '--collect-profiler', '--state-dir', dir, '--device', device,
-  ], { env: gitEnv, encoding: 'utf8', timeout: 32_000 })
+  // tm needs a few seconds past --max to stop the collection and report; a tighter bound killed it 312 times
+  ], { env: gitEnv, encoding: 'utf8', timeout: 45_000 })
+  if (collection.status === macDeviceServiceExitCode) recordDeviceService(false)
+  else if (collection.status === 0 || collection.status === phoneUnreachableExitCode) recordDeviceService(true)
   if (collection.status === phoneUnreachableExitCode) recordReachability(false)
   else if (collection.status === 0 && !state.unreachable?.native) recordReachability(true)
   else if (collection.status !== 0 && collection.status !== 75)
@@ -759,7 +814,8 @@ async function syncFrameworkBranchWithLanding() {
     save()
     return
   }
-  const merged = spawnSync('git', ['merge-tree', '--write-tree', branchSHA, mainSHA], {
+  // the branch follows landing: a conflict takes landing's side instead of stopping framework updates.
+  const merged = spawnSync('git', ['merge-tree', '--write-tree', '-X', 'theirs', branchSHA, mainSHA], {
     cwd: framework.repo, encoding: 'utf8', env: gitEnv, maxBuffer: 16 * 1024 * 1024,
   })
   if (merged.status === 0) {
@@ -778,14 +834,34 @@ async function syncFrameworkBranchWithLanding() {
     console.log(`Merged Contrast origin/landing (${mainSHA.slice(0, 10)}) into ${framework.branch} -> ${commit.slice(0, 10)}`)
     return
   }
-  const detail = (merged.stdout || merged.stderr || '').split('\n').filter((line) => line.startsWith('CONFLICT ')).slice(0, 8).join('; ')
+  const conflicts = (merged.stdout || '').split('\n').filter((line) => line.startsWith('CONFLICT ')).slice(0, 8).join('; ')
+  // merge-tree exits 1 for a conflict; anything else is a git failure the next round retries
+  const detail = merged.status === 1 && conflicts
+    ? `conflict: ${conflicts}`
+    : `git merge-tree failed (${merged.error?.message ?? merged.signal ?? `exit ${merged.status}`}): ${(merged.stderr ?? "").trim().split('\n')[0] ?? ''}`
   reportDeliveryProblem(
     'framework',
     `merge:${mainSHA}`,
-    `Cannot auto-merge Contrast origin/landing (${mainSHA.slice(0, 10)}) into ${framework.branch} (${branchSHA.slice(0, 10)}): ${detail || 'conflict'}. Building ${framework.branch} as-is until resolved.`,
+    `Cannot auto-merge Contrast origin/landing (${mainSHA.slice(0, 10)}) into ${framework.branch} (${branchSHA.slice(0, 10)}): ${detail}. Building ${framework.branch} as-is until resolved.`,
   )
 }
 
+// Contrast installs on the same phone from its own delivered builds; its script does nothing until there is a newer one.
+function updateContrast() {
+  const contrastDir = join(dir, 'contrast')
+  const checked = join(contrastDir, 'checked')
+  const now = new Date()
+  if (now.getTime() - (statSync(checked, { throwIfNoEntry: false })?.mtimeMs ?? 0) < 5 * 60_000) return
+  mkdirSync(contrastDir, { recursive: true, mode: 0o700 })
+  writeFileSync(checked, '')
+  const update = spawnSync(process.execPath, [
+    '--env-file=.env.production', 'scripts/ops/contrast-phone-update.ts', '--device', device, '--dir', contrastDir,
+  ], { cwd: framework.repo, env: gitEnv, stdio: ['ignore', 'inherit', 'inherit'], timeout: 25 * 60_000 })
+  if (update.status !== 0)
+    reportDeliveryProblem('contrast', now.toISOString().slice(0, 10), `Contrast phone update failed (${update.error?.message ?? update.signal ?? `exit ${update.status}`}). See ${updatesLog} on ${hostname()}. Contrast owns the fix: @contrast-lead`)
+}
+
+updateContrast()
 const updateStarted = performance.now()
 await syncFrameworkBranchWithLanding().catch((error) => {
   console.error(`Framework branch sync with origin/landing failed: ${error}`)
@@ -816,7 +892,7 @@ if (state.pinRetry?.advertised === advertised && Date.now() < state.pinRetry.aft
 const pinned = await syncPhoneFramework(app.repo, advertisedApp, framework.repo, framework.branch, advertisedFramework).catch((error) => {
   state.pinRetry = { advertised, observedAt, after: Date.now() + 30_000 }
   save()
-  reportDeliveryProblem('framework', advertised, `Phone framework sync failed for ${advertised}: ${error}`)
+  if (!(error instanceof AppAdvanced)) reportDeliveryProblem('framework', advertised, `Phone framework sync failed for ${advertised}: ${error}`)
   return undefined
 })
 if (!pinned) {
@@ -829,16 +905,76 @@ if (required && (state.frameworkPin?.app !== advertisedApp || state.frameworkPin
   state.frameworkPin = { app: advertisedApp, source: required }
   save()
 }
+async function nativeSkiaPublished(sha: string): Promise<boolean> {
+  const cached = state.skiaCheck
+  if (cached?.sha === sha && (cached.published || Date.now() < (cached.nextCheckAt ?? 0))) {
+    return cached.published
+  }
+  await checkoutPhoneSource(framework.repo, framework.tree, sha)
+  const script = join(framework.tree, 'packages/peach-engine/core-abi/closure/prepare-native.ts')
+  if (!existsSync(script)) return true
+  const results = await Promise.all(['ios', 'ios-simulator'].map(async (target) => {
+    try {
+      const { stdout } = await exec(process.execPath, ['--no-env-file', script, target, '--check'], {
+        cwd: framework.tree, encoding: 'utf8', env: gitEnv, timeout: 15_000,
+      })
+      return stdout.trim()
+    } catch {
+      return undefined
+    }
+  }))
+  if (results.some((value) => value !== 'true' && value !== 'false')) return true
+  const published = results.every((value) => value === 'true')
+  state.skiaCheck = published
+    ? { sha, published: true }
+    : { sha, published: false, nextCheckAt: Date.now() + 60_000, heldSince: cached?.heldSince }
+  save()
+  return published
+}
+
 const publicKeyFile = join(dir, 'ota-public-key.b64')
 const otaPublicKey = existsSync(publicKeyFile) ? readFileSync(publicKeyFile, 'utf8').trim() : ''
 const preparedBuild = state.prepared ?? { pair: state.observed, build: state.build }
 const preparedPair = preparedBuild.pair
 const [preparedFramework, preparedApp, preparedProfile] = preparedPair?.split(' ') ?? []
-const latestPair = `${latestFramework} ${advertisedApp}`
+let targetFramework = latestFramework
+let coldSkia = false
+if (latestFramework !== deliveredFramework && latestFramework !== state.prepared?.pair.split(' ')[0]) {
+  const wasHolding = state.skiaCheck?.sha === latestFramework && !state.skiaCheck.published && state.skiaCheck.heldSince !== undefined
+  if (await nativeSkiaPublished(latestFramework)) {
+    if (state.skiaCheck?.heldSince !== undefined) {
+      delete state.skiaCheck.heldSince
+      save()
+    }
+  } else {
+    const canHold = Boolean(deliveredFramework && (!required || isGitAncestor(framework.repo, deliveredFramework, required)))
+    const now = Date.now()
+    const heldSince = state.skiaCheck?.heldSince ?? now
+    if (canHold && now - heldSince < skiaHoldMaxMs) {
+      if (state.skiaCheck && state.skiaCheck.heldSince === undefined) {
+        state.skiaCheck.heldSince = heldSince
+        save()
+      }
+      targetFramework = deliveredFramework!
+      if (!wasHolding) {
+        console.log(`Holding phone framework at ${deliveredFramework!.slice(0, 10)} while ${latestFramework.slice(0, 10)} native Skia archives publish`)
+      }
+    } else {
+      coldSkia = true
+      if (canHold && state.skiaCheck?.heldSince !== undefined && state.observed !== `${latestFramework} ${advertisedApp}`) {
+        console.log(`Phone framework Skia hold reached ${Math.round((now - heldSince) / 60_000)}m; building ${latestFramework.slice(0, 10)} cold with boosted cores`)
+      }
+    }
+  }
+} else if (state.skiaCheck?.heldSince !== undefined) {
+  delete state.skiaCheck.heldSince
+  save()
+}
+const latestPair = `${targetFramework} ${advertisedApp}`
 const viablePrepared = !launchProfile && preparedPair && !preparedProfile && preparedFramework && preparedApp &&
   preparedPair !== state.deployed && preparedPair !== state.skipped &&
   readPhoneBuild(join(prepared, String(preparedBuild.build)), preparedPair, String(preparedBuild.build), otaPublicKey) &&
-  isGitAncestor(framework.repo, latestFramework, preparedFramework) &&
+  isGitAncestor(framework.repo, targetFramework, preparedFramework) &&
   (!required || isGitAncestor(framework.repo, preparedFramework, required)) &&
   await fetchPhoneCommits(app.repo, preparedApp, advertisedApp).then(() => isGitAncestor(app.repo, advertisedApp, preparedApp))
 if (viablePrepared && preparedPair && !state.prepared) {
@@ -848,12 +984,20 @@ if (viablePrepared && preparedPair && !state.prepared) {
   save()
 }
 // prepare newer sources during the cooldown and keep the last finished build for the install slot.
+// a locked phone takes no install, so keep retrying the finished build and refresh it once an hour.
 const waitingToInstall = Date.now() < (state.installAfter ?? 0)
-const canReusePrepared = viablePrepared && (preparedPair === latestPair || !waitingToInstall)
-const frameworkSHA = canReusePrepared ? preparedFramework : latestFramework
+const heldByLock = state.unreachable?.native && preparedPair === state.observed &&
+  Date.now() - Math.max(state.unreachable.since, state.observedAt ?? 0) < 60 * 60_000
+const canReusePrepared = viablePrepared && (preparedPair === latestPair || !waitingToInstall || heldByLock)
+const frameworkSHA = canReusePrepared ? preparedFramework : targetFramework
 const appSHA = canReusePrepared ? preparedApp : advertisedApp
 const sources = `${frameworkSHA} ${appSHA}`
 const pair = launchProfile ? `${sources} launch-profile` : sources
+if (!launchProfile && (sources === state.deployed ||
+  (sources === state.skipped && (!state.prepared || Date.now() < (state.installAfter ?? 0))))) {
+  await collectDiagnostics()
+  process.exit(0)
+}
 if ((canReusePrepared && waitingToInstall) ||
   (state.observed === pair && Date.now() < (state.retryAfter ?? 0))) {
   await collectDiagnostics()
@@ -899,25 +1043,12 @@ if (!canReusePrepared && state.observed !== pair) {
   console.log(`Observed build ${state.build} from ${pair} at ${new Date().toISOString()}`)
 }
 const build = String(canReusePrepared ? preparedBuild.build : state.build)
-function pruneBuildSymbols(iosOut: string, keep: number) {
-  if (!existsSync(iosOut)) return
-  const entries = readdirSync(iosOut)
-  for (const pattern of [/^OneJavaScriptSourceMaps-.*\.json$/, /^OneNativeSymbols-.*\.dSYM$/]) {
-    const matched = entries
-      .filter((name) => pattern.test(name))
-      .map((name) => {
-        const full = join(iosOut, name)
-        return { full, mtimeMs: statSync(full).mtimeMs }
-      })
-      .sort((a, b) => b.mtimeMs - a.mtimeMs)
-    for (const stale of matched.slice(keep)) rmSync(stale.full, { recursive: true, force: true })
-  }
-}
-
 // a build held by the install cooldown is not stalled: the clock starts once an install is allowed.
 const stallAt = (launchProfile ? Date.now() : Math.max(pushClock.observedAt, state.installAfter ?? 0)) + deliveryStallMs
+let phase: 'build' | 'delivery' = 'build'
+const currentLog = () => phase === 'build' ? buildLogPath(build) : updatesLog
 const stallTimer = setTimeout(() => {
-  reportDeliveryProblem('stall', pair, `Phone delivery stalled for build ${build} from ${pair}. See ${buildLogPath(build)}`)
+  reportDeliveryProblem('stall', pair, `Phone delivery stalled for build ${build} from ${pair}. See ${currentLog()}`)
 }, Math.max(0, stallAt - Date.now())).unref()
 async function prepareBuild(build: string, directory: string) {
   const cached = readPhoneBuild(directory, pair, build, otaPublicKey)
@@ -932,7 +1063,7 @@ async function prepareBuild(build: string, directory: string) {
       state.checkedSources = sources
       save()
     }
-    if (!await placePhoneJob(pins, dir, log, { number: build, device, profile, otaPublicKey, launchProfile })) return
+    if (!await placePhoneJob(pins, dir, log, { number: build, device, profile, otaPublicKey, launchProfile, coldSkia })) return
     const receipt = readPhoneBuild(directory, pair, build, otaPublicKey)
     if (!receipt) throw new Error('Prepared phone artifacts are missing')
     return receipt
@@ -948,6 +1079,7 @@ async function prepareBuild(build: string, directory: string) {
 try {
   const directory = join(prepared, build)
   const receipt = await prepareBuild(build, directory)
+  phase = 'delivery'
   if (!receipt) {
     state.retryAfter = Date.now() + 30_000
     save()
@@ -971,13 +1103,11 @@ try {
   const { nativeSources, nativeSurface, nativeKey } = receipt
   const signed = join(directory, iosBundleId + '.app')
   const plist = join(signed, 'Info.plist')
-  mkdirSync(out, { recursive: true })
-  run('cp', ['-cRp', join(directory, 'ios'), out])
   await Promise.all([
     checkoutPhoneSource(framework.repo, framework.tree, frameworkSHA),
     checkoutPhoneSource(app.repo, app.tree, advertisedApp),
   ])
-  const { installPreparedDevice, deviceCooldownMs } = await import(join(app.tree, 'gui/scripts/ios-v3-device.ts'))
+  const { installPreparedDevice } = await import(join(app.tree, 'gui/scripts/ios-v3-device.ts'))
   const installStarted = performance.now()
   console.log(`Installing build ${build} at ${new Date().toISOString()}`)
   const installation = await installPreparedDevice(framework.tree, signed, device, {
@@ -996,7 +1126,8 @@ try {
   }
   if (installation !== true) {
     if (installation === 'unreachable') recordReachability(false, true)
-    state.installAfter = typeof installation === 'object' ? installation.retryAt : Date.now() + deviceCooldownMs
+    if (installation === 'mac') recordDeviceService(false)
+    state.installAfter = typeof installation === 'object' ? installation.retryAt : Date.now() + retryDelayMs
     save()
     process.exit(0)
   }
@@ -1017,10 +1148,14 @@ try {
   clearTimeout(stallTimer)
   delete state.unreachable
   delete state.prepared
+  const heldUntil = state.installAfter
   delete state.installAfter
   if (state.observed === pair) delete state.retryAfter
   save()
-  pruneBuildSymbols(join(out, 'ios'), 15)
+  // the prepared directory owns the symbols until the install succeeds.
+  mkdirSync(out, { recursive: true })
+  run('cp', ['-cRp', join(directory, 'ios'), out])
+  pruneBuildSymbols(join(out, 'ios'), installedBuildUUID())
   // keep the logs of the last few builds so a failure stays readable after the next build starts
   const logs = readdirSync(dir).filter((name) => /^build-\d+\.log$/.test(name))
     .sort((x, y) => Number(y.slice(6, -4)) - Number(x.slice(6, -4)))
@@ -1029,15 +1164,15 @@ try {
   const totalSeconds = ((performance.now() - updateStarted) / 1000).toFixed(1)
   const installSeconds = ((performance.now() - installStarted) / 1000).toFixed(1)
   console.log(`Installed build ${build} from ${pair} at ${new Date().toISOString()} in ${totalSeconds}s (${installSeconds}s for device admission and installation)`)
-  if (changedSources) logDelivery('build-installed', sources, state.installedAt, await deliveryClock(), `build=${build}`)
+  if (changedSources) logDelivery('build-installed', sources, state.installedAt, await deliveryClock(), `build=${build}`, heldUntil)
   await collectDiagnostics()
 } catch (error) {
   if (state.observed === pair) {
     state.retryAfter = Date.now() + retryDelayMs
-    if (state.prepared?.pair !== pair) state.failedBuildPair = pair
+    if (phase === 'build' && state.prepared?.pair !== pair) state.failedBuildPair = pair
   } else state.installAfter = Date.now() + retryDelayMs
   save()
-  reportDeliveryProblem('build', pair, `Phone build ${build} from ${pair} failed. See ${buildLogPath(build)}\n${error}`)
+  reportDeliveryProblem(phase, pair, `Phone ${phase} failed for version ${build} from ${pair}. See ${currentLog()}\n${error}`)
   process.exitCode = 1
 } finally {
   clearTimeout(stallTimer)

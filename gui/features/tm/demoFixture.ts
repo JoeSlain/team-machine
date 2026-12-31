@@ -419,6 +419,7 @@ function demoReads(commits: DemoCommit[], trees: Record<string, Tree>, sessions:
     const diff: ApiCommitDiff = {
       sha: commit.sha,
       subject: commit.subject,
+      sessions: Object.values(sessions).filter((session) => session.slug === commit.slug).map((session) => session.id),
       repo_root: '/workspaces/atlas',
       files: [{
         path: commit.path!, status: patch.startsWith('@@ -0,0') ? 'added' : 'modified', ...lineCounts(patch),
@@ -455,11 +456,13 @@ function demoReads(commits: DemoCommit[], trees: Record<string, Tree>, sessions:
     }
     put(`${endpoint}/git/review?forge=false`, git)
     put(`${endpoint}/git/review?forge=true`, git)
-    for (const scope of ['working_tree', 'branch']) {
+    for (const scope of ['working_tree', 'branch', 'target']) {
       const changes = { session_id: tree.id, scope: 'working_tree', head, base: 'main', files: [file, binary] }
       const query = `${endpoint}/diff?scope=${scope}`
       put(`${query}&patches=false`, { ...changes, files: [{ ...file, patch: undefined }, ...(scope === 'working_tree' ? [{ ...render, patch: undefined }, binary, large] : [])] })
-      put(`${query}&patches=true`, { ...changes, files: scope === 'working_tree' ? [file, render, binary, large] : [file] })
+      const patched = { ...changes, files: scope === 'working_tree' ? [file, render, binary, large] : [file] }
+      put(`${query}&patches=true`, patched)
+      put(query, patched)
     }
   }
   for (const session of Object.values(sessions)) {
@@ -537,9 +540,10 @@ export function buildDemoFixture() {
     tree.sessionIds.push(id)
     sessions[id] = {
       id, title, slug: chat.slug, status, machineId: chat.machine,
-      projectId: project.id, cwd: project.path, harness, model, runner: `fixture-${harness}`, participantIds: [harness], runnerOptions: {},
+      projectId: project.id, cwd: project.path, harness, model, runner: `fixture-${harness}`, participantIds: [harness], runnerOptions: chat.speed ? { 'service-tier': chat.speed } : {},
       agentCommands: harness === 'agy' ? GEMINI_COMMANDS : undefined,
       parentId: chat.parent ? idBySlug.get(chat.parent) : undefined,
+      agent: chat.agent,
       awaitingAnswer,
       pendingQuestion,
       launchAccount: {
@@ -567,9 +571,9 @@ export function buildDemoFixture() {
     }
 
     const activity: ActivityItem[] = []
-    const add = (kind: ActivityItem['kind'], itemTitle: string, body: string, tsMs: number) => {
+    const add = (kind: ActivityItem['kind'], itemTitle: string, body: string, tsMs: number, description?: string) => {
       activity.push({
-        id: String(activity.length + 1), kind, title: itemTitle, body, tsMs,
+        id: String(activity.length + 1), kind, title: itemTitle, body, tsMs, description,
         status: kind === 'tool' ? 'done' : undefined,
       })
     }
@@ -585,7 +589,9 @@ export function buildDemoFixture() {
       ][turn % 4]
       add('user', 'user', prompt, ts)
       add('tool', 'read', file, ts + 2000)
-      add('tool', 'exec_command', `${test} --run ${sample}`, ts + 6000)
+      add('note', 'note', `\`${file.split('/').at(-1)}\` handles a cold start on its own path. Next I'll run ${sample > 1 ? 'the same checks again' : 'the checks'} to see whether it holds.`, ts + 4000)
+      add('tool', 'exec_command', `git diff --stat ${file}`, ts + 5000, 'Checking what changed since the last run')
+      add('tool', 'exec_command', `${test} --run ${sample}`, ts + 6000, `Running the checks, pass ${sample}`)
       const format = turn >= turns - 2 ? turns - turn - 1 : random(4)
       add('assistant', 'assistant', demoAnswer(title, file, test, sample, ms, format), ts + 14_000)
     }

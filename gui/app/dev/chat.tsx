@@ -1,8 +1,11 @@
 import { style } from 'one'
-import { demoAnswer } from '~/features/tm/demoFixture'
+import { buildDemoFixture, demoAnswer } from '~/features/tm/demoFixture'
 import { DEMO_QUESTION } from '~/features/tm/demoWorkspace'
-import type { ActivityItem } from '~/features/tm/types'
+import { buildFixtureRows } from '~/features/tm/fixtureRows'
+import type { ActivityItem, PlanStep } from '~/features/tm/types'
+import type { SessionRow } from '~/features/tm/zeroSchema'
 import { column } from '~/interface/layout'
+import { ChatRequestCard, type ChatRequest } from '~/interface/tm/ChatRequest'
 import { HandoffDividerRow, PendingHandoffRow } from '~/interface/tm/mobile/PendingHandoffRow'
 import { renderChatRow } from '~/interface/tm/mobile/SessionFeed'
 import { PHONE_CHAT_ACTIVITY } from '~/interface/tm/mobile/phoneChatFixture'
@@ -16,6 +19,7 @@ let seq = 100
 const item = (kind: ActivityItem['kind'], title: string, body: string, status?: string): ActivityItem =>
   ({ id: `rows-${++seq}`, seq, tsMs: t0 + seq * 1000, kind, title, body, status })
 const run = (cmd: string, status = 'done') => item('tool', 'exec_command', JSON.stringify({ cmd }), status)
+const bash = (command: string, description: string, status = 'done'): ActivityItem => ({ ...item('tool', 'Bash', command, status), description })
 const read = (path: string) => item('tool', 'Read', JSON.stringify({ file_path: path }), 'done')
 const say = (text: string) => item('assistant', 'assistant', text)
 const wake = (text: string) => ({ ...item('user', 'user', `[team-machine] wake: ${text}`), id: `wake:${seq}` })
@@ -54,18 +58,58 @@ const ACTIVITY: ActivityItem[] = [
   say('Fixed the cursor and landed it.'),
 ]
 
-// agy's checklist: each update_steps call restates the list, and the row keeps the newest
-const steps = (...status: string[]) => item('tool', 'Run update_steps', JSON.stringify({
-  steps: ['Read the tile cache', 'Bound the cache by bytes', 'Run bun run test:map', 'Write up the hit rate'].map((title, index) => ({ title, status: status[index] ?? 'pending' })),
-}), 'done')
+// the agent's to-do list, part way through
+const STEPS: PlanStep[] = ['Read the tile cache', 'Bound the cache by bytes', 'Run bun run test:map', 'Write up the hit rate']
+  .map((title, index) => ({ title, status: index < 2 ? 'done' : index === 2 ? 'active' : 'pending' }))
 const PLAN = buildSessionChatSegments([
   item('user', 'user', 'Size the tile cache by bytes and measure the hit rate.', 'done'),
-  steps('in_progress'),
   read('src/map/cache.ts'),
-  steps('done', 'in_progress'),
+  { ...item('plan', 'plan', ''), steps: STEPS },
   run('bun run test:map', 'running'),
-  steps('done', 'done', 'in_progress'),
 ], false, false).timelineRows
+
+// what an agent says it is doing: a note between steps, and its own words for each command
+const SAYS_ACTIVITY = [
+  item('user', 'user', 'A bunch of agents just closed. What happened?', 'done'),
+  bash('tm list --all --json | jq -r .state', 'Listing the sessions that ended'),
+  bash("log show --last 10m --predicate 'eventMessage CONTAINS \"SIGTERM\"'", 'Searching the log for what stopped them'),
+  item('note', 'note', 'A single `pkill` stopped nearly everything at 05:26:05, because its pattern matched far too much. Next I will find out who ran it.'),
+  bash('ps -axo pid,ppid,args', 'Checking which processes came back'),
+  bash("rg -l pkill ~/.scratch", 'Looking for scripts that use pkill'),
+  bash("log show --start '05:25:55' --predicate 'processIdentifier == 65457'", 'Tracing the pkill process and scripts that use pkill', 'running'),
+]
+const SAYS = buildSessionChatSegments(SAYS_ACTIVITY, true, true, { lastTurnRunning: true }).timelineRows
+// an earlier turn: a phone keeps its notes among its steps, and a desktop folds both under one line
+const SAID = [false, true].map((fold) => buildSessionChatSegments([
+  ...SAYS_ACTIVITY.map((step) => ({ ...step, status: 'done' })),
+  say('One `pkill` with too broad a pattern stopped them all. Nothing else is wrong.'),
+  item('user', 'user', 'Thanks!', 'done'),
+], false, true, fold ? { lastTurnRunning: false } : undefined).timelineRows)
+
+// an agent working towards a goal, checked after each round, then the same turn once it is over
+const goal = (met: boolean, reason: string, checks?: number) => item('tool', 'Goal', JSON.stringify({ checks, met, reason }), 'done')
+const GOAL_ACTIVITY = [
+  item('user', 'user', '/goal every map test passes and the tile cache stays under 40 MB', 'done'),
+  run('bun run test:map'),
+  say('Bounded the cache by bytes. Two tests still fail.'),
+  goal(false, 'Two map tests still fail, and the cache was last measured at 52 MB.'),
+  read('src/map/cache.ts'),
+  run('bun run test:map'),
+  say('All 31 map tests pass and the cache peaks at 36 MB.'),
+  goal(true, 'The last run shows all 31 map tests passing, and the cache peaked at 36 MB.', 2),
+]
+const GOAL_LIVE = buildSessionChatSegments(GOAL_ACTIVITY.slice(0, 6), true, true, { lastTurnRunning: true }).timelineRows
+const GOAL_DONE = buildSessionChatSegments(GOAL_ACTIVITY, false, true, { lastTurnRunning: false }).timelineRows
+
+// helpers an agent started inside its own harness
+const helper = (description: string, status: string) =>
+  item('tool', 'Agent', JSON.stringify({ description, prompt: 'Read src/map and report every cache.' }), status)
+const HELPERS = buildSessionChatSegments([
+  item('user', 'user', 'Find every place we cache tiles.', 'done'),
+  helper('Map the tile caches', 'done'),
+  helper('Check the replay trace', 'failed'),
+  helper('Count cache callers', 'running'),
+], true, false).timelineRows
 
 const { timelineRows } = buildSessionChatSegments(ACTIVITY, false, false)
 const OPEN = timelineRows.find((row) => row.type === 'eventGroup' && row.items.length > 2)
@@ -81,6 +125,31 @@ const TYPICAL = buildSessionChatSegments(
   false,
 ).timelineRows
 
+// Claude's own prompts, as the daemon reads them off its screen
+const asker = buildFixtureRows(buildDemoFixture().mock).sessions[0] as SessionRow
+const ASKS: { id: string; request: ChatRequest }[] = [
+  { id: 'ask-plan', request: {
+    request_id: 'ask-plan',
+    prompt: 'Would you like to proceed?',
+    options: [
+      { label: 'Yes, and switch to BYPASS PERMISSIONS (no further prompts) for this session' },
+      { label: 'Yes, manually approve edits' },
+    ],
+    accepts_text: true,
+  } },
+  { id: 'ask-command', request: {
+    request_id: 'ask-command',
+    prompt: 'Do you want to proceed?\nBash command\nRun the tile cache tests\nbun run test:map',
+    options: [
+      { label: 'Yes' },
+      { label: 'Yes, and don’t ask again for bun run test:map' },
+      { label: 'Yes, and switch to auto mode' },
+      { label: 'No' },
+    ],
+    approval: true,
+  } },
+]
+
 const board = style(column, { flexShrink: 0, gap: 16, paddingTop: 24, backgroundColor: 'var(--background)' })
 
 export default function ChatDesignRoute() {
@@ -89,8 +158,26 @@ export default function ChatDesignRoute() {
       <div {...column} data-testid="rows-collapsed">
         {timelineRows.map((row) => renderChatRow(row, () => {}, { compactMac: false, sessionId: 'rows' }))}
       </div>
+      {[false, true].map((open) => (
+        <div key={String(open)} {...column} data-testid={open ? 'says-open' : 'says-live'}>
+          {SAYS.map((row) => renderChatRow(row, () => {}, { compactMac: false, sessionId: 'says', disclosed: open, keepSpinning: row === SAYS.at(-1), onToggleDisclosure: () => {} }))}
+        </div>
+      ))}
+      {SAID.map((rows, index) => (
+        <div key={index} {...column} data-testid={index ? 'said-desktop' : 'said-phone'}>
+          {rows.map((row) => renderChatRow(row, () => {}, { compactMac: false, sessionId: 'said', disclosed: true, onToggleDisclosure: () => {} }))}
+        </div>
+      ))}
       <div {...column} data-testid="rows-plan">
         {PLAN.map((row) => renderChatRow(row, () => {}, { compactMac: false, sessionId: 'plan' }))}
+      </div>
+      {[GOAL_LIVE, GOAL_DONE].map((rows, index) => (
+        <div key={index} {...column} data-testid={index ? 'goal-done' : 'goal-live'}>
+          {rows.map((row) => renderChatRow(row, () => {}, { compactMac: false, sessionId: 'goal', disclosed: row.type === 'notice' && row.goal === 'met', onToggleDisclosure: () => {} }))}
+        </div>
+      ))}
+      <div {...column} data-testid="rows-helpers">
+        {HELPERS.map((row) => renderChatRow(row, () => {}, { compactMac: false, sessionId: 'helpers' }))}
       </div>
       <div {...column} data-testid="chat-typical">
         {TYPICAL.map((row) => renderChatRow(row, () => {}, { compactMac: false, sessionId: 'chat' }))}
@@ -100,6 +187,11 @@ export default function ChatDesignRoute() {
         <PendingHandoffRow handoff={{ sourceId: 'handoff', fromLabel: 'Opus', fromHarness: 'claude', toLabel: 'Sol', toHarness: 'codex' }} />
         <HandoffDividerRow from={{ label: 'Opus', harness: 'claude' }} to={{ label: 'Sol', harness: 'codex' }} tsMs={t0 + 240_000} />
       </div>
+      {ASKS.map(({ id, request }) => (
+        <div key={id} {...column} data-testid={id}>
+          <ChatRequestCard session={asker} request={request} />
+        </div>
+      ))}
       {OPEN ? (
         <div {...column} data-testid="rows-open">
           {renderChatRow(OPEN, () => {}, { compactMac: false, sessionId: 'rows', disclosed: true })}

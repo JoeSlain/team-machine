@@ -9,7 +9,7 @@ import type { ConnectSheetMode } from '../ConnectSheet'
 export const OVERVIEW_PANE_GROUND = { dark: '#000000', light: '#ffffff' } as const
 
 export const CONNECT_MODES: { mode: ConnectSheetMode; title: string; subtitle: string }[] = [
-  { mode: 'scan', title: 'Scan QR Code', subtitle: 'Run tm app connect' },
+  { mode: 'scan', title: 'Scan QR Code', subtitle: 'Pair a phone in Settings on your computer' },
   { mode: 'manual', title: 'Enter Manually', subtitle: 'Daemon URL + token' },
 ]
 
@@ -37,15 +37,5 @@ export function suggestedBranchName(label: string) {
       .replace(/^-|-$/g, '')
       .slice(0, 32) || 'chat'
   return `agent/${slug}-${Date.now().toString(36)}`
-}
-
-// the daemon suffixes a slug another agent already holds, so a task title can name every launch.
-export function taskSlug(title: string) {
-  return title
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+/, '')
-    .slice(0, 40)
-    .replace(/-+$/, '')
 }
 

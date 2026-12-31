@@ -136,6 +136,12 @@ pub struct RuleFields {
     /// does not fire inside a script `tm wait --exec` runs detached.
     #[serde(default)]
     pub detached_ok: bool,
+    /// a firing block asks the owner instead of refusing outright: the guard
+    /// posts the exact command as an inbox question (allow once, allow for this
+    /// session, deny), and the rule stays quiet for a command the owner allowed.
+    /// a block without this flag wins over one with it.
+    #[serde(default)]
+    pub approval: bool,
     /// Apply a shell-aware match and its exception to each command in a
     /// compound shell line separately.
     #[serde(default)]
@@ -176,7 +182,7 @@ pub struct HeavyCommandsPolicy {
     /// block a heavy command (other than a simulator claim or boot, which
     /// `scripts/sim-claim.sh` admits) unless it runs through
     /// `tm window run heavy`, so every agent's heavy work takes a window
-    /// (plans/fleet-policy.md §3).
+    /// (docs/placement.md).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub require_window: bool,
 }
@@ -382,15 +388,12 @@ pub struct ModelPrice {
 #[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
 struct CommandPlacementLayer {
     rules: Option<Vec<CommandPlacementRule>>,
-    route_mac_builds: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct CommandPlacementPolicy {
     #[serde(default)]
     pub rules: Vec<CommandPlacementRule>,
-    #[serde(default)]
-    pub route_mac_builds: bool,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, schemars::JsonSchema)]
@@ -399,6 +402,28 @@ pub struct CommandPlacementRule {
     #[serde(default)]
     pub unless_regex: Option<String>,
     pub placement: WindowCommandPlacement,
+    /// why a `local` command stays on this machine, printed when it takes a heavy window.
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// what the machine running the command must have; admission and placement refuse one without it.
+    #[serde(default)]
+    pub requires: Vec<HostRequirement>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, schemars::JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum HostRequirement {
+    /// a logged-in macOS console session.
+    Console,
+    /// the macOS Screen Recording grant for the installed agent.
+    ScreenRecording,
+}
+
+/// where a command runs, with the reason when a rule or its paths keep it here.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommandPlacement {
+    pub target: WindowCommandPlacement,
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default, schemars::JsonSchema)]
@@ -478,17 +503,16 @@ pub struct ModelEffortRule {
     pub effort_regex: Option<String>,
 }
 
-/// privileged-command restrictions are opt-in, with no compiled model ladder.
+/// the configured definition of a large model, with no compiled model ladder.
 #[derive(Debug, Clone, Default, Deserialize, Serialize, schemars::JsonSchema)]
 pub struct PrivilegePolicy {
     #[serde(default)]
-    pub enabled: bool,
-    #[serde(default)]
     pub allowed_models: Vec<ModelEffortRule>,
+    /// runners whose harness has no pre-tool hook, so the PATH guard (sudo,
+    /// doas, su, osascript) applies `approval` rules itself. other runners'
+    /// hooks already judged the command the agent typed.
     #[serde(default)]
-    pub confirm_window_ms: u64,
-    #[serde(default)]
-    pub shim_confirm_runners: Vec<String>,
+    pub hookless_runners: Vec<String>,
 }
 
 /// Authorization actions a session never holds while its model matches, even
@@ -639,6 +663,35 @@ static SESSION_ENDED: std::sync::OnceLock<fn(&str) -> bool> = std::sync::OnceLoc
 /// ended-session check so the restore guard only protects live authors.
 pub fn set_session_ended(ended: fn(&str) -> bool) {
     let _ = SESSION_ENDED.set(ended);
+}
+
+/// what a firing `approval` rule asks the owner to allow.
+pub struct ApprovalAsk<'a> {
+    /// the session whose approvals count; an ephemeral `tm exec` shell asks as its origin.
+    pub principal: &'a str,
+    pub command: &'a str,
+    pub cwd: &'a Path,
+    pub reason: &'a str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Approval {
+    Allowed,
+    /// waiting on the owner's answer to this inbox item.
+    Asked(String),
+    /// the owner answered this item with something other than an allow.
+    Refused {
+        item: String,
+        answer: String,
+    },
+}
+
+type Approver = fn(&ApprovalAsk<'_>) -> Result<Approval>;
+static APPROVER: std::sync::OnceLock<Approver> = std::sync::OnceLock::new();
+
+/// the store behind `approval` rules; without one they refuse like any block.
+pub fn set_approver(approver: Approver) {
+    let _ = APPROVER.set(approver);
 }
 
 static PRESSURE_OFFER: std::sync::OnceLock<fn() -> Option<String>> = std::sync::OnceLock::new();
@@ -873,6 +926,16 @@ impl Policy {
 
     /// evaluate for a known caller; `None` counts as small for `unless_large_model`.
     pub fn evaluate_for(&self, input: &PolicyInput, caller: Option<&PrivilegeCaller>) -> Verdict {
+        self.evaluate_rules(input, caller, true).0
+    }
+
+    /// `ask` lets `approval` rules fire; the flag says the verdict is one.
+    fn evaluate_rules(
+        &self,
+        input: &PolicyInput,
+        caller: Option<&PrivilegeCaller>,
+        ask: bool,
+    ) -> (Verdict, bool) {
         let large = || caller.is_some_and(|caller| caller.effective_allowed(&self.privilege));
         let shell_commands = input
             .command
@@ -880,6 +943,9 @@ impl Policy {
             .map(|command| executed_shell_commands(command, true));
         let mut best: Option<&CompiledRule> = None;
         for cr in &self.rules {
+            if cr.rule.fields.approval && !ask {
+                continue;
+            }
             let matches = if cr.rule.fields.shell_aware {
                 shell_commands.as_ref().is_some_and(|commands| {
                     commands.iter().any(|command| {
@@ -917,7 +983,14 @@ impl Policy {
             }
             let stronger = match best {
                 None => true,
-                Some(b) => cr.rule.fields.action.severity() > b.rule.fields.action.severity(),
+                Some(b) => {
+                    let (severity, held) = (
+                        cr.rule.fields.action.severity(),
+                        b.rule.fields.action.severity(),
+                    );
+                    severity > held
+                        || (severity == held && b.rule.fields.approval && !cr.rule.fields.approval)
+                }
             };
             if stronger {
                 best = Some(cr);
@@ -933,7 +1006,7 @@ impl Policy {
         };
 
         if verdict.is_block() {
-            return verdict;
+            return (verdict, best.is_some_and(|cr| cr.rule.fields.approval));
         }
 
         // admission needs unmasked operands; rule matching masks literals separately.
@@ -954,13 +1027,13 @@ impl Policy {
                     if let Some(heavy_verdict) = self.heavy_placement(kind, piece, input.cwd)
                         && heavy_verdict.is_block()
                     {
-                        return heavy_verdict;
+                        return (heavy_verdict, false);
                     }
                 }
             }
         }
 
-        verdict
+        (verdict, false)
     }
 
     pub fn check_heavy_placement(&self, command: &str, cwd: Option<&str>) -> Option<Verdict> {
@@ -988,8 +1061,8 @@ impl Policy {
         }
 
         let rerun = format!(
-            "Rerun as `tm run --window heavy -- {}`: it runs the job on a machine that admits it (here, another Mac, or the Linux builder; a heavy window never queues: a refused heavy admission exits 75 at once); nobody needs to approve it",
-            command.trim()
+            "Use `tm wait --exec 'tm run --window heavy --wait -- {}'` to route the job and hold its place in the queue.",
+            command.trim().replace('\'', "'\\''")
         );
 
         if self.heavy_commands.require_window && kind != HeavyCommandKind::Simulator {
@@ -1392,38 +1465,16 @@ pub enum WindowCommandPlacement {
     Portable,
     /// goes to automatic execution for heavy admission; stays local for quiet timing.
     Probe,
-    /// needs macOS developer tools from checkout alone; any eligible Mac can run it.
+    /// needs macOS developer tools; any eligible Mac can run it unless it names a path outside the checkout.
     Mac,
     /// narrow bounded probe: runs locally under resource admission beside heavy slots.
     Narrow,
     /// bounded utility: runs in place without a quiet or heavy window.
     Exempt,
+    /// runs until stopped, so it takes no window: a grant for it would never drain.
+    Server,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MacJob {
-    NotMac,
-    AnyMac,
-    ThisMac(String),
-}
-
-const MAC_BUILD_TOOLS: &[&str] = &[
-    "xcodebuild",
-    "pod",
-    "xcrun",
-    "gradlew",
-    "gradle",
-    "fastlane",
-];
-const MAC_DEVICE_TOOLS: &[&str] = &[
-    "adb",
-    "emulator",
-    "open",
-    "maestro",
-    "osascript",
-    "screencapture",
-    "mac-resize-capture",
-];
 const MACHINE_PATH_MARKS: &[&str] = &[
     "/Users/",
     "~/",
@@ -1436,206 +1487,6 @@ const MACHINE_PATH_MARKS: &[&str] = &[
     "${TMPDIR}",
     "/Volumes/",
 ];
-
-/// allow running on another Mac only when all paths stay in checkout and no device tool runs.
-pub fn mac_job(command: &str) -> MacJob {
-    fn simple_commands(command: &str, depth: usize, out: &mut Vec<Vec<String>>) -> bool {
-        if depth == 8 {
-            return false;
-        }
-        let Some(segments) = split_shell_segments_detailed(command) else {
-            return false;
-        };
-        for segment in segments
-            .into_iter()
-            .filter(|segment| !segment.words.is_empty())
-        {
-            if let Some(children) = executed_segments(&segment) {
-                for child in children {
-                    if child.remote || !simple_commands(&child.script, depth + 1, out) {
-                        return false;
-                    }
-                }
-            } else {
-                out.push(segment.words);
-            }
-        }
-        true
-    }
-    fn program(words: &[String]) -> &[String] {
-        let mut words = words;
-        while words.first().is_some_and(|word| is_env_assignment(word)) {
-            words = &words[1..];
-        }
-        match words.first().map(|word| shell_word_name(word)) {
-            Some("bundle") if words.get(1).is_some_and(|word| word == "exec") => &words[2..],
-            Some("npx" | "bunx") => &words[1..],
-            _ => words,
-        }
-    }
-    let mut commands = Vec::new();
-    if !simple_commands(command, 0, &mut commands) {
-        let named = command
-            .split(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
-            .any(|word| MAC_BUILD_TOOLS.contains(&word));
-        return if named {
-            MacJob::ThisMac(
-                "its shell shape (a heredoc, substitution or subshell) cannot be read to prove it builds from the checkout alone".into(),
-            )
-        } else {
-            MacJob::NotMac
-        };
-    }
-    let mut builds = false;
-    for words in &commands {
-        let words = program(words);
-        let Some(name) = words.first().map(|word| shell_word_name(word)) else {
-            continue;
-        };
-        if MAC_DEVICE_TOOLS.contains(&name) {
-            return MacJob::ThisMac(format!("`{name}` drives this machine's devices or apps"));
-        }
-        let args = &words[1..];
-        if !MAC_BUILD_TOOLS.contains(&name) {
-            continue;
-        }
-        if name == "xcrun"
-            && args
-                .iter()
-                .any(|arg| matches!(arg.as_str(), "simctl" | "devicectl" | "xctrace"))
-        {
-            return MacJob::ThisMac("it drives this machine's simulators or devices".into());
-        }
-        // a compiler driver launched through xcrun builds only the files it is given, so it needs no checkout copy.
-        if name == "xcrun"
-            && args.first().is_some_and(|arg| {
-                matches!(
-                    shell_word_name(arg),
-                    "swiftc" | "swift" | "swift-frontend" | "clang" | "clang++"
-                )
-            })
-        {
-            continue;
-        }
-        // only the tool's own metadata arguments exempt it from build routing.
-        let metadata_args =
-            if name == "xcrun" && args.first().is_some_and(|arg| !arg.starts_with('-')) {
-                &args[1..]
-            } else {
-                args
-            };
-        if !metadata_args.is_empty()
-            && metadata_args.iter().all(|arg| {
-                matches!(
-                    arg.as_str(),
-                    "-version" | "--version" | "-showsdks" | "-list" | "-help" | "--help"
-                )
-            })
-        {
-            continue;
-        }
-        // these flags make xcodebuild print and exit whatever else is named, so no build runs.
-        if name == "xcodebuild"
-            && args.iter().any(|arg| {
-                matches!(
-                    arg.as_str(),
-                    "-showBuildSettings"
-                        | "-showBuildSettingsForIndex"
-                        | "-showdestinations"
-                        | "-showTestPlans"
-                )
-            })
-        {
-            continue;
-        }
-        builds = true;
-        if name == "xcodebuild" {
-            if args
-                .iter()
-                .any(|arg| matches!(arg.as_str(), "test" | "test-without-building"))
-            {
-                return MacJob::ThisMac(
-                    "`xcodebuild test` runs on this machine's simulators".into(),
-                );
-            }
-            if args.windows(2).any(|pair| {
-                pair[0] == "-destination" && (pair[1].contains("id=") || pair[1].contains("name="))
-            }) {
-                return MacJob::ThisMac(
-                    "its -destination names one simulator; `generic/platform=iOS Simulator` builds anywhere".into(),
-                );
-            }
-        }
-        if matches!(name, "gradlew" | "gradle")
-            && args.iter().any(|arg| {
-                let task = arg.rsplit(':').next().unwrap_or(arg);
-                task.starts_with("install") || task.starts_with("connected")
-            })
-        {
-            return MacJob::ThisMac("its Gradle task installs onto this machine's devices".into());
-        }
-    }
-    if !builds {
-        return MacJob::NotMac;
-    }
-    if let Some(mark) = MACHINE_PATH_MARKS
-        .iter()
-        .find(|mark| names_machine_path(command, mark))
-    {
-        return MacJob::ThisMac(format!(
-            "it names a path on this machine (`{mark}`); run it from the checkout with relative paths and print its output instead of writing it elsewhere"
-        ));
-    }
-    MacJob::AnyMac
-}
-
-pub fn needs_console_aqua(command: &str) -> bool {
-    match mac_job(command) {
-        MacJob::ThisMac(reason) => {
-            reason.contains("devices or apps")
-                || reason.contains("simulators or devices")
-                || reason.contains("`xcodebuild test`")
-                || reason.contains("names one simulator")
-                || reason.contains("installs onto this machine's devices")
-        }
-        MacJob::NotMac | MacJob::AnyMac => false,
-    }
-}
-
-pub fn needs_agent_screen_recording(command: &str) -> bool {
-    if !command.contains("screencapture") && !command.contains("mac-resize-capture") {
-        return false;
-    }
-    executed_shell_commands(command.to_owned(), false)
-        .iter()
-        .filter(|script| !script.remote)
-        .filter_map(|script| split_shell_segments_detailed(&script.text))
-        .flatten()
-        .any(|segment| {
-            if is_discovery_only_segment(&segment) {
-                return false;
-            }
-            let Some((_, start)) = skip_transparent_wrappers(&segment) else {
-                return false;
-            };
-            let Some((program, args)) = segment.words[start..].split_first() else {
-                return false;
-            };
-            match shell_word_name(program) {
-                "screencapture" | "mac-resize-capture" | "mac-resize-capture.swift" => true,
-                "swift" => args
-                    .first()
-                    .is_some_and(|script| shell_word_name(script) == "mac-resize-capture.swift"),
-                "bun" => args.first().is_some_and(|script| {
-                    shell_word_name(script) == "mac-frame-bench.ts"
-                        && args[1..]
-                            .iter()
-                            .any(|arg| shell_word_name(arg) == "mac-resize-capture")
-                }),
-                _ => false,
-            }
-        })
-}
 
 /// match path marks at word start so checkout-relative `scripts/tmp/x` stays allowed.
 fn names_machine_path(command: &str, mark: &str) -> bool {
@@ -1660,16 +1511,7 @@ fn overlay_command_placement(
     policy: &mut CommandPlacementPolicy,
     configured: CommandPlacementLayer,
 ) {
-    if configured.route_mac_builds.is_none() && configured.rules.is_none() {
-        *policy = CommandPlacementPolicy::default();
-        return;
-    }
-    if let Some(route_mac_builds) = configured.route_mac_builds {
-        policy.route_mac_builds = route_mac_builds;
-    }
-    let Some(rules) = configured.rules else {
-        return;
-    };
+    let rules = configured.rules.unwrap_or_default();
     if rules.is_empty() {
         policy.rules.clear();
     }
@@ -1685,9 +1527,71 @@ fn overlay_command_placement(
     }
 }
 
-pub fn window_command_placement(command: &str) -> Result<WindowCommandPlacement> {
+pub fn window_command_placement(command: &str) -> Result<CommandPlacement> {
     let policy = load_command_placement_for(&std::env::current_dir()?)?;
     Ok(window_command_placement_with_policy(command, &policy))
+}
+
+/// what `command` needs from the machine that runs it; a broken policy layer adds nothing.
+pub fn command_requirements(command: &str) -> Vec<HostRequirement> {
+    let Ok(cwd) = std::env::current_dir() else {
+        return Vec::new();
+    };
+    let mut policy = CommandPlacementPolicy::default();
+    for layer in load_loaded_policy_layers_for(&cwd).unwrap_or_default() {
+        if let Some(configured) = layer.command_placement.clone() {
+            overlay_command_placement(&mut policy, configured);
+        }
+    }
+    command_requirements_with_policy(command, &policy)
+}
+
+pub fn command_requirements_with_policy(
+    command: &str,
+    policy: &CommandPlacementPolicy,
+) -> Vec<HostRequirement> {
+    if policy.rules.iter().all(|rule| rule.requires.is_empty()) {
+        return Vec::new();
+    }
+    let mut requires = Vec::new();
+    for script in executed_shell_commands(command.to_owned(), false) {
+        if script.remote {
+            continue;
+        }
+        for segment in split_shell_segments_detailed(&script.text).unwrap_or_default() {
+            if is_discovery_only_segment(&segment) {
+                continue;
+            }
+            let Some((_, start)) = skip_transparent_wrappers(&segment) else {
+                continue;
+            };
+            let Some(rule) = placement_rule(&segment.words[start..], policy) else {
+                continue;
+            };
+            for need in &rule.requires {
+                if !requires.contains(need) {
+                    requires.push(*need);
+                }
+            }
+        }
+    }
+    requires
+}
+
+/// the first rule matching one simple command's argv.
+fn placement_rule<'a>(
+    words: &[String],
+    policy: &'a CommandPlacementPolicy,
+) -> Option<&'a CommandPlacementRule> {
+    let start = words
+        .iter()
+        .position(|word| !is_env_assignment(word))
+        .unwrap_or(words.len());
+    let rendered = normalize_bun_placement_words(&system_command_words(&words[start..])).join(" ");
+    let matches = |pattern: &str| cached_regex(pattern).is_ok_and(|re| re.is_match(&rendered));
+    policy.rules.iter().find(|rule| {
+        matches(&rule.command_regex) && !rule.unless_regex.as_deref().is_some_and(matches)
+    })
 }
 
 /// strip placement-neutral bun runtime flags for matching only; argv runs intact.
@@ -1756,41 +1660,58 @@ fn system_command_words(words: &[String]) -> Vec<String> {
 pub fn window_command_placement_with_policy(
     command: &str,
     policy: &CommandPlacementPolicy,
-) -> WindowCommandPlacement {
+) -> CommandPlacement {
+    use WindowCommandPlacement::{Exempt, Local, Mac, Narrow, Portable, Probe, Remote, Server};
+    fn placed(target: WindowCommandPlacement) -> Option<CommandPlacement> {
+        Some(CommandPlacement {
+            target,
+            reason: None,
+        })
+    }
+    // `None` is a command no rule places.
     fn classify(
         command: &str,
         policy: &CommandPlacementPolicy,
         depth: usize,
-    ) -> WindowCommandPlacement {
-        use WindowCommandPlacement::Local;
+    ) -> Option<CommandPlacement> {
         if depth == 8 {
-            return Local;
+            return None;
         }
-        let Some(segments) = split_shell_segments_detailed(command) else {
-            return Local;
-        };
+        let segments = split_shell_segments_detailed(command)?;
         if let [segment] = segments.as_slice() {
             return classify_segment(segment, policy, depth);
         }
-        let mut chain = WindowCommandPlacement::Exempt;
+        if segments
+            .iter()
+            .any(|segment| segment.separator == ShellSeparator::Background)
+        {
+            return None;
+        }
+        let (mut mac, mut narrow, mut unplaced) = (false, false, false);
         for segment in &segments {
-            if segment.separator == ShellSeparator::Background {
-                return Local;
-            }
             match classify_segment(segment, policy, depth) {
-                WindowCommandPlacement::Exempt => {}
-                WindowCommandPlacement::Narrow => chain = WindowCommandPlacement::Narrow,
-                _ => return Local,
+                Some(placement) => match placement.target {
+                    Local | Server => return Some(placement),
+                    Mac => mac = true,
+                    Narrow => narrow = true,
+                    Exempt => {}
+                    Remote | Portable | Probe => unplaced = true,
+                },
+                None => unplaced = true,
             }
         }
-        chain
+        match (mac, unplaced, narrow) {
+            (true, _, _) => placed(Mac),
+            (_, true, _) => None,
+            (_, _, true) => placed(Narrow),
+            _ => placed(Exempt),
+        }
     }
     fn classify_segment(
         segment: &ShellSegment,
         policy: &CommandPlacementPolicy,
         depth: usize,
-    ) -> WindowCommandPlacement {
-        use WindowCommandPlacement::{Local, Remote};
+    ) -> Option<CommandPlacement> {
         // slice words and provenance together across `mise exec --`.
         let owned;
         let segment = if segment
@@ -1799,19 +1720,11 @@ pub fn window_command_placement_with_policy(
             .is_some_and(|word| shell_word_name(word) == "mise")
             && segment.words.get(1).is_some_and(|word| word == "exec")
         {
-            let Some(separator) = segment.words.iter().position(|word| word == "--") else {
-                return Local;
-            };
-            let (Some(words), Some(runs)) = (
-                segment.words.get(separator + 1..),
-                segment.runs_substitution.get(separator + 1..),
-            ) else {
-                return Local;
-            };
+            let separator = segment.words.iter().position(|word| word == "--")?;
             owned = ShellSegment {
                 separator: segment.separator,
-                words: words.to_vec(),
-                runs_substitution: runs.to_vec(),
+                words: segment.words.get(separator + 1..)?.to_vec(),
+                runs_substitution: segment.runs_substitution.get(separator + 1..)?.to_vec(),
             };
             &owned
         } else {
@@ -1823,49 +1736,49 @@ pub fn window_command_placement_with_policy(
             .is_some_and(|word| shell_word_name(word) == "tm")
             && (words.get(1).is_some_and(|word| word == "exec") || tm_run_machine(&words[1..]))
         {
-            return Remote;
+            return placed(Remote);
         }
-        let rendered = normalize_bun_placement_words(&system_command_words(words)).join(" ");
-        for rule in &policy.rules {
-            let matched = regex::Regex::new(&rule.command_regex)
-                .is_ok_and(|pattern| pattern.is_match(&rendered));
-            let excepted = rule.unless_regex.as_ref().is_some_and(|pattern| {
-                regex::Regex::new(pattern).is_ok_and(|pattern| pattern.is_match(&rendered))
+        if let Some(rule) = placement_rule(words, policy) {
+            return Some(CommandPlacement {
+                target: rule.placement,
+                reason: rule.reason.clone(),
             });
-            if matched && !excepted {
-                return rule.placement;
-            }
         }
-        if let Some(children) = executed_segments(segment) {
-            if children.iter().any(|child| child.remote) {
-                return Remote;
-            }
-            let Some(first) = children.into_iter().next() else {
-                return Local;
-            };
-            // keep parsed argv for wrapper children; joining would lose word boundaries.
-            if first.direct
-                && let Some((_, idx)) = skip_transparent_wrappers(segment)
-            {
-                let child = ShellSegment {
-                    separator: segment.separator,
-                    words: segment.words[idx..].to_vec(),
-                    runs_substitution: segment.runs_substitution[idx..].to_vec(),
-                };
-                return classify_segment(&child, policy, depth + 1);
-            }
-            return classify(&first.script, policy, depth + 1);
+        let children = executed_segments(segment)?;
+        if children.iter().any(|child| child.remote) {
+            return placed(Remote);
         }
-        Local
-    }
-    match classify(command, policy, 0) {
-        WindowCommandPlacement::Local
-            if policy.route_mac_builds && mac_job(command) == MacJob::AnyMac =>
+        let first = children.into_iter().next()?;
+        // keep parsed argv for wrapper children; joining would lose word boundaries.
+        if first.direct
+            && let Some((_, idx)) = skip_transparent_wrappers(segment)
         {
-            WindowCommandPlacement::Mac
+            let child = ShellSegment {
+                separator: segment.separator,
+                words: segment.words[idx..].to_vec(),
+                runs_substitution: segment.runs_substitution[idx..].to_vec(),
+            };
+            return classify_segment(&child, policy, depth + 1);
         }
-        placement => placement,
+        classify(&first.script, policy, depth + 1)
     }
+    let placement = classify(command, policy, 0).unwrap_or(CommandPlacement {
+        target: Local,
+        reason: None,
+    });
+    if placement.target == Mac
+        && let Some(mark) = MACHINE_PATH_MARKS
+            .iter()
+            .find(|mark| names_machine_path(command, mark))
+    {
+        return CommandPlacement {
+            target: Local,
+            reason: Some(format!(
+                "it names a path on this machine (`{mark}`); run it from the checkout with relative paths and print its output instead of writing it elsewhere"
+            )),
+        };
+    }
+    placement
 }
 
 fn is_heavy_override_active(command: &str) -> bool {
@@ -1929,7 +1842,8 @@ fn executed_shell_commands(command: String, mask_literals: bool) -> Vec<ShellCom
         if depth < MAX_DEPTH
             && let Some(segments) = split_shell_segments_detailed(&commands[cursor].text)
         {
-            for segment in segments {
+            for mut segment in segments {
+                drop_leading_keywords(&mut segment);
                 let detached = commands[cursor].detached
                     || skip_transparent_wrappers(&segment).is_some_and(|(_, idx)| {
                         segment
@@ -1972,6 +1886,24 @@ fn executed_shell_commands(command: String, mask_literals: bool) -> Vec<ShellCom
         cursor += 1;
     }
     commands
+}
+
+/// shell keywords that stand before a command, such as the `do` of a loop body.
+fn is_leading_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "!" | "{" | "if" | "then" | "elif" | "else" | "while" | "until" | "do"
+    )
+}
+
+fn drop_leading_keywords(segment: &mut ShellSegment) {
+    let prefix = segment
+        .words
+        .iter()
+        .take_while(|word| is_leading_keyword(word))
+        .count();
+    segment.words.drain(..prefix);
+    segment.runs_substitution.drain(..prefix);
 }
 
 /// returns `(wrapper_start, target_cmd_idx)`, preserving argv quote boundaries.
@@ -2543,6 +2475,9 @@ fn mask_literal_message_args(raw: &str) -> String {
             (!word.dynamic).then(|| word_str(word))
         };
         let mut cmd_idx = 0;
+        while literal(cmd_idx).is_some_and(is_leading_keyword) {
+            cmd_idx += 1;
+        }
         while cmd_idx < words.len() {
             if let Some(w) = literal(cmd_idx)
                 && let Some((name, _)) = w.split_once('=')
@@ -2689,7 +2624,7 @@ fn mask_literal_message_args(raw: &str) -> String {
             continue;
         }
 
-        if cmd_name == "rm" || cmd_name == "pkill" || cmd_name == "gh" {
+        if matches!(cmd_name, "rm" | "pkill" | "killall" | "gh") {
             continue;
         }
         if cmd_name == "git" {
@@ -3358,12 +3293,6 @@ fn privilege_policy(layers: Vec<Arc<PolicyFile>>) -> PrivilegePolicy {
 }
 
 fn validate_privilege_policy(policy: &PrivilegePolicy) -> Result<()> {
-    if policy.enabled {
-        anyhow::ensure!(
-            policy.confirm_window_ms > 0,
-            "enabled privilege policy needs a positive confirm_window_ms"
-        );
-    }
     validate_model_effort_rules(&policy.allowed_models)
 }
 
@@ -4274,7 +4203,18 @@ fn is_primary_checkout(command: &str, cwd: Option<&str>) -> bool {
         }
     }
 
-    let mut git_cmd = std::process::Command::new("git");
+    let inherited = ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"]
+        .iter()
+        .any(|key| std::env::var_os(key).is_some());
+    if !inherited
+        && git_dir_override.is_none()
+        && work_tree_override.is_none()
+        && let Some(checkout) = tm_machine::git::Checkout::find(&effective_cwd)
+    {
+        return checkout.git_dir == checkout.common_dir;
+    }
+
+    let mut git_cmd = tm_machine::program::command("git");
     git_cmd.args([
         "rev-parse",
         "--path-format=absolute",
@@ -5106,7 +5046,7 @@ fn is_shell_tool(tool: &str) -> bool {
 }
 
 /// true when every recursive `rm` resolves strictly inside cwd (or `cd <parent> && rm -rf <child>` under home);
-/// fails closed on globs, vars, substitutions, subshells, scratch roots, or sudo.
+/// fails closed on globs, unknown vars, subshells, scratch roots, sudo, or a substitution that deletes outside them.
 fn rm_targets_confined_with_opts(
     command: &str,
     cwd: Option<&str>,
@@ -5187,7 +5127,7 @@ fn remote_rm_targets_confined(
     custom_protected: &[String],
     named: bool,
 ) -> bool {
-    let Some(segments) = split_shell_segments_detailed(command) else {
+    let Some(segments) = split_shell_segments_past_data(command) else {
         return false;
     };
     let mut protected_roots = default_protected_roots();
@@ -5203,6 +5143,9 @@ fn remote_rm_targets_confined(
             } else {
                 initial_parent.clone()
             };
+        }
+        if substituting_words(seg).any(|word| names_delete_command(word)) {
+            return false;
         }
         match classify_segment(&seg.words) {
             SegmentAction::Ignore => {}
@@ -5317,16 +5260,45 @@ fn run_rm_target_check_with_opts(
     if depth > 8 || is_protected_root(root, protected_roots) {
         return None;
     }
-    let segments = split_shell_segments_detailed(command)?;
+    let segments = split_shell_segments_past_data(command)?;
     let mut effective = root.to_path_buf();
     let mut destructive_found = false;
     let mut pipeline_confined = false;
     // earlier literal assignments propagate across segments outside pipelines or command prefixes.
     let mut vars: std::collections::HashMap<String, String> = Default::default();
+    let home = std::env::var("HOME")
+        .ok()
+        .filter(|home| is_plain_path(home));
+    if let Some(home) = &home {
+        vars.insert("HOME".into(), home.clone());
+    }
 
     for (index, seg) in segments.iter().enumerate() {
         if seg.separator != ShellSeparator::Pipe {
             pipeline_confined = false;
+        }
+        match effective.to_str().filter(|dir| is_plain_path(dir)) {
+            Some(dir) => vars.insert("PWD".into(), dir.to_string()),
+            None => vars.remove("PWD"),
+        };
+        // a substitution passes when it names no deleting command or confines its own deletes.
+        for word in substituting_words(seg) {
+            let Some(bodies) = substitution_bodies(word) else {
+                if names_delete_command(word) {
+                    return None;
+                }
+                continue;
+            };
+            for body in bodies.iter().filter(|body| names_delete_command(body)) {
+                destructive_found |= run_rm_target_check_with_opts(
+                    session,
+                    &effective,
+                    body,
+                    depth + 1,
+                    roots,
+                    named,
+                )?;
+            }
         }
         if !seg.words.is_empty() && seg.words.iter().all(|w| is_env_assignment(w)) {
             let piped = seg.separator == ShellSeparator::Pipe
@@ -5335,7 +5307,11 @@ fn run_rm_target_check_with_opts(
                     .is_some_and(|next| next.separator == ShellSeparator::Pipe);
             for word in &seg.words {
                 let (name, value) = word.split_once('=').unwrap_or_default();
-                let value = expand_assigned(value, &vars);
+                let value = match (value.strip_prefix("~/"), &home) {
+                    (Some(rest), Some(home)) => format!("{home}/{rest}"),
+                    _ => value.to_string(),
+                };
+                let value = expand_assigned(&value, &vars);
                 if !piped && is_plain_path(&value) {
                     vars.insert(name.to_string(), value);
                 } else {
@@ -5343,6 +5319,10 @@ fn run_rm_target_check_with_opts(
                 }
             }
             continue;
+        }
+        // `export S=`, `read S`, `for S in` and the like rebind a name the tracking cannot follow.
+        for word in seg.words.iter().skip(1) {
+            vars.remove(word.split('=').next().unwrap_or_default());
         }
         let words: Vec<String> = seg
             .words
@@ -5851,6 +5831,52 @@ struct ShellSegment {
 fn split_shell_segments_detailed(command: &str) -> Option<Vec<ShellSegment>> {
     let (segments, complete) = split_shell_segments_raw(command, false, None);
     if complete { Some(segments) } else { None }
+}
+
+/// as `split_shell_segments_detailed`, past what deletes nothing by itself: quoted heredoc bodies no
+/// shell reads, input files, and `$(…)` kept whole in its word for `substitution_bodies`.
+fn split_shell_segments_past_data(command: &str) -> Option<Vec<ShellSegment>> {
+    let (segments, complete) = split_shell_segments_raw(command, true, Some(&mut Vec::new()));
+    complete.then_some(segments)
+}
+
+/// the `$(…)` and backtick scripts a word runs; `None` when one has no end.
+fn substitution_bodies(word: &str) -> Option<Vec<String>> {
+    let chars: Vec<char> = word.chars().collect();
+    let mut bodies = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '$' if chars.get(i + 1) == Some(&'(') => {
+                let end = balanced_substitution_end(&chars, i + 2)?;
+                bodies.push(chars[i + 2..end - 1].iter().collect());
+                i = end;
+            }
+            '`' => {
+                let close = (i + 1..chars.len()).find(|&at| chars[at] == '`')?;
+                bodies.push(chars[i + 1..close].iter().collect());
+                i = close + 1;
+            }
+            _ => i += 1,
+        }
+    }
+    Some(bodies)
+}
+
+fn names_delete_command(text: &str) -> bool {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        regex::Regex::new(r"(?:^|[^\w.-])(?:rm|find|xargs)(?:$|[^\w.-])").expect("static regex")
+    })
+    .is_match(text)
+}
+
+/// the words of a segment whose substitutions the shell runs.
+fn substituting_words(seg: &ShellSegment) -> impl Iterator<Item = &String> {
+    seg.words
+        .iter()
+        .zip(&seg.runs_substitution)
+        .filter_map(|(word, runs)| runs.then_some(word))
 }
 
 /// canonical splitter: returns parsed prefix + `false` on truncation (used by `command_repository_scopes`).
@@ -6524,7 +6550,7 @@ fn holds_tracked_files_in_a_primary_checkout(target: &Path) -> bool {
             continue;
         }
         let rel = real.strip_prefix(top).expect("top is an ancestor");
-        match std::process::Command::new("git")
+        match tm_machine::git::command("git")
             .arg("-C")
             .arg(top)
             .args(["ls-files", "-z", "--"])
@@ -6586,10 +6612,43 @@ fn is_proc_environ(word: &str) -> bool {
 
 fn is_env_file(word: &str) -> bool {
     let file = shell_word_name(word);
-    !matches!(file, ".env.example" | ".env.sample" | ".env.template")
-        && file
-            .strip_prefix(".env")
-            .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(['.', '*', '?', '[']))
+    // `secrets.env` is the file every zsh on our Macs sources.
+    file == "secrets.env"
+        || (!matches!(file, ".env.example" | ".env.sample" | ".env.template")
+            && file.strip_prefix(".env").is_some_and(|suffix| {
+                suffix.is_empty() || suffix.starts_with(['.', '*', '?', '['])
+            }))
+}
+
+// `ps e` and, on macOS, `ps -E` print the environment of each process. `-e` only selects all of them.
+fn ps_prints_env(args: &[String]) -> bool {
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        if arg.starts_with("--") || arg.starts_with(|c: char| c == '$' || c.is_ascii_digit()) {
+            continue;
+        }
+        let (letters, prints_env) = match arg.strip_prefix('-') {
+            Some(letters) => (letters, 'E'),
+            None => (arg, 'e'),
+        };
+        for (at, letter) in letters.char_indices() {
+            if letter == prints_env {
+                return true;
+            }
+            // these take the rest of the word or the next one as their value.
+            if matches!(
+                letter,
+                'o' | 'O' | 'p' | 't' | 'u' | 'U' | 'G' | 'g' | 'C' | 'q'
+            ) && (arg.starts_with('-') || !matches!(letter, 'u' | 'g' | 'C'))
+            {
+                if at + 1 == letters.len() {
+                    args.next();
+                }
+                break;
+            }
+        }
+    }
+    false
 }
 
 fn search_reads_env(program: &str, args: &[String]) -> bool {
@@ -6665,6 +6724,89 @@ fn search_reads_env(program: &str, args: &[String]) -> bool {
     paths
 }
 
+// an inline script that serializes a whole environment object prints every value in it.
+fn script_dumps_env(script: &str) -> bool {
+    let script: String = script.chars().filter(|c| !c.is_whitespace()).collect();
+    let part_of_name = |c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '$' | '?');
+    [".env", "os.environ"].iter().any(|object| {
+        script.match_indices(object).any(|(at, _)| {
+            let after = &script[at + object.len()..];
+            // one named variable is no dump.
+            if after.starts_with("?.")
+                || after.starts_with(|c: char| {
+                    c.is_alphanumeric() || matches!(c, '.' | '_' | '$' | '[')
+                })
+            {
+                return false;
+            }
+            let mut before = script[..at].trim_end_matches(part_of_name);
+            // a spread's dots were trimmed with the name.
+            if script[before.len()..].starts_with("...") {
+                before = before.strip_suffix('{').unwrap_or(before);
+            }
+            before = before.strip_suffix("dict(").unwrap_or(before);
+            let mut depth = 0;
+            let call = before.char_indices().rev().find(|(_, c)| {
+                match c {
+                    ')' | '}' | ']' => depth += 1,
+                    '(' | '{' | '[' => depth -= 1,
+                    _ => {}
+                }
+                depth < 0
+            });
+            call.is_some_and(|(open, _)| {
+                [
+                    "Object.entries(",
+                    "Object.values(",
+                    "JSON.stringify(",
+                    "console.log(",
+                    "console.error(",
+                    "console.table(",
+                    "inspect(",
+                    "print(",
+                    "json.dumps(",
+                ]
+                .iter()
+                .any(|name| before[..=open].ends_with(name))
+            })
+        })
+    })
+}
+
+// a traced shell prints its startup files as it reads them, and those export the machine's secrets.
+// zsh always reads .zshenv unless told not to; bash and sh read theirs only as a login or
+// interactive shell.
+fn shell_traces_startup(program: &str, args: &[String]) -> bool {
+    let (mut traced, mut reads_startup) = (false, program == "zsh");
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        let option = match arg {
+            "--" => break,
+            "-o" => args.next().unwrap_or_default().replace('_', ""),
+            _ if arg.starts_with("--") => arg[2..].replace(['-', '_'], ""),
+            _ if arg.starts_with('-') && arg.len() > 1 => {
+                traced |= arg.contains(['x', 'v']);
+                match program {
+                    "zsh" => reads_startup &= !arg.contains('f'),
+                    _ => reads_startup |= arg.contains(['l', 'i']),
+                }
+                if arg.contains('c') {
+                    break;
+                }
+                continue;
+            }
+            _ => break,
+        };
+        match option.to_ascii_lowercase().as_str() {
+            "xtrace" | "verbose" => traced = true,
+            "norcs" => reads_startup = false,
+            "login" => reads_startup = true,
+            _ => {}
+        }
+    }
+    traced && reads_startup
+}
+
 fn segment_reads_env(segment: &ShellSegment) -> bool {
     let Some((_, start)) = skip_transparent_wrappers(segment) else {
         return false;
@@ -6677,12 +6819,18 @@ fn segment_reads_env(segment: &ShellSegment) -> bool {
         "env" => {
             !matches!(args, [flag] if matches!(flag.as_str(), "-i" | "--ignore-environment" | "--help" | "--version"))
         }
+        // given no name, these builtins print every variable; `-f` prints functions.
+        "set" => args.is_empty(),
+        "local" | "export" | "declare" | "typeset" | "readonly" => args
+            .iter()
+            .all(|arg| arg.starts_with('-') && !arg.contains(['f', 'F'])),
         "printenv" => {
             let mut first_name = 0;
             skip_leading_flags(args, &mut first_name);
             first_name == args.len()
                 && !matches!(args, [flag] if matches!(flag.as_str(), "--help" | "--version"))
         }
+        "ps" => ps_prints_env(args),
         name @ ("grep" | "egrep" | "fgrep" | "rg") => search_reads_env(name, args),
         name @ ("cat" | "head" | "tail" | "sed" | "awk") => args.iter().any(|arg| {
             let path = if matches!(name, "sed" | "awk") {
@@ -6694,6 +6842,22 @@ fn segment_reads_env(segment: &ShellSegment) -> bool {
             };
             is_env_file(path) || is_proc_environ(path)
         }),
+        "bun" | "node" | "deno" => {
+            args.windows(2).any(|pair| {
+                matches!(
+                    pair[0].as_str(),
+                    "-e" | "--eval" | "-p" | "--print" | "eval"
+                ) && script_dumps_env(&pair[1])
+            }) || args.iter().any(|arg| {
+                arg.strip_prefix("--eval=")
+                    .or_else(|| arg.strip_prefix("--print="))
+                    .is_some_and(script_dumps_env)
+            })
+        }
+        name if name.starts_with("python") => args.windows(2).any(|pair| {
+            pair[0].ends_with('c') && pair[0].starts_with('-') && script_dumps_env(&pair[1])
+        }),
+        name @ ("zsh" | "bash" | "sh") if shell_traces_startup(name, args) => true,
         "echo" | "printf" | "ls" | "stat" | "test" | "[" | "[[" => false,
         _ => args.iter().any(|arg| is_proc_environ(arg)),
     }
@@ -6720,18 +6884,7 @@ fn shell_reads_env(command: &str, depth: usize) -> bool {
             return true;
         }
         for mut segment in segments {
-            let prefix = segment
-                .words
-                .iter()
-                .take_while(|word| {
-                    matches!(
-                        word.as_str(),
-                        "!" | "{" | "if" | "then" | "elif" | "else" | "while" | "until" | "do"
-                    )
-                })
-                .count();
-            segment.words.drain(..prefix);
-            segment.runs_substitution.drain(..prefix);
+            drop_leading_keywords(&mut segment);
             if segment_reads_env(&segment)
                 || executed_segments(&segment)
                     .into_iter()
@@ -6800,26 +6953,10 @@ pub fn run_policy_check(event: &str, tool: Option<&str>, cwd: Option<&str>) -> i
     0
 }
 
-/// codex native `PreToolUse` hook; exits 0 fail-open on unrecognized input.
-pub fn run_codex_hook_check() -> i32 {
-    use std::io::Read;
-    let mut payload = Vec::new();
-    if std::io::stdin().read_to_end(&mut payload).is_err() {
-        return 0;
-    }
-    let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&payload) else {
-        return 0;
-    };
+pub fn check_codex_hook_payload(payload: &serde_json::Value) -> Option<serde_json::Value> {
     let session_dir = resolve_hook_cwd(payload.get("cwd").and_then(|c| c.as_str()));
-    let dir = tool_workdir(&payload, &session_dir, "tool_name", "tool_input");
-    if let Some(out) = codex_hook_denial(&payload, &Policy::load_for(&dir), &dir) {
-        println!("{out}");
-    }
-    0
-}
-
-pub fn run_muse_hook_check() -> i32 {
-    run_codex_hook_check()
+    let dir = tool_workdir(payload, &session_dir, "tool_name", "tool_input");
+    codex_hook_denial(payload, &Policy::load_for(&dir), &dir)
 }
 
 fn codex_hook_denial(
@@ -6834,11 +6971,6 @@ fn codex_hook_denial(
     }
     let tool = payload.get("tool_name").and_then(|t| t.as_str());
     let command = command_haystack(payload.get("tool_input"));
-    if tool.is_some_and(|tool| is_shell_tool(tool) || tool == "Monitor")
-        && shell_reads_env(&command, 0)
-    {
-        return Some(pre_tool_use_deny_output(ENV_READ_REASON));
-    }
     let caller = PrivilegeCaller::from_env().or_else(|| {
         payload
             .get("sessionId")
@@ -7022,20 +7154,31 @@ pub fn evaluate_hook_with_caller(
     let Some(event) = CanonicalEvent::parse(event) else {
         return Verdict::allow();
     };
+    if event == CanonicalEvent::PreToolUse
+        && tool.is_some_and(|tool| is_shell_tool(tool) || tool == "Monitor")
+        && shell_reads_env(command, 0)
+    {
+        return Verdict {
+            action: Action::Block,
+            reason: Some(ENV_READ_REASON.to_string()),
+            message_to: None,
+        };
+    }
     let input = PolicyInput {
         event,
         tool,
         command: Some(command),
         cwd: cwd.to_str(),
     };
-    let verdict = policy.evaluate_for(&input, caller.as_ref());
+    let (verdict, approval) = policy.evaluate_rules(&input, caller.as_ref(), true);
+    let verdict = gate_approval(policy, &input, cwd, caller.as_ref(), verdict, approval);
     let verdict = gate_named_restore(verdict, event, tool, command, cwd, caller.as_ref());
     let verdict = gate_zsh_modifier(verdict, event, tool, command);
     let hook = HOOK_EVALUATOR
         .get()
         .filter(|_| !policy.executable_hooks.is_empty())
         .map(|evaluate| evaluate(&policy.executable_hooks, &input, caller.as_ref()));
-    let verdict = gate_privilege(verdict, event, tool, command, caller);
+    let verdict = gate_emulator(verdict, event, tool, command, caller.as_ref());
     match hook {
         Some(hook) => verdict.strongest(hook),
         None => verdict,
@@ -7411,6 +7554,9 @@ fn foreign_restore_block(
 ) -> Option<Verdict> {
     let repo_root = find_primary_repo_root(effective_cwd)?;
     let dirty_owners = load_dirty_owners(&repo_root);
+    if dirty_owners.is_empty() {
+        return None;
+    }
 
     for path_str in paths {
         let raw_abs = effective_cwd.join(path_str);
@@ -7420,21 +7566,21 @@ fn foreign_restore_block(
         };
         let rel_norm = rel_path.to_string_lossy().into_owned();
 
+        let Some(authors) = dirty_owners.get(&rel_norm) else {
+            // unobserved dirt has no author receipt; allow without spawning git.
+            continue;
+        };
+
+        if authors.is_empty() {
+            continue;
+        }
+
         if !is_git_tracked_path(&repo_root, &rel_norm) {
             continue;
         }
 
         if !is_git_dirty_path(&repo_root, &rel_norm) {
             let _ = clear_dirty_owner(&repo_root, &rel_norm, None);
-            continue;
-        }
-
-        let Some(authors) = dirty_owners.get(&rel_norm) else {
-            // unobserved dirt has no author receipt; allow rather than guess.
-            continue;
-        };
-
-        if authors.is_empty() {
             continue;
         }
 
@@ -7472,26 +7618,80 @@ fn foreign_restore_block(
     None
 }
 
-pub fn gate_privilege(
+/// an `approval` block passes once the owner allowed the command, and otherwise names the request.
+/// people's own sessions (no caller) are never asked.
+fn gate_approval(
+    policy: &Policy,
+    input: &PolicyInput,
+    cwd: &Path,
+    caller: Option<&PrivilegeCaller>,
+    verdict: Verdict,
+    approval: bool,
+) -> Verdict {
+    if !approval {
+        return verdict;
+    }
+    let Some(caller) = caller else {
+        return policy.evaluate_rules(input, None, false).0;
+    };
+    let Some(approve) = APPROVER.get() else {
+        return verdict;
+    };
+    let say = verdict
+        .reason
+        .as_deref()
+        .unwrap_or("this command needs the owner's approval.");
+    let ask = ApprovalAsk {
+        principal: caller.approval_principal(),
+        command: input.command.unwrap_or_default().trim(),
+        cwd,
+        reason: say,
+    };
+    let reason = match approve(&ask) {
+        Ok(Approval::Allowed) => return policy.evaluate_rules(input, Some(caller), false).0,
+        Ok(Approval::Asked(item)) => format!(
+            "{say} Approval requested from the owner as {item}: the answer arrives as a message (or arm `tm wait --exec 'tm session inbox wait {item}'`), then rerun the identical command."
+        ),
+        Ok(Approval::Refused { item, answer }) => format!(
+            "{say} The owner answered {item} with \u{201c}{answer}\u{201d}, so this command stays refused."
+        ),
+        Err(error) => format!("{say} Asking the owner failed: {error:#}"),
+    };
+    Verdict {
+        action: Action::Block,
+        reason: Some(reason),
+        message_to: None,
+    }
+}
+
+fn gate_emulator(
     verdict: Verdict,
     event: CanonicalEvent,
     tool: Option<&str>,
     command: &str,
-    caller: Option<PrivilegeCaller>,
+    caller: Option<&PrivilegeCaller>,
 ) -> Verdict {
     if verdict.is_block() || event != CanonicalEvent::PreToolUse || !tool.is_none_or(is_shell_tool)
     {
         return verdict;
     }
     caller
-        .and_then(|caller| {
-            emulator_launch_verdict(command, &caller.session)
-                .or_else(|| privilege_verdict(command, &caller, now_ms()))
-        })
+        .and_then(|caller| emulator_launch_verdict(command, &caller.session))
         .unwrap_or(verdict)
 }
 
-/// find unbraced `$name:<letter>` outside single quotes/heredocs where zsh applies history modifiers.
+/// zsh 5.9 rewrites `$name:<letter>` for these letters only; `f`, `g`, `w` and `F` just prefix one.
+fn zsh_modifier_follows(rest: &[u8]) -> bool {
+    let applies = |letter: &u8| b"acehlqrstuAPQ".contains(letter);
+    match rest {
+        [b'f' | b'g' | b'w' | b'F', next, ..] => applies(next),
+        [b'W', ..] => true,
+        [first, ..] => applies(first),
+        [] => false,
+    }
+}
+
+/// find unbraced `$name:<modifier>` outside single quotes/heredocs where zsh applies history modifiers.
 fn find_unbraced_zsh_modifier(command: &str) -> Option<&str> {
     let bytes = command.as_bytes();
     let len = bytes.len();
@@ -7601,7 +7801,7 @@ fn find_unbraced_zsh_modifier(command: &str) -> Option<&str> {
                 while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
                     j += 1;
                 }
-                if j + 1 < len && bytes[j] == b':' && bytes[j + 1].is_ascii_alphabetic() {
+                if j < len && bytes[j] == b':' && zsh_modifier_follows(&bytes[j + 1..]) {
                     return Some(&command[name_start..j]);
                 }
                 i = j;
@@ -7629,7 +7829,7 @@ pub fn gate_zsh_modifier(
     Verdict {
         action: Action::Block,
         reason: Some(format!(
-            "unbraced `${name}:` followed by a letter triggers a zsh history modifier (e.g. `:r` strips the extension and rest of a refspec, `:l` lowercases); brace the variable as `${{{name}}}:` instead (Team Machine guardrail)."
+            "unbraced `${name}:` followed by a modifier letter triggers a zsh history modifier (e.g. `:r` strips the extension and rest of a refspec, `:l` lowercases); brace the variable as `${{{name}}}:` instead (Team Machine guardrail)."
         )),
         message_to: None,
     }
@@ -7745,20 +7945,27 @@ impl PrivilegeCaller {
         self.allowed_model(policy) || (self.model_unknown() && self.origin_allowed(policy))
     }
 
-    /// confirm under stable origin because each `tm exec` is a fresh ephemeral session id.
-    fn confirm_principal(&self, policy: &PrivilegePolicy) -> &str {
-        if !self.allowed_model(policy) && self.model_unknown() && self.origin_allowed(policy) {
-            self.origin
-                .as_ref()
-                .map(|origin| origin.session.as_str())
-                .unwrap_or(self.session.as_str())
-        } else {
-            self.session.as_str()
+    /// approvals count under the stable origin because each `tm exec` is a fresh ephemeral session id.
+    pub fn approval_principal(&self) -> &str {
+        match &self.origin {
+            Some(origin) if self.model_unknown() => origin.session.as_str(),
+            _ => self.session.as_str(),
         }
+    }
+
+    /// a harness pre-tool hook already judged what this session typed.
+    fn hooked(&self, policy: &PrivilegePolicy) -> bool {
+        !self.model_unknown()
+            && !self.runner.as_deref().is_some_and(|runner| {
+                policy
+                    .hookless_runners
+                    .iter()
+                    .any(|configured| runner.starts_with(configured))
+            })
     }
 }
 
-/// PATH shim for hookless harnesses and origin-borrowing shells via refuse-once confirmation.
+/// PATH shim for hookless harnesses, origin-borrowing shells and escalation inside scripts.
 pub fn run_privilege_shim_check(args: &[String]) -> i32 {
     let Some(caller) = PrivilegeCaller::from_env() else {
         return 0;
@@ -7782,10 +7989,13 @@ pub fn run_privilege_shim_check(args: &[String]) -> i32 {
         let claims = std::fs::read_to_string(sim_claim_file()).unwrap_or_default();
         let owner = emulator_claim_owner(&caller.session);
         let owners = [owner.as_str(), caller.session.as_str()];
-        return match simulator_boot_refusal(rest, &owners, &ancestor_pids(), &claims) {
+        let erase = std::env::var("TM_SIM_ERASE").unwrap_or_default();
+        return match simulator_boot_refusal(rest, &owners, &ancestor_pids(), &claims)
+            .or_else(|| simulator_erase_refusal(rest, &erase))
+        {
             Some(reason) => {
                 eprintln!(
-                    "xcrun: simulator boot refused for this agent session: {reason} (Team Machine guardrail)"
+                    "xcrun: refused for this agent session: {reason} (Team Machine guardrail)"
                 );
                 1
             }
@@ -7807,28 +8017,33 @@ pub fn run_privilege_shim_check(args: &[String]) -> i32 {
         })
         .collect::<Vec<_>>()
         .join(" ");
-    let policy = match current_privilege_policy() {
-        Ok(policy) => policy,
+    let cwd = match std::env::current_dir() {
+        Ok(cwd) => cwd,
         Err(error) => {
-            eprintln!("privilege policy: {error:#}");
+            eprintln!("{}: cannot read the working directory: {error}", args[0]);
             return 1;
         }
     };
-    let verdict = if !caller.allowed_model(&policy)
-        || caller.runner.as_deref().is_some_and(|runner| {
-            policy
-                .shim_confirm_runners
-                .iter()
-                .any(|configured| runner.starts_with(configured))
-        }) {
-        privilege_verdict_with_policy(&command, &caller, now_ms(), &policy)
-    } else {
-        None
+    let policy = Policy::load_for(&cwd);
+    let input = PolicyInput {
+        event: CanonicalEvent::PreToolUse,
+        tool: Some("Bash"),
+        command: Some(&command),
+        cwd: cwd.to_str(),
     };
-    if let Some(verdict) = verdict {
+    let (verdict, approval) = policy.evaluate_rules(&input, Some(&caller), true);
+    let verdict = if approval && caller.hooked(&policy.privilege) {
+        policy.evaluate_rules(&input, Some(&caller), false).0
+    } else {
+        gate_approval(&policy, &input, &cwd, Some(&caller), verdict, approval)
+    };
+    if verdict.is_block() {
         eprintln!(
             "{}",
-            verdict.reason.as_deref().unwrap_or("root command refused")
+            verdict
+                .reason
+                .as_deref()
+                .unwrap_or("refused by Team Machine policy")
         );
         1
     } else {
@@ -7908,7 +8123,6 @@ pub fn simulator_boot_refusal(
     ancestors: &[u32],
     claims: &str,
 ) -> Option<String> {
-    let owner = owners.first().copied().unwrap_or_default();
     let [tool, verb, device, rest @ ..] = args else {
         return None;
     };
@@ -7933,6 +8147,18 @@ pub fn simulator_boot_refusal(
             "a simulator boot must name the udid its session claimed, not `{device}`; {guidance}"
         ));
     }
+    unclaimed(device, owners, ancestors, claims, &guidance)
+}
+
+/// `None` when one of `owners`, or a process above this one, holds `device`.
+fn unclaimed(
+    device: &str,
+    owners: &[&str],
+    ancestors: &[u32],
+    claims: &str,
+    guidance: &str,
+) -> Option<String> {
+    let owner = owners.first().copied().unwrap_or_default();
     let holders: Vec<&str> = claims
         .lines()
         .filter_map(|line| {
@@ -7956,6 +8182,87 @@ pub fn simulator_boot_refusal(
         return Some(format!("{device} is claimed by {other}, not {owner}"));
     }
     Some(format!("{owner} holds no claim on {device}; {guidance}"))
+}
+
+/// a claim lends a simulator with the apps and sign-ins on it, so an erase names its udid twice.
+pub fn simulator_erase_refusal(args: &[String], confirmed: &str) -> Option<String> {
+    let [tool, verb, devices @ ..] = args else {
+        return None;
+    };
+    if tool != "simctl" || verb != "erase" {
+        return None;
+    }
+    let agreed = |device: &String| device != "all" && device.eq_ignore_ascii_case(confirmed);
+    (!devices.iter().all(agreed)).then(|| {
+        "erasing deletes every app and sign-in on it, which a claim does not allow; for a simulator you created, run it with TM_SIM_ERASE=<udid>".to_string()
+    })
+}
+
+/// `lab_device_refusal` for the calling session; a person's own shell is never gated.
+pub fn lab_device_refusal_here(args: &[String]) -> Option<String> {
+    let (name, rest) = args.split_first()?;
+    let caller = PrivilegeCaller::from_env()?;
+    let owner = emulator_claim_owner(&caller.session);
+    let owners = [owner.as_str(), caller.session.as_str()];
+    let claims = std::fs::read_to_string(sim_claim_file()).unwrap_or_default();
+    lab_device_refusal(name, rest, &owners, &ancestor_pids(), &claims)
+}
+
+pub fn is_lab_device_id(id: &str) -> bool {
+    id.len() == 25
+        && id.char_indices().all(|(at, ch)| {
+            if at == 8 {
+                ch == '-'
+            } else {
+                ch.is_ascii_hexdigit()
+            }
+        })
+}
+
+/// installing on, driving or profiling a real device takes a claim on its udid. two phones can
+/// share a name, so a name is refused.
+pub fn lab_device_refusal(
+    name: &str,
+    args: &[String],
+    owners: &[&str],
+    ancestors: &[u32],
+    claims: &str,
+) -> Option<String> {
+    let after = |flags: &[&str]| {
+        args.iter().enumerate().find_map(|(at, arg)| {
+            flags.iter().find_map(|flag| match arg.strip_prefix(flag)? {
+                "" => args.get(at + 1).cloned(),
+                rest => rest.strip_prefix('=').map(str::to_string),
+            })
+        })
+    };
+    if !matches!(name, "xcrun" | "xcodebuild") {
+        return None;
+    }
+    let word = |at: usize| args.get(at).map(String::as_str);
+    let device = if name == "xcodebuild" {
+        after(&["-destination"])?
+            .split(',')
+            .find_map(|part| part.trim().strip_prefix("id=").map(str::to_string))
+            .filter(|id| is_lab_device_id(id))?
+    } else {
+        match (word(0)?, word(1)?) {
+            ("devicectl", "device") if word(2) != Some("info") => after(&["--device", "-d"])?,
+            ("xctrace", "record") => {
+                after(&["--device"]).filter(|id| id.len() != 36 || id.matches('-').count() != 4)?
+            }
+            _ => return None,
+        }
+    };
+    if !is_lab_device_id(&device) {
+        return Some(format!(
+            "name a real device by its udid, not `{device}`; `~/team-machine/scripts/sim-claim.sh devices` lists them"
+        ));
+    }
+    let guidance = format!(
+        "claim it first: `~/team-machine/scripts/sim-claim.sh claim {device} --note \"<what you are doing>\"`"
+    );
+    unclaimed(&device, owners, ancestors, claims, &guidance)
 }
 
 pub fn ancestor_pids() -> Vec<u32> {
@@ -8011,116 +8318,6 @@ fn emulator_launch_verdict(command: &str, session: &str) -> Option<Verdict> {
             reason: Some(format!("emulator launch refused: {reason}")),
             message_to: None,
         })
-}
-
-/// check unquoted command piece or raw command for root/osascript privilege escalation.
-fn escalates(piece: &str, command: &str) -> bool {
-    static RUNNER: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let runner = RUNNER.get_or_init(|| {
-        regex::Regex::new(
-            r#"(?:^|[({`]|\$\()\s*(?:(?:env|command|exec|nohup|time|nice|xargs|caffeinate)(?:\s+-\S+)*\s+|[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*(?:\S*/)?(sudo|doas|su|osascript)(?:\s|$|[)`])"#,
-        )
-        .expect("privilege pattern compiles")
-    });
-    runner.captures_iter(&strip_quoted(piece)).any(|found| {
-        found.get(1).map(|name| name.as_str()) != Some("osascript")
-            || command
-                .to_ascii_lowercase()
-                .contains("administrator privileges")
-    })
-}
-
-fn command_escalates(command: &str) -> bool {
-    executed_shell_commands(mask_literal_message_args(command), true)
-        .iter()
-        .any(|cmd| {
-            unquoted_command_pieces(&cmd.text)
-                .into_iter()
-                .any(|piece| escalates(piece, command))
-        })
-}
-
-fn current_privilege_policy() -> Result<PrivilegePolicy> {
-    load_privilege_policy_for(&std::env::current_dir().context("read privilege policy cwd")?)
-}
-
-pub fn privilege_verdict(command: &str, caller: &PrivilegeCaller, now_ms: u64) -> Option<Verdict> {
-    if !command_escalates(command) {
-        return None;
-    }
-    match current_privilege_policy() {
-        Ok(policy) => privilege_verdict_with_policy(command, caller, now_ms, &policy),
-        Err(error) => Some(Verdict {
-            action: Action::Block,
-            reason: Some(format!("cannot load privilege policy: {error:#}")),
-            message_to: None,
-        }),
-    }
-}
-
-pub fn privilege_verdict_with_policy(
-    command: &str,
-    caller: &PrivilegeCaller,
-    now_ms: u64,
-    policy: &PrivilegePolicy,
-) -> Option<Verdict> {
-    if !policy.enabled {
-        return None;
-    }
-    if !command_escalates(command) {
-        return None;
-    }
-    let block = |reason: &str| {
-        Some(Verdict {
-            action: Action::Block,
-            reason: Some(format!("{reason} (Team Machine guardrail)")),
-            message_to: None,
-        })
-    };
-    if !caller.effective_allowed(policy) {
-        return block(
-            "sudo, doas, su and administrator osascript are refused unless the configured privilege policy allows the model and effort; a permission role does not change eligibility",
-        );
-    }
-    let key = command.trim().to_string();
-    let principal = caller.confirm_principal(policy).to_string();
-    let confirmed = tm_machine::paths::state_dir().ok().and_then(|dir| {
-        let dir = dir.join("privilege-confirm");
-        std::fs::create_dir_all(&dir).ok()?;
-        // store as json since commands may hold delimiters; ignore legacy tsv files.
-        let path = dir.join(format!("{}.json", principal.replace(['/', '.'], "_")));
-        let mut pending: Vec<(u64, String)> =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap_or_default())
-                .unwrap_or_default();
-        pending.retain(|(at, _)| now_ms.saturating_sub(*at) < policy.confirm_window_ms);
-        let confirmed = match pending.iter().position(|(_, text)| *text == key) {
-            Some(index) => {
-                pending.remove(index);
-                true
-            }
-            None => {
-                pending.push((now_ms, key.clone()));
-                false
-            }
-        };
-        let body = serde_json::to_vec(&pending).ok()?;
-        tm_machine::paths::atomic_write_private(&path, &body).ok()?;
-        Some(confirmed)
-    });
-    if confirmed == Some(true) {
-        return None;
-    }
-    block(&format!(
-        "this command runs as root. Rerun the identical command within {} milliseconds only if root is truly needed for it",
-        policy.confirm_window_ms,
-    ))
-}
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
 }
 
 /// reloads policy on each `current()` call when source file stamps change.
@@ -8249,35 +8446,20 @@ mod tests {
             let policy = super::Policy::from_toml("").unwrap();
             assert_eq!(policy.classify_heavy("custom-tool run"), None);
             assert_eq!(policy.classify_heavy("xcodebuild build"), None);
-            let caller = super::PrivilegeCaller {
-                session: "arbitrary-agent".into(),
-                permissions: None,
-                model: Some("arbitrary-model".into()),
-                effort: None,
-                runner: None,
-                origin: None,
-            };
-            assert_eq!(
-                super::privilege_verdict_with_policy(
-                    "sudo true",
-                    &caller,
-                    0,
-                    &super::PrivilegePolicy::default()
-                ),
-                None
-            );
             assert_eq!(
                 super::window_command_placement_with_policy(
                     "bun check",
                     &super::CommandPlacementPolicy::default()
-                ),
+                )
+                .target,
                 super::WindowCommandPlacement::Local
             );
             assert_eq!(
                 super::window_command_placement_with_policy(
                     "xcodebuild build",
                     &super::CommandPlacementPolicy::default()
-                ),
+                )
+                .target,
                 super::WindowCommandPlacement::Local
             );
         }
@@ -8286,7 +8468,7 @@ mod tests {
             for raw in [
                 "[[runner.group_exclusions]]\nname='bad'\nmodel_regex='['\nreason='bad'",
                 "[[models.ranks]]\nmodel_regex='['\nrank=1",
-                "[privilege]\nenabled=true",
+                "[privilege]\nallowed_models=[{model_regex='['}]",
                 "[[command_placement.rules]]\ncommand_regex='['\nplacement='remote'",
             ] {
                 assert!(super::Policy::from_toml(raw).is_err(), "{raw}");
@@ -8487,357 +8669,6 @@ action = "block"
         }
     }
 
-    #[test]
-    fn confirmations_use_the_real_session_authority() {
-        {
-            let _guard = tm_machine::machine::ENV_LOCK
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let home = tempfile::tempdir().unwrap();
-            let previous = std::env::var_os("TM_HOME");
-            unsafe { std::env::set_var("TM_HOME", home.path()) };
-            let caller = super::PrivilegeCaller {
-                session: "custom-session".into(),
-                permissions: None,
-                model: Some("custom-model".into()),
-                effort: Some("deep".into()),
-                runner: None,
-                origin: None,
-            };
-            let policy = super::PrivilegePolicy {
-                enabled: true,
-                confirm_window_ms: 10,
-                allowed_models: vec![super::ModelEffortRule {
-                    model_regex: "^custom-model$".into(),
-                    effort_regex: Some("^deep$".into()),
-                }],
-                shim_confirm_runners: Vec::new(),
-            };
-            let check =
-                |at| super::privilege_verdict_with_policy("sudo true", &caller, at, &policy);
-            assert!(check(100).unwrap().is_block());
-            assert_eq!(check(109), None);
-            assert!(check(110).unwrap().is_block());
-            assert!(check(120).unwrap().is_block());
-            let mut disallowed = caller.clone();
-            disallowed.effort = Some("shallow".into());
-            assert!(
-                super::privilege_verdict_with_policy("sudo true", &disallowed, 121, &policy)
-                    .unwrap()
-                    .is_block()
-            );
-            unsafe {
-                match previous {
-                    Some(value) => std::env::set_var("TM_HOME", value),
-                    None => std::env::remove_var("TM_HOME"),
-                }
-            }
-        }
-
-        {
-            let _guard = tm_machine::machine::ENV_LOCK
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let home = tempfile::tempdir().unwrap();
-            let previous = std::env::var_os("TM_HOME");
-            unsafe { std::env::set_var("TM_HOME", home.path()) };
-            let caller = PrivilegeCaller {
-                session: "multiline-worker".to_string(),
-                permissions: Some("global:worker".to_string()),
-                model: Some("gpt-6.1-alpha".to_string()),
-                effort: Some("high".to_string()),
-                runner: Some("codex".to_string()),
-                origin: None,
-            };
-            let multiline = "sudo -n true\n1000\tsudo -n false";
-            let first = privilege_verdict(multiline, &caller, 1_000);
-            let injected = privilege_verdict("sudo -n false", &caller, 2_000);
-            let second = privilege_verdict(multiline, &caller, 3_000);
-            let third = privilege_verdict(multiline, &caller, 4_000);
-            let expired = privilege_verdict(
-                multiline,
-                &caller,
-                4_000 + example_privilege_policy().confirm_window_ms,
-            );
-            unsafe {
-                match previous {
-                    Some(value) => std::env::set_var("TM_HOME", value),
-                    None => std::env::remove_var("TM_HOME"),
-                }
-            }
-            assert!(first.is_some_and(|v| v.is_block()));
-            assert!(
-                injected.is_some_and(|v| v.is_block()),
-                "a command embedded in a record must still need its own confirmation"
-            );
-            assert_eq!(second, None, "the identical multiline rerun must pass");
-            assert!(
-                third.is_some_and(|v| v.is_block()),
-                "confirmation is consumed"
-            );
-            assert!(
-                expired.is_some_and(|v| v.is_block()),
-                "confirmation expires"
-            );
-        }
-
-        {
-            let _guard = tm_machine::machine::ENV_LOCK
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let home = tempfile::tempdir().unwrap();
-            let keys = [
-                "TM_HOME",
-                "TM_SESSION",
-                "TM_PERMISSIONS",
-                "TM_RUNNER",
-                "TM_RUNNER_OPTIONS",
-            ];
-            let previous = keys.map(|key| (key, std::env::var_os(key)));
-            unsafe {
-                std::env::set_var("TM_HOME", home.path());
-                std::env::set_var("TM_SESSION", "large-worker");
-                std::env::set_var("TM_PERMISSIONS", "global:worker");
-                std::env::set_var("TM_RUNNER", "codex");
-                std::env::set_var(
-                    "TM_RUNNER_OPTIONS",
-                    r#"{"model":"gpt-6.1-alpha","effort":"high"}"#,
-                );
-            }
-            let sessions = home.path().join("sessions");
-            std::fs::create_dir_all(&sessions).unwrap();
-            std::fs::write(
-            sessions.join("large-worker.json"),
-            r#"{"id":"large-worker","permissions":"global:worker","runner":"codex","runner_options":{"model":"gpt-6.1-alpha","effort":"high"}}"#,
-        )
-        .unwrap();
-            let caller = PrivilegeCaller::from_env().unwrap();
-            let first = privilege_verdict("sudo -n true", &caller, 1_000).unwrap();
-            let second = privilege_verdict("sudo -n true", &caller, 2_000);
-            for (key, value) in previous {
-                unsafe {
-                    match value {
-                        Some(value) => std::env::set_var(key, value),
-                        None => std::env::remove_var(key),
-                    }
-                }
-            }
-            assert!(first.is_block());
-            assert!(
-                first.reason.unwrap().contains("Rerun"),
-                "large workers need a confirmation path"
-            );
-            assert_eq!(second, None, "the identical large-worker rerun must pass");
-        }
-
-        {
-            let _guard = tm_machine::machine::ENV_LOCK
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let home = tempfile::tempdir().unwrap();
-            unsafe { std::env::set_var("TM_HOME", home.path()) };
-            let shell = |session: &str| PrivilegeCaller {
-                session: session.to_string(),
-                permissions: Some("global:worker".to_string()),
-                model: None,
-                effort: None,
-                runner: None,
-                origin: Some(PrivilegeOrigin {
-                    session: "origin-lg".to_string(),
-                    model: Some("gpt-6.1-alpha".to_string()),
-                    effort: Some("high".to_string()),
-                    runner: Some("codex".to_string()),
-                }),
-            };
-            let first = privilege_verdict("sudo -n true", &shell("shell-a"), 1_000).unwrap();
-            assert!(first.is_block());
-            assert!(
-                first.reason.unwrap().contains("Rerun"),
-                "a large origin earns the refuse-once step, not the md refusal"
-            );
-            assert_eq!(
-                privilege_verdict("sudo -n true", &shell("shell-b"), 2_000),
-                None,
-            );
-            let dir = home.path().join("privilege-confirm");
-            assert!(dir.join("origin-lg.json").is_file());
-            assert!(!dir.join("shell-a.json").exists());
-            assert!(!dir.join("shell-b.json").exists());
-            assert!(
-                privilege_verdict("sudo -n true", &shell("shell-c"), 3_000)
-                    .is_some_and(|v| v.is_block())
-            );
-            unsafe { std::env::remove_var("TM_HOME") };
-        }
-
-        {
-            let _guard = tm_machine::machine::ENV_LOCK
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let home = tempfile::tempdir().unwrap();
-            unsafe { std::env::set_var("TM_HOME", home.path()) };
-            let caller = PrivilegeCaller {
-                session: "md-agent".to_string(),
-                permissions: Some("global:worker".to_string()),
-                model: Some("gpt-6.1-luna".to_string()),
-                effort: Some("high".to_string()),
-                runner: Some("codex".to_string()),
-                origin: Some(PrivilegeOrigin {
-                    session: "origin-lg".to_string(),
-                    model: Some("gpt-6.1-alpha".to_string()),
-                    effort: Some("high".to_string()),
-                    runner: Some("codex".to_string()),
-                }),
-            };
-            for at in [1_000, 2_000] {
-                let verdict = privilege_verdict("sudo -n true", &caller, at).unwrap();
-                assert!(verdict.is_block());
-                assert!(
-                    verdict
-                        .reason
-                        .unwrap()
-                        .contains("configured privilege policy"),
-                    "a known md caller stays refused no matter who spawned it"
-                );
-            }
-            unsafe { std::env::remove_var("TM_HOME") };
-        }
-
-        {
-            let _guard = tm_machine::machine::ENV_LOCK
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let home = tempfile::tempdir().unwrap();
-            unsafe { std::env::set_var("TM_HOME", home.path()) };
-            let shell = |origin: Option<PrivilegeOrigin>| PrivilegeCaller {
-                session: "shell-a".to_string(),
-                permissions: Some("global:worker".to_string()),
-                model: None,
-                effort: None,
-                runner: None,
-                origin,
-            };
-            let small_origin = || PrivilegeOrigin {
-                session: "origin-md".to_string(),
-                model: Some("gpt-6.1-luna".to_string()),
-                effort: Some("high".to_string()),
-                runner: Some("codex".to_string()),
-            };
-            for origin in [None, Some(small_origin())] {
-                let verdict = privilege_verdict("sudo -n true", &shell(origin), 1_000).unwrap();
-                assert!(verdict.is_block());
-                assert!(
-                    verdict
-                        .reason
-                        .unwrap()
-                        .contains("configured privilege policy")
-                );
-            }
-            unsafe { std::env::remove_var("TM_HOME") };
-        }
-
-        {
-            let _guard = tm_machine::machine::ENV_LOCK
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let home = tempfile::tempdir().unwrap();
-            unsafe { std::env::set_var("TM_HOME", home.path()) };
-            let caller = |session: &str, permissions: &str| PrivilegeCaller {
-                session: session.to_string(),
-                permissions: Some(permissions.to_string()),
-                model: Some(
-                    if permissions.contains("worker") {
-                        "gpt-6.1-luna"
-                    } else {
-                        "gpt-6.1-alpha"
-                    }
-                    .to_string(),
-                ),
-                effort: Some("high".to_string()),
-                runner: Some("codex".to_string()),
-                origin: None,
-            };
-            let blocked = |verdict: Option<Verdict>| verdict.is_some_and(|v| v.is_block());
-            let escalating = [
-                "sudo kill 64843",
-                "cd /tmp && sudo -n fs_usage -w",
-                "FOO=1 /usr/bin/sudo true",
-                "env -i doas true",
-                "echo $(su root -c id)",
-                "ssh primary-64 sudo kill 1",
-                "bash -c 'sudo true'",
-                "osascript -e 'do shell script \"id\" with administrator privileges'",
-            ];
-            for command in escalating {
-                for permissions in ["global:worker-small", "global:worker"] {
-                    assert!(
-                        blocked(privilege_verdict(command, &caller("w1", permissions), 0)),
-                        "{permissions}: {command}"
-                    );
-                    assert!(blocked(privilege_verdict(
-                        command,
-                        &caller("w1", permissions),
-                        1
-                    )));
-                }
-                for (session, permissions) in [
-                    ("m1", "global:manager"),
-                    ("a1", "global:admin"),
-                    ("o1", "global:owner"),
-                ] {
-                    let caller = caller(session, permissions);
-                    assert!(
-                        blocked(privilege_verdict(command, &caller, 1_000)),
-                        "{command}"
-                    );
-                    assert_eq!(
-                        privilege_verdict(command, &caller, 2_000),
-                        None,
-                        "{command}"
-                    );
-                    assert!(blocked(privilege_verdict(command, &caller, 3_000)));
-                    let late = 3_000 + example_privilege_policy().confirm_window_ms;
-                    assert!(blocked(privilege_verdict(command, &caller, late)));
-                }
-            }
-            for harmless in [
-                "git commit -m 'run sudo later'",
-                "echo \"sudo is refused\"",
-                "grep -rn sudo src",
-                "osascript -e 'return 1'",
-                "visudo -c",
-                "pseudo-tool --run",
-            ] {
-                assert_eq!(
-                    privilege_verdict(harmless, &caller("w2", "global:worker"), 0),
-                    None,
-                    "{harmless}"
-                );
-            }
-            let manager = caller("m2", "global:manager");
-            assert!(blocked(privilege_verdict("sudo true", &manager, 0)));
-            assert!(blocked(privilege_verdict("sudo false", &manager, 1)));
-            let mut small_manager = caller("small-manager", "global:manager");
-            small_manager.model = Some("claude-sonnet-5-5".to_string());
-            small_manager.effort = Some("medium".to_string());
-            for at in [0, 1] {
-                assert!(blocked(privilege_verdict("sudo true", &small_manager, at)));
-            }
-            let quoted = caller("quoted", "global:manager");
-            assert!(blocked(privilege_verdict("sudo printf 'a  b'", &quoted, 0)));
-            assert!(blocked(privilege_verdict("sudo printf 'a b'", &quoted, 1)));
-            let verdict = gate_privilege(
-                Verdict::allow(),
-                CanonicalEvent::PreToolUse,
-                Some("Bash"),
-                "sudo true",
-                None,
-            );
-            assert!(!verdict.is_block());
-            unsafe { std::env::remove_var("TM_HOME") };
-        }
-    }
-
     fn example_policy_file() -> super::PolicyFile {
         toml::from_str(include_str!("../../../tests/fixtures/example-policy.toml"))
             .expect("example policy")
@@ -8847,68 +8678,77 @@ action = "block"
         example_policy_file().runner.tier_rules
     }
 
-    fn example_privilege_policy() -> super::PrivilegePolicy {
-        example_policy_file().privilege.unwrap()
-    }
-
-    fn privilege_verdict(
-        command: &str,
-        caller: &super::PrivilegeCaller,
-        now: u64,
-    ) -> Option<super::Verdict> {
-        super::privilege_verdict_with_policy(command, caller, now, &example_privilege_policy())
+    #[test]
+    fn placement_rules_route_mac_builds_and_name_host_requirements() {
+        use super::HostRequirement::{Console, ScreenRecording};
+        use super::WindowCommandPlacement::{Local, Mac, Server};
+        let policy: super::CommandPlacementPolicy = toml::from_str(
+            r#"
+[[rules]]
+command_regex = '^(?:open|xcrun simctl)(?: |$)'
+placement = 'local'
+reason = 'drives this machine'
+requires = ['console']
+[[rules]]
+command_regex = '^screencapture(?: |$)'
+placement = 'local'
+requires = ['console', 'screen_recording']
+[[rules]]
+command_regex = '^(?:\S*/)?(?:xcodebuild|pod|gradlew)(?: |$)'
+unless_regex = ' -version$'
+placement = 'mac'
+[[rules]]
+command_regex = '^bun (?:run )?dev(?: |$)'
+placement = 'server'
+"#,
+        )
+        .unwrap();
+        for (command, target, why) in [
+            ("bun check:types", Local, None),
+            ("xcodebuild -version", Local, None),
+            ("cd ios && pod install", Mac, None),
+            ("bash -c 'cd ios && CI=1 pod install'", Mac, None),
+            ("GRADLE_OPTS=-Xmx2g ./gradlew assembleDebug", Mac, None),
+            ("cd gui && bun run dev --port 4280", Server, None),
+            ("bun dev & sleep 1", Local, None),
+            ("cd ~/one/tests && xcodebuild build", Local, Some("`~/`")),
+            (
+                "xcodebuild build > /tmp/xcode.log 2>&1",
+                Local,
+                Some("`/tmp`"),
+            ),
+            (
+                "pod install && open App.xcworkspace",
+                Local,
+                Some("drives this machine"),
+            ),
+        ] {
+            let placement = super::window_command_placement_with_policy(command, &policy);
+            assert_eq!(placement.target, target, "{command}");
+            match why {
+                Some(why) => assert!(placement.reason.unwrap().contains(why), "{command}"),
+                None => assert_eq!(placement.reason, None, "{command}"),
+            }
+        }
+        for (command, requires) in [
+            ("bun check:types", vec![]),
+            ("ssh mac open App.app", vec![]),
+            ("pod install && open App.xcworkspace", vec![Console]),
+            (
+                "bash -c 'sleep 1 & screencapture x.png'",
+                vec![Console, ScreenRecording],
+            ),
+        ] {
+            assert_eq!(
+                super::command_requirements_with_policy(command, &policy),
+                requires,
+                "{command}"
+            );
+        }
     }
 
     #[test]
     fn guardrail_hook_blocks_forbidden_repository_operations() {
-        {
-            use super::{MacJob, mac_job, needs_console_aqua};
-            assert_eq!(mac_job("bun check:types"), MacJob::NotMac);
-            assert_eq!(mac_job("bash scripts/build-ios.sh"), MacJob::NotMac);
-            assert_eq!(mac_job("xcodebuild -version"), MacJob::NotMac);
-            assert_eq!(
-                mac_job("xcrun swiftc -O probe.swift -o probe"),
-                MacJob::NotMac
-            );
-            assert_eq!(
-                mac_job("xcodebuild -project A.xcodeproj -scheme A -showBuildSettings"),
-                MacJob::NotMac
-            );
-            assert_eq!(mac_job("cd ios && pod install"), MacJob::AnyMac);
-            for (command, why) in [
-                ("cd ~/.worktrees/one-a/tests && xcodebuild build", "`~/`"),
-                ("xcodebuild build > /tmp/xcode.log 2>&1", "`/tmp`"),
-                (
-                    "ANDROID_HOME=$HOME/Library/Android/sdk ./gradlew assembleDebug",
-                    "`$HOME`",
-                ),
-                ("xcodebuild test -scheme App", "xcodebuild test"),
-                (
-                    "xcodebuild -scheme App -destination 'platform=iOS Simulator,name=iPhone 16' build",
-                    "names one simulator",
-                ),
-                ("./gradlew :app:installDebug", "installs onto"),
-                (
-                    "xcrun simctl install booted App.app",
-                    "simulators or devices",
-                ),
-                ("pod install && open App.xcworkspace", "`open`"),
-                ("xcodebuild build $(cat flags)", "shell shape"),
-            ] {
-                match mac_job(command) {
-                    MacJob::ThisMac(reason) => assert!(reason.contains(why), "{command}: {reason}"),
-                    other => panic!("{command}: {other:?}"),
-                }
-            }
-            assert!(needs_console_aqua("xcrun simctl install booted App.app"));
-            assert!(needs_console_aqua("xcodebuild test -scheme App"));
-            assert!(needs_console_aqua("open App.xcworkspace"));
-            assert!(!needs_console_aqua(
-                "xcodebuild build > /tmp/xcode.log 2>&1"
-            ));
-            assert!(!needs_console_aqua("bun check:types"));
-        }
-
         {
             let force_rule = r#"[[rule]]
 match = '''/(?:^|[\n;&|`("']|\$\()\s*(?:sudo\s+|env\s+\S+\s+)*git\s+(?:-C\s+\S+\s+)?push\b[^\n;|&]*(?:--force\b|\s-f\b)/'''
@@ -9649,10 +9489,22 @@ say = "pushing to main is guarded for one — get explicit user permission first
             "ssh builder 'rg -a needle /proc/$pid/environ'",
             "cat /proc/$(pidof app)/environ",
             "tr '\\0' '\\n' < /proc/self/environ",
+            "ps eww -p 412",
+            "ps auxe | grep NAME",
+            "ps -p 412 -wwE",
+            "ssh pro-64 'ps axeww -o command='",
+            "cat ~/.config/secrets.env",
             "env | sort",
             "command /usr/bin/printenv -0",
             "env -u TERM # prints the rest",
             "printf '%s' \"$(env)\"",
+            "tm send s1 \"switch off beast2 (`tm session shell beast` or `local`) please\"",
+            "set | grep API",
+            "sh -c 'export -p'",
+            "zsh -x deploy.sh",
+            "zsh -o xtrace -c 'make'",
+            "ssh studio-64 'zsh -lxc make'",
+            "bash -lxc make",
             "cat <(cat .env)",
             "cat .env",
             "cat .env.example .env.local",
@@ -9666,6 +9518,11 @@ say = "pushing to main is guarded for one — get explicit user permission first
             "sed -f.env public.txt",
             "sh -lc 'cat \"services/my app/.env\"'",
             "true && command cat .e\"nv\"",
+            "bun -e 'console.log(JSON.stringify(process.env))'",
+            "bun -e 'const a = tool(); console.log(Object.entries(a.env ?? {}).filter(([k]) => /DIR/.test(k)))' | tee out.txt",
+            "node -p 'Object.values( process.env )'",
+            "bun --eval='console.log(\"all\", { ...process.env })'",
+            "python3 -I -c 'import os; print(dict(os.environ))'",
         ] {
             let result = check(command).unwrap_or_else(|| panic!("allowed: {command}"));
             assert_eq!(result["hookSpecificOutput"]["permissionDecision"], "deny");
@@ -9689,8 +9546,25 @@ say = "pushing to main is guarded for one — get explicit user permission first
             "env -u NAME node app.js",
             "env -i",
             "printenv PATH",
+            "set -eu; export NAME=value; declare -f greet; declare -p PATH",
+            "zsh -f -x deploy.sh",
+            "zsh -lc 'set -x; make'",
+            "bash -x deploy.sh",
+            "tm send s1 --stdin <<'EOF'\nrun `local` or `set`\nEOF",
+            "bun -e 'console.log(process.env.PATH, Object.keys(process.env))'",
+            "node -e 'spawn(tool, { env: { ...process.env } })'",
+            "node -e 'console.log(process.env[\"PATH\"], process.env?.HOME)'",
+            "python3 -c 'import os; run(tool, env=dict(os.environ)); print(os.environ[\"PATH\"])'",
             "test -f .env",
             "ls -l /proc/412/environ",
+            "ps -ef",
+            "ps -eo pid,etime,comm --sort -etime",
+            "ps aux",
+            "ps axo pid,etime,command",
+            "ps -axo pid=,etime= -p 412",
+            "ps -o etime= -p $pide",
+            "ps -u steve",
+            "grep -c '^NAME=' ~/.config/secrets.env",
             "printf '%s' 'cat .env; env'",
             "echo ok # read-only example; cat .env",
             "cat <<'DOC'\ncat .env\nenv\nDOC",
@@ -10012,8 +9886,38 @@ say = "example guard"
                 ("cat <<EOF\n$(echo \"${x:-\")\"}\"; sudo id)\nEOF", true),
                 ("bash <<EOF\nsudo true\nEOF", true),
                 ("sudo true", true),
+                ("cd /tmp && /usr/bin/sudo -n true", true),
+                ("env FOO=1 doas id", true),
+                ("ssh beast 'sudo -n true'", true),
+                (
+                    "for h in beast beast2; do ssh \"$h\" \"sudo -n true\"; done",
+                    true,
+                ),
+                ("if ! ssh $h 'sudo -n true'; then echo no; fi", true),
+                (
+                    "for h in a b; do ssh \"$h\" \"echo 'sudo true'\"; done",
+                    false,
+                ),
+                ("echo 'sudo true'", false),
+                ("grep sudo notes.txt", false),
+                ("osascript -e 'display dialog \"hi\"'", false),
+                (
+                    "osascript -e 'do shell script \"id\" with administrator privileges'",
+                    true,
+                ),
             ] {
-                assert_eq!(super::command_escalates(command), escalates, "{command}");
+                let policy = super::Policy::from_guards(
+                    Path::new("root-approval.guards.json"),
+                    serde_json::from_str(include_str!(
+                        "../../../tests/fixtures/root-approval.guards.json"
+                    ))
+                    .unwrap(),
+                )
+                .unwrap();
+                let blocked = policy
+                    .evaluate(&input(CanonicalEvent::PreToolUse, "Bash", command))
+                    .is_block();
+                assert_eq!(blocked, escalates, "{command}");
             }
         }
 
@@ -10067,6 +9971,19 @@ say = "example guard"
                 "sudo git checkout .",
                 "ssh h 'rm -rf /tmp/outside'",
                 "eval -- 'pkill -f x'",
+                "pkill node",
+                "pkill -P 1",
+                "pkill -P 1234 -u n8",
+                "pkill -P $p foo -u n8",
+                "cd /tmp; pkill bun; echo ok",
+                "if pgrep x; then pkill x; fi",
+                "a && /usr/bin/killall Dock",
+                "killall -u n8",
+                "sudo pkill node",
+                "sudo pkill -KILL -u 501",
+                "pkill -u \"$USER\"",
+                "/usr/bin/sudo -n /usr/bin/pkill -u n8",
+                "ssh h \"/usr/bin/pkill -u n8\"",
             ] {
                 assert!(
                     policy
@@ -10084,6 +10001,15 @@ say = "example guard"
                 "xargs echo 'pkill -f'",
                 "bash -c 'git commit -m \"pkill -f\"'",
                 "ssh h 'echo \"pkill -f\"'",
+                "pkill -P $child 2>/dev/null; true",
+                "pkill -TERM -P \"$stack\" 2>/dev/null || true",
+                "/usr/bin/pkill -9 -P 77 >/dev/null 2>&1",
+                "ssh h 'pkill -P 4321'",
+                "trap 'pkill -P $a; pkill -P $b' EXIT",
+                "sudo pkill -KILL -u 502 2>/dev/null",
+                "/usr/bin/sudo -n /usr/bin/killall -TERM -u root fseventsd",
+                "killall NotificationCenter 2>/dev/null",
+                "cat <<EOF\npkill node\nEOF",
             ] {
                 assert_eq!(
                     policy
@@ -10507,7 +10433,8 @@ say = "no prod deploys from an agent"
                 ("git push origin $sha:refs/heads/main", "${sha}:"),
                 ("echo $x:l", "${x}:"),
                 ("echo $x:r", "${x}:"),
-                ("git show $commit:README.md", "${commit}:"),
+                ("git show $commit:src/lib.rs", "${commit}:"),
+                ("git show $commit:frameworks/a.h", "${commit}:"),
             ] {
                 let v = eval(cmd);
                 assert!(v.is_block(), "expected block for `{cmd}`");
@@ -10530,6 +10457,9 @@ say = "no prod deploys from an agent"
                 "echo \\$sha:refs/heads/main",
                 "cat <<'EOF'\n$sha:refs/heads/main\nEOF",
                 "git log --format='%H:%s'",
+                "git show $commit:README.md",
+                "git show $commit:packages/a.ts",
+                "git show $commit:fixtures/a.ts",
             ] {
                 let v = eval(safe);
                 assert!(
@@ -10545,7 +10475,7 @@ say = "no prod deploys from an agent"
     fn recursive_delete_guard_requires_a_proven_local_target() {
         {
             let policy = Policy::from_toml(&format!(
-            "{}\n[privilege]\nenabled = false\n[[privilege.allowed_models]]\nmodel_regex = \"(?i)opus\"\neffort_regex = \"(?i)^(medium|high)$\"\n",
+            "{}\n[privilege]\n[[privilege.allowed_models]]\nmodel_regex = \"(?i)opus\"\neffort_regex = \"(?i)^(medium|high)$\"\n",
             r####"[[rule]]
 match = '''/(?:^|[\n;&|`("']|\$\()\s*(?:(?:sudo|doas|command|nohup|nice|timeout|exec)\s+|env(?:\s+\S+=\S+|\s+-[a-zA-Z0-9]+)*\s+)*(?:(?:\S*/)?rm\s+(?:--[a-zA-Z0-9_-]+\s+|-[a-zA-Z0-9]+\s+)*-[a-zA-Z0-9]*[rR][a-zA-Z0-9]*\b|(?:\S*/)?rm\s+(?:--[a-zA-Z0-9_-]+\s+|-[a-zA-Z0-9]+\s+)*--recursive\b|(?:\S*/)?find\b[^\n;|&`]*?\s-(?:delete|(?:exec|execdir|ok|okdir)\s+(?:\S*/)?rm\b)|(?:\S*/)?xargs\b[^\n;|&`]*?\s(?:\S*/)?rm\b)/'''
 on = ["PreToolUse"]
@@ -10629,7 +10559,12 @@ say = "example guard"
             let root = root.to_str().unwrap();
             let named = format!("rm -rf {root}/a {root}/b");
             let parent_cd = format!("cd {root} && rm -rf a b");
-            for command in [&named, &parent_cd] {
+            let beside_data =
+                format!("rm -rf {root}/a; cat > {root}/b/x.ts <<'EOF'\nexport default (1)\nEOF");
+            let from_pwd = format!("cd {root} && T=$PWD/a; rm -rf $T");
+            let beside_reads =
+                format!("rm -rf {root}/a; x=$(git rev-parse HEAD); sort < {root}/b/in.txt");
+            for command in [&named, &parent_cd, &beside_data, &from_pwd, &beside_reads] {
                 assert!(
                     !eval(command, "/repos/worktree", Some(&large)).is_block(),
                     "{command}"
@@ -10656,6 +10591,14 @@ say = "example guard"
                 format!("find {root} -delete"),
                 format!("cd {root} && find . -delete"),
                 format!("cd {root}/a && rm -rf {root}"),
+                format!("rm -rf {root}/b; bash <<'EOF'\nrm -rf /usr\nEOF"),
+                format!("S={root}/b; export S=/usr; rm -rf $S/lib"),
+                format!("rm -rf {root}/b; echo \"$(rm -rf /usr)\""),
+                format!("rm -rf {root}/b; x=$(cd / && rm -rf usr)"),
+                format!("rm -rf {root}/b; echo \"`rm -rf /usr`\""),
+                format!("rm -rf {root}/b $(echo /usr)"),
+                format!("cd $(echo /) && rm -rf usr; rm -rf {root}/b"),
+                format!("S=$(echo /usr); rm -rf $S/lib {root}/b"),
             ] {
                 assert!(
                     eval(&command, &format!("{root}/a"), Some(&large)).is_block(),
@@ -10801,9 +10744,9 @@ say = "recursive deletion is guarded"
             assert_eq!(eval(tmp_cwd, "rm -rf './sub'").action, Action::Allow);
 
             let home = tm_machine::paths::login_home_dir().unwrap();
-            let home = home.to_string_lossy().to_string();
-            let session = format!("{home}/team-machine");
-            let parent = format!("{home}/.cache/one/sdk-bindings");
+            let home = home.display().to_string();
+            let session = format!("{home}/tm-policy-fixture/checkout");
+            let parent = format!("{home}/tm-policy-fixture/sdk-bindings");
             assert_eq!(
                 eval(&session, &format!("cd {parent} && rm -rf 27.1-example")).action,
                 Action::Allow
@@ -11946,214 +11889,7 @@ say = "pushing to main is guarded for one — get explicit user permission first
 "#;
 
     #[test]
-    fn large_caller_confirms_by_itself_and_ignores_a_small_origin() {
-        {
-            let _guard = tm_machine::machine::ENV_LOCK
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let home = tempfile::tempdir().unwrap();
-            unsafe { std::env::set_var("TM_HOME", home.path()) };
-            let caller = PrivilegeCaller {
-                session: "lg-agent".to_string(),
-                permissions: Some("global:worker".to_string()),
-                model: Some("gpt-6.1-alpha".to_string()),
-                effort: Some("high".to_string()),
-                runner: Some("codex".to_string()),
-                origin: Some(PrivilegeOrigin {
-                    session: "origin-md".to_string(),
-                    model: Some("gpt-6.1-luna".to_string()),
-                    effort: Some("high".to_string()),
-                    runner: Some("codex".to_string()),
-                }),
-            };
-            assert!(
-                privilege_verdict("sudo -n true", &caller, 1_000).is_some_and(|v| v.is_block())
-            );
-            assert_eq!(privilege_verdict("sudo -n true", &caller, 2_000), None);
-            let dir = home.path().join("privilege-confirm");
-            assert!(dir.join("lg-agent.json").is_file());
-            assert!(!dir.join("origin-md.json").exists());
-            unsafe { std::env::remove_var("TM_HOME") };
-        }
-
-        {
-            let _guard = tm_machine::machine::ENV_LOCK
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let home = tempfile::tempdir().unwrap();
-            let keys = [
-                "TM_HOME",
-                "TM_SESSION",
-                "TM_RUNNER",
-                "TM_RUNNER_OPTIONS",
-                PRIVILEGE_ORIGIN_ENV,
-            ];
-            let previous = keys.map(|key| (key, std::env::var_os(key)));
-            unsafe { std::env::set_var("TM_HOME", home.path()) };
-            let sessions = home.path().join("sessions");
-            std::fs::create_dir_all(&sessions).unwrap();
-            let write = |id: &str, body: &str| {
-                std::fs::write(sessions.join(format!("{id}.json")), body).unwrap();
-            };
-            let set_env =
-                |session: &str, runner: Option<&str>, options: &str, origin: Option<&str>| unsafe {
-                    std::env::set_var("TM_SESSION", session);
-                    match runner {
-                        Some(value) => std::env::set_var("TM_RUNNER", value),
-                        None => std::env::remove_var("TM_RUNNER"),
-                    }
-                    std::env::set_var("TM_RUNNER_OPTIONS", options);
-                    match origin {
-                        Some(value) => std::env::set_var(PRIVILEGE_ORIGIN_ENV, value),
-                        None => std::env::remove_var(PRIVILEGE_ORIGIN_ENV),
-                    }
-                };
-            let forged_large = r#"{"model":"gpt-6.1-alpha","effort":"high"}"#;
-            let forged_origin =
-                r#"{"session":"forged-lg","model":"gpt-6.1-alpha","effort":"high"}"#;
-            let refused_by_policy = |verdict: Option<Verdict>| {
-                verdict.is_some_and(|v| {
-                    v.is_block()
-                        && v.reason
-                            .is_some_and(|r| r.contains("configured privilege policy"))
-                })
-            };
-
-            set_env("s90001", Some("codex"), forged_large, Some(forged_origin));
-            let caller = PrivilegeCaller::from_env().unwrap();
-            assert_eq!(caller.model, None);
-            assert_eq!(caller.effort, None);
-            assert_eq!(caller.runner, None);
-            assert_eq!(caller.origin, None);
-            assert!(refused_by_policy(privilege_verdict(
-                "sudo -n true",
-                &caller,
-                1_000
-            )));
-            assert!(refused_by_policy(privilege_verdict(
-                "sudo -n true",
-                &caller,
-                2_000
-            )));
-            assert_eq!(
-                privilege_verdict("echo hello", &caller, 3_000),
-                None,
-                "ordinary nonprivileged behavior is preserved"
-            );
-
-            std::fs::write(sessions.join("bad-json.json"), "{not json").unwrap();
-            set_env("bad-json", Some("codex"), forged_large, None);
-            let caller = PrivilegeCaller::from_env().unwrap();
-            assert_eq!(caller.model, None);
-            assert!(refused_by_policy(privilege_verdict(
-                "sudo -n true",
-                &caller,
-                1_000
-            )));
-
-            write(
-                "partial-model",
-                r#"{"id":"partial-model","runner_options":{"model":"gpt-6.1-alpha"}}"#,
-            );
-            set_env("partial-model", Some("codex"), forged_large, None);
-            let caller = PrivilegeCaller::from_env().unwrap();
-            assert_eq!(caller.model.as_deref(), Some("gpt-6.1-alpha"));
-            assert_eq!(caller.effort, None);
-            assert!(refused_by_policy(privilege_verdict(
-                "sudo -n true",
-                &caller,
-                1_000
-            )));
-            write(
-                "partial-effort",
-                r#"{"id":"partial-effort","runner_options":{"effort":"high"}}"#,
-            );
-            set_env("partial-effort", Some("codex"), forged_large, None);
-            let caller = PrivilegeCaller::from_env().unwrap();
-            assert_eq!(caller.model, None);
-            assert!(refused_by_policy(privilege_verdict(
-                "sudo -n true",
-                &caller,
-                1_000
-            )));
-
-            write(
-                "known-md",
-                r#"{"id":"known-md","permissions":"global:worker","runner":"codex","runner_options":{"model":"gpt-6.1-luna","effort":"high"}}"#,
-            );
-            set_env("known-md", Some("codex"), forged_large, None);
-            let caller = PrivilegeCaller::from_env().unwrap();
-            assert_eq!(caller.model.as_deref(), Some("gpt-6.1-luna"));
-            assert!(refused_by_policy(privilege_verdict(
-                "sudo -n true",
-                &caller,
-                1_000
-            )));
-            assert!(refused_by_policy(privilege_verdict(
-                "sudo -n true",
-                &caller,
-                2_000
-            )));
-
-            write(
-                "record-lg",
-                r#"{"id":"record-lg","permissions":"global:worker","runner":"codex","runner_options":{"model":"gpt-6.1-alpha","effort":"high"}}"#,
-            );
-            set_env("record-lg", None, "{}", None);
-            let caller = PrivilegeCaller::from_env().unwrap();
-            assert_eq!(caller.model.as_deref(), Some("gpt-6.1-alpha"));
-            assert_eq!(caller.effort.as_deref(), Some("high"));
-            assert_eq!(caller.runner.as_deref(), Some("codex"));
-            let first = privilege_verdict("sudo -n true", &caller, 1_000).unwrap();
-            assert!(first.is_block() && first.reason.unwrap().contains("Rerun"));
-            assert_eq!(privilege_verdict("sudo -n true", &caller, 2_000), None);
-            assert!(
-                privilege_verdict("sudo -n true", &caller, 3_000).is_some_and(|v| v.is_block()),
-                "confirmation is consumed"
-            );
-            assert!(
-                privilege_verdict("sudo -n other", &caller, 4_000).is_some_and(|v| v.is_block())
-            );
-            assert!(
-                privilege_verdict(
-                    "sudo -n other",
-                    &caller,
-                    4_000 + example_privilege_policy().confirm_window_ms
-                )
-                .is_some_and(|v| v.is_block()),
-                "confirmation expires"
-            );
-            assert!(
-                privilege_verdict("sudo -n true", &caller, 5_000).is_some_and(|v| v.is_block())
-            );
-            assert!(
-                privilege_verdict("sudo -n false", &caller, 5_001).is_some_and(|v| v.is_block())
-            );
-
-            set_env(
-                "record-lg",
-                Some("agy-forged"),
-                r#"{"model":"gpt-6.1-luna","effort":"high"}"#,
-                Some(r#"{"session":"forged-md","model":"luna","effort":"high"}"#),
-            );
-            let caller = PrivilegeCaller::from_env().unwrap();
-            assert_eq!(caller.model.as_deref(), Some("gpt-6.1-alpha"));
-            assert_eq!(caller.runner.as_deref(), Some("codex"));
-            assert_eq!(caller.origin, None);
-            let first = privilege_verdict("sudo id", &caller, 6_000).unwrap();
-            assert!(first.reason.unwrap().contains("Rerun"));
-            assert_eq!(privilege_verdict("sudo id", &caller, 6_001), None);
-
-            for (key, value) in previous {
-                unsafe {
-                    match value {
-                        Some(value) => std::env::set_var(key, value),
-                        None => std::env::remove_var(key),
-                    }
-                }
-            }
-        }
-
+    fn privilege_origin_comes_only_from_the_daemon_record() {
         {
             let _guard = tm_machine::machine::ENV_LOCK
                 .lock()
@@ -12216,121 +11952,6 @@ say = "pushing to main is guarded for one — get explicit user permission first
                 PrivilegeCaller::from_session("shell-bad-origin").origin,
                 None
             );
-            for (key, value) in previous {
-                unsafe {
-                    match value {
-                        Some(value) => std::env::set_var(key, value),
-                        None => std::env::remove_var(key),
-                    }
-                }
-            }
-        }
-
-        {
-            let _guard = tm_machine::machine::ENV_LOCK
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
-            let home = tempfile::tempdir().unwrap();
-            let keys = [
-                "TM_HOME",
-                "TM_SESSION",
-                "TM_RUNNER",
-                "TM_RUNNER_OPTIONS",
-                PRIVILEGE_ORIGIN_ENV,
-            ];
-            let previous = keys.map(|key| (key, std::env::var_os(key)));
-            unsafe { std::env::set_var("TM_HOME", home.path()) };
-            let sessions = home.path().join("sessions");
-            std::fs::create_dir_all(&sessions).unwrap();
-            let set_env = |session: &str, options: &str| unsafe {
-                std::env::set_var("TM_SESSION", session);
-                std::env::remove_var("TM_RUNNER");
-                std::env::set_var("TM_RUNNER_OPTIONS", options);
-                std::env::remove_var(PRIVILEGE_ORIGIN_ENV);
-            };
-            for shell in ["shell-x", "shell-y"] {
-                std::fs::write(
-                    sessions.join(format!("{shell}.json")),
-                    serde_json::json!({
-                        "id": shell,
-                        "permissions": "global:worker",
-                        "privilege_origin": {
-                            "session": "origin-lg",
-                            "model": "gpt-6.1-alpha",
-                            "effort": "high",
-                            "runner": "codex",
-                        },
-                    })
-                    .to_string(),
-                )
-                .unwrap();
-            }
-            set_env("shell-x", r#"{"model":"gpt-6.1-alpha","effort":"high"}"#);
-            let first_shell = PrivilegeCaller::from_env().unwrap();
-            assert_eq!(first_shell.model, None, "forged own model must be ignored");
-            assert_eq!(first_shell.origin.as_ref().unwrap().session, "origin-lg");
-            let first = privilege_verdict("sudo -n true", &first_shell, 1_000).unwrap();
-            assert!(first.reason.unwrap().contains("Rerun"));
-            set_env("shell-y", r#"{"model":"gpt-6.1-alpha","effort":"high"}"#);
-            let second_shell = PrivilegeCaller::from_env().unwrap();
-            assert_eq!(
-                privilege_verdict("sudo -n true", &second_shell, 2_000),
-                None,
-                "borrowing confirms under the origin across fresh shells"
-            );
-            let dir = home.path().join("privilege-confirm");
-            assert!(dir.join("origin-lg.json").is_file());
-            assert!(!dir.join("shell-x.json").exists());
-
-            std::fs::write(
-                sessions.join("shell-z.json"),
-                serde_json::json!({
-                    "id": "shell-z",
-                    "permissions": "global:worker",
-                    "privilege_origin": {
-                        "session": "origin-lg2",
-                        "model": "gpt-6.1-alpha",
-                        "effort": "high",
-                    },
-                })
-                .to_string(),
-            )
-            .unwrap();
-            set_env("shell-z", r#"{"model":"gpt-6.1-luna","effort":"high"}"#);
-            let caller = PrivilegeCaller::from_env().unwrap();
-            assert_eq!(caller.model, None);
-            let verdict = privilege_verdict("sudo -n true", &caller, 3_000).unwrap();
-            assert!(
-                verdict.reason.unwrap().contains("Rerun"),
-                "a forged small model must not turn a borrow into a policy refusal"
-            );
-
-            std::fs::write(
-                sessions.join("shell-md.json"),
-                serde_json::json!({
-                    "id": "shell-md",
-                    "permissions": "global:worker",
-                    "privilege_origin": {
-                        "session": "origin-md",
-                        "model": "gpt-6.1-luna",
-                        "effort": "high",
-                    },
-                })
-                .to_string(),
-            )
-            .unwrap();
-            set_env("shell-md", r#"{"model":"gpt-6.1-alpha","effort":"high"}"#);
-            let caller = PrivilegeCaller::from_env().unwrap();
-            for at in [4_000, 4_001] {
-                let verdict = privilege_verdict("sudo -n true", &caller, at).unwrap();
-                assert!(
-                    verdict
-                        .reason
-                        .unwrap()
-                        .contains("configured privilege policy")
-                );
-            }
-
             for (key, value) in previous {
                 unsafe {
                     match value {
@@ -12764,5 +12385,48 @@ say = "pushing to main is guarded for one — get explicit user permission first
             !eval_linked("git restore foreign.txt").is_block(),
             "linked-tree restore stays outside the primary guard"
         );
+    }
+
+    #[test]
+    fn a_real_device_takes_a_claim_on_its_udid() {
+        const AIR: &str = "00008150-001925D41ED8401C";
+        let claims =
+            format!("{AIR}\tiPhone Air\ta1\t-\t1\n{AIR}\tiPhone Air\tb2\t-\t1\tprofiling\n");
+        let refused = |name: &str, line: &str, owner: &str| {
+            let args: Vec<String> = line.split(' ').map(str::to_string).collect();
+            lab_device_refusal(name, &args, &[owner], &[], &claims).is_some()
+        };
+        let install = format!("devicectl device install app --device {AIR} x.app");
+        assert!(!refused("xcrun", &install, "a1"));
+        assert!(!refused("xcrun", &install, "b2"));
+        assert!(refused("xcrun", &install, "c3"));
+        assert!(refused(
+            "xcrun",
+            "devicectl device process launch --device=foobully x",
+            "a1"
+        ));
+        assert!(!refused(
+            "xcrun",
+            &format!("devicectl device info apps --device {AIR}"),
+            "c3"
+        ));
+        assert!(!refused("xcrun", "devicectl list devices", "c3"));
+        let record = format!("xctrace record --template Logging --device {AIR}");
+        assert!(refused("xcrun", &record, "c3"));
+        assert!(!refused("xcrun", "xctrace record --attach 12", "c3"));
+        assert!(refused(
+            "xcodebuild",
+            &format!("test -destination platform=iOS,id={AIR}"),
+            "c3"
+        ));
+        assert!(!refused(
+            "xcodebuild",
+            "build -destination generic/platform=iOS",
+            "c3"
+        ));
+        let erase = |device: &str| {
+            simulator_erase_refusal(&["simctl".into(), "erase".into(), device.into()], "X1")
+        };
+        assert!(erase("X1").is_none() && erase("X2").is_some() && erase("all").is_some());
     }
 }

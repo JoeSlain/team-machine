@@ -1,9 +1,9 @@
-import { useEffect } from 'react'
+import { useContext, useEffect } from 'react'
 import { style, useRouter, useSafeAreaInsets } from 'one'
 import * as UI from 'one/ui'
 import { IS_LINUX, IS_NON_MAC_DESKTOP } from '~/features/tm/platform'
 import { Skinned } from 'one/skin'
-import { ChevronLeft, Globe, Info, MessageCircle, Mic, RefreshCw, Sparkles } from '~/interface/icons/lucide'
+import { ChevronLeft, Cpu, Globe, Info, MessageCircle, Mic, RefreshCw, Sparkles } from '~/interface/icons/lucide'
 import { column, fill, quietScroll, row, scrollY, singleLine, textSize } from '~/interface/layout'
 import { overlayAbsoluteFill } from '~/interface/platform/overlayAbsoluteFill'
 import { CHROME_FONT_UI } from '~/interface/skins/skinTokens'
@@ -19,6 +19,7 @@ import { usePipHidden } from '~/interface/tm/FloatingPip'
 import type { SettingsChromeProps, SettingsPaneId } from './SettingsPresentationTypes'
 import {
   setActiveSettingsPane,
+  SettingsInDialog,
   SettingsPane,
   SettingsPaneContext,
   useActiveSettingsPane,
@@ -36,6 +37,7 @@ type WebPaneDescriptor = {
 
 const WEB_PANES: readonly WebPaneDescriptor[] = [
   { id: 'connection', label: 'Connection', color: '#30D158', Icon: Globe },
+  { id: 'models', label: 'Models', color: '#5856D6', Icon: Cpu },
   { id: 'chats', label: 'Chats', color: '#5E5CE6', Icon: MessageCircle },
   { id: 'voice', label: 'Voice', color: '#FF375F', Icon: Mic },
   { id: 'appearance', label: 'Appearance', color: '#0A84FF', Icon: Sparkles },
@@ -92,6 +94,7 @@ const desktopBackButton = style(row, {
   },
 })
 const desktopBackLabel = style({ fontSize: 13, fontWeight: '500', color: 'var(--color11)' })
+const desktopSidebarTitle = style({ paddingInline: 8, fontSize: 15, fontWeight: '600', color: 'var(--color12)' })
 const desktopSidebarList = style(column, {
   padding: '12px 10px',
   gap: 2,
@@ -153,6 +156,7 @@ const desktopDetailTitle = style({
 export function SettingsScreenChrome({
   children,
   detailTitle,
+  parent,
   refresh,
   refreshing,
 }: SettingsChromeProps) {
@@ -161,9 +165,21 @@ export function SettingsScreenChrome({
   const insets = useSafeAreaInsets()
   const wide = useWorkspaceWide(760)
   const activePane = useActiveSettingsPane()
+  const dialog = useContext(SettingsInDialog)
+  const inDialog = dialog !== null
+  // a dialog's page goes back to its first page; its first page closes by the dialog's own close
+  const back = dialog ? (detailTitle ? () => dialog.open(parent) : undefined) : () => navigateBack(router)
+  const openFirstPage = () => {
+    if (dialog) dialog.open()
+    else router.replace('/settings')
+  }
+  const openParent = () => {
+    if (parent) setActiveSettingsPane(parent)
+    openFirstPage()
+  }
   const isDesktopWeb = IS_NON_MAC_DESKTOP && wide
   useEffect(() => {
-    if (!isDesktopWeb || IS_LINUX || typeof window === 'undefined') return
+    if (!isDesktopWeb || inDialog || IS_LINUX || typeof window === 'undefined') return
     const onKeyDown = (raw: Event) => {
       const event = raw as unknown as KeyboardEvent
       if (event.defaultPrevented || event.key !== 'Escape' || event.metaKey || event.ctrlKey || event.altKey) return
@@ -178,7 +194,7 @@ export function SettingsScreenChrome({
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [isDesktopWeb, router])
+  }, [inDialog, isDesktopWeb, router])
   const scheme = useShadowScheme()
   const dark = scheme === 'dark'
   const skinId = useAppSkinId()
@@ -228,7 +244,7 @@ export function SettingsScreenChrome({
           >
             {isRetro ? (
               <Skinned skin="retro.bar" style={{ height: 54, display: 'flex', alignItems: 'center', paddingInline: 12 }}>
-                {IS_LINUX ? (
+                {IS_LINUX || inDialog ? (
                   <RetroBarTitle>Settings</RetroBarTitle>
                 ) : (
                   <UI.Button
@@ -246,7 +262,9 @@ export function SettingsScreenChrome({
             ) : (
               <div {...desktopSidebarTop}>
                 {/* linux settings is its own window, closed by its title bar */}
-                {IS_LINUX ? null : (
+                {inDialog ? (
+                  <span {...desktopSidebarTitle} style={chromeUiFont}>Settings</span>
+                ) : IS_LINUX ? null : (
                   <UI.Button
                     {...desktopBackButton}
                     aria-label="Back to workspace"
@@ -265,7 +283,7 @@ export function SettingsScreenChrome({
               aria-orientation="vertical"
             >
               {WEB_PANES.map((pane, index) => {
-                const selected = !detailTitle && activePane === pane.id
+                const selected = detailTitle ? parent === pane.id : activePane === pane.id
                 const Icon = pane.Icon
                 return (
                   <UI.Button
@@ -289,13 +307,13 @@ export function SettingsScreenChrome({
                       event.preventDefault()
                       const nextPane = WEB_PANES[nextIndex]!
                       setActiveSettingsPane(nextPane.id)
-                      if (detailTitle) router.replace('/settings')
+                      if (detailTitle) openFirstPage()
                       const target = document.getElementById(`web-settings-tab-${nextPane.id}`)
                       target?.focus()
                     }}
                     onClick={() => {
                       setActiveSettingsPane(pane.id)
-                      if (detailTitle) router.replace('/settings')
+                      if (detailTitle) openFirstPage()
                     }}
                   >
                     <div {...desktopIconBadge} style={{ backgroundColor: pane.color }}>
@@ -322,6 +340,11 @@ export function SettingsScreenChrome({
           >
             <div {...desktopDetailContent}>
               <div {...desktopDetailHeader}>
+                {parent ? (
+                  <UI.Button {...desktopBackButton} aria-label="Back" onClick={openParent}>
+                    <ChevronLeft size={18} color="color11" />
+                  </UI.Button>
+                ) : null}
                 {!detailTitle ? (
                   <div {...desktopIconBadge} style={{ backgroundColor: current.color, width: 26, height: 26, borderRadius: 7 }}>
                     <CurrentIcon size={15} color="white" />
@@ -367,7 +390,7 @@ export function SettingsScreenChrome({
               {...retroBarButton}
               skin="retro.bar.button"
               aria-label="Back"
-              onClick={() => navigateBack(router)}
+              onClick={back ?? (() => dialog?.close())}
               style={{ position: 'relative', zIndex: 1, gap: 4, paddingInline: 10 }}
             >
               <ChevronLeft size={15} color={RETRO_BAR_TEXT} />
@@ -417,10 +440,12 @@ export function SettingsScreenChrome({
           }}
         >
           {isRetro ? null : (
-            <div {...header}>
-              <GlassIconButton label="Back" onPress={() => navigateBack(router)} size={38}>
-                <ChevronLeft size={20} color="color11" />
-              </GlassIconButton>
+            <div {...header} style={inDialog ? { paddingRight: 40 } : undefined}>
+              {back ? (
+                <GlassIconButton label="Back" onPress={back} size={38}>
+                  <ChevronLeft size={20} color="color11" />
+                </GlassIconButton>
+              ) : null}
               <span {...title} style={chromeUiFont}>{detailTitle ?? 'Settings'}</span>
               {refresh ? (
                 <div {...actions}>

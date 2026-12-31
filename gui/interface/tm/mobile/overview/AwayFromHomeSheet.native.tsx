@@ -1,7 +1,7 @@
 import { systemColor } from 'one'
 import { iOS } from 'one/ios'
 import { memo } from 'react'
-import { NativeFormSheet } from '../../NativeFormSheet.ios'
+import { NativeFormSheet } from '../../NativeFormSheet.native'
 import { openExternalUrl } from '~/interface/platform/siteActions'
 import { uiState } from '../../uiState'
 

@@ -28,6 +28,13 @@ pub fn is_paused(record: &SessionRecord) -> Result<bool> {
 /// explicit wakes, including `tm session wake --in`; they bypass mail windows but respect a pause.
 pub const WAKE_MESSAGE_ID_PREFIX: &str = "wake:";
 
+/// a wake about what one exact run is doing right now, such as polling. it ends with that run and never reaches a successor.
+pub const RUN_WAKE_MESSAGE_ID_PREFIX: &str = "wake:run:";
+
+pub fn is_run_wake(client_message_id: Option<&str>) -> bool {
+    client_message_id.is_some_and(|id| id.starts_with(RUN_WAKE_MESSAGE_ID_PREFIX))
+}
+
 /// whether a send is a person's own words. app sends arrive as the shared `daemon-client@` actor with a client-minted `local:` message id (not `local:cli:` or `local:lane-heal:`).
 pub fn is_human_send(
     actor: &crate::authorization::Actor,
@@ -113,6 +120,28 @@ pub fn apply(
         }
     }
     Ok(result)
+}
+
+/// an agent no session holds has only its desired state to pause, kept by the machine
+/// that launches it. a stopped one stays stopped: resuming it here would launch it.
+pub(crate) fn apply_unheld(agent: &str, op: PauseOp) -> Result<PauseResult> {
+    let machine = desired::this_machine_id()?;
+    if desired::get(agent, &machine)? == DesiredRuntimeState::Stopped {
+        anyhow::bail!("`{agent}` is stopped; start it with: tm profile start {agent}");
+    }
+    let state = match op {
+        PauseOp::Pause => DesiredRuntimeState::Paused,
+        PauseOp::Resume => DesiredRuntimeState::Running,
+        PauseOp::Take => anyhow::bail!("`{agent}` has no session holding mail"),
+    };
+    desired::set(agent, &machine, state)?;
+    Ok(PauseResult {
+        session: agent.to_string(),
+        paused: state == DesiredRuntimeState::Paused,
+        delivered: 0,
+        backlog: 0,
+        held: Vec::new(),
+    })
 }
 
 pub(crate) fn apply_take(record: &SessionRecord) -> Result<PauseResult> {

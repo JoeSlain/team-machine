@@ -120,6 +120,8 @@ pub enum ControlMessage {
         effort: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         service_tier: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        approval: Option<String>,
     },
     /// Stop the active provider-native turn with codex's own `turn/interrupt`.
     /// Never starts a turn, and never falls back to a PTY escape.
@@ -152,7 +154,7 @@ pub enum ControlMessage {
     /// Start a wrapper-authoritative terminal handshake. The control stream
     /// switches from line-delimited JSON to `TERM_ATTACH_MAGIC` followed by
     /// length-prefixed [`TermAttachFrame`] values, and remains open for live
-    /// updates in whichever [`TermLiveMode`] the client requested.
+    /// updates in the requested mode unless this is a one-shot snapshot.
     TermAttach {
         /// whether this client wants the wrapper's retained scrollback paged in after the O(screen) baseline. only a client that renders history (`tm attach`, the GUI/mobile lens) should ask: the wrapper otherwise formats its entire retention (8 MiB for a long session) under the lock the live PTY tee needs.
         /// defaults to true so a client that predates this field keeps the backfill it was written against.
@@ -161,6 +163,9 @@ pub enum ControlMessage {
         /// How live updates reach this client.
         #[serde(default)]
         live: TermLiveMode,
+        /// read only the baseline without becoming a terminal that answers PTY queries.
+        #[serde(default)]
+        snapshot: bool,
     },
     /// Query whether a human/terminal client is attached or unsubmitted input is pending.
     PresenceProbe,
@@ -190,7 +195,7 @@ pub enum TermLiveMode {
 pub type TermResizeHook = Arc<dyn Fn(u16, u16) + Send + Sync>;
 /// `stream` is the control connection promoted to a terminal stream; the flag
 /// and mode carry the client's intent from [`ControlMessage::TermAttach`].
-pub type TermAttachHook = Arc<dyn Fn(UnixStream, bool, TermLiveMode) + Send + Sync>;
+pub type TermAttachHook = Arc<dyn Fn(UnixStream, bool, Option<TermLiveMode>) + Send + Sync>;
 pub type TermAttachedClientsHook = Arc<dyn Fn() -> usize + Send + Sync>;
 
 /// optional terminal-lens wiring threaded into the control listener so it
@@ -205,13 +210,20 @@ pub struct TermHooks {
     /// non-canonical across its write through this fd. `None` where there is
     /// no live PTY (embedded sessions).
     pub pty_master_fd: Option<Arc<OwnedFd>>,
-    /// a runner that changes model and effort live through its own agent
+    /// a runner that changes its settings live through its own agent
     /// protocol (embedded ACP). `None` leaves the harness's own path.
     pub settings: Option<TermSettingsHook>,
 }
 
+#[derive(Default)]
+pub struct LiveSettings {
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    pub approval: Option<String>,
+}
+
 pub type TermSettingsHook =
-    Arc<dyn Fn(Option<String>, Option<String>) -> std::result::Result<(), String> + Send + Sync>;
+    Arc<dyn Fn(LiveSettings) -> std::result::Result<(), String> + Send + Sync>;
 
 pub const TERM_ATTACH_MAGIC: &[u8] = b"team-machine-term-attach-v1\n";
 const TERM_ATTACH_MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
@@ -390,6 +402,37 @@ pub fn open_term_attach(
     history: bool,
     live: TermLiveMode,
 ) -> Result<UnixStream> {
+    open_term_stream(socket_path, history, Some(live))
+}
+
+pub(crate) struct TerminalSnapshot {
+    pub cols: u16,
+    pub rows: u16,
+    pub ansi: Vec<u8>,
+}
+
+pub(crate) fn terminal_snapshot(socket_path: &Path) -> Result<TerminalSnapshot> {
+    read_terminal_snapshot(&mut open_term_stream(socket_path, false, None)?)
+}
+
+pub(crate) fn read_terminal_snapshot(stream: &mut UnixStream) -> Result<TerminalSnapshot> {
+    let Some(TermAttachFrame::State {
+        cols, rows, ansi, ..
+    }) = read_term_attach_frame(stream)?
+    else {
+        bail!("terminal attach has no screen baseline");
+    };
+    if read_term_attach_frame(stream)? != Some(TermAttachFrame::Ready) {
+        bail!("terminal attach has no ready marker");
+    }
+    Ok(TerminalSnapshot { cols, rows, ansi })
+}
+
+fn open_term_stream(
+    socket_path: &Path,
+    history: bool,
+    live: Option<TermLiveMode>,
+) -> Result<UnixStream> {
     let mut stream = UnixStream::connect(socket_path)
         .with_context(|| format!("failed to connect to {}", socket_path.display()))?;
     stream
@@ -398,7 +441,12 @@ pub fn open_term_attach(
     stream
         .set_write_timeout(Some(CONTROL_REQUEST_TIMEOUT))
         .context("failed to set terminal attach write timeout")?;
-    let mut line = serde_json::to_vec(&ControlMessage::TermAttach { history, live })?;
+    let mut line = serde_json::to_vec(&ControlMessage::TermAttach {
+        history,
+        // older wrappers ignore snapshot, so request a passive screen from them.
+        live: live.unwrap_or(TermLiveMode::Screen),
+        snapshot: live.is_none(),
+    })?;
     line.push(b'\n');
     stream
         .write_all(&line)
@@ -413,9 +461,11 @@ pub fn open_term_attach(
     if prelude != TERM_ATTACH_MAGIC {
         bail!("wrapper returned an invalid terminal attach prelude");
     }
-    stream
-        .set_read_timeout(None)
-        .context("failed to clear terminal attach response timeout")?;
+    if live.is_some() {
+        stream
+            .set_read_timeout(None)
+            .context("failed to clear terminal attach response timeout")?;
+    }
     Ok(stream)
 }
 
@@ -1173,6 +1223,23 @@ pub fn command(request: CommandRequest) -> Result<i32> {
     send_message(&socket_path, &message)
 }
 
+pub(crate) fn answer_shared(
+    id: &str,
+    request: &str,
+    text: &str,
+    actor: crate::events::ActionActor,
+) -> Result<()> {
+    let socket = session::live_socket_path(id)?;
+    let message = ControlMessage::Answer {
+        text: text.to_owned(),
+        enter: true,
+        request_id: Some(request.to_owned()),
+        actor: Some(actor),
+    };
+    anyhow::ensure!(send_message(&socket, &message)? == 0, "answer refused");
+    Ok(())
+}
+
 pub fn answer(request: AnswerRequest) -> Result<i32> {
     answer_with_request(request, None)
 }
@@ -1544,20 +1611,31 @@ pub fn update_settings(
     model: Option<String>,
     effort: Option<String>,
     service_tier: Option<String>,
-) -> Result<i32> {
+    approval: Option<String>,
+) -> Result<SettingsTiming> {
     let reply = write_control_with_timeout(
         socket_path,
         &ControlMessage::UpdateSettings {
             model,
             effort,
             service_tier,
+            approval,
         },
         NATIVE_DELIVERY_CONTROL_TIMEOUT,
     )?;
-    if reply != "ok" {
-        anyhow::bail!("live settings update failed: {reply}");
+    match reply.as_str() {
+        "ok" => Ok(SettingsTiming::Now),
+        "next_turn" => Ok(SettingsTiming::NextTurn),
+        _ => anyhow::bail!("live settings update failed: {reply}"),
     }
-    Ok(0)
+}
+
+/// when a live settings change takes hold: codex moves the running turn, the other harnesses finish it first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, utoipa::ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SettingsTiming {
+    Now,
+    NextTurn,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2396,12 +2474,7 @@ fn handle_control_line(mut stream: UnixStream, line: &str, ctx: StreamCtx<'_>) -
         session::enrich_delivery_state_from_events(&mut current);
         let rows = events::read_all_shared(&current.events_path)?;
         session::enrich_live_activity(&mut current, &rows);
-        // a stalled-turn continue is the one action an open turn must not
-        // refuse: the open turn is the defect it repairs. the epoch and
-        // idle-since pins below still prove nothing moved since the daemon
-        // measured the stall.
-        if (crate::idle_sessions::has_open_turn(&rows)
-            && *action != crate::idle_sessions::IdleAction::StalledTurn)
+        if crate::idle_sessions::has_open_turn(&rows)
             || current.finished_at_ms.is_some()
             || !crate::idle_sessions::eligible(&current)
             || current.state != state::State::Idle
@@ -2420,18 +2493,8 @@ fn handle_control_line(mut stream: UnixStream, line: &str, ctx: StreamCtx<'_>) -
                 enter: true,
                 actor: Some(events::ActionActor::system("idle_maintenance")),
             },
-            crate::idle_sessions::IdleAction::Nudge
-            | crate::idle_sessions::IdleAction::FinishRefused
-            | crate::idle_sessions::IdleAction::StalledTurn => ControlMessage::Send {
-                text: match action {
-                    crate::idle_sessions::IdleAction::FinishRefused => {
-                        crate::idle_sessions::finish_refused_text(&current)
-                    }
-                    crate::idle_sessions::IdleAction::StalledTurn => {
-                        crate::idle_sessions::STALLED.into()
-                    }
-                    _ => crate::idle_sessions::NUDGE.into(),
-                },
+            crate::idle_sessions::IdleAction::FinishRefused => ControlMessage::Send {
+                text: crate::idle_sessions::finish_refused_text(&current),
                 enter: true,
                 source_session: None,
                 source_slug: None,
@@ -2445,6 +2508,22 @@ fn handle_control_line(mut stream: UnixStream, line: &str, ctx: StreamCtx<'_>) -
     } else {
         None
     };
+
+    if ctx.harness == Harness::Codex
+        && let ControlMessage::Command { text, enter, actor } = &message
+        && let Some(text) = crate::activity::codex_skill_prompt(&ctx.record.id, text)?
+    {
+        message = ControlMessage::Send {
+            text,
+            enter: *enter,
+            source_session: None,
+            source_slug: None,
+            client_message_id: None,
+            bypass_human_input: true,
+            urgent: false,
+            actor: actor.clone(),
+        };
+    }
 
     // cover internal sends and callers using the control socket directly as
     // well as daemon/CLI delivery. supplied identities remain unchanged.
@@ -2636,12 +2715,16 @@ fn handle_control_line(mut stream: UnixStream, line: &str, ctx: StreamCtx<'_>) -
             write_control_response(&mut stream, b"ok\n")?;
             return Ok(());
         }
-        ControlMessage::TermAttach { history, live } => {
+        ControlMessage::TermAttach {
+            history,
+            live,
+            snapshot,
+        } => {
             let Some(term) = ctx.term else {
                 write_control_response(&mut stream, b"unsupported\n")?;
                 return Ok(());
             };
-            (term.attach)(stream, *history, *live);
+            (term.attach)(stream, *history && !snapshot, (!snapshot).then_some(*live));
             return Ok(());
         }
         ControlMessage::PresenceProbe => {
@@ -2664,20 +2747,39 @@ fn handle_control_line(mut stream: UnixStream, line: &str, ctx: StreamCtx<'_>) -
             model,
             effort,
             service_tier,
+            approval,
         } => {
-            for value in [model, effort, service_tier].into_iter().flatten() {
+            for value in [model, effort, service_tier, approval]
+                .into_iter()
+                .flatten()
+            {
                 if value.contains('\r') || value.contains('\n') {
                     write_control_response(&mut stream, b"invalid setting value\n")?;
                     return Ok(());
                 }
             }
-            if let Some(apply) = ctx.term.and_then(|term| term.settings.as_ref()) {
+            let term_settings = ctx.term.and_then(|term| term.settings.as_ref());
+            if approval.is_some() && ctx.harness != Harness::Claude && term_settings.is_none() {
+                let reply = format!(
+                    "{} cannot change its permissions in a running chat\n",
+                    ctx.harness.as_str()
+                );
+                write_control_response(&mut stream, reply.as_bytes())?;
+                return Ok(());
+            }
+            if let Some(apply) = term_settings {
                 let reply = if service_tier.is_some() {
                     format!("{} has no service tier setting", ctx.harness.as_str())
                 } else {
-                    apply(model.clone(), effort.clone())
-                        .err()
-                        .unwrap_or_else(|| "ok".to_string())
+                    match apply(LiveSettings {
+                        model: model.clone(),
+                        effort: effort.clone(),
+                        approval: approval.clone(),
+                    }) {
+                        Ok(()) if turn_running(ctx.state_machine) => "next_turn".to_string(),
+                        Ok(()) => "ok".to_string(),
+                        Err(error) => error,
+                    }
                 };
                 write_control_response(&mut stream, reply.replace(['\r', '\n'], " ").as_bytes())?;
                 write_control_response(&mut stream, b"\n")?;
@@ -2721,48 +2823,48 @@ fn handle_control_line(mut stream: UnixStream, line: &str, ctx: StreamCtx<'_>) -
                 write_control_response(&mut stream, b"the terminal has unsubmitted human input\n")?;
                 return Ok(());
             }
-            if matches!(
-                ctx.state_machine.snapshot().state,
-                state::State::Running | state::State::Thinking | state::State::ToolCall
-            ) {
-                write_control_response(
-                    &mut stream,
-                    b"wait for the current Claude turn to finish\n",
-                )?;
+            if let Some(mode) = approval
+                && let Err(error) = set_claude_mode(&ctx, mode)
+            {
+                let reply = format!("{error:#}").replace(['\r', '\n'], " ");
+                write_control_response(&mut stream, format!("{reply}\n").as_bytes())?;
                 return Ok(());
             }
-
-            if let Some(model) = model {
-                let text = format!("/model {model}");
-                let mut writer = ctx.writer.lock().expect("pty writer lock poisoned");
-                write_submitted_turn_locked(&mut **writer, ctx.harness, &text, true)?;
-                ctx.human_input.mark_submitted();
-                drop(writer);
-                record_injection(
-                    &ctx.events_log,
-                    ctx.harness,
-                    "command",
-                    &text,
-                    true,
-                    None,
-                    None,
-                );
+            if model.is_none() && effort.is_none() {
+                write_control_response(&mut stream, b"ok\n")?;
+                return Ok(());
             }
-            if let Some(effort) = effort {
-                let text = format!("/effort {effort}");
+            // mid-turn, Claude switches models at once, asking first, and holds an effort until the turn ends.
+            let queued = turn_running(ctx.state_machine);
+            let commands: Vec<String> = [("model", model), ("effort", effort)]
+                .into_iter()
+                .filter_map(|(name, value)| value.as_ref().map(|value| format!("/{name} {value}")))
+                .collect();
+            let first_submitted = SubmittedAt::now(ctx.record);
+            for (index, text) in commands.iter().enumerate() {
+                let submitted_at = SubmittedAt::now(ctx.record);
                 let mut writer = ctx.writer.lock().expect("pty writer lock poisoned");
-                write_submitted_turn_locked(&mut **writer, ctx.harness, &text, true)?;
+                write_submitted_turn_locked(&mut **writer, ctx.harness, text, true)?;
                 ctx.human_input.mark_submitted();
                 drop(writer);
                 record_injection(
                     &ctx.events_log,
                     ctx.harness,
                     "command",
-                    &text,
+                    text,
                     true,
                     None,
                     None,
                 );
+                // a question left open would take the next command as its answer.
+                if !queued || index + 1 < commands.len() {
+                    confirm_claude_switch(&ctx, std::slice::from_ref(text), submitted_at, false)?;
+                }
+            }
+            if queued {
+                confirm_claude_switch(&ctx, &commands, first_submitted, true)?;
+                write_control_response(&mut stream, b"next_turn\n")?;
+                return Ok(());
             }
             write_control_response(&mut stream, b"ok\n")?;
             return Ok(());
@@ -3156,6 +3258,10 @@ fn handle_control_line(mut stream: UnixStream, line: &str, ctx: StreamCtx<'_>) -
             actor.clone(),
         );
     }
+    if kind == "command" && enter {
+        let queued = turn_running(ctx.state_machine);
+        confirm_claude_switch(&ctx, std::slice::from_ref(&text), submitted_at, queued)?;
+    }
     if kind != "command" && enter && !text.trim().is_empty() {
         ctx.state_machine.clear_question_matching(request_id);
         state::persist_state_to_record(ctx.record, &ctx.state_machine.snapshot());
@@ -3440,6 +3546,113 @@ pub(crate) fn composer_holds_unsubmitted_human_input(human_input: &HumanInputSta
     human_input.has_unsubmitted_input() || human_input.pending()
 }
 
+/// answers the question Claude asks before a model or effort change that drops its cache: whoever sent
+/// the command already decided. returns once the change shows, so a following command is never typed into the question.
+fn turn_running(state_machine: &StateMachine) -> bool {
+    matches!(
+        state_machine.snapshot().state,
+        state::State::Running | state::State::Thinking | state::State::ToolCall
+    )
+}
+
+/// answers the question Claude may ask before a `/model` or `/effort` Team Machine typed. `queued`
+/// ones run only when the turn ends, so they are watched from a thread instead of holding the reply.
+/// shift+tab is Claude's one control for this, so every press is checked against its mode line.
+fn set_claude_mode(ctx: &StreamCtx<'_>, target: &str) -> Result<()> {
+    let mut mode = ctx
+        .state_machine
+        .claude_mode()
+        .context("Claude is showing a prompt. Answer it first.")?;
+    let first = mode;
+    while mode != target {
+        {
+            let mut writer = ctx.writer.lock().expect("pty writer lock poisoned");
+            write_all_to_pty(&mut **writer, b"\x1b[Z")?;
+            flush_pty(&mut **writer)?;
+        }
+        let deadline = std::time::Instant::now() + CLAUDE_MODE_WINDOW;
+        mode = loop {
+            match ctx.state_machine.claude_mode() {
+                Some(next) if next != mode => break next,
+                _ if std::time::Instant::now() >= deadline => {
+                    bail!("Claude did not change its permission mode")
+                }
+                _ => thread::sleep(Duration::from_millis(20)),
+            }
+        };
+        if mode == first {
+            bail!("this chat does not offer that permission mode");
+        }
+    }
+    Ok(())
+}
+
+const CLAUDE_MODE_WINDOW: Duration = Duration::from_millis(1500);
+
+fn confirm_claude_switch(
+    ctx: &StreamCtx<'_>,
+    commands: &[String],
+    submitted_at: SubmittedAt,
+    queued: bool,
+) -> Result<()> {
+    let mut results: Vec<&'static str> = commands
+        .iter()
+        .filter_map(|text| match text.split_once(' ')?.0 {
+            "/model" => Some("Setmodelto"),
+            "/effort" => Some("Seteffortlevelto"),
+            _ => None,
+        })
+        .collect();
+    if ctx.harness != Harness::Claude || results.is_empty() {
+        return Ok(());
+    }
+    let pty_log = ctx.record.pty_log_path.clone();
+    let start = ctx.record.pty_attempt_start_offset.max(submitted_at.pty);
+    let writer = Arc::clone(&ctx.writer);
+    let state_machine = Arc::clone(ctx.state_machine);
+    let mut watch = move || -> Result<()> {
+        let mut quiet_since = std::time::Instant::now();
+        let mut confirmed = false;
+        while !results.is_empty() && quiet_since.elapsed() < CLAUDE_SWITCH_WINDOW {
+            if queued && turn_running(&state_machine) {
+                thread::sleep(Duration::from_millis(500));
+                quiet_since = std::time::Instant::now();
+            } else {
+                thread::sleep(Duration::from_millis(50));
+            }
+            // Claude places words with cursor moves, so stripped text loses its spaces.
+            let drawn: String =
+                crate::pty::read_attempt_pty_tail_stripped(&pty_log, start, 16 * 1024)
+                    .split_whitespace()
+                    .collect();
+            if !confirmed && drawn.contains("Yes,switchto") {
+                let mut writer = writer.lock().expect("pty writer lock poisoned");
+                if state_machine.claude_switch_awaits_enter() {
+                    write_all_to_pty(&mut **writer, b"\r")
+                        .context("failed to confirm the switch")?;
+                    flush_pty(&mut **writer).context("failed to confirm the switch")?;
+                    confirmed = true;
+                }
+            }
+            let waiting = results.len();
+            results.retain(|result| !drawn.contains(result));
+            confirmed &= results.len() == waiting;
+        }
+        Ok(())
+    };
+    if !queued {
+        return watch();
+    }
+    thread::spawn(move || {
+        if let Err(error) = watch() {
+            eprintln!("Team Machine: {error:#}");
+        }
+    });
+    Ok(())
+}
+
+const CLAUDE_SWITCH_WINDOW: Duration = Duration::from_secs(3);
+
 fn agy_eligibility_failure_since(record: &SessionRecord, since: u64) -> Option<&'static str> {
     let tail = crate::pty::read_attempt_pty_tail_stripped(
         &record.pty_log_path,
@@ -3657,7 +3870,7 @@ const PTY_WRITE_RETRY_DELAY: Duration = Duration::from_millis(5);
 /// boundedly. Retries at the `write` level with the offset carried forward:
 /// `write_all` drops how far a failed call got, so retrying it would paste
 /// the head twice.
-fn write_all_to_pty(writer: &mut (dyn Write + Send), bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_all_to_pty(writer: &mut (dyn Write + Send), bytes: &[u8]) -> Result<()> {
     let mut written = 0;
     let mut attempts = 0;
     while written < bytes.len() {
@@ -3716,10 +3929,19 @@ fn write_screen_answer(
     if !enter {
         return Ok(());
     }
+    let typed = state.answer_is_typed(label);
     // confirm the caret after navigation so an ignored arrow cannot submit the default.
     let deadline = std::time::Instant::now() + Duration::from_millis(600);
     while let Some(movement) = state.answer_request_keys(request_id, label)? {
         if movement.is_empty() {
+            if typed {
+                let line = label.split_whitespace().collect::<Vec<_>>().join(" ");
+                write_all_to_pty(writer, line.as_bytes())?;
+                flush_pty(writer)?;
+                if let Some(delay) = Harness::Claude.submit_after_text_delay(&line) {
+                    thread::sleep(delay);
+                }
+            }
             write_all_to_pty(writer, b"\r")?;
             return flush_pty(writer);
         }
@@ -4459,6 +4681,7 @@ mod tests {
             provider_limit_wedge: None,
             awaiting_since_ms: None,
             latest_summary: None,
+            last_error: None,
             activity_status: None,
             last_action: None,
             last_action_ts_ms: None,

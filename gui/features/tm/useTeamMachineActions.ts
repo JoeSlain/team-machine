@@ -1,6 +1,7 @@
 import { useCallback, type Dispatch, type RefObject, type SetStateAction } from "react";
 import { confirmMessageDelivery, MessageRejectedError } from './confirmMessageDelivery'
 import { IS_MOBILE } from './platform'
+import { chatName } from './sessionTitle'
 import { showBackgroundSendFailure } from '~/interface/tm/mobile/sendFailureToast'
 
 const sessionSendListeners = new Set<(sessionId: string) => void>()
@@ -23,6 +24,7 @@ import {
   TeamMachineHttpError,
   apiErrorDetail,
   isDefinitiveWorktreeLaunchFailure,
+  apiLocalSpawnBody,
   apiRespawnSessionBody,
   apiSpawnBody,
   worktreeSpawnSessionId,
@@ -36,6 +38,7 @@ import {
   type PauseResult,
   type ApiSpawnRequest,
   type ApiRespawnRequest,
+  type ApiWidgetActionBody,
   type ApiWorkflowStartBody,
   type ApiWorktreeCreateBody,
   type ApiReviewAction,
@@ -60,7 +63,7 @@ import {
   reviveFailedMessage,
   sendFailureMessage,
 } from "../session/sendModel";
-import { observeMutation, waitForZeroReady, zero } from "./zeroClient";
+import { observeMutation, zero } from "./zeroClient";
 import { changeSession } from "./pendingSessionChanges";
 import { closeFailedPendingSessionLaunch, pendingSessionLaunch } from "./pendingSessionLaunch";
 import {
@@ -107,7 +110,6 @@ async function setAccountStatusWithReceipt(input: {
   disabledAgents?: string[];
   issuedAtMs: number;
 }): Promise<void> {
-  await waitForZeroReady();
   const { queries } = await import("limesync:app/server");
   const view = zero.materialize(queries.machine.mutationReceipt({ id: input.operationId }));
   return new Promise((resolve, reject) => {
@@ -145,7 +147,6 @@ async function setAccountStatusWithReceipt(input: {
 }
 
 async function spawnWorktreeWithReceipt(treeId: string, options: ApiSpawnRequest): Promise<{ session_id: string }> {
-  await waitForZeroReady();
   const { queries } = await import("limesync:app/server");
   const operationId = randomID();
   const body = apiSpawnBody({ ...options, requestId: options.requestId ?? randomID() });
@@ -350,7 +351,7 @@ type UseTeamMachineActionsInput = {
   modelRef: RefObject<TeamMachineViewModel>;
   sessionByIdRef: RefObject<Map<string, SessionRow>>;
   setModel: Dispatch<SetStateAction<TeamMachineViewModel>>;
-  setSpeechConfig: Dispatch<SetStateAction<TeamMachineSpeechConfig>>;
+  setSpeechConfig: (config: TeamMachineSpeechConfig) => void;
   dropTerminalInputLane: (sessionID: string) => void;
 };
 
@@ -489,7 +490,6 @@ export function useTeamMachineActions({
         else void deliver().catch(() => showBackgroundSendFailure(sessionId));
         return;
       }
-      await waitForZeroReady();
       const submit = (onError?: Parameters<typeof observeMutation>[1]) => {
         const mutation = zero.mutate.message.send({
           id,
@@ -566,7 +566,6 @@ export function useTeamMachineActions({
           commandID: nextCloudCommandID(sessionId, "answer"),
         });
       } else {
-        await waitForZeroReady();
         void observeMutation(
           zero.mutate.session.answer(
             option.index === undefined
@@ -603,8 +602,8 @@ export function useTeamMachineActions({
         return;
       }
       if (route === "answer" && session?.pending_question) {
-        const { request_id, options } = session.pending_question;
-        if (options?.length) throw new Error("Choose an option in the pending request.");
+        const { request_id, options, accepts_text } = session.pending_question;
+        if (options?.length && !accepts_text) throw new Error("Choose an option in the pending request.");
         return answerSession(sessionId, { label: trimmed, requestId: request_id });
       }
       notifySessionSend(sessionId);
@@ -639,7 +638,6 @@ export function useTeamMachineActions({
             });
           }
         } else {
-          await waitForZeroReady();
           const result = route === "command"
             ? zero.mutate.session.command({ id: sessionId, text: trimmed })
             : zero.mutate.session.answer({ id: sessionId, text: trimmed });
@@ -690,9 +688,7 @@ export function useTeamMachineActions({
       );
       setModel((previous) => dropDiscardedMessage(previous, sessionId, messageId));
       if (item && isFailedLocalUserMessage(item)) return;
-      void waitForZeroReady()
-        .then(() => observeMutation(zero.mutate.message.discard({ id: messageId, sessionId })))
-        .catch(() => {});
+      void observeMutation(zero.mutate.message.discard({ id: messageId, sessionId }));
     },
     [modelRef, setModel],
   );
@@ -717,7 +713,6 @@ export function useTeamMachineActions({
         commandID: nextCloudCommandID(sessionId, "stop"),
       });
     } else {
-      await waitForZeroReady();
       const queries = await loadServerQueries();
       const view = zero.materialize(queries.session.sessionById({ id: sessionId }));
       let failStop!: (error: Error) => void;
@@ -834,18 +829,17 @@ export function useTeamMachineActions({
       try {
         result = await client.respawnSession(session.id, options);
       } catch (error) {
-        if (
-          selection.resume &&
-          error instanceof TeamMachineHttpError &&
-          (apiErrorDetail(error.body).includes("only a human can restart it") ||
-            apiErrorDetail(error.body).includes("automatic relaunch is refused"))
-        ) {
-          throw new Error("Pair this device with Team Machine, then try again.");
-        }
-        throw error;
+        if (!(error instanceof TeamMachineHttpError) || error.status !== 400) throw error;
+        const reason = apiErrorDetail(error.body);
+        if (!reason.includes("only a human can restart it") &&
+            !reason.includes("automatic relaunch is refused")) throw error;
+        if (!IS_MOBILE) throw new Error("Pair this device with Team Machine, then try again.");
+        const { completeDirectPairing } = await import("~/interface/tm/mobile/cloudDevicePairing");
+        if (!await completeDirectPairing(client)) throw new Error("Scan the pairing code on your computer.");
+        result = await client.respawnSession(session.id, options);
       }
     }
-    if (selection.resumeMode === 'check') return result;
+    if (selection.resumeMode === 'check' || selection.keepOriginal || selection.atTurnEnd) return result;
     dropTerminalInputLane(session.id);
     if (!result.resumed || result.new_id !== session.id) {
       setModel((previous) => removeActiveSession(previous, session.id));
@@ -867,11 +861,12 @@ export function useTeamMachineActions({
       const result = await respawnSession(session, { resume: true, resumeMode: 'check' });
       const check = result.resume_check;
       if (!check) throw new Error('The owning machine needs an update before this session can resume.');
+      const label = chatName(session) || session.slug || session.id;
       let resumed: ApiRespawnSessionResponse | undefined;
       if (!check.reason) {
         resumed = await respawnSession(session, { resume: true });
       } else {
-        const choice = await confirmResume(session.slug || session.id, check);
+        const choice = await confirmResume(label, check);
         if (!choice) return;
         resumed = await respawnSession(session, { resume: true, confirmResume: true, account: choice.account });
       }
@@ -879,7 +874,7 @@ export function useTeamMachineActions({
       const closedChildren = (await client.sessions().catch((): ApiSessionView[] => [])).filter(
         (row) => row.parent_id === session.id && row.state === 'exited',
       );
-      if (closedChildren.length && (await confirmResumeChildren(session.slug || session.id, closedChildren.length))) {
+      if (closedChildren.length && (await confirmResumeChildren(label, closedChildren.length))) {
         await Promise.allSettled(
           closedChildren.map((child) => respawnSession(child as unknown as SessionRow, { resume: true })),
         );
@@ -951,7 +946,7 @@ export function useTeamMachineActions({
     discardMessage(sessionId, messageId);
   }, [discardMessage, resumeSession, sendMessageToSession, sendToSession, sessionByIdRef]);
 
-  const detachSession = useCallback(async (sessionId: string) => {
+  const detachSession = useCallback((sessionId: string) => changeSession(sessionId, { parent_id: null }, async () => {
     if (activeConnectionMode() === "edge") {
       const result = await sendActiveCloudSessionCommandWithResult({
         sessionID: sessionId,
@@ -962,10 +957,10 @@ export function useTeamMachineActions({
       assertCloudPlacementResult(result);
       return;
     }
-    return client.detachSession(sessionId);
-  }, [client]);
+    await client.detachSession(sessionId);
+  }), [client]);
 
-  const organizeSession = useCallback(async (sessionId: string, parentId: string) => {
+  const organizeSession = useCallback((sessionId: string, parentId: string) => changeSession(sessionId, { parent_id: parentId }, async () => {
     if (activeConnectionMode() === "edge") {
       const result = await sendActiveCloudSessionCommandWithResult({
         sessionID: sessionId,
@@ -977,7 +972,7 @@ export function useTeamMachineActions({
       return;
     }
     await client.organizeSession(sessionId, parentId);
-  }, [client]);
+  }), [client]);
 
   const moveSessionToMachine = useCallback(async (sessionId: string, machineId: string) => {
     if (activeConnectionMode() === "edge") {
@@ -1002,8 +997,13 @@ export function useTeamMachineActions({
   }, [client]);
 
   const renameSession = useCallback(async (sessionId: string, name: string) => {
-    throwIfCloudOnly("Rename");
-    return client.renameSession(sessionId, name);
+    if (activeConnectionMode() !== "edge") return client.renameSession(sessionId, name);
+    return sendActiveCloudSessionCommandWithResult({
+      sessionID: sessionId,
+      kind: "session-settings",
+      payload: { name },
+      commandID: nextCloudCommandID(sessionId, "rename"),
+    });
   }, [client]);
 
   const updateSessionSettings = useCallback(async (
@@ -1015,6 +1015,7 @@ export function useTeamMachineActions({
       ...(settings.options && Object.keys(settings.options).length
         ? { options: settings.options }
         : null),
+      ...(settings.interrupt ? { interrupt: true } : null),
     };
     const send = async (): Promise<ApiSessionSettingsResponse> => {
       if (activeConnectionMode() !== "edge") return client.updateSessionSettings(session.id, settings);
@@ -1178,12 +1179,7 @@ export function useTeamMachineActions({
           await sendActiveCloudMachineCommand({
             machineID,
             kind: "spawn",
-            payload: cloudCommandJSON(apiSpawnBody({
-              ...spawnOptions,
-              cwd: cwd!,
-              parentId,
-              requestId: undefined,
-            })),
+            payload: cloudCommandJSON(apiLocalSpawnBody({ ...spawnOptions, cwd: cwd!, parentId })),
             commandID: nextCloudCommandID(session.id, "sibling-spawn"),
           }),
           "session_id",
@@ -1365,7 +1361,6 @@ export function useTeamMachineActions({
         });
         return;
       }
-      await waitForZeroReady();
       let failure: Error | undefined;
       await observeMutation(
         zero.mutate.session.setChatControls({ id: sessionId, ...input }),
@@ -1489,45 +1484,20 @@ export function useTeamMachineActions({
     [fanOutAccountStatus],
   );
 
-  // runs the same `tm account add <provider> <account>` flow on the Mac you pick,
-  // opening sign-in there and returning the live terminal session id.
-  const startAccountAdd = useCallback(
-    async (machineId: string, provider: string, account: string): Promise<string | undefined> => {
-      const cleanProvider = provider.trim().toLowerCase();
-      const cleanAccount = account.trim();
-      if (!cleanProvider || !cleanAccount) throw new Error("Choose a provider and account name.");
-      const safeSlug = `add-${cleanProvider}-${cleanAccount}`
-        .toLowerCase()
-        .replace(/[^a-z0-9-]+/g, "-")
-        .replace(/^-+|-+$/g, "")
-        .slice(0, 48);
-      const payload = {
-        slug: safeSlug || "add-account",
-        command: ["tm", "account", "add", cleanProvider, cleanAccount],
-        inline_mode: "terminal",
-        inline_capture_provider_raw: false,
-        cwd_implicit: true,
-        explicit_machine: true,
-      };
-      if (activeConnectionMode() === "edge") {
-        const result = await sendActiveCloudMachineCommand({
-          machineID: machineId,
-          kind: "spawn",
-          payload,
-          commandID: nextCloudCommandID(machineId, "spawn"),
-        });
-        if (result && typeof result === "object") {
-          const rec = result as Record<string, unknown>;
-          if (typeof rec.session_id === "string") return rec.session_id;
-          if (typeof rec.id === "string") return rec.id;
-        }
-        return undefined;
-      }
-      const response = await client.spawnMachineCommand(machineId, payload);
-      return response.payload?.session_id ?? response.payload?.id;
-    },
-    [client],
-  );
+  // a widget action runs where its values come from: the publisher's checkout
+  // has the script, and the cloud reaches it by machine
+  const runWidgetAction = useCallback(async (machineID: string, body: ApiWidgetActionBody) => {
+    if (activeConnectionMode() === "edge") {
+      await sendActiveCloudMachineCommand({
+        machineID,
+        kind: "plugin-action",
+        payload: cloudCommandJSON(body),
+        commandID: nextCloudCommandID(machineID, "plugin-action"),
+      });
+      return;
+    }
+    await client.runWidgetAction(body);
+  }, [client]);
 
   const scanLocalServers = useCallback(async () => {
     const cloudMode = activeConnectionMode();
@@ -1565,6 +1535,7 @@ export function useTeamMachineActions({
     createLaunchWorktree,
     startWorkflow,
     getWorkflowRun,
+    runWidgetAction,
     spawnSiblingSession,
     spawnChildSession,
     fetchHandoffPrompt,
@@ -1581,6 +1552,5 @@ export function useTeamMachineActions({
     refreshAccountUsage,
     setAccountPaused,
     setAccountDisabledAgents,
-    startAccountAdd,
   };
 }

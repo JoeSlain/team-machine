@@ -170,7 +170,11 @@ fn agent_limit_restart_reason(
     };
     let selection = crate::launch_plan::select_available_runner(
         snapshot,
-        crate::launch_plan::RunnerTiers::one_tier(&current),
+        crate::launch_plan::RunnerSet {
+            name: None,
+            runners: &current,
+            ordered: true,
+        },
         Some(agent),
         crate::launch_plan::LaunchOverrides {
             explicit_machine: true,
@@ -182,15 +186,15 @@ fn agent_limit_restart_reason(
     if selection.runner.is_some() {
         return Ok(None);
     }
-    let (tiers, keep) = snapshot
-        .tiers_for_agent(definition)
+    let (runners, ordered) = snapshot
+        .preferred_runners_for_agent(definition)
         .map_err(anyhow::Error::msg)?;
     let alternate = crate::launch_plan::select_runner_with_fallback(
         snapshot,
-        crate::launch_plan::RunnerTiers {
+        crate::launch_plan::RunnerSet {
             name: None,
-            tiers: &tiers,
-            keep,
+            runners: &runners,
+            ordered,
         },
         definition.group.as_deref(),
         Some(agent),
@@ -260,15 +264,15 @@ fn standing_agent_has_usable_runner(
         .resolve_agent(agent_id)
         .with_context(|| format!("standing agent `{agent_id}` is unavailable"))?;
     let definition = &agent.value.definition;
-    let (tiers, keep) = snapshot
-        .tiers_for_agent(definition)
+    let (runners, ordered) = snapshot
+        .preferred_runners_for_agent(definition)
         .map_err(anyhow::Error::msg)?;
     let selection = crate::launch_plan::select_runner_with_fallback(
         snapshot,
-        crate::launch_plan::RunnerTiers {
+        crate::launch_plan::RunnerSet {
             name: None,
-            tiers: &tiers,
-            keep,
+            runners: &runners,
+            ordered,
         },
         definition.group.as_deref(),
         Some(agent),
@@ -300,20 +304,6 @@ fn hold_agent_without_usable_account(key: &str, agent: &str, runners_fingerprint
     }
 }
 
-/// `None` defers every network launch: with the cloud writer on, an unreadable projection
-/// cannot prove a partitioned owner ended; with it off the mirrors are the whole proof.
-fn network_owner_proof<E>(
-    snapshot: Result<std::collections::HashSet<String>, E>,
-    cloud_configured: bool,
-    mirrors: std::collections::HashSet<String>,
-) -> Option<std::collections::HashSet<String>> {
-    match snapshot {
-        Ok(owners) => Some(owners.into_iter().chain(mirrors).collect()),
-        Err(_) if cloud_configured => None,
-        Err(_) => Some(mirrors),
-    }
-}
-
 pub(super) async fn reconcile_agent_activation(state: &AppState, live: &[SessionRecord]) {
     const RECONCILE_INTERVAL: Duration = Duration::from_secs(10);
     {
@@ -342,7 +332,7 @@ pub(super) async fn reconcile_agent_activation(state: &AppState, live: &[Session
                 .is_none_or(|machine| machine == self_machine)
         })
         .collect::<Vec<_>>();
-    let active_projects = live
+    let active_inputs: Vec<(PathBuf, Option<String>)> = live
         .iter()
         .filter(|record| {
             matches!(record.kind, crate::session::SessionKind::Worker)
@@ -350,13 +340,12 @@ pub(super) async fn reconcile_agent_activation(state: &AppState, live: &[Session
                 && crate::session::agent_contributes_project_activity(record)
         })
         .map(|record| {
-            crate::projects::ProjectRecord::derive(
-                crate::session::config_resolution_cwd(record),
-                record.machine_id.as_deref(),
+            (
+                crate::session::config_resolution_cwd(record).to_path_buf(),
+                record.machine_id.clone(),
             )
-            .project_id
         })
-        .collect::<std::collections::HashSet<_>>();
+        .collect();
     let network_host = !state.participant;
     // mail waiting for a role with no live session is a request to start it; a stopped role stays
     // stopped.
@@ -370,6 +359,13 @@ pub(super) async fn reconcile_agent_activation(state: &AppState, live: &[Session
             std::collections::HashSet<String>,
         )> {
             use crate::config_engine::{AgentActivation, ConfigScope, Placement};
+
+            let active_projects: std::collections::HashSet<String> = active_inputs
+                .iter()
+                .map(|(cwd, machine_id)| {
+                    crate::projects::ProjectRecord::derive(cwd, machine_id.as_deref()).project_id
+                })
+                .collect();
 
             let global_cwd = crate::paths::state_dir()?;
             let stopped = crate::agent_desired_state::agents_in_state(
@@ -634,37 +630,22 @@ pub(super) async fn reconcile_agent_activation(state: &AppState, live: &[Session
                 }
             }
         }
-        let snapshot = crate::fleet::Client::new(state.fleet_registry.clone())
-            .snapshot(&crate::fleet::SnapshotRequest {
-                version: crate::fleet::VERSION,
-                deadline_ms: session::now_ms().saturating_add(4_000),
-                machines: None,
-                sessions: crate::fleet::SessionBounds {
-                    limit_per_machine: crate::fleet::MAX_SESSIONS_PER_MACHINE,
-                    cursor: None,
-                    session_id: None,
-                },
-                include_self: false,
-                allow_truncated: false,
-                metadata: crate::fleet::MetadataBounds {
-                    accounts: false,
-                    messages_per_session: 0,
-                },
-            })
-            .await
-            .map_err(fleet_error_to_api)
-            .and_then(|snapshot| {
-                agent_owners_in_snapshot(&snapshot).map(|live| {
-                    live.into_iter()
-                        .map(|entry| entry.agent.to_owned())
-                        .collect::<std::collections::HashSet<_>>()
-                })
-            });
-        let proof = network_owner_proof(snapshot, crate::cloud_outbox::is_configured(), mirrors);
-        if proof.is_none() {
-            tracing::warn!("network agent activation deferred: fleet projection unreadable");
+        match network_owner_snapshot(state, false).await {
+            Ok(snapshot) => {
+                if let Some(snapshot) = snapshot {
+                    mirrors.extend(
+                        projected_agent_sessions(&snapshot)
+                            .into_iter()
+                            .map(|entry| entry.agent.to_owned()),
+                    );
+                }
+                Some(mirrors)
+            }
+            Err(_) => {
+                tracing::warn!("network agent activation deferred: fleet projection unreadable");
+                None
+            }
         }
-        proof
     } else {
         Some(Default::default())
     };

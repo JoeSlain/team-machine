@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use unicode_width::UnicodeWidthChar;
 
 use crate::activity::{
-    Activity, ActivitySink, FileChangeKind, QuestionOption, ToolResult, ToolStatus, args_preview,
+    Activity, ActivitySink, QuestionOption, ToolResult, ToolStatus, args_preview,
 };
 use crate::cli::RunRequest;
 use crate::config_engine::{
@@ -132,6 +132,10 @@ fn run_fx(request: RunRequest, contract: Vec<u8>, handshake: bool) -> Result<i32
         .map_or_else(|| scope::resolve(&cwd), |record| record.scope.clone());
     let events = EventLog::create(paths::events_path(&scope_name, &session_id)?)?;
     let launch_actor = crate::authorization::local_actor_for_cwd(session::now_ms(), config_cwd)?;
+    let launch_actor_kind = crate::session_launch::recorded_actor_kind(
+        &launch_actor,
+        request.adopt_session_id.as_deref(),
+    )?;
     let authorization = crate::authorization::SessionAuthorization::mint_for_spawn_from_snapshot(
         &session_id,
         &snapshot,
@@ -167,9 +171,9 @@ fn run_fx(request: RunRequest, contract: Vec<u8>, handshake: bool) -> Result<i32
             crate::accounts::metadata_from_env(),
             request.sidecars_off,
             request.throttle_interval_ms,
-            None,
+            launch_actor_kind,
         )?;
-    apply_explicit_slug(&mut record, request.slug.as_deref())?;
+    crate::names::pin_launch_slug(&mut record, request.slug.as_deref())?;
     apply_launch_token(&mut record, request.launch_token.as_deref())?;
     let transcript = Transcript::create(record.pty_log_path.clone())?;
     let scrollback_bytes = snapshot
@@ -356,6 +360,10 @@ fn run_stdio_acp(request: RunRequest, harness: Harness, handshake: bool) -> Resu
     let scope_name = scope::resolve(&cwd);
     let events = EventLog::create(paths::events_path(&scope_name, &session_id)?)?;
     let launch_actor = crate::authorization::local_actor_for_cwd(session::now_ms(), config_cwd)?;
+    let launch_actor_kind = crate::session_launch::recorded_actor_kind(
+        &launch_actor,
+        request.adopt_session_id.as_deref(),
+    )?;
     let authorization = crate::authorization::SessionAuthorization::mint_for_spawn_from_snapshot(
         &session_id,
         &snapshot,
@@ -366,26 +374,14 @@ fn run_stdio_acp(request: RunRequest, harness: Harness, handshake: bool) -> Resu
         request.parent_id.as_deref(),
         &launch_actor,
     )?;
+    let prepared = crate::session_launch::prepare(harness, &cwd, true)?;
     let mut child_env = authorization.env(&session_id);
+    child_env.extend(prepared.env.iter().cloned());
     if harness == Harness::Agy {
         let binding = crate::execution_target::Binding::from_env()?;
         if let Some(hook) = crate::execution_target::shell_hook(binding.as_ref(), &snapshot) {
             child_env.push(crate::activity::agy_shell_env(&cwd, &hook)?);
         }
-    }
-    let machine_id = crate::machine::Machine::load_or_init()
-        .context("load process ownership machine identity")?
-        .id()
-        .to_string();
-    child_env.push((
-        crate::process_env::PROCESS_MACHINE_ENV.to_string(),
-        OsString::from(machine_id),
-    ));
-    if !child_env.iter().any(|(k, _)| k == "GIT_EDITOR") {
-        child_env.push(("GIT_EDITOR".to_string(), OsString::from("true")));
-    }
-    if !child_env.iter().any(|(k, _)| k == "GIT_MERGE_AUTOEDIT") {
-        child_env.push(("GIT_MERGE_AUTOEDIT".to_string(), OsString::from("no")));
     }
     let command: Vec<OsString> = request.command.clone();
     let explicit_resume = harness.native_resume_id(&command);
@@ -397,17 +393,19 @@ fn run_stdio_acp(request: RunRequest, harness: Harness, handshake: bool) -> Resu
             launch.retain(|arg| !arg.to_string_lossy().starts_with("--conversation="));
         }
     }
+    if let Some(first) = launch.first_mut() {
+        *first = prepared.program(harness, first, &cwd);
+    }
     let cancel_requested = Arc::new(AtomicBool::new(false));
     let child_startup = crate::child_startup::ChildStartup::new()?;
-    let mut acp = StdioAcp::spawn(
-        harness,
+    let transport = StdioTransport::spawn(
         &session_id,
-        &command,
-        child_startup.wrap(launch)?,
+        &child_startup.wrap(launch)?,
         &cwd,
+        &prepared,
         &child_env,
-        Arc::clone(&cancel_requested),
     )?;
+    let mut acp = StdioAcp::new(harness, &command, transport, Arc::clone(&cancel_requested));
     let child_pid = acp.child_pid();
     crate::note!("phase record_writes");
     let (mut record, mut guard) =
@@ -434,14 +432,14 @@ fn run_stdio_acp(request: RunRequest, harness: Harness, handshake: bool) -> Resu
             crate::accounts::metadata_from_env(),
             request.sidecars_off,
             request.throttle_interval_ms,
-            None,
+            launch_actor_kind,
         )?;
     if previous.is_some()
         && let Ok(path) = paths::archived_record_path(&record.scope, &record.id)
     {
         let _ = std::fs::remove_file(path);
     }
-    apply_explicit_slug(&mut record, request.slug.as_deref())?;
+    crate::names::pin_launch_slug(&mut record, request.slug.as_deref())?;
     apply_launch_token(&mut record, request.launch_token.as_deref())?;
     let transcript = Transcript::create(record.pty_log_path.clone())?;
     let scrollback_bytes = snapshot
@@ -478,8 +476,7 @@ fn run_stdio_acp(request: RunRequest, harness: Harness, handshake: bool) -> Resu
     let attach_terminal = Arc::clone(&terminal);
     let count_terminal = Arc::clone(&terminal);
     let (settings_tx, settings_rx) = mpsc::channel();
-    let settings_offered = Arc::new(Mutex::new(Vec::<String>::new()));
-    let offered_after_open = Arc::clone(&settings_offered);
+    let settings_offered = Arc::clone(&acp.offered);
     crate::note!("phase control_hooks");
     let human_input = Arc::new(control::HumanInputState::default());
     control::start_with_term_hooks(
@@ -494,9 +491,18 @@ fn run_stdio_acp(request: RunRequest, harness: Harness, handshake: bool) -> Resu
             }),
             attached_clients: Arc::new(move || count_terminal.attached_client_count()),
             pty_master_fd: None,
-            settings: Some(Arc::new(move |model, effort| {
+            settings: Some(Arc::new(move |settings: control::LiveSettings| {
                 let offered = settings_offered.lock().map_err(|error| error.to_string())?;
-                for (value, category) in [(&model, "model"), (&effort, "thought_level")] {
+                // a new model brings its own levels, so a level sent with it is checked once it is set.
+                let level = settings
+                    .effort
+                    .as_ref()
+                    .filter(|_| settings.model.is_none());
+                for (value, category) in [
+                    (settings.model.as_ref(), "model"),
+                    (level, "thought_level"),
+                    (settings.approval.as_ref(), "mode"),
+                ] {
                     if value.is_some() && !offered.iter().any(|offer| offer == category) {
                         return Err(format!(
                             "this agent does not offer a live {category} setting"
@@ -504,7 +510,7 @@ fn run_stdio_acp(request: RunRequest, harness: Harness, handshake: bool) -> Resu
                     }
                 }
                 settings_tx
-                    .send((model, effort))
+                    .send(settings)
                     .map_err(|_| "the agent runner has stopped".to_string())
             })),
         },
@@ -545,6 +551,7 @@ fn run_stdio_acp(request: RunRequest, harness: Harness, handshake: bool) -> Resu
             let _ = session::clear_startup_prompt(&record.id);
             drop(acp);
             guard.finalize(1)?;
+            prepared.finish(&record, false);
             return Ok(1);
         }
     };
@@ -571,9 +578,6 @@ fn run_stdio_acp(request: RunRequest, harness: Harness, handshake: bool) -> Resu
     )
     .spawn();
 
-    if let Ok(mut offered) = offered_after_open.lock() {
-        *offered = acp.offered_categories();
-    }
     let result = stdio_prompt_loop(
         &mut acp,
         &prompt_rx,
@@ -593,7 +597,9 @@ fn run_stdio_acp(request: RunRequest, harness: Harness, handshake: bool) -> Resu
         }
     };
     drop(acp);
-    guard.finalize(exit_code)?;
+    let finalize_result = guard.finalize(exit_code);
+    prepared.finish(&record, false);
+    finalize_result?;
     Ok(exit_code)
 }
 
@@ -616,28 +622,6 @@ fn embedded_home(session_id: &str) -> Result<PathBuf> {
         .join(session_id);
     std::fs::create_dir_all(&path).with_context(|| format!("create {}", path.display()))?;
     Ok(path)
-}
-
-fn apply_explicit_slug(record: &mut session::SessionRecord, raw: Option<&str>) -> Result<()> {
-    let Some(raw) = raw else { return Ok(()) };
-    let normalized = crate::title::slugify_explicit(raw)
-        .with_context(|| format!("`--slug {raw}` has no usable slug characters"))?;
-    crate::names::validate_explicit_slug(&normalized)?;
-    let canonical = crate::names::register_launch_slug(&normalized, &record.id)?;
-    record.slug = Some(canonical.clone());
-    if record.title.as_deref().is_none_or(str::is_empty) {
-        record.title = Some(canonical.clone());
-    }
-    record.slug_pinned = true;
-    let title = record.title.clone();
-    session::mutate_record(&record.id, |durable| {
-        durable.slug = Some(canonical.clone());
-        if durable.title.as_deref().is_none_or(str::is_empty) {
-            durable.title = title.clone().or_else(|| Some(canonical.clone()));
-        }
-        durable.slug_pinned = true;
-    })?;
-    Ok(())
 }
 
 fn apply_launch_token(record: &mut session::SessionRecord, token: Option<&str>) -> Result<()> {
@@ -887,7 +871,7 @@ impl EmbeddedTerminal {
         self: &Arc<Self>,
         stream: std::os::unix::net::UnixStream,
         history: bool,
-        live: control::TermLiveMode,
+        live: Option<control::TermLiveMode>,
     ) {
         pty::WrapperTerminal::start_attach(&self.lens, stream, history, live);
     }
@@ -1185,15 +1169,21 @@ impl StdioTransport {
         owner: &str,
         command: &[OsString],
         cwd: &Path,
+        prepared: &crate::session_launch::PreparedLaunch,
         env: &[(String, OsString)],
     ) -> Result<Self> {
         let (program, args) = command.split_first().context("ACP command is empty")?;
-        let mut child = Command::new(program)
+        let mut command = Command::new(program);
+        command
             .args(args)
             .current_dir(cwd)
-            .env_remove(crate::activity::AGY_SHELL_HOOK_ENV)
-            .envs(env.iter().map(|(key, value)| (key, value)))
-            .env_remove(crate::process_env::PROCESS_LIFETIME_ENV)
+            .envs(&prepared.account_env)
+            .envs(prepared.defaults.iter().map(|(key, value)| (key, value)));
+        prepared.scrub(|key| {
+            command.env_remove(key);
+        });
+        command.envs(env.iter().map(|(key, value)| (key, value)));
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -1281,6 +1271,8 @@ impl Drop for StdioTransport {
     }
 }
 
+const AGY_ACP_SOURCE: &str = "agy_acp";
+
 struct StdioAcp {
     source: &'static str,
     harness: Harness,
@@ -1290,28 +1282,27 @@ struct StdioAcp {
     current_model: Option<String>,
     current_effort: Option<String>,
     configuration: Value,
+    // the kinds of setting the current model offers, read by the control socket.
+    offered: Arc<Mutex<Vec<String>>>,
 }
 
 impl StdioAcp {
-    fn spawn(
+    fn new(
         harness: Harness,
-        owner: &str,
         command: &[OsString],
-        launch: Vec<OsString>,
-        cwd: &Path,
-        env: &[(String, OsString)],
+        transport: StdioTransport,
         cancel_requested: Arc<AtomicBool>,
-    ) -> Result<Self> {
+    ) -> Self {
         let current_model = command_option(command, "--model");
         let current_effort = command_option(command, "--reasoning-effort");
-        let mut client = AcpClient::new(StdioTransport::spawn(owner, &launch, cwd, env)?);
+        let mut client = AcpClient::new(transport);
         // a Grok launch whose brief is never confirmed submitted must fail loudly with a `prompt_unconfirmed` receipt. Antigravity stays silent on stdout during long prefill and compaction (500K+ tokens can exceed 60s), so `agy` stays unbounded.
         client.prompt_submit_timeout = (harness == Harness::Grok).then_some(ACP_SUBMIT_TIMEOUT);
-        Ok(Self {
+        Self {
             source: if harness == Harness::Grok {
                 "grok_acp"
             } else {
-                "agy_acp"
+                AGY_ACP_SOURCE
             },
             harness,
             client,
@@ -1320,7 +1311,8 @@ impl StdioAcp {
             current_model,
             current_effort,
             configuration: Value::Null,
-        })
+            offered: Arc::default(),
+        }
     }
 
     fn child_pid(&self) -> u32 {
@@ -1391,17 +1383,19 @@ impl StdioAcp {
             .context("ACP session open returned no sessionId")?
             .to_owned();
         self.session_id = Some(id.clone());
-        self.configuration = response["result"]["configOptions"].clone();
+        self.set_configuration(&response);
         if self.harness == Harness::Agy {
-            self.apply_settings(
-                string_option(options, "model").map(str::to_owned),
-                string_option(options, "effort").map(str::to_owned),
-            )?;
+            let chosen = |id| string_option(options, id).map(str::to_owned);
+            self.apply_settings(control::LiveSettings {
+                model: chosen("model"),
+                effort: chosen("effort"),
+                approval: chosen("approval"),
+            })?;
         }
         Ok(id)
     }
 
-    fn prompt(&mut self, prompt: &str, ctx: StdioPromptContext<'_>) -> Result<bool> {
+    fn prompt(&mut self, prompt: &str, ctx: StdioPromptContext<'_>) -> Result<()> {
         self.cancel_requested.store(false, Ordering::Release);
         // the turn is open from the moment the loop takes the prompt: until then the session reads as parked, and mail coming due in that gap would land in the prompt channel that doubles as the permission answer channel.
         start_acp_turn(
@@ -1453,6 +1447,9 @@ impl StdioAcp {
             );
         }
         let (response, cancelled) = outcome?;
+        if self.harness == Harness::Agy {
+            finish_agy_helpers(ctx.sink, Some(&session_id));
+        }
         if self.harness == Harness::Agy
             && let Some(usage) = response.pointer("/result/usage")
         {
@@ -1475,27 +1472,51 @@ impl StdioAcp {
                 Some(ctx.turn_id),
             );
         }
-        Ok(cancelled
-            || response
-                .pointer("/result/stopReason")
-                .and_then(Value::as_str)
-                == Some("cancelled"))
+        if cancelled || response["result"]["stopReason"] == "cancelled" {
+            ctx.sink
+                .emit_turn_end(ctx.turn_id, TurnStatus::Interrupted, self.source);
+        } else if self.harness == Harness::Agy
+            && response.pointer("/result/usage").is_none()
+            && answer.tools.is_empty()
+            && let Some(error) = answer.text.trim().strip_prefix("⚠ ")
+            && error == "NOT_FOUND (code 404): Requested entity was not found."
+        {
+            // agy can send the provider refusal as the entire reply with a successful rpc result.
+            ctx.sink.emit_turn_failed(ctx.turn_id, error, self.source);
+        } else {
+            ctx.sink
+                .emit_turn_end(ctx.turn_id, TurnStatus::Completed, self.source);
+        }
+        Ok(())
     }
 }
 
 impl StdioAcp {
-    fn offered_categories(&self) -> Vec<String> {
-        self.configuration
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|item| item["category"].as_str().map(str::to_owned))
-            .collect()
+    fn set_configuration(&mut self, response: &Value) {
+        self.configuration = response["result"]["configOptions"].clone();
+        if let Ok(mut offered) = self.offered.lock() {
+            *offered = self
+                .configuration
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|item| item["category"].as_str().map(str::to_owned))
+                .collect();
+        }
     }
 
-    fn apply_settings(&mut self, model: Option<String>, effort: Option<String>) -> Result<()> {
+    fn apply_settings(&mut self, settings: control::LiveSettings) -> Result<()> {
         let session_id = self.session_id.clone().context("ACP session is not open")?;
-        for (value, category) in [(model, "model"), (effort, "thought_level")] {
+        // full access is the flag gemini launches with, and its default mode holds nothing back.
+        let mode = settings.approval.map(|approval| match approval.as_str() {
+            "bypass" => "default".to_string(),
+            _ => approval,
+        });
+        for (value, category) in [
+            (settings.model, "model"),
+            (settings.effort, "thought_level"),
+            (mode, "mode"),
+        ] {
             let option = self
                 .configuration
                 .as_array()
@@ -1514,7 +1535,7 @@ impl StdioAcp {
                     None,
                     |_| Ok(None),
                 )?;
-                self.configuration = reply["result"]["configOptions"].clone();
+                self.set_configuration(&reply);
             }
         }
         let current = |category: &str| {
@@ -1528,14 +1549,11 @@ impl StdioAcp {
         Ok(())
     }
 
-    fn woken(&mut self) -> Result<bool> {
+    fn woken(&mut self, sink: &ActivitySink) -> Result<bool> {
         self.client.pump(None)?;
-        while self
-            .client
-            .messages
-            .front()
-            .is_some_and(|message| !opens_wake(message))
-        {
+        while self.client.messages.front().is_some_and(|message| {
+            note_helper(message, sink, self.source, None) || !opens_wake(message)
+        }) {
             self.client.messages.pop_front();
         }
         Ok(!self.client.messages.is_empty())
@@ -1664,6 +1682,61 @@ struct StdioMessageContext<'a> {
 struct AcpToolCall {
     title: String,
     raw_input: String,
+    kind: String,
+}
+
+/// the text an acp call has printed so far. agy opens a command's text with its exit line.
+fn acp_output_text(update: &Value) -> Option<String> {
+    let text = update["content"]
+        .as_array()?
+        .iter()
+        .filter_map(|item| item.pointer("/content/text").and_then(Value::as_str))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = match text.split_once("\nCommand output:\n") {
+        Some((exit, output)) if exit.starts_with("Command ") => output,
+        _ => &text,
+    };
+    Some(text.to_string())
+}
+
+/// agy keeps a helper's answer in its conversation file and never sends it over acp.
+fn finish_agy_helpers(sink: &ActivitySink, native_id: Option<&str>) {
+    if let Some(native_id) = native_id
+        && sink.has_running_helpers()
+    {
+        for (call_id, answer) in crate::activity::agy_helper_reports(native_id) {
+            sink.helper_finished(&call_id, false, Some(&answer));
+        }
+    }
+}
+
+fn from_helper(message: &Value, sink: &ActivitySink) -> bool {
+    message["params"]["sessionId"]
+        .as_str()
+        .is_some_and(|id| sink.is_helper(id))
+}
+
+/// grok runs its helpers over the main agent's connection. records a helper starting or finishing, and claims everything it says in between.
+fn note_helper(message: &Value, sink: &ActivitySink, source: &str, turn_id: Option<&str>) -> bool {
+    let update = &message["params"]["update"];
+    let id = update["child_session_id"].as_str().unwrap_or_default();
+    match update["sessionUpdate"].as_str() {
+        Some("subagent_spawned") => {
+            let name = update["description"].as_str().unwrap_or_default();
+            sink.helper_started(id, name, "", source, turn_id);
+            true
+        }
+        Some("subagent_finished") => {
+            let failed = update["status"] != "completed";
+            sink.helper_finished(id, failed, update["output"].as_str());
+            true
+        }
+        _ => {
+            message.get("method").and_then(Value::as_str) == Some("session/update")
+                && from_helper(message, sink)
+        }
+    }
 }
 
 fn commit_segment(context: &mut StdioMessageContext<'_>) {
@@ -1698,6 +1771,9 @@ fn handle_stdio_update(
             Confidence::Exact,
             Some(context.turn_id),
         );
+        return Ok(None);
+    }
+    if note_helper(message, context.sink, context.source, Some(context.turn_id)) {
         return Ok(None);
     }
     if message.get("method").and_then(Value::as_str) == Some("session/request_permission") {
@@ -1754,6 +1830,11 @@ fn handle_stdio_update(
         } else {
             format!("{title}\n{detail}")
         };
+        let prompt = if from_helper(message, context.sink) {
+            format!("A helper asks: {prompt}")
+        } else {
+            prompt
+        };
         context.sink.emit_with(
             Activity::Question {
                 prompt,
@@ -1805,6 +1886,14 @@ fn handle_stdio_update(
         return Ok(None);
     }
     let update = &message["params"]["update"];
+    if context.source == AGY_ACP_SOURCE
+        && matches!(
+            update["sessionUpdate"].as_str(),
+            Some("agent_thought_chunk" | "tool_call")
+        )
+    {
+        finish_agy_helpers(context.sink, message["params"]["sessionId"].as_str());
+    }
     match update.get("sessionUpdate").and_then(Value::as_str) {
         Some("agent_message_chunk") => {
             context
@@ -1814,6 +1903,7 @@ fn handle_stdio_update(
         Some(kind @ ("tool_call" | "tool_call_update")) => {
             if kind == "tool_call" {
                 commit_segment(context);
+                context.assistant.thinking.clear();
             }
             emit_acp_tool_update(
                 update,
@@ -1823,7 +1913,22 @@ fn handle_stdio_update(
                 &mut context.assistant.tools,
             );
         }
-        Some("agent_thought_chunk") => {}
+        Some("plan") => {
+            if let Some(steps) = crate::activity::plan_steps(update) {
+                context.sink.emit_with(
+                    Activity::Plan { steps },
+                    context.source,
+                    Confidence::Exact,
+                    Some(context.turn_id),
+                );
+            }
+        }
+        Some("agent_thought_chunk") => {
+            if let Some(delta) = update.pointer("/content/text").and_then(Value::as_str) {
+                context.assistant.thinking.push_str(delta);
+                context.sink.thinking(&context.assistant.thinking);
+            }
+        }
         _ => {}
     }
     Ok(None)
@@ -1865,9 +1970,59 @@ fn emit_acp_tool_update(
     else {
         return;
     };
+    // grok restates the whole list in a `plan` update after this call, which may carry only the steps it changed.
+    if update.pointer("/_meta/x.ai~1tool/kind") == Some(&json!("plan")) {
+        return;
+    }
+    // grok announces the helper itself; the call matters only when none started.
+    if update.pointer("/_meta/x.ai~1tool/name") == Some(&json!("spawn_subagent"))
+        && update["status"] != "failed"
+    {
+        return;
+    }
+    // agy answers this call as soon as the helper starts.
+    if update["name"] == "invoke_subagent" {
+        let text = |key: &str| update["rawInput"][key].as_str().unwrap_or_default();
+        sink.helper_started(id, text("Role"), text("Prompt"), source, Some(turn_id));
+        if update["status"] == "failed" {
+            sink.helper_finished(id, true, None);
+        }
+        return;
+    }
+    // a plan gemini wants answered is what the person reads, so it is a message, not a tool row.
+    if update.pointer("/args/ArtifactMetadata/RequestFeedback") == Some(&json!(true))
+        && let Some(plan) = update.pointer("/args/Content").and_then(Value::as_str)
+    {
+        if update["status"] == "completed" {
+            sink.emit_with(
+                Activity::AssistantMessage {
+                    text: plan.trim().to_string(),
+                    model: None,
+                    effort: None,
+                },
+                source,
+                Confidence::Exact,
+                Some(turn_id),
+            );
+        }
+        return;
+    }
     let announced = tool_calls.get(id);
     if announced.is_none() && update["sessionUpdate"] == "tool_call_update" {
         return;
+    }
+    let status = update.get("status").and_then(Value::as_str);
+    let kind = update["kind"]
+        .as_str()
+        .or(announced.map(|call| call.kind.as_str()))
+        .unwrap_or_default()
+        .to_string();
+    // the app opens a file itself, so a read keeps no copy of it.
+    if kind != "read"
+        && status.is_some()
+        && let Some(text) = acp_output_text(update)
+    {
+        sink.tool_output(id, &text, status == Some("in_progress"));
     }
     let title = update
         .get("title")
@@ -1886,18 +2041,34 @@ fn emit_acp_tool_update(
         })
         .or_else(|| announced.map(|call| call.raw_input.clone()))
         .unwrap_or_default();
+    let done = status.is_some_and(|status| matches!(status, "completed" | "failed" | "cancelled"));
+    let failed = status == Some("failed");
+    // grok repeats a running call each time it prints.
+    let unchanged =
+        announced.is_some_and(|call| !done && call.title == title && call.raw_input == raw_input);
     tool_calls.insert(
         id.to_string(),
         AcpToolCall {
             title: title.clone(),
             raw_input: raw_input.clone(),
+            kind,
         },
     );
-    let done = update
-        .get("status")
-        .and_then(Value::as_str)
-        .is_some_and(|status| matches!(status, "completed" | "failed" | "cancelled"));
-    let failed = update.get("status").and_then(Value::as_str) == Some("failed");
+    if unchanged {
+        return;
+    }
+    // agy's list lives only in the call's arguments, which the preview below would cut short.
+    if let Some(steps) = crate::activity::plan_tool_steps(&title, &raw_input) {
+        if update["sessionUpdate"] == "tool_call" {
+            sink.emit_with(
+                Activity::Plan { steps },
+                source,
+                Confidence::Exact,
+                Some(turn_id),
+            );
+        }
+        return;
+    }
     sink.emit_with(
         Activity::ToolCall {
             call_id: Some(id.to_string()),
@@ -1916,33 +2087,22 @@ fn emit_acp_tool_update(
             } else {
                 ToolResult::Ok { exit_code: None }
             }),
+            description: crate::activity::call_description_in(&raw_input),
         },
         source,
         Confidence::Exact,
         Some(turn_id),
     );
-    if let Some(content) = update.get("content").and_then(Value::as_array) {
-        for item in content {
-            if item.get("type").and_then(Value::as_str) != Some("diff") {
-                continue;
-            }
-            let Some(path) = item.get("path").and_then(Value::as_str) else {
-                continue;
-            };
-            sink.emit_with(
-                Activity::FileChange {
-                    path: path.to_string(),
-                    change: FileChangeKind::Modified,
-                    diff: item.get("diff").and_then(Value::as_str).map(str::to_string),
-                    additions: None,
-                    deletions: None,
-                    tool_call_id: Some(id.to_string()),
-                    session_id: None,
-                },
-                source,
-                Confidence::Exact,
-                Some(turn_id),
-            );
+    // grok repeats an edit's diff when the call opens and when it completes.
+    if done
+        && !failed
+        && let Some(content) = update.get("content").and_then(Value::as_array)
+    {
+        for change in content
+            .iter()
+            .filter_map(|item| crate::activity::acp_file_change(item, Some(id.to_string()), None))
+        {
+            sink.emit_with(change, source, Confidence::Exact, Some(turn_id));
         }
     }
 }
@@ -1970,7 +2130,7 @@ fn start_acp_turn(
 fn stdio_prompt_loop(
     acp: &mut StdioAcp,
     prompts: &Receiver<String>,
-    settings: &Receiver<(Option<String>, Option<String>)>,
+    settings: &Receiver<control::LiveSettings>,
     record: &session::SessionRecord,
     state_machine: &StateMachine,
     sink: &ActivitySink,
@@ -1987,8 +2147,8 @@ fn stdio_prompt_loop(
             );
             return Ok(143);
         }
-        while let Ok((model, effort)) = settings.try_recv() {
-            if let Err(error) = acp.apply_settings(model, effort) {
+        while let Ok(settings) = settings.try_recv() {
+            if let Err(error) = acp.apply_settings(settings) {
                 terminal.write_text(&format!("\n\nCould not change settings: {error:#}\n\n❯ "));
             }
         }
@@ -2012,16 +2172,7 @@ fn stdio_prompt_loop(
                     },
                 );
                 match outcome {
-                    Ok(cancelled) => {
-                        sink.emit_turn_end(
-                            &turn_id,
-                            if cancelled {
-                                TurnStatus::Interrupted
-                            } else {
-                                TurnStatus::Completed
-                            },
-                            acp.source,
-                        );
+                    Ok(()) => {
                         terminal.write_text("\n\n❯ ");
                         crate::state::persist_state_to_record(record, &state_machine.snapshot());
                         session::clear_startup_prompt(&record.id)?;
@@ -2080,7 +2231,7 @@ fn stdio_prompt_loop(
                 if acp.client.transport.exited()? {
                     return acp.client.transport.exit_code();
                 }
-                if acp.woken()? {
+                if acp.woken(sink)? {
                     turn_number += 1;
                     let turn_id = format!(
                         "{}-{}-{attempt_ms}-{turn_number}",
@@ -2163,6 +2314,7 @@ fn opens_wake(message: &Value) -> bool {
 }
 
 struct AcpTurn {
+    thinking: String,
     tools: HashMap<String, AcpToolCall>,
     path: PathBuf,
     text: String,
@@ -2176,6 +2328,7 @@ impl AcpTurn {
             path,
             text: String::new(),
             published: 0,
+            thinking: String::new(),
             tools: HashMap::new(),
         }
     }
@@ -3112,6 +3265,44 @@ mod tests {
     }
 
     #[test]
+    fn a_grok_helper_is_one_call_and_keeps_its_own_work_to_itself() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let log = directory.path().join("s.events.jsonl");
+        let sink = ActivitySink::new(EventLog::create(log.clone()).expect("event log"));
+        let send = |method: &str, session: &str, update: Value| {
+            let message =
+                json!({"method": method, "params": {"sessionId": session, "update": update}});
+            note_helper(&message, &sink, "grok_acp", Some("turn-1"))
+        };
+        let note = "_x.ai/session_notification";
+        let call = json!({"sessionUpdate": "tool_call", "toolCallId": "c", "title": "read"});
+        assert!(send(
+            note,
+            "main",
+            json!({
+                "sessionUpdate": "subagent_spawned", "child_session_id": "child", "description": "Count lines"
+            })
+        ));
+        assert!(!send("session/update", "main", call.clone()));
+        assert!(send("session/update", "child", call.clone()));
+        assert!(send(
+            note,
+            "main",
+            json!({
+                "sessionUpdate": "subagent_finished", "child_session_id": "child", "status": "completed", "output": "2 lines"
+            })
+        ));
+        assert!(send("session/update", "child", call));
+        let rows = std::fs::read_to_string(&log).expect("log");
+        assert_eq!(rows.matches("Count lines").count(), 2, "{rows}");
+        assert!(!rows.contains("\"read\""), "{rows}");
+        let answer = crate::activity::tool_output::read(&log, "child", None, Duration::ZERO)
+            .expect("read answer")
+            .expect("answer");
+        assert_eq!(answer.output.text, "2 lines");
+    }
+
+    #[test]
     fn embedded_providers_normalize_activity_and_preserve_authorized_prompts() {
         {
             let mut client = submit_client(
@@ -3473,7 +3664,7 @@ mod tests {
             terminal.resize(80, 24);
             terminal.resize(0, 0);
             let (mut client, server) = std::os::unix::net::UnixStream::pair().expect("attach pair");
-            terminal.start_attach(server, false, control::TermLiveMode::Screen);
+            terminal.start_attach(server, false, Some(control::TermLiveMode::Screen));
             let mut prelude = vec![0; control::TERM_ATTACH_MAGIC.len()];
             client.read_exact(&mut prelude).expect("attach prelude");
             assert_eq!(prelude, control::TERM_ATTACH_MAGIC);

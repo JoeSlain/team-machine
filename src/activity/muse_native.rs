@@ -109,13 +109,13 @@ impl MuseNativeState {
     }
 }
 
-/// the subscription quota refusal the Meta API writes into a record's `reason` (`API error 429 [...] Subscription quota exhausted. Your usage window resets at <time>. (rate_limit_error)`). the usage probe spends a subscription turn, so this banner is the freshest capacity fact: the transport records it against the launch account so routing skips it until the reset.
+/// the subscription quota refusal the Meta API writes into a record's `reason` (`API error 429 [...] Subscription quota exhausted. Your usage window resets at <time>. (rate_limit_error)`). the usage probe spends a subscription turn, so this banner is the freshest capacity fact: the transport records it against the launch account so routing skips it until the reset. a login whose plan lacks the model is refused in the same field.
 pub(crate) fn quota_refusal_reason(record: &Json) -> Option<&str> {
     fn find(value: &Json) -> Option<&str> {
         match value {
             Json::Object(map) => {
                 if let Some(Json::String(reason)) = map.get("reason")
-                    && is_subscription_quota_reason(reason)
+                    && is_account_refusal_reason(reason)
                 {
                     return Some(reason);
                 }
@@ -128,9 +128,10 @@ pub(crate) fn quota_refusal_reason(record: &Json) -> Option<&str> {
     find(record)
 }
 
-fn is_subscription_quota_reason(reason: &str) -> bool {
+fn is_account_refusal_reason(reason: &str) -> bool {
     let lower = reason.to_ascii_lowercase();
-    lower.contains("subscription quota")
+    crate::harness_filter::is_account_model_refusal(reason)
+        || lower.contains("subscription quota")
         || lower.contains("quota exhausted")
         || (lower.contains("usage window resets") && lower.contains("rate_limit"))
 }
@@ -295,6 +296,7 @@ fn process_run_event(state: &mut MuseNativeState, payload: &Json) -> Vec<MuseEmi
                         args_preview: args_preview(args),
                         status: ToolStatus::Running,
                         result: None,
+                        description: super::call_description_in(args),
                     },
                     turn_id: Some(turn_id.clone()),
                 });
@@ -323,6 +325,7 @@ fn process_run_event(state: &mut MuseNativeState, payload: &Json) -> Vec<MuseEmi
                         args_preview: String::new(),
                         status: ToolStatus::Done,
                         result: Some(ToolResult::Ok { exit_code: None }),
+                        description: None,
                     },
                     turn_id: Some(turn_id.clone()),
                 });
@@ -413,7 +416,7 @@ fn process_run_event(state: &mut MuseNativeState, payload: &Json) -> Vec<MuseEmi
                     .map(str::to_string);
                 if let Some(message) = error
                     .as_ref()
-                    .filter(|reason| is_subscription_quota_reason(reason))
+                    .filter(|reason| is_account_refusal_reason(reason))
                 {
                     out.push(MuseEmit::Activity {
                         activity: Activity::AccountQuotaRefusal {
@@ -645,6 +648,10 @@ mod tests {
             }}}}
         }))
         .is_some());
+            assert!(quota_refusal_reason(&json!({"payload": {"event": {
+                "reason": "model `muse-spark-1.3-contributor` does not exist or you lack access [request_id=10b81aa7]. Run `/model` to pick an available model."
+            }}}))
+            .is_some());
         }
     }
 

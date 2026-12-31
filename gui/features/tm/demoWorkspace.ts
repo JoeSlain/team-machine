@@ -61,14 +61,14 @@ export function demoAccounts(now: number, showcase = false): ApiAccountProvider[
           provider: 'claude', account: 'work', status: 'active', signed_in: true,
           primary_used_percent: 62, secondary_used_percent: 38,
           available_primary_percent: 38, available_secondary_percent: 62,
-          primary_reset_at_ms: now + 2 * HOUR + 10 * MINUTE, secondary_reset_at_ms: now + 3 * 24 * HOUR,
+          primary_reset_at_ms: now + 2 * HOUR + 10 * MINUTE, secondary_reset_at_ms: now + 3 * 24 * HOUR, secondary_window_ms: 7 * 86_400_000,
           last_checked_ms: checked, last_success_ms: checked,
         },
         {
           provider: 'claude', account: 'personal', status: 'low', signed_in: true,
           primary_used_percent: 91, secondary_used_percent: 74,
           available_primary_percent: 9, available_secondary_percent: 26,
-          primary_reset_at_ms: now + 47 * MINUTE, secondary_reset_at_ms: now + 5 * 24 * HOUR,
+          primary_reset_at_ms: now + 47 * MINUTE, secondary_reset_at_ms: now + 5 * 24 * HOUR, secondary_window_ms: 7 * 86_400_000,
           last_checked_ms: checked, last_success_ms: checked,
         },
         ...(showcase
@@ -76,7 +76,7 @@ export function demoAccounts(now: number, showcase = false): ApiAccountProvider[
               provider: 'claude', account: 'studio', status: 'active' as const, signed_in: true,
               primary_used_percent: 28, secondary_used_percent: 19,
               available_primary_percent: 72, available_secondary_percent: 81,
-              primary_reset_at_ms: now + 3 * HOUR + 35 * MINUTE, secondary_reset_at_ms: now + 4 * 24 * HOUR,
+              primary_reset_at_ms: now + 3 * HOUR + 35 * MINUTE, secondary_reset_at_ms: now + 4 * 24 * HOUR, secondary_window_ms: 7 * 86_400_000,
               last_checked_ms: checked, last_success_ms: checked,
             }]
           : []),
@@ -91,7 +91,8 @@ export function demoAccounts(now: number, showcase = false): ApiAccountProvider[
           provider: 'codex', account: 'team', status: 'active', signed_in: true,
           primary_used_percent: 23, secondary_used_percent: 11,
           available_primary_percent: 77, available_secondary_percent: 89,
-          primary_reset_at_ms: now + 4 * HOUR, secondary_reset_at_ms: now + 6 * 24 * HOUR,
+          primary_reset_at_ms: now + 4 * HOUR, secondary_reset_at_ms: now + 6 * 24 * HOUR, secondary_window_ms: 7 * 86_400_000,
+          available_usage_resets: 2, usage_reset_expires_at_ms: now + 9 * 24 * HOUR,
           last_checked_ms: checked, last_success_ms: checked,
         },
         ...(showcase
@@ -99,7 +100,7 @@ export function demoAccounts(now: number, showcase = false): ApiAccountProvider[
               provider: 'codex', account: 'pro', status: 'active' as const, signed_in: true,
               primary_used_percent: 44, secondary_used_percent: 32,
               available_primary_percent: 56, available_secondary_percent: 68,
-              primary_reset_at_ms: now + 3 * HOUR + 12 * MINUTE, secondary_reset_at_ms: now + 5 * 24 * HOUR,
+              primary_reset_at_ms: now + 3 * HOUR + 12 * MINUTE, secondary_reset_at_ms: now + 5 * 24 * HOUR, secondary_window_ms: 7 * 86_400_000,
               last_checked_ms: checked, last_success_ms: checked,
             }]
           : []),
@@ -118,21 +119,21 @@ export function demoAccounts(now: number, showcase = false): ApiAccountProvider[
           provider: 'agy', account: 'neon', status: 'active', signed_in: true,
           primary_used_percent: 34, secondary_used_percent: 24,
           available_primary_percent: 66, available_secondary_percent: 76,
-          primary_reset_at_ms: now + 3 * HOUR + 50 * MINUTE, secondary_reset_at_ms: now + 4 * 24 * HOUR,
+          primary_reset_at_ms: now + 3 * HOUR + 50 * MINUTE, secondary_reset_at_ms: now + 4 * 24 * HOUR, secondary_window_ms: 7 * 86_400_000,
           last_checked_ms: checked, last_success_ms: checked,
         },
         {
           provider: 'agy', account: 'flash', status: 'active', signed_in: true,
           primary_used_percent: 18, secondary_used_percent: 9,
           available_primary_percent: 82, available_secondary_percent: 91,
-          primary_reset_at_ms: now + 4 * HOUR + 15 * MINUTE, secondary_reset_at_ms: now + 6 * 24 * HOUR,
+          primary_reset_at_ms: now + 4 * HOUR + 15 * MINUTE, secondary_reset_at_ms: now + 6 * 24 * HOUR, secondary_window_ms: 7 * 86_400_000,
           last_checked_ms: checked, last_success_ms: checked,
         },
         {
           provider: 'agy', account: 'research', status: 'active', signed_in: true,
           primary_used_percent: 52, secondary_used_percent: 41,
           available_primary_percent: 48, available_secondary_percent: 59,
-          primary_reset_at_ms: now + 1 * HOUR + 40 * MINUTE, secondary_reset_at_ms: now + 2 * 24 * HOUR,
+          primary_reset_at_ms: now + 1 * HOUR + 40 * MINUTE, secondary_reset_at_ms: now + 2 * 24 * HOUR, secondary_window_ms: 7 * 86_400_000,
           last_checked_ms: checked, last_success_ms: checked,
         },
       ],
@@ -146,7 +147,7 @@ export function demoAccounts(now: number, showcase = false): ApiAccountProvider[
           provider: 'grok', account: 'build', status: 'active', signed_in: true,
           primary_used_percent: 16, secondary_used_percent: 12,
           available_primary_percent: 84, available_secondary_percent: 88,
-          primary_reset_at_ms: now + 4 * HOUR + 25 * MINUTE, secondary_reset_at_ms: now + 5 * 24 * HOUR,
+          primary_reset_at_ms: now + 4 * HOUR + 25 * MINUTE, secondary_reset_at_ms: now + 5 * 24 * HOUR, secondary_window_ms: 7 * 86_400_000,
           last_checked_ms: checked, last_success_ms: checked,
         },
       ],
@@ -174,12 +175,15 @@ export type DemoChat = {
   status: DemoChatStatus
   headline: string
   parent?: string
+  speed?: 'fast' | 'ultrafast'
+  // the standing agent it runs
+  agent?: string
 }
 
 const chat = (
   slug: string, project: DemoProjectId, machine: DemoChat['machine'], harness: number,
-  ago: number, status: DemoChatStatus, headline: string, parent?: string,
-): DemoChat => ({ slug, project, machine, harness, ago, status, headline, parent })
+  ago: number, status: DemoChatStatus, headline: string, parent?: string, speed?: DemoChat['speed'],
+): DemoChat => ({ slug, project, machine, harness, ago, status, headline, parent, speed })
 
 const WORDS: Record<string, string> = {
   ios: 'iOS', pdf: 'PDF', sqlite: 'SQLite', grpc: 'gRPC', e2e: 'e2e', ci: 'CI', maplibre: 'MapLibre', sighup: 'SIGHUP',
@@ -200,8 +204,8 @@ export const DEMO_CHATS: DemoChat[] = [
   chat('worker-reconnect-backoff', 'relay', 'linux', 1, 1, 'waiting', 'Wants to rerun the queue tests'),
   chat('sync-conflict-resolution', 'field-notes', 'studio', 0, 3, 'waiting', 'Needs a call on merging edits'),
   chat('offline-tile-cache', 'atlas', 'studio', 3, 2, 'working', 'Splitting cache work across two helpers'),
-  chat('cache-eviction-policy', 'atlas', 'linux', 1, 4, 'idle', 'LRU by byte size is in', 'offline-tile-cache'),
-  chat('measure-cache-hit-rate', 'atlas', 'studio', 4, 9, 'review', 'Hit rate 71% to 93% on the replay', 'offline-tile-cache'),
+  chat('cache-eviction-policy', 'atlas', 'linux', 1, 4, 'idle', 'LRU by byte size is in', 'offline-tile-cache', 'ultrafast'),
+  chat('measure-cache-hit-rate', 'atlas', 'studio', 4, 9, 'review', 'Hit rate 71% to 93% on the replay', 'offline-tile-cache', 'fast'),
   chat('broker-failover-drill', 'relay', 'linux', 0, 30, 'review', 'Failover took 4.2s, no lost jobs'),
   chat('markdown-tables', 'field-notes', 'mbp', 2, 15, 'idle', 'Tables render and round-trip'),
   chat('vector-label-collisions', 'atlas', 'studio', 0, 7, 'review', 'Labels no longer overlap at street level'),
@@ -239,6 +243,13 @@ export const DEMO_CHATS: DemoChat[] = [
   chat('queue-depth-alerts', 'relay', 'studio', 4, 2880, 'idle', 'Alerts fire above 2k queued'),
   chat('voice-notes', 'field-notes', 'studio', 3, 2600, 'idle', 'Recording and transcript in one note'),
   chat('tenant-billing-export', 'relay', 'studio', 1, 2100, 'idle', 'Monthly CSV per tenant'),
+  { ...chat('release-captain', 'atlas', 'studio', 0, 6, 'working', 'Building Atlas 2.4'), agent: 'global:release-captain' },
+  chat('ios-release-build', 'atlas', 'studio', 1, 5, 'working', 'Archiving the 2.4 build', 'release-captain'),
+  chat('store-screenshots', 'atlas', 'mbp', 2, 18, 'idle', 'Six new screenshots at every size', 'release-captain'),
+  { ...chat('support-triage', 'field-notes', 'linux', 0, 11, 'idle', '4 new tickets sorted'), agent: 'global:support-triage' },
+  chat('refund-bug', 'field-notes', 'linux', 1, 10, 'waiting', 'Wants to rerun the billing tests', 'support-triage'),
+  chat('login-loop-report', 'field-notes', 'mbp', 0, 40, 'idle', 'Reproduced on Safari only', 'support-triage'),
+  { ...chat('night-watch', 'relay', 'linux', 3, 600, 'closed', 'Nothing broke overnight'), agent: 'global:night-watch' },
 ]
 
 export const DEMO_QUESTION = {

@@ -57,6 +57,14 @@ struct SetupInput {
     lock: String,
 }
 
+impl SetupInput {
+    fn matches_checkout(&self, path: &Path) -> Result<bool> {
+        // perf: reject a changed head before walking every lockfile. on a match,
+        // setup_input still verifies head after the walk.
+        Ok(git_path(path, &["rev-parse", "HEAD"])? == self.head && setup_input(path)? == *self)
+    }
+}
+
 fn setup_input(path: &Path) -> Result<SetupInput> {
     use std::os::unix::ffi::OsStrExt;
     let patterns: Vec<_> = crate::worktree_hydrate::LOCKFILE_NAMES
@@ -81,10 +89,6 @@ fn setup_input(path: &Path) -> Result<SetupInput> {
     let mut hash = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
     for name in paths {
         let relative = Path::new(std::ffi::OsStr::from_bytes(name));
-        let parent = relative.parent().unwrap_or(Path::new(""));
-        if !parent.as_os_str().is_empty() && !path.join(parent).join("node_modules").is_dir() {
-            continue;
-        }
         hash.update(&(name.len() as u64).to_be_bytes());
         hash.update(name);
         let file = path.join(relative);
@@ -359,6 +363,11 @@ pub struct CreateWorktree {
     /// exact directory name under the root instead of `<project>-<slug>`, so recovery can recreate a tree
     /// named under an earlier project name.
     pub directory: Option<String>,
+    /// check out `branch` while another registration still holds it: recovery moving off a tree whose
+    /// directory is unreachable keeps that registration for the volume's return.
+    pub force: bool,
+    /// a person asked for this tree, so their launch floors apply instead of the machine's.
+    pub person: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -426,7 +435,7 @@ pub(crate) struct WorktreeSourcePlan {
 }
 
 impl WorktreeSourcePlan {
-    fn active_source(self) -> Result<ManagedWorktree> {
+    pub(crate) fn active_source(self) -> Result<ManagedWorktree> {
         match self.kind {
             ReconcileKind::Current => Ok(self.source),
             ReconcileKind::Patched(drifted) => {
@@ -744,6 +753,7 @@ impl GitOperations {
         };
         Self::authorize_adoption(&source, verify_owner(&source)?)?;
         crate::worktree_lifecycle::ensure_adoption_cleanup_supported(&source)?;
+        let _attachments = self.lock_attachments(path)?;
         let _lock = self.lock()?;
         let mut managed = self.existing_worktree_source(path)?;
         let owner = Self::authorize_adoption(&managed, verify_owner(&managed)?)?;
@@ -1058,9 +1068,19 @@ impl GitOperations {
         let Some(recorded) = self.find_managed_by_path(path)? else {
             return Ok(None);
         };
+        self.selected_source_plan(path, recorded).map(Some)
+    }
+
+    pub(crate) fn selected_source_plan(
+        &self,
+        path: &Path,
+        recorded: ManagedWorktree,
+    ) -> Result<WorktreeSourcePlan> {
         let (canonical, git_dir) = self.live_source_facts(path)?;
+        if canonical_existing(Path::new(&recorded.canonical_path))? != canonical {
+            bail!("managed worktree path changed during verification");
+        }
         self.source_plan(&canonical, &git_dir, Some(recorded))
-            .map(Some)
     }
 
     fn reconcile_source_plan(
@@ -1353,26 +1373,18 @@ impl GitOperations {
         self.inspect_operation(&receipt.operation_id)
     }
 
+    fn setup_worktree(&self, tree: &Path) -> Result<ManagedWorktree> {
+        // a live tree reusing a retired path has no registration of its own.
+        self.managed_source_plan(tree)?
+            .filter(|plan| !plan.receipt_retired)
+            .ok_or_else(|| anyhow::anyhow!("not a managed worktree: {}", tree.display()))?
+            .active_source()
+    }
+
     /// observe only an exact, currently registered managed root: no setup, repair, ledger creation or
     /// lock-file writes.
     pub fn worktree_setup_status(&self, tree: &Path) -> Result<WorktreeSetupStatus> {
-        let plan = self
-            .managed_source_plan(tree)?
-            .ok_or_else(|| anyhow::anyhow!("not a managed worktree: {}", tree.display()))?;
-        // a retired receipt never governs a live tree: the live root is a new incarnation at a reused path,
-        // so it is not managed either. otherwise the fresh incarnation synthesizes an id no record carries and
-        // the lookup below reports a missing record.
-        if plan.receipt_retired {
-            anyhow::bail!("not a managed worktree: {}", tree.display());
-        }
-        let managed = plan.active_source()?;
-        if managed.lifecycle != ManagedLifecycle::Active {
-            bail!(
-                "managed worktree {} is {:?}, not active",
-                managed.managed_worktree_id,
-                managed.lifecycle
-            );
-        }
+        let managed = self.setup_worktree(tree)?;
         let id = &managed.managed_worktree_id;
         let lock_path = self.setup_lock_path(id);
         let before = fs::read(&lock_path).ok();
@@ -1397,6 +1409,7 @@ impl GitOperations {
                 && progress.git_dir == managed.git_dir
         });
         let full_setup_ready = managed.pending_setup.is_none();
+        let matches = |input: &SetupInput| input.matches_checkout(tree).unwrap_or(false);
         let root_commands_ready = progress.as_ref().is_some_and(|progress| match lock {
             SetupLockState::Held { pid: Some(pid) } => {
                 pid == progress.owner_pid
@@ -1410,16 +1423,12 @@ impl GitOperations {
                         progress.phase,
                         SetupPhase::Remaining | SetupPhase::InstallCache | SetupPhase::Complete
                     )
-                    && progress.input.as_ref().is_some_and(|input| {
-                        setup_input(tree).is_ok_and(|current| current == *input)
-                    })
+                    && progress.input.as_ref().is_some_and(matches)
             }
             SetupLockState::Free => {
                 full_setup_ready
                     && progress.phase == SetupPhase::Complete
-                    && progress.input.as_ref().is_none_or(|input| {
-                        setup_input(tree).is_ok_and(|current| current == *input)
-                    })
+                    && progress.input.as_ref().is_none_or(matches)
             }
             _ => false,
         });
@@ -1526,7 +1535,7 @@ impl GitOperations {
                 let Some(input) = progress.input else {
                     return Ok(managed);
                 };
-                if setup_input(path)? == input {
+                if input.matches_checkout(path)? {
                     return Ok(managed);
                 }
                 progress
@@ -1595,23 +1604,26 @@ impl GitOperations {
             for _attempt in 0..2 {
                 publish_phase(SetupPhase::Roots, None)?;
                 let input = setup_input(&path)?;
-                // finish declared roots, then install, before independent trees: even a root directory clone can take
-                // minutes on a busy volume.
-                if setup.hydrate_remaining {
-                    eprintln!(
-                        "worktree: hydrating dependency roots for {}",
-                        path.display()
-                    );
-                    let hydrated = hydrate_ignored(
-                        &self.primary_checkout(),
-                        &path,
-                        crate::worktree_hydrate::HydrationPhase::Roots,
-                    )?;
+                // perf: each setup_input walks the checkout. recheck only after real work
+                // and again under the repository lock before publishing completion.
+                let mut hydrate = |phase, label: &str| -> Result<bool> {
+                    if !setup.hydrate_remaining {
+                        return Ok(true);
+                    }
+                    eprintln!("worktree: hydrating {label} for {}", path.display());
+                    let hydrated = hydrate_ignored(&self.primary_checkout(), &path, phase)?;
                     warnings.extend(hydrated.warnings);
                     cache_misses.extend(hydrated.cache_misses);
-                }
-                if setup_input(&path)? != input {
-                    eprintln!("worktree: checkout changed during hydration; preparing it again");
+                    if setup_input(&path)? != input {
+                        eprintln!(
+                            "worktree: checkout changed during hydration; preparing it again"
+                        );
+                        return Ok(false);
+                    }
+                    Ok(true)
+                };
+                use crate::worktree_hydrate::HydrationPhase;
+                if !hydrate(HydrationPhase::Roots, "dependency roots")? {
                     continue;
                 }
                 {
@@ -1628,19 +1640,11 @@ impl GitOperations {
                     outcome?;
                 }
                 publish_phase(SetupPhase::Remaining, Some(&input))?;
-                if setup.hydrate_remaining {
-                    eprintln!("worktree: hydrating remaining paths for {}", path.display());
-                    let hydrated = hydrate_ignored(
-                        &self.primary_checkout(),
-                        &path,
-                        crate::worktree_hydrate::HydrationPhase::Remaining,
-                    )?;
-                    warnings.extend(hydrated.warnings);
-                    cache_misses.extend(hydrated.cache_misses);
-                }
-                if setup_input(&path)? != input {
-                    eprintln!("worktree: checkout changed during hydration; preparing it again");
+                if !hydrate(HydrationPhase::Remaining, "remaining paths")? {
                     continue;
+                }
+                if cache_misses.is_empty() {
+                    return Ok((warnings, input));
                 }
                 cache_misses.sort();
                 cache_misses.dedup();
@@ -1792,7 +1796,7 @@ impl GitOperations {
         }
         // estimate without the repository lock: if the base moves, only a disk estimate for the new base may
         // authorize that checkout.
-        let guard = crate::windows::WorktreeDiskGuard::resolve(&jail)?;
+        let guard = crate::windows::WorktreeDiskGuard::resolve_for(&jail, request.person)?;
         #[cfg(target_os = "macos")]
         let volume_checkout = if let Some(mount) = jail
             .ancestors()
@@ -1928,26 +1932,15 @@ impl GitOperations {
             git_budget().as_secs()
         );
         let git_timeout = git_budget();
-        let add_args: Vec<&str> = if request.detach {
-            vec![
-                "worktree",
-                "add",
-                "--no-checkout",
-                "--detach",
-                "-q",
-                &path_str,
-                &base_oid,
-            ]
+        let mut add_args = vec!["worktree", "add", "--no-checkout", "-q"];
+        if request.force {
+            add_args.push("--force");
+        }
+        if request.detach {
+            add_args.extend(["--detach", &path_str, &base_oid]);
         } else {
-            vec![
-                "worktree",
-                "add",
-                "--no-checkout",
-                "-q",
-                &path_str,
-                &request.branch,
-            ]
-        };
+            add_args.extend([path_str.as_str(), &request.branch]);
+        }
         // claim the branch and directory atomically so failed-add cleanup only removes what this operation
         // created: a caller racing past the absent checks fails its claims instead of being deleted.
         let mut owns_branch = false;
@@ -2864,8 +2857,17 @@ impl GitOperations {
     }
 
     fn jail_for_managed(&self, managed: &ManagedWorktree) -> Result<PathBuf> {
-        match managed.managed_root.as_deref() {
-            Some(root) => crate::worktree_lifecycle::validate_managed_root(Path::new(root)),
+        if let Some(root) = managed.managed_root.as_deref() {
+            return crate::worktree_lifecycle::validate_managed_root(Path::new(root));
+        }
+        // a tree follows the root it was created under: a stalled volume's fallback root
+        // stays its jail after the volume answers again and the policy root moves back.
+        let path = Path::new(&managed.canonical_path);
+        match crate::worktree_lifecycle::configured_worktree_roots()?
+            .into_iter()
+            .find(|root| path != root && path.starts_with(root))
+        {
+            Some(root) => crate::worktree_lifecycle::validate_managed_root(&root),
             None => self.worktree_jail(),
         }
     }
@@ -2900,6 +2902,17 @@ impl GitOperations {
         worktree_id: &str,
     ) -> Result<Option<crate::disk_cache::MaintenanceLock>> {
         crate::disk_cache::MaintenanceLock::try_acquire(&self.setup_lock_path(worktree_id))
+    }
+
+    pub(crate) fn attachment_lock_path(&self, path: &Path) -> Result<PathBuf> {
+        let key = digest(canonical_existing(path)?.as_os_str().as_encoded_bytes());
+        Ok(self.store.join("locks").join(format!("holders-{key}.lock")))
+    }
+
+    // take this before the ledger lock. the execution adapter can spend minutes on another host.
+    #[track_caller]
+    pub(crate) fn lock_attachments(&self, path: &Path) -> Result<RepoLock> {
+        RepoLock::acquire(&self.attachment_lock_path(path)?)
     }
 
     fn setup_lock_path(&self, worktree_id: &str) -> PathBuf {
@@ -3293,7 +3306,7 @@ fn hydrate_ignored(
 
 /// who has the lock file open: flock on macOS reports no holder pid, so the openers are the evidence.
 fn describe_lock_holders(path: &Path) -> String {
-    let mut command = Command::new("lsof");
+    let mut command = tm_machine::program::command("lsof");
     command
         .args(["-nP", "-F", "p", "--"])
         .arg(path)
@@ -3376,7 +3389,7 @@ fn process_command_lines(pids: &[u32]) -> Vec<(u32, String)> {
         .map(|pid| pid.to_string())
         .collect::<Vec<_>>()
         .join(",");
-    let mut command = Command::new("ps");
+    let mut command = tm_machine::program::command("ps");
     command
         .args(["-p", &listed, "-o", "pid=,args="])
         .current_dir("/")
@@ -3901,10 +3914,10 @@ pub(crate) fn run_git_with_stdin(
 ) -> Result<Output> {
     // every call here names its target with -C: strip the invoker's repo routing (GIT_DIR/GIT_WORK_TREE/...)
     // so a stale export cannot move the read onto another repo or fail it as bare.
-    let mut child = tm_machine::git::command("git");
-    if let Some(tools) = crate::headless_cli::path_with_login_tools() {
-        child.env("PATH", tools);
-    }
+    let mut child = tm_machine::git::command_with_path(
+        "git".as_ref(),
+        crate::headless_cli::path_with_login_tools(),
+    );
     // reads through here (the release sweep's `status` in every tree included) must never take index.lock:
     // a plain status rewrites the index and fails a concurrent rebase's picks. the flag precedes the
     // subcommand; the env covers git children. required locks (commit, add, merge) are unaffected.
@@ -4399,24 +4412,7 @@ pub fn list_managed_for_repo(repo_root: &Path) -> Result<Vec<ManagedWorktree>> {
 }
 
 fn managed_ledger_dir(repo_root: &Path) -> Result<PathBuf> {
-    // placement reads this ledger for every project per request window, so the common-dir lookup is
-    // bounded: a timeout degrades to no managed rows at the caller instead of hanging placement.
-    let output = crate::git::git_output(
-        repo_root,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )?;
-    if !output.status.success() {
-        bail!(
-            "git rev-parse --git-common-dir failed in {}: {}",
-            repo_root.display(),
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
-    }
-    let common_dir = String::from_utf8(output.stdout)?.trim().to_string();
-    if common_dir.is_empty() {
-        bail!("git rev-parse --git-common-dir returned an empty value");
-    }
-    Ok(Path::new(&common_dir).join("team-machine/git-operations/worktrees"))
+    Ok(crate::git::common_dir(repo_root)?.join("team-machine/git-operations/worktrees"))
 }
 
 /// a projection's view of the ledger lives this long without a re-read when the ledger directory has
@@ -4751,10 +4747,10 @@ fn git_success(path: &Path, args: &[&str]) -> Result<bool> {
 }
 
 fn git_output(path: &Path, args: &[&str], index: Option<&Path>) -> Result<Output> {
-    let mut command = tm_machine::git::command("git");
-    if let Some(tools) = crate::headless_cli::path_with_login_tools() {
-        command.env("PATH", tools);
-    }
+    let mut command = tm_machine::git::command_with_path(
+        "git".as_ref(),
+        crate::headless_cli::path_with_login_tools(),
+    );
     command.arg("-C").arg(path).args(args);
     if let Some(index) = index {
         command.env("GIT_INDEX_FILE", index);

@@ -1,8 +1,9 @@
-import { One, style, systemColor, useHeaderHeight, useSafeAreaInsets, useWindowSize, type ScrollEvent, type SFSymbolName, type Value, type VirtualListHandle, type VirtualListMotion } from 'one'
+import { One, style, systemColor, useSafeAreaInsets, useWindowSize, type SFSymbolName, type Value, type VirtualListHandle, type VirtualListMotion } from 'one'
+import { usePageBarInset } from '~/interface/platform/pageBar'
 import * as UI from 'one/ui'
 import { iOS } from 'one/ios'
 import { Values } from 'one/values'
-import { memo, startTransition, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ComponentType, type ReactNode } from 'react'
 import { downloadOrShareItem } from '~/features/share/shareDownload'
 import { useHoldFeedSession } from '~/features/tm/feed/focus'
 import { useFeedCleared } from '~/features/tm/feed/cleared'
@@ -11,21 +12,28 @@ import { clearFeedEntry, saveFeedEntry, useFeedState } from '~/features/tm/feed/
 import { setFeedPinned } from '~/features/tm/feed/pins'
 import { column, fill, lines, row, singleLine, text } from '~/interface/layout'
 import { useFloatingPip } from '../../FloatingPip'
-import { DECK_HEADER_H, DECK_SHEET_RADIUS, MINI_H, MINI_W, type PipOrigin } from '../../floatingPipStack'
-import { PIP_BODY_RADIUS, PipDockedHeader, PipSheetGlass, PipSheetShadow } from '../../PipCardChrome.native'
+import { useCoverDisplay } from '../coverDisplay'
+import { DECK_HEADER_H, DECK_SHEET_RADIUS, type PipOrigin } from '../../floatingPipStack'
+import { PIP_BODY_RADIUS, PipDockedHeader, pipTileShadow } from '../../PipCardChrome.native'
+import { usePipCardFace, type PipCardFaceGeometry } from '../../PipCardFace.native'
+import { FeedPipFace } from '../../feedPipFace.native'
 import { feedDayHeadings, feedShareKindLabel, filterFeedEntries, type FeedFilter as SharedFeedFilter } from '../../feedPip'
 import { PortraitSharePreview, RowExcerpt, rowExcerptOf, ShareRowPreview, shareLook, useShareDetail } from '../../ShareCard.native'
 import { HostedSymbol } from '../../HostedSymbol.native'
 import { SegmentChoice } from './SegmentChoice.native'
+import { SHEET_EDGE } from './SheetStack.native'
 import { displayPath } from '../../displayPath'
+import { prefetchShareText } from '../../shareFileResource.native'
+import { shareMimeType } from '../../shareMedia'
+import { sharePipViewUrl } from '../../sharePip'
+import { useOptionalTeamMachineConnectionValue } from '~/features/tm/store'
 import { relativeTime } from '../../textUtils'
 import { useNowTick } from '../../useNowTick'
 import { useStableCallback } from '../../useStableCallback'
 import { OUTGOING_BUBBLE_SPRING } from '../OutgoingBubble'
-import { JUMP_TO_LATEST_DISTANCE, JumpToLatest } from '../JumpToLatestButton'
 import { onTabReselect } from '../tabReselect'
 import { useZeroReadState } from '~/features/tm/zero/zeroReadState'
-import { useZeroScrollActivity } from '~/features/tm/zero/scrollUpdates'
+import { useZeroListScroll } from '~/features/tm/zero/scrollUpdates'
 import { openFocusedChat } from './openFocusedChat'
 import { useAppSkinId } from '~/interface/skins/skinPref'
 import { TabStack } from './TabStack.native'
@@ -42,7 +50,6 @@ const FILTERS: { value: FeedFilter; label: string }[] = [
 // sheet's tasks and code do.
 const CHAT_FILTERS: typeof FILTERS = [{ value: 'chat', label: 'Chat' }, ...FILTERS]
 const FEED_LIST_LIMIT = 150
-const DRAWER_INSET = 16
 const NO_ACTIONS = [] as const
 const feedPage = style(column, fill)
 const feedControls = style(column, { flexShrink: 0, paddingBottom: 4 })
@@ -159,11 +166,12 @@ const FeedListContent = memo(function FeedListContent({
   })
   const pip = useFloatingPip()
   const insets = useSafeAreaInsets()
-  const headerHeight = useHeaderHeight()
+  const headerHeight = usePageBarInset()
   const { width: windowWidth, height: windowHeight } = useWindowSize()
+  const face = usePipCardFace()
   const gridMetrics = useMemo(
-    () => feedGridMetrics(windowWidth - insets.left - insets.right),
-    [insets.left, insets.right, windowWidth],
+    () => feedGridMetrics(windowWidth - insets.left - insets.right, face),
+    [face, insets.left, insets.right, windowWidth],
   )
   const entriesForFilter = useMemo(() => {
     const picked = filter === 'chat'
@@ -184,43 +192,7 @@ const FeedListContent = memo(function FeedListContent({
   }, [active, entriesForFilter.length, filter, loadMore, pageRequest, paged])
   // each tile is the zoom source of the PiP card it opens: the card hides it
   // while expanded and measures it again to zoom back into its exact rect.
-  const [surfaces] = useState((): RowSurfaces => {
-    const nodes = new Map<string, HTMLDivElement>()
-    const opacities = new Map<string, Value<number>>()
-    const opacity = (key: string) => {
-      let value = opacities.get(key)
-      if (!value) {
-        value = Values.value(1)
-        opacities.set(key, value)
-      }
-      return value
-    }
-    const measure = (key: string): PipOrigin | undefined => {
-      const rect = nodes.get(key)?.getBoundingClientRect?.()
-      if (!rect || rect.width <= 0 || rect.height <= 0) return undefined
-      return {
-        x: rect.left + rect.width / 2,
-        y: rect.top + rect.height / 2,
-        width: rect.width,
-        height: rect.height,
-      }
-    }
-    return {
-      register: (key, node) => {
-        if (!node) return
-        nodes.set(key, node)
-        return () => {
-          // a retiring grid row can outlive the new row holding this tile.
-          if (nodes.get(key) === node) nodes.delete(key)
-        }
-      },
-      opacity,
-      origin: (key) => {
-        const origin = measure(key)
-        return origin && { ...origin, source: { opacity: opacity(key), measure: () => measure(key) } }
-      },
-    }
-  })
+  const [surfaces] = useState(createRowSurfaces)
   // keep the feed mounted underneath the expanded card to retain its scroll position.
   const open = useStableCallback((entry: FeedEntry, explicitOrigin?: PipOrigin) => {
     void One.Haptics.selection()
@@ -256,11 +228,12 @@ const FeedListContent = memo(function FeedListContent({
         {gridRow.heading ? <div {...gridDayHeading} style={DAY_HEADING_FONT}>{gridRow.heading}</div> : null}
         <div {...feedGridRowLine}>
           {gridRow.items.map(({ entry, time }) => (
-            <FeedMiniPipTile
+            <FeedCardTile
               key={entry.key}
               entry={entry}
+              Face={GridCardFace}
               time={time}
-              height={gridMetrics.tileHeight}
+              width={gridMetrics.tileWidth}
               done={isFeedCleared(entry, cleared)}
               onOpen={open}
               onOpenChat={onOpenChat}
@@ -273,37 +246,21 @@ const FeedListContent = memo(function FeedListContent({
         </div>
       </div>
     )
-  }, [cleared, gridMetrics.columns, gridMetrics.tileHeight, onOpenChat, open, surfaces])
+  }, [cleared, gridMetrics.columns, gridMetrics.tileWidth, onOpenChat, open, surfaces])
   const listContentInset = useMemo(
     () => ({ top: grid ? 6 : 8, bottom: insets.bottom + (grid ? 12 : 0) }),
     [grid, insets.bottom],
   )
   const listRef = useRef<VirtualListHandle>(null)
-  const trackZeroScroll = useZeroScrollActivity(active)
-  const onListScroll = useCallback((event: ScrollEvent) => {
-    trackZeroScroll(event.phase)
-  }, [trackZeroScroll])
-  const [jumpVisible, setJumpVisible] = useState(false)
-  const jumpVisibleRef = useRef(false)
-  const onFeedScroll = useStableCallback(({ phase, userInitiated, offset, viewport }: ScrollEvent) => {
-    trackZeroScroll(phase)
-    if (viewport.height <= 0) return
-    const visible = offset.y > JUMP_TO_LATEST_DISTANCE &&
-      (jumpVisibleRef.current || userInitiated || phase === 'scroll-to-top')
-    if (visible === jumpVisibleRef.current) return
-    jumpVisibleRef.current = visible
-    startTransition(() => setJumpVisible(visible))
-  })
+  const onListScroll = useZeroListScroll(active)
   const jumpToTop = useCallback(() => {
-    jumpVisibleRef.current = false
-    setJumpVisible(false)
     listRef.current?.scrollTo({ y: -listContentInset.top, animated: true })
   }, [listContentInset.top])
   useEffect(() => {
     if (sessionId) return
     return onTabReselect('feed', jumpToTop)
   }, [jumpToTop, sessionId])
-  const sideInset = grid ? GRID_PAD : sessionId ? DRAWER_INSET : 0
+  const sideInset = grid ? GRID_PAD : 0
   // the hardware console's tab shows its metal plate through the page
   const onPlate = useAppSkinId() === 'hardware'
   const listContentStyle = useMemo(
@@ -341,7 +298,7 @@ const FeedListContent = memo(function FeedListContent({
         itemKey={feedGridRowKey}
         renderItem={renderGridRow}
         onEndReached={active && paged && loadMore ? requestPage : undefined}
-        onScroll={active ? onFeedScroll : undefined}
+        onScroll={onListScroll}
         motion={motionReady ? feedMotion : undefined}
         estimatedRowHeight={gridMetrics.tileHeight + GRID_GAP}
         initialRowCount={Math.max(4, Math.ceil(windowHeight / (gridMetrics.tileHeight + GRID_GAP)) + 1)}
@@ -358,7 +315,7 @@ const FeedListContent = memo(function FeedListContent({
         itemKey={feedEntryKey}
         renderItem={renderRow}
         onEndReached={active && paged && loadMore ? requestPage : undefined}
-        onScroll={active ? onListScroll : undefined}
+        onScroll={onListScroll}
         motion={motionReady ? feedMotion : undefined}
         estimatedRowHeight={112}
         initialRowCount={Math.ceil(windowHeight / MIN_ROW_HEIGHT)}
@@ -377,8 +334,8 @@ const FeedListContent = memo(function FeedListContent({
           {...feedControls}
           style={{
             paddingTop: (title ? headerHeight : 0) + 8,
-            paddingLeft: insets.left + DRAWER_INSET,
-            paddingRight: insets.right + DRAWER_INSET,
+            paddingLeft: insets.left + SHEET_EDGE,
+            paddingRight: insets.right + SHEET_EDGE,
           }}
         >
           <SegmentChoice
@@ -396,17 +353,157 @@ const FeedListContent = memo(function FeedListContent({
         </div>
       ) : null}
       {list}
-      <JumpToLatest
-        visible={false}
-        bottom={insets.bottom + 6}
-        id="feed-jump-to-latest"
-        label="Jump to latest"
-        onPress={jumpToTop}
-      />
     </div>
   )
   return title ? <TabStack title={title}>{page}</TabStack> : page
 })
+
+// Home's feed row: what needs you leads, then the newest shares, and the last
+// card opens the whole feed.
+const ROW_CARD_H = 186
+const ROW_GAP = 10
+// room for the cards' shadow inside the clipping scroller
+const ROW_PAD = 14
+export const FeedCardRow = memo(function FeedCardRow({ active = true, onAll }: {
+  active?: boolean
+  onAll?: () => void
+}) {
+  const { entries } = useFeedState(active)
+  const cleared = useFeedCleared(active)
+  const pip = useFloatingPip()
+  const now = useNowTick(30_000, active)
+  const [surfaces] = useState(createRowSurfaces)
+  const face = usePipCardFace()
+  const cardWidth = ROW_CARD_H * face.width / (face.headerH + face.bodyH)
+  const stride = cardWidth + ROW_GAP
+  // the row can be a sidebar's width, so it counts cards from its own frame.
+  // the cover display's row ends beside its status column, so its last card fades out there
+  const coverDisplay = useCoverDisplay()
+  const scroller = useRef<HTMLDivElement>(null)
+  const [width, setWidth] = useState(0)
+  // reading the width here would lay the whole page out twice as the phone folds.
+  useEffect(() => {
+    const node = scroller.current
+    if (!node) return
+    const observer = new ResizeObserver(([entry]) => entry && setWidth(entry.target.clientWidth))
+    observer.observe(node)
+    return () => observer.disconnect()
+  }, [])
+  // keep a full card beyond the trailing edge and retain each viewer once reached.
+  const [revealed, setRevealed] = useState(0)
+  const faceCount = (offset: number) => Math.ceil((width + offset) / stride) + 1
+  const painted = Math.max(revealed, faceCount(0))
+  const shown = useMemo(() => {
+    const needs = filterFeedEntries(entries, cleared, 'needs-you')
+    const needed = new Set(needs.map((entry) => entry.key))
+    return [...needs, ...entries.filter((entry) => !needed.has(entry.key))].slice(0, 10)
+  }, [cleared, entries])
+  const connection = useOptionalTeamMachineConnectionValue()
+  // a report a card shows is read before its tap, so the card zooms open on the report
+  // instead of an empty sheet that fills in after it lands
+  useEffect(() => {
+    if (!active || !connection) return
+    for (const { share } of shown) {
+      if (share?.kind === 'file' && shareMimeType(share).startsWith('text/markdown')) prefetchShareText(share, sharePipViewUrl(connection, share))
+    }
+  }, [active, connection, shown])
+  const open = useStableCallback((entry: FeedEntry, explicitOrigin?: PipOrigin) => {
+    void One.Haptics.selection()
+    pip.openFeedEntry(entry, { origin: explicitOrigin ?? surfaces.origin(entry.key), presentation: 'expanded' })
+  })
+  return (
+    <div
+      {...cardRow}
+      ref={scroller}
+      style={coverDisplay ? { maskImage: 'linear-gradient(to right, black calc(100% - 28px), transparent)' } : undefined}
+      onScroll={painted < shown.length ? (event) => {
+        const count = faceCount(Math.abs(event.currentTarget.scrollLeft))
+        if (count > painted) setRevealed(count)
+      } : undefined}
+    >
+      {shown.map((entry, index) => (
+        <FeedCardTile
+          key={entry.key}
+          entry={entry}
+          Face={index < painted ? LiveCardFace : undefined}
+          time={relativeTime(entry.timestamp, now)}
+          width={cardWidth}
+          done={isFeedCleared(entry, cleared)}
+          onOpen={open}
+          onOpenChat={openFocusedChat}
+          surfaces={surfaces}
+        />
+      ))}
+      {onAll ? (
+        <button type="button" {...allCard} aria-label="All activity" onClick={onAll}>
+          <Swift.Image systemName="square.grid.2x2" swiftStyle={{ font: 'title3', foregroundStyle: systemColor.secondaryLabel }} />
+          <div {...allCardLabel}>All</div>
+        </button>
+      ) : null}
+    </div>
+  )
+})
+export const FEED_CARD_ROW_HEIGHT = ROW_CARD_H + ROW_PAD * 2
+
+const cardRow = style(row, {
+  height: ROW_CARD_H + ROW_PAD * 2,
+  gap: ROW_GAP,
+  paddingInline: 16,
+  paddingBlock: ROW_PAD,
+  alignItems: 'stretch',
+  overflowX: 'auto',
+  scrollbarWidth: 'none',
+})
+const allCard = style(column, {
+  width: 76,
+  flexShrink: 0,
+  gap: 6,
+  alignItems: 'center',
+  justifyContent: 'center',
+  borderRadius: 18,
+  borderWidth: 0,
+  backgroundColor: systemColor.secondarySystemFill,
+  opacity: { default: 1, active: 0.6 },
+})
+const allCardLabel = style({ fontSize: 13, lineHeight: '18px', fontWeight: '600', color: systemColor.secondaryLabel })
+
+function createRowSurfaces(): RowSurfaces {
+  const nodes = new Map<string, HTMLDivElement>()
+  const opacities = new Map<string, Value<number>>()
+  const opacity = (key: string) => {
+    let value = opacities.get(key)
+    if (!value) {
+      value = Values.value(1)
+      opacities.set(key, value)
+    }
+    return value
+  }
+  const measure = (key: string): PipOrigin | undefined => {
+    const rect = nodes.get(key)?.getBoundingClientRect?.()
+    if (!rect || rect.width <= 0 || rect.height <= 0) return undefined
+    return {
+      x: rect.left + rect.width / 2,
+      y: rect.top + rect.height / 2,
+      width: rect.width,
+      height: rect.height,
+    }
+  }
+  return {
+    register: (key, node) => {
+      if (!node) return
+      nodes.set(key, node)
+      return () => {
+        // a retiring grid row can outlive the new row holding this tile.
+        if (nodes.get(key) === node) nodes.delete(key)
+      }
+    },
+    opacity,
+    origin: (key) => {
+      const origin = measure(key)
+      return origin && { ...origin, source: { opacity: opacity(key), measure: () => measure(key) } }
+    },
+  }
+}
 
 const GRID_PAD = 14
 const GRID_GAP = 12
@@ -419,12 +516,11 @@ type FeedGridRow = {
 
 const EMPTY_GRID_ROWS: FeedGridRow[] = []
 
-function feedGridMetrics(viewportWidth: number): { columns: number; tileHeight: number } {
+function feedGridMetrics(viewportWidth: number, face: PipCardFaceGeometry): { columns: number; tileWidth: number; tileHeight: number } {
   const usable = Math.max(300, viewportWidth - GRID_PAD * 2)
   const columns = usable >= 1100 ? 5 : usable >= 800 ? 4 : usable >= 520 ? 3 : 2
   const tileWidth = (usable - GRID_GAP * (columns - 1)) / columns
-  const tileHeight = Math.round(Math.min(252, Math.max(182, tileWidth * MINI_H / MINI_W)))
-  return { columns, tileHeight }
+  return { columns, tileWidth, tileHeight: tileWidth * (face.headerH + face.bodyH) / face.width }
 }
 
 function buildFeedGridRows(
@@ -460,41 +556,82 @@ type RowSurfaces = {
   origin: (key: string) => PipOrigin | undefined
 }
 
-// a mini PiP window in the Feed grid: mirrors the minimized FloatingPipCard
-// silhouette (frosted frame, compact title/origin strip, inset rounded content
-// surface) and zooms directly into full expanded PiP from its exact rect.
-const FeedMiniPipTile = memo(function FeedMiniPipTile({
+type CardFaceProps = { entry: FeedEntry; time: string; width: number }
+
+// Home's few cards are their PiP card drawn small: the expanded card's own live
+// header and body, scaled whole, so opening one only grows the same picture.
+const LiveCardFace = memo(function LiveCardFace({ entry, time, width }: CardFaceProps) {
+  const face = usePipCardFace()
+  const item = entry.share
+  return (
+    <div
+      {...miniPipFace}
+      style={{ width: face.width, height: face.headerH + face.bodyH, transform: `scale(${width / face.width})` }}
+    >
+      <FeedPipFace
+        entry={entry}
+        time={time}
+        page={item ? <PortraitSharePreview item={item} look={shareLook(item)} containImage /> : null}
+      />
+    </div>
+  )
+})
+
+// the Feed tab pages through the whole history, so its cards are a still
+// preview: a title, who sent it, and a picture or the first lines.
+const GridCardFace = memo(function GridCardFace({ entry, time }: CardFaceProps) {
+  const item = entry.share
+  const originLabel = shareOriginLabel(entry.title, entry.sessionId)
+  const title = item?.title || originLabel || 'Share'
+  const subtitle = [
+    originLabel !== title ? originLabel : item && feedShareKindLabel(item.kind),
+    entry.needsReply ? 'Needs you' : time,
+  ].filter(Boolean).join(', ')
+  const excerpt = item ? undefined : rowExcerptOf(entry.question?.body || entry.body || '', entry.question?.title)
+  return (
+    <div {...gridFace}>
+      <div {...gridFaceHeader}>
+        <PipDockedHeader title={{ title, subtitle }} compact={false} />
+      </div>
+      <div className="tm-pip-body" style={gridFaceBody}>
+        {item ? <PortraitSharePreview item={item} look={shareLook(item)} containImage /> : (
+          <div {...gridFaceWords}>
+            {excerpt?.subject ? <div {...gridFaceSubject}>{excerpt.subject}</div> : null}
+            {excerpt?.preview ? <div {...gridFaceExcerpt}>{excerpt.preview}</div> : null}
+          </div>
+        )}
+      </div>
+    </div>
+  )
+})
+
+// what every feed card does whichever face it shows: open, zoom, and its menu.
+const FeedCardTile = memo(function FeedCardTile({
   entry,
+  Face,
   time,
-  height,
+  width,
   done,
   onOpen,
   onOpenChat,
   surfaces,
 }: {
   entry: FeedEntry
+  Face?: ComponentType<CardFaceProps>
   time: string
-  height: number
+  width: number
   done: boolean
   onOpen: (entry: FeedEntry, origin?: PipOrigin) => void
   onOpenChat: (sessionId: string) => void
   surfaces: RowSurfaces
 }) {
+  const face = usePipCardFace()
+  const scale = width / face.width
+  const height = (face.headerH + face.bodyH) * scale
+  const radius = DECK_SHEET_RADIUS * scale
   const item = entry.share
-  const originLabel = shareOriginLabel(entry.title, entry.sessionId)
-  const title = item?.title || originLabel || 'Share'
-  const look = item ? shareLook(item) : { symbol: 'text.bubble' as const, tint: 'systemBlue' as const }
-  const previewText = entry.question?.body || entry.body
-  const body = [entry.question?.title, previewText].filter(Boolean).join('\n\n')
+  const body = [entry.question?.title ?? entry.secret?.title, entry.question?.body || entry.body].filter(Boolean).join('\n\n')
   const copyText = (item?.kind === 'url' ? item.url : item ? displayPath(item.path) : body)?.trim()
-  const distinctOrigin = originLabel && originLabel !== title ? originLabel : undefined
-  const subtitle = entry.needsReply && !done
-    ? `Needs you, ${time}`
-    : [distinctOrigin || (item && !originLabel ? feedShareKindLabel(item.kind) : undefined), time].filter(Boolean).join(', ')
-  const excerpt = useMemo(
-    () => (!item ? rowExcerptOf(previewText ?? '', entry.question?.title) : undefined),
-    [entry.question?.title, item, previewText],
-  )
   const open = () => onOpen(entry)
   const download = item ? () => void downloadOrShareItem(item) : undefined
   const bindSurface = useCallback(
@@ -529,47 +666,22 @@ const FeedMiniPipTile = memo(function FeedMiniPipTile({
       ) : null}
     </div>
   ) : null
-  const preview = item ? (
-    <PortraitSharePreview item={item} look={look} containImage />
-  ) : (
-    <div {...miniPipDocStage} style={miniPipDocFade}>
-      {excerpt?.subject ? <div {...miniPipDocHeading}>{excerpt.subject}</div> : null}
-      {excerpt?.preview ? <div {...miniPipDocBody}>{excerpt.preview}</div> : null}
-      {!excerpt?.subject && !excerpt?.preview ? (
-        <div {...miniPipGlyphCenter}>
-          <HostedSymbol
-            name={entry.needsReply ? 'questionmark.bubble.fill' : look.symbol}
-            size={22}
-            color={systemColor[entry.needsReply ? 'systemOrange' : look.tint]}
-            box={28}
-          />
-        </div>
-      ) : null}
-    </div>
-  )
 
   return (
     <div
       {...miniPipShell}
-      style={{ height }}
+      style={{ width, height, borderRadius: radius }}
       ref={bindSurface}
       motion={surfaceMotion}
       data-testid={`feed-card:${entry.key}`}
     >
       <UI.ContextMenu.Root>
-        <UI.ContextMenu.Trigger render={<div {...miniPipPress} />} onClick={open}>
-          <PipSheetShadow height={height} radius={GRID_PIP_RADIUS} subtle />
-          <PipSheetGlass radius={GRID_PIP_RADIUS}>
-            <div className="tm-pip-sheet-header" style={{ height: GRID_HEADER_H, right: status ? (entry.saved && (done || needsReply) ? 28 : 16) : 0 }}>
-              <div {...miniPipHeader} style={done ? DONE : undefined}>
-                <PipDockedHeader title={subtitle ? { title, subtitle } : title} compact={false} />
-              </div>
-            </div>
-            {status}
-            <div className="tm-pip-body" style={{ ...gridBodyStyle, ...(done ? DONE : undefined) }}>
-              {preview}
-            </div>
-          </PipSheetGlass>
+        <UI.ContextMenu.Trigger render={<div {...miniPipPress} style={{ borderRadius: radius }} />} onClick={open}>
+          <div {...miniPipShadow} style={{ borderRadius: radius, boxShadow: pipTileShadow(1) }} />
+          <div {...miniPipClip} style={{ borderRadius: radius, ...(done ? DONE : undefined) }}>
+            {Face ? <Face entry={entry} time={time} width={width} /> : null}
+          </div>
+          {status}
         </UI.ContextMenu.Trigger>
         <UI.ContextMenu.Popup>
           {onChat ? rowMenuItem('Open Chat', 'bubble.left', onChat) : null}
@@ -602,34 +714,55 @@ const feedGridSpacer = style({
   flexShrink: 1,
   flexBasis: 0,
 })
-const GRID_CHROME_SCALE = 0.62
-const GRID_PIP_RADIUS = DECK_SHEET_RADIUS * GRID_CHROME_SCALE
-const GRID_HEADER_H = DECK_HEADER_H * GRID_CHROME_SCALE
-const GRID_BODY_RADIUS = PIP_BODY_RADIUS * GRID_CHROME_SCALE
-const gridBodyStyle = {
-  top: GRID_HEADER_H,
-  bottom: 0,
-  borderTopLeftRadius: GRID_BODY_RADIUS,
-  borderTopRightRadius: GRID_BODY_RADIUS,
-  borderBottomLeftRadius: GRID_PIP_RADIUS,
-  borderBottomRightRadius: GRID_PIP_RADIUS,
-} as const
 const miniPipShell = style(column, {
-  flexGrow: 1,
-  flexShrink: 1,
-  flexBasis: 0,
+  flexShrink: 0,
   minWidth: 0,
-  borderRadius: GRID_PIP_RADIUS,
 })
 const miniPipPress = style(column, fill, {
   position: 'relative',
-  borderRadius: GRID_PIP_RADIUS,
   minWidth: 0,
   minHeight: 0,
   userSelect: 'none',
   opacity: { default: 1, active: 0.78 },
 })
-const miniPipHeader = style(column, {
+// the face is laid out at the card's size, so the clip also keeps it out of
+// the row's scroll extent
+const miniPipClip = style({
+  position: 'absolute',
+  top: 0,
+  right: 0,
+  bottom: 0,
+  left: 0,
+  overflow: 'hidden',
+  pointerEvents: 'none',
+})
+const miniPipShadow = style({
+  position: 'absolute',
+  top: 0,
+  right: 0,
+  bottom: 0,
+  left: 0,
+  pointerEvents: 'none',
+})
+const miniPipFace = style({
+  position: 'absolute',
+  top: 0,
+  left: 0,
+  transformOrigin: 'top left',
+  pointerEvents: 'none',
+})
+const GRID_CHROME_SCALE = 0.62
+const GRID_HEADER_H = DECK_HEADER_H * GRID_CHROME_SCALE
+const GRID_BODY_RADIUS = PIP_BODY_RADIUS * GRID_CHROME_SCALE
+const gridFace = style({
+  position: 'absolute',
+  top: 0,
+  right: 0,
+  bottom: 0,
+  left: 0,
+  backgroundColor: systemColor.secondarySystemBackground,
+})
+const gridFaceHeader = style(column, {
   position: 'absolute',
   top: 0,
   left: 0,
@@ -637,6 +770,34 @@ const miniPipHeader = style(column, {
   height: DECK_HEADER_H,
   transform: `scale(${GRID_CHROME_SCALE})`,
   transformOrigin: 'top left',
+})
+const gridFaceBody = {
+  top: GRID_HEADER_H,
+  bottom: 0,
+  borderTopLeftRadius: GRID_BODY_RADIUS,
+  borderTopRightRadius: GRID_BODY_RADIUS,
+} as const
+const gridFaceWords = style(column, fill, {
+  padding: '8px 9px 6px',
+  gap: 4,
+  minWidth: 0,
+  minHeight: 0,
+  overflow: 'hidden',
+  maskImage: 'linear-gradient(to bottom, black 74%, transparent 100%)',
+})
+const gridFaceSubject = style(text, lines[2], {
+  fontFamily: 'var(--f-family)',
+  fontSize: 10.5,
+  lineHeight: '13.5px',
+  fontWeight: 700,
+  color: systemColor.label,
+})
+const gridFaceExcerpt = style(text, {
+  display: 'block',
+  fontFamily: 'var(--f-family)',
+  fontSize: 9.5,
+  lineHeight: '13px',
+  color: systemColor.secondaryLabel,
 })
 const miniPipStatus = style(row, {
   position: 'absolute',
@@ -654,35 +815,6 @@ const miniPipAlertDot = style({
   flexShrink: 0,
   backgroundColor: systemColor.systemRed,
 })
-const miniPipDocStage = style(column, fill, {
-  padding: '8px 9px 6px',
-  gap: 4,
-  minWidth: 0,
-  minHeight: 0,
-  overflow: 'hidden',
-})
-const miniPipDocFade = {
-  maskImage: 'linear-gradient(to bottom, black 74%, transparent 100%)',
-} as const
-const miniPipDocHeading = style(text, lines[2], {
-  fontFamily: 'var(--f-family)',
-  fontSize: 10.5,
-  lineHeight: '13.5px',
-  fontWeight: 700,
-  color: systemColor.label,
-})
-const miniPipDocBody = style(text, {
-  display: 'block',
-  fontFamily: 'var(--f-family)',
-  fontSize: 9.5,
-  lineHeight: '13px',
-  color: systemColor.secondaryLabel,
-})
-const miniPipGlyphCenter = style(column, fill, {
-  alignItems: 'center',
-  justifyContent: 'center',
-})
-
 const FeedRow = memo(function FeedRow({
   entry,
   heading,
@@ -793,8 +925,8 @@ const FeedRow = memo(function FeedRow({
 
 // Mail's layout: the unread dot centers in a gutter the text clears, and the
 // separator starts where the text does.
-const ROW_GUTTER = 32
-const ROW_TRAILING = 16
+const ROW_GUTTER = SHEET_EDGE
+const ROW_TRAILING = SHEET_EDGE
 const TITLE_LINE = 22
 const DETAIL_LINE = 20
 const ROW_PADDING_TOP = 10
@@ -811,7 +943,7 @@ const rowPress = style(row, {
   backgroundColor: { default: 'transparent', active: systemColor.tertiarySystemFill },
 })
 const rowGutter = style(row, { width: ROW_GUTTER, height: TITLE_LINE, flexShrink: 0, alignItems: 'center', justifyContent: 'center' })
-const unreadDot = style({ width: 10, height: 10, borderRadius: 5, backgroundColor: systemColor.systemBlue })
+const unreadDot = style({ width: 8, height: 8, borderRadius: 4, backgroundColor: systemColor.systemBlue })
 const rowContent = style(column, fill, { gap: 2, minWidth: 0 })
 const titleLine = style(row, { alignItems: 'flex-start', gap: 6, minWidth: 0 })
 const rowTitle = style(text, singleLine, fill, { fontFamily: 'var(--f-family)', fontSize: 17, lineHeight: `${TITLE_LINE}px`, fontWeight: 600, color: systemColor.label })
@@ -819,7 +951,7 @@ const rowTime = style(text, singleLine, { flexShrink: 0, fontFamily: 'var(--f-fa
 const detailLine = style(row, { alignItems: 'center', gap: 5, minWidth: 0 })
 const detailText = style(text, singleLine, fill, { fontFamily: 'var(--f-family)', fontSize: 15, lineHeight: `${DETAIL_LINE}px`, color: systemColor.secondaryLabel })
 const rowBody = style(column, { gap: 8, paddingTop: 2 })
-const separator = style({ height: 'var(--hairline)', marginLeft: ROW_GUTTER, backgroundColor: systemColor.separator })
+const separator = style({ height: 'var(--hairline)', marginLeft: ROW_GUTTER, marginRight: ROW_TRAILING, backgroundColor: systemColor.separator })
 const DONE = { opacity: 0.8 } as const
 const SECONDARY_TEXT = { color: systemColor.secondaryLabel } as const
 const ALERT_TEXT = { color: systemColor.systemOrange } as const

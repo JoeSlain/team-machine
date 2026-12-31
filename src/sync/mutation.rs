@@ -24,7 +24,9 @@ pub enum DaemonMutation {
     SessionAnswer(SessionAnswer),
     SessionCommand(SessionCommand),
     MachineAccountStatus(MachineAccountStatus),
+    Access(AccessMutation),
     MachineAppendFleetPolicy(MachineAppendFleetPolicy),
+    MachineSetAgent(MachineSetAgent),
     WorktreeSpawn(WorktreeSpawn),
     TaskCreate(TaskCreate),
     TaskUpdate(TaskUpdate),
@@ -33,6 +35,13 @@ pub enum DaemonMutation {
     InboxRead(InboxRead),
     InboxAnswer(InboxAnswer),
     InboxMute(InboxMute),
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessMutation {
+    pub revision: u64,
+    pub edit: crate::access::Edit,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -180,6 +189,13 @@ pub struct MachineAppendFleetPolicy {
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct MachineSetAgent {
+    pub name: String,
+    pub change: crate::tree::AgentChange,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct WorktreeSpawn {
     pub operation_id: String,
     pub tree_id: String,
@@ -298,7 +314,9 @@ impl DaemonMutation {
             | DaemonMutation::SessionStop(_)
             | DaemonMutation::SessionChatControls(_)
             | DaemonMutation::MachineAccountStatus(_)
+            | DaemonMutation::Access(_)
             | DaemonMutation::MachineAppendFleetPolicy(_)
+            | DaemonMutation::MachineSetAgent(_)
             | DaemonMutation::TaskUpdate(_)
             | DaemonMutation::TaskLink(_)
             | DaemonMutation::TaskSetSlots(_)
@@ -357,10 +375,20 @@ impl DaemonMutation {
                 session_id: None,
                 client_id: Some(input.operation_id.clone()),
             },
+            DaemonMutation::Access(_) => MutationSubject {
+                name: "machine|access",
+                session_id: None,
+                client_id: None,
+            },
             DaemonMutation::MachineAppendFleetPolicy(input) => MutationSubject {
                 name: "machine|appendFleetPolicy",
                 session_id: None,
                 client_id: Some(input.draft.id.clone()),
+            },
+            DaemonMutation::MachineSetAgent(input) => MutationSubject {
+                name: "machine|setAgent",
+                session_id: None,
+                client_id: Some(input.name.clone()),
             },
             DaemonMutation::WorktreeSpawn(input) => MutationSubject {
                 name: "worktree|spawn",
@@ -411,6 +439,8 @@ pub fn parse(name: &str, args: &Value) -> Result<DaemonMutation, String> {
         "message|send" => decode(input).map(DaemonMutation::SessionSend),
         "message|discard" => decode(input).map(DaemonMutation::MessageDiscard),
         "machine|setAccountStatus" => decode(input).map(DaemonMutation::MachineAccountStatus),
+        "machine|access" => decode(input).map(DaemonMutation::Access),
+        "machine|setAgent" => decode(input).map(DaemonMutation::MachineSetAgent),
         "machine|appendFleetPolicy" => {
             let mut policy: MachineAppendFleetPolicy = decode(input)?;
             if policy.machine_id.trim().is_empty() {

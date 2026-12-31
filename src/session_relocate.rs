@@ -86,7 +86,12 @@ pub(crate) fn preflight(
     }
     let target = std::fs::canonicalize(target)
         .with_context(|| format!("target workspace {requested} does not exist"))?;
-    crate::worktree_lifecycle::active_managed_root(&target)?;
+    // a chat from outside any repository may also join a project in its own checkout, where a new chat there would start.
+    let outside_repository =
+        Path::new(&record.cwd).is_dir() && crate::git::toplevel(Path::new(&record.cwd)).is_none();
+    if !(outside_repository && crate::worktree_lifecycle::is_primary_path(&target)) {
+        crate::worktree_lifecycle::active_managed_root(&target)?;
+    }
     // the target repository's managed ledger is read first as plain records: a source it lists is proven to belong, and its path is never touched (it may be on an unavailable volume). only unlisted sources are read from disk and compared by root commit.
     let machine = crate::machine::this_machine_id();
     let project = crate::projects::ProjectRecord::derive(&target, machine.as_deref());

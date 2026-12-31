@@ -9,7 +9,8 @@ import {
 } from './mobileVoiceActivity'
 import type { SttEngineId } from './sttTypes'
 import { useVoiceTranscription } from './useVoiceTranscription'
-import type { VoiceAudio, VoicePhase } from './voiceCaptureTypes'
+import { useDictationCleanup } from '~/features/voice/dictationCleanup'
+import { micIsLive, type VoiceAudio, type VoicePhase } from './voiceCaptureTypes'
 import { getComposerDraft, stashComposerDraft, flushComposerDrafts } from './composerDrafts'
 import { flushDraftLibrary } from './draftLibrary'
 import {
@@ -18,17 +19,10 @@ import {
   applyVoiceCaptureManualEdit,
   applyVoiceCaptureTranscript,
   createVoiceCaptureSession,
+  replaceVoiceTranscript,
   revertVoiceCaptureDoubleTap,
   type VoiceCaptureSession,
 } from './voiceDraftModel'
-
-async function whileVoiceStarting(starting: { current: boolean }, start: () => Promise<void>) {
-  try {
-    await start()
-  } finally {
-    starting.current = false
-  }
-}
 
 export type { VoicePhase }
 
@@ -104,7 +98,6 @@ export function useComposerVoice({
   const voiceRequestHandledTokensRef = useRef(new Set<number>())
   const pendingVoiceSubmitRef = useRef<MobileVoiceRequest | null>(null)
   const pendingLocalVoiceStopRef = useRef<{ sessionId: string; submit: boolean } | null>(null)
-  const voiceStartingRef = useRef(false)
   const voicePressStartedRef = useRef(false)
   const voicePressStartedWhileRecordingRef = useRef(false)
   const voiceTouchHandledRef = useRef(false)
@@ -157,26 +150,40 @@ export function useComposerVoice({
     if (pendingLocalVoiceStopRef.current?.sessionId === from) pendingLocalVoiceStopRef.current.sessionId = to
   }), [promoteVoiceRef])
 
+  const cleanDictation = useDictationCleanup()
+  // the words are already in the draft; their cleaned form replaces them when it arrives,
+  // unless they were sent, edited or followed by another recording.
+  async function tidyTranscript(said: string, voiceSessionId: string) {
+    const run = voiceRunRef.current
+    const draftNow = () => sessionIdRef.current === voiceSessionId ? draftRef.current : getComposerDraft(voiceSessionId).draft
+    const heardDraft = draftNow()
+    const cleaned = await cleanDictation(said)
+    if (!cleaned || cleaned === said || voiceRunRef.current !== run) return
+    const current = draftNow()
+    const next = replaceVoiceTranscript(current, heardDraft, said, cleaned)
+    if (next === current) return
+    if (sessionIdRef.current === voiceSessionId) updateDraft(next, true)
+    else stashComposerDraft(voiceSessionId, { ...getComposerDraft(voiceSessionId), draft: next })
+    flushComposerDrafts()
+    flushDraftLibrary()
+  }
+
   const voicePhase = voice.phase
-  const voiceBusy =
-    voicePhase === 'checking' ||
-    voicePhase === 'downloading' ||
-    voicePhase === 'starting' ||
-    voicePhase === 'stopping'
-  const voiceRecording = voicePhase === 'recording' || voicePhase === 'stopping'
+  const voiceBusy = voice.isBusy
+  const voiceRecording = micIsLive(voicePhase) || voicePhase === 'stopping'
   const voiceVisuallyActive = useIsMobileVoiceRecording(sessionId)
-  const voiceSendReady = voicePhase === 'recording'
+  const voiceSendReady = micIsLive(voicePhase)
   const canOpenVoice = canOpenVoiceBase && voice.available && !voiceBusy
   const voiceButtonDisabled = !canOpenVoice && !voiceRecording && !voiceBusy && !voiceVisuallyActive
 
   function voiceIsRecordingNow() {
     const phase = voice.getPhase()
-    return phase === 'recording' || phase === 'stopping'
+    return micIsLive(phase) || phase === 'stopping'
   }
 
   function voiceIsBusyNow() {
     const phase = voice.getPhase()
-    return phase === 'checking' || phase === 'downloading' || phase === 'starting' || phase === 'stopping'
+    return phase === 'starting' || phase === 'stopping'
   }
 
   function completeVoiceRequest(request: MobileVoiceRequest) {
@@ -185,7 +192,7 @@ export function useComposerVoice({
 
   const onAgentTap = useStableCallback((referencedSessionId: string): boolean => {
     const capture = voiceCaptureRef.current
-    if (!capture || (!voiceIsRecordingNow() && !voiceIsBusyNow() && !voiceStartingRef.current)) {
+    if (!capture || (!voiceIsRecordingNow() && !voiceIsBusyNow())) {
       return false
     }
     const currentDraft =
@@ -207,7 +214,7 @@ export function useComposerVoice({
 
   const onAgentDoubleTapRevert = useStableCallback((): boolean => {
     const capture = voiceCaptureRef.current
-    if (!capture || (!voiceIsRecordingNow() && !voiceIsBusyNow() && !voiceStartingRef.current)) {
+    if (!capture || (!voiceIsRecordingNow() && !voiceIsBusyNow())) {
       return false
     }
     const revertedDraft = revertVoiceCaptureDoubleTap(capture)
@@ -237,12 +244,11 @@ export function useComposerVoice({
   const notifyVoiceManualEdit = useStableCallback((text: string) => {
     const capture = voiceCaptureRef.current
     if (!capture || capture.sessionId !== sessionIdRef.current) return
-    if (!voiceIsRecordingNow() && !voiceIsBusyNow() && !voiceStartingRef.current) return
+    if (!voiceIsRecordingNow() && !voiceIsBusyNow()) return
     applyVoiceCaptureManualEdit(capture, text)
   })
 
   const cancelVoice = useCallback(async () => {
-    voiceStartingRef.current = false
     pendingVoiceSubmitRef.current = null
     pendingLocalVoiceStopRef.current = null
     voiceRunRef.current += 1
@@ -264,7 +270,6 @@ export function useComposerVoice({
   async function recoverVoiceError(error: unknown, voiceSessionId: string) {
     if (sessionIdRef.current !== voiceSessionId) return
     const pendingSubmit = pendingVoiceSubmitRef.current
-    voiceStartingRef.current = false
     pendingVoiceSubmitRef.current = null
     pendingLocalVoiceStopRef.current = null
     voiceRunRef.current += 1
@@ -299,23 +304,24 @@ export function useComposerVoice({
         (voiceOwnerSessionIdRef.current !== sessionIdRef.current || voiceOwnerSurfaceKeyRef.current !== voiceOwnerKey)) {
       await voice.finish()
       voiceOwnerSessionIdRef.current = ''
-    } else if (!canOpenVoice || voiceRecording || voiceStartingRef.current) return
+    } else if (!canOpenVoice || voiceRecording) return
     voiceOwnerSessionIdRef.current = sessionIdRef.current
     voiceOwnerSurfaceKeyRef.current = voiceOwnerKey
     voiceRunRef.current += 1
-    voiceStartingRef.current = true
     // snapshot the typed-so-far draft; live interim results stream onto this.
     voiceBaseDraftRef.current = draftRef.current
     voiceCaptureRef.current = createVoiceCaptureSession(sessionIdRef.current, draftRef.current)
     voiceBaseDictatedViaVoiceRef.current = draftDictatedViaVoiceRef.current
     setControlError('')
-    await whileVoiceStarting(voiceStartingRef, () => voice.start())
+    await voice.start()
   }
 
   async function stopVoice({
     waitForTranscript = false,
+    sending = false,
   }: {
     waitForTranscript?: boolean
+    sending?: boolean
   } = {}) {
     if (!voiceIsRecordingNow()) return
     const voiceRun = voiceRunRef.current
@@ -344,12 +350,13 @@ export function useComposerVoice({
     await voice.cancel()
     flushComposerDrafts()
     flushDraftLibrary()
+    if (transcriptText && !sending) void tidyTranscript(transcriptText.trim(), voiceSessionId)
   }
 
   async function stopVoiceAndSubmit(request: MobileVoiceRequest) {
     if (request.sessionId !== sessionIdRef.current) return
     if (!voiceIsRecordingNow()) {
-      if (voiceIsBusyNow() || voiceStartingRef.current) {
+      if (voiceIsBusyNow()) {
         pendingVoiceSubmitRef.current = request
         return
       }
@@ -357,7 +364,7 @@ export function useComposerVoice({
       return
     }
     const capture = voiceCaptureRef.current
-    await stopVoice({ waitForTranscript: true })
+    await stopVoice({ waitForTranscript: true, sending: true })
     if ((capture?.sessionId ?? request.sessionId) === sessionIdRef.current) {
       await submitText(draftRef.current, attachmentsRef.current, true)
     }
@@ -367,7 +374,7 @@ export function useComposerVoice({
   async function stopVoiceAndCancel(request: MobileVoiceRequest) {
     if (request.sessionId !== sessionIdRef.current) return
     if (!voiceIsRecordingNow()) {
-      if (voiceIsBusyNow() || voiceStartingRef.current) {
+      if (voiceIsBusyNow()) {
         pendingVoiceSubmitRef.current = request
         return
       }
@@ -381,7 +388,7 @@ export function useComposerVoice({
   async function stopVoiceAndKeep(request: MobileVoiceRequest) {
     if (request.sessionId !== sessionIdRef.current) return
     if (!voiceIsRecordingNow()) {
-      if (voiceIsBusyNow() || voiceStartingRef.current) {
+      if (voiceIsBusyNow()) {
         pendingVoiceSubmitRef.current = request
         return
       }
@@ -428,11 +435,11 @@ export function useComposerVoice({
 
     if (voiceButtonDisabled) return
 
-    if (voiceIsRecordingNow()) {
+    // a press while the mic is starting stops it once recording lands
+    if (voiceIsRecordingNow() || voiceIsBusyNow()) {
       voicePressStartedWhileRecordingRef.current = true
       return
     }
-    if (voiceIsBusyNow() || voiceStartingRef.current) return
     if (!canOpenVoice) return
 
     void One.Haptics.selection()
@@ -448,20 +455,16 @@ export function useComposerVoice({
 
     if (stopTapRecording) {
       void stopVoiceFromLocalPress(false)
-      setTimeout(() => {
-        voiceTouchHandledRef.current = false
-      }, 0)
       return
     }
     if (held) {
       void stopVoiceFromLocalPress(true)
     }
-    setTimeout(() => {
-      voiceTouchHandledRef.current = false
-    }, 0)
   }
 
   function handleVoiceAccessibilityPress() {
+    // the click a touch ends with belongs to that touch, which the gesture already
+    // handled. it can land a tick after the release, so only the click clears it.
     if (voiceTouchHandledRef.current) {
       voiceTouchHandledRef.current = false
       return
@@ -474,7 +477,7 @@ export function useComposerVoice({
     const activeSessionId = sessionIdRef.current
     if (!activeSessionId) return
     if (!voiceIsRecordingNow()) {
-      if (voiceIsBusyNow() || voiceStartingRef.current) {
+      if (voiceIsBusyNow()) {
         pendingLocalVoiceStopRef.current = { sessionId: activeSessionId, submit: submitAfter }
       }
       return
@@ -482,6 +485,7 @@ export function useComposerVoice({
     const capture = voiceCaptureRef.current
     await stopVoice({
       waitForTranscript: submitAfter,
+      sending: submitAfter,
     })
     if (submitAfter && (capture?.sessionId ?? activeSessionId) === sessionIdRef.current) {
       await submitText(draftRef.current, attachmentsRef.current, true)

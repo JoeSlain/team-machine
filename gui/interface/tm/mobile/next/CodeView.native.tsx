@@ -1,17 +1,26 @@
 import { PlaceholderLines } from '~/interface/Loader'
-import { type Href, One, type ScrollEvent, type SFSymbolName, Stack, style, systemColor, useHeaderHeight, useRouter, useSystemScheme, type VirtualListHandle } from 'one'
+import { PageGround, usePageBarInset } from '~/interface/platform/pageBar'
+import { type Href, One, type SFSymbolName, Stack, style, systemColor, useRouter, useSystemScheme, type VirtualListHandle } from 'one'
 import { onTabReselect } from '../tabReselect'
 import { inferLanguageFromPath } from 'one/code'
-import { createContext, memo, useCallback, useContext, useEffect, useMemo, useRef, useState, type ComponentProps, type ReactNode } from 'react'
+import { DIFF_THEME } from '~/interface/tm/diffTheme'
+import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { HostedSymbol } from '../../HostedSymbol.native'
 import { useSafeAreaInsets } from 'one'
 import * as UI from 'one/ui'
 import { iOS } from 'one/ios'
-import { column, fill, lines, row, scrollY, singleLine } from '~/interface/layout'
+import { column, fill, lines, row, singleLine } from '~/interface/layout'
 import { useSession } from '~/features/session/useSession'
-import { useZeroScrollActivity } from '~/features/tm/zero/scrollUpdates'
+import { IS_ANDROID } from '~/features/tm/platform'
+import { useZeroListScroll } from '~/features/tm/zero/scrollUpdates'
 import { useConformanceScenario } from '~/features/tm/conformanceScenarioContext'
 import { TeamMachineClient, type ApiChangeSet, type ApiWorktreeGitOverview } from '~/features/tm/api'
+import { askAboutCheck, askToWatch, readPullRequest, type PullRequest } from '~/features/tm/pullRequest'
+import { useReviewRead } from '~/features/tm/useReviewRead'
+import { openExternalUrl } from '~/interface/platform/siteActions'
+import { askAgent } from '../../askAgent'
+import { SessionMarks, sessionModelEffortLabel } from '../../SessionModelChip'
+import { openMobileChat } from '../openMobileChat'
 import { cloudConnectionMode, fetchActiveCloudWorktreeJSON } from '~/features/tm/cloud/cloudConnectionRuntime'
 import { changeSetFilesToFiles, changeSetToFiles } from '~/features/workspace/changeModel'
 import {
@@ -25,8 +34,7 @@ import {
 } from '~/features/tm/store'
 import type { ChangedFile, FileStatus, TeamMachineConnection } from '~/features/tm/types'
 import type { WorktreeRow } from '~/features/tm/zeroSchema'
-import { patchHasHunks, splitPatchForNativeDiff } from '../../diffPatch'
-import { MobileFileDiffEmpty, MobileFileDiffHeader, MobileFileDiffRows } from '../../MobileFileDiff'
+import { patchHasHunks, splitPatchIntoPieces, type PatchPiece } from '../../diffPatch'
 import { clockTime, dayHeading, relativeTime } from '../../textUtils'
 import { useNowTick } from '../../useNowTick'
 import {
@@ -41,9 +49,8 @@ import {
   useCommitDiff,
   useRepoGitOverview,
 } from '../../codeState'
-import { NativeChoice } from '~/ui/NativeChoice.ios'
-import { NativeFormSheet } from '../../NativeFormSheet.ios'
-import { stackedPaceSummary, type PaceSeries, type PaceWindow } from '../../codePace'
+import { NativeChoice } from '~/ui/NativeChoice.native'
+import { NativeFormSheet } from '../../NativeFormSheet.native'
 import { buildCodeMenuItems } from './codeMenuItems'
 import { readStatusRow, useOpenWorkspaceEntry, useWorkspaceTree, WorkspaceEntryLabel } from './CodeBrowser.native'
 import { TabStack, type TabHeaderRightItems } from './TabStack.native'
@@ -51,11 +58,13 @@ import { useAppSkinId } from '~/interface/skins/skinPref'
 import { HeaderKey, headerKeyItem } from '../../HeaderKey.native'
 import { barSkinOf } from './ShellTabBar.native'
 import { CONTROL_ROW_SYMBOL } from './ControlRow.native'
-import { chartAxis, hourLabel, OverviewChart, OverviewStat, OverviewStats, STACK_COLORS } from './OverviewStats.native'
+import { WidgetSurfaceView } from '../../widgets/WidgetSurfaceView'
 import { useZeroReadState } from '~/features/tm/zero/zeroReadState'
 import type { WorkspaceEntry } from '~/features/workspace/workspaceFiles'
 import { useHeldValue } from '../useStableMenuActions'
+import { DOCK_SHEET_MIN, setDockSheetDetent } from './DockSheet.native'
 import { InsetListRow } from './InsetListRow.native'
+import { SheetStack, useSheetEdges, useSheetPageTop, useSheetPush, useSheetSelection } from './SheetStack.native'
 import { batchesChangeSet, createWorktreeDiffLoader, fileSignature, type WorktreeDiffLoader } from './worktreeDiffLoader'
 
 const Swift = iOS
@@ -64,21 +73,17 @@ const DIRTY_PREVIEW_LIMIT = 4
 const BRANCH_PREVIEW_LIMIT = 4
 const NO_CHANGED_FILES: ChangedFile[] = []
 
-const commitScreen = style(column, fill)
-
-const commitScroll = style(scrollY)
-
-const commitFile = style(column, { paddingTop: 6, paddingBottom: 6 })
-
 // project identity includes its machine; root commit joins copies of the same
 // repository without merging unrelated repositories that happen to share a name.
-export function CodeView({ active = true, warm = true, sessionId }: { active?: boolean; warm?: boolean; sessionId?: string }) {
+// titled, the list is the root of the Code tab's stack, named for its repository.
+export function CodeView({ active = true, warm = true, sessionId, titled = false }: { active?: boolean; warm?: boolean; sessionId?: string; titled?: boolean }) {
   // defer offscreen Code tab queries, pace bins, and first-call Date local-tz
   // formatting past cold launch; once warmed or visited it stays mounted.
   const [ready, setReady] = useState(active || warm)
   if ((active || warm) && !ready) setReady(true)
   if (!ready) return null
-  return <CodeViewBody active={active} sessionId={sessionId} />
+  const body = <CodeViewBody active={active} sessionId={sessionId} titled={titled} />
+  return titled ? body : <SheetStack>{body}</SheetStack>
 }
 
 type CodeSessionsSnapshot = {
@@ -123,7 +128,7 @@ function sameCodeSessions(a: CodeSessionsSnapshot, b: CodeSessionsSnapshot): boo
   return true
 }
 
-function CodeViewBody({ active = true, sessionId }: { active?: boolean; sessionId?: string }) {
+function CodeViewBody({ active = true, sessionId, titled }: { active?: boolean; sessionId?: string; titled: boolean }) {
   const [held, setHeld] = useState<TeamMachineBoardRows>()
   const observe = active || !held
   const meta = useTeamMachineBoardMetaRows(observe)
@@ -143,6 +148,7 @@ function CodeViewBody({ active = true, sessionId }: { active?: boolean; sessionI
     <CodeViewContent
       active={active}
       sessionId={sessionId}
+      titled={titled}
       projectRows={shown.projectRows}
       worktreeRows={shown.worktreeRows}
       machineRows={shown.machineRows}
@@ -154,6 +160,7 @@ function CodeViewBody({ active = true, sessionId }: { active?: boolean; sessionI
 const CodeViewContent = memo(function CodeViewContent({
   active = true,
   sessionId,
+  titled,
   projectRows,
   worktreeRows,
   machineRows,
@@ -161,6 +168,7 @@ const CodeViewContent = memo(function CodeViewContent({
 }: {
   active?: boolean
   sessionId?: string
+  titled: boolean
   projectRows: TeamMachineBoardRows['projectRows']
   worktreeRows: TeamMachineBoardRows['worktreeRows']
   machineRows: TeamMachineBoardRows['machineRows']
@@ -177,6 +185,7 @@ const CodeViewContent = memo(function CodeViewContent({
   const repositoryId = useCodeRepository() || undefined
   const sourceId = useCodeSource() || undefined
   const router = useRouter()
+  const push = useSheetPush()
   const repositories = useMemo(
     () => groupCodeRepositories(projects.rows, worktrees.rows, machines.rows),
     [projects.rows, worktrees.rows, machines.rows],
@@ -221,23 +230,6 @@ const CodeViewContent = memo(function CodeViewContent({
     limit: COMMIT_LIMIT,
   })
   const overview = git.overview
-  const paceRows = git.rows
-  const paceSeries = useMemo((): PaceSeries[] => {
-    const own = repository && (overview?.pace?.length || overview?.remote)
-      ? [{ id: repository.id, name: repository.name, points: overview.pace ?? [] }]
-      : []
-    if (fixture) return own
-    const freshest = new Map<string, NonNullable<typeof paceRows>[number]>()
-    for (const row of paceRows ?? []) {
-      const seen = freshest.get(row.repo_id)
-      if (!seen || row.checked_at_ms > seen.checked_at_ms) freshest.set(row.repo_id, row)
-    }
-    const series = repositories.flatMap((entry) => {
-      const row = freshest.get(entry.id)
-      return row ? [{ id: entry.id, name: entry.name, points: row.pace ?? [] }] : []
-    })
-    return own.length && !series.some((entry) => entry.id === own[0].id) ? [...series, ...own] : series
-  }, [fixture, overview?.pace, overview?.remote, paceRows, repositories, repository])
   const chatCommits = useChatCommits(sessionId)
   const inDrawer = Boolean(sessionId)
   const showDirtyChanges = inDrawer && view === 'chat'
@@ -249,34 +241,35 @@ const CodeViewContent = memo(function CodeViewContent({
     }
   }, [active, view, sessionId, connection.status, connection.url, refreshSessionGitActivity])
   const [changesRefresh, setChangesRefresh] = useState(0)
-  const [diffSheetState, setDiffSheetState] = useState<{ open: boolean; target?: DiffSheetTarget; visit: number }>({
-    open: false,
-    visit: 0,
-  })
-  const openChangesDiff = useCallback((index = 0) => {
-    if (!dirtyWorktree) return
-    void One.Haptics.selection()
-    setDiffSheetState((current) => ({
-      open: true,
-      target: { kind: 'changes', worktreeId: dirtyWorktree.worktree_id, title: 'Changes', index },
-      visit: current.visit + 1,
-    }))
-  }, [dirtyWorktree])
-  const openBranchDiff = useCallback((branch: RecentBranch) => {
-    void One.Haptics.selection()
-    setDiffSheetState((current) => ({
-      open: true,
-      target: { kind: 'branch', worktreeId: branch.worktree.worktree_id, title: branch.label },
-      visit: current.visit + 1,
-    }))
-  }, [])
-  const closeDiff = useCallback(() => {
-    setDiffSheetState((current) => ({ ...current, open: false }))
-  }, [])
   const dirtyFiles = useMemo(() => {
     if (!showDirtyChanges || !dirtyWorktree || fixture) return NO_CHANGED_FILES
     return chatCommits?.files.length ? changeSetFilesToFiles(chatCommits.files) : NO_CHANGED_FILES
   }, [chatCommits?.files, dirtyWorktree, fixture, showDirtyChanges])
+  // only a chat's sheet lists its own changes, so they always open as a page in it
+  const openChangesDiff = useCallback((index = 0) => {
+    if (!dirtyWorktree) return
+    void One.Haptics.selection()
+    push?.({
+      reading: true,
+      title: 'Changes',
+      content: (
+        <WorktreeDiffList
+          files={dirtyFiles}
+          scope="working_tree"
+          initialIndex={index}
+          worktreeId={dirtyWorktree.worktree_id}
+          refreshKey={changesRefresh}
+          connection={connection}
+        />
+      ),
+    })
+  }, [changesRefresh, connection, dirtyFiles, dirtyWorktree, push])
+  const [branchSheet, setBranchSheet] = useState<{ open: boolean; branch?: RecentBranch }>({ open: false })
+  const openBranchDiff = useCallback((branch: RecentBranch) => {
+    void One.Haptics.selection()
+    if (push) push({ reading: true, title: branch.label, content: <BranchDiffList worktreeId={branch.worktree.worktree_id} refreshKey={changesRefresh} connection={connection} /> })
+    else setBranchSheet({ open: true, branch })
+  }, [changesRefresh, connection, push])
   const recentBranches = useMemo((): RecentBranch[] => {
     if (!repository) return []
     const projectById = new Map(projects.rows.map((row) => [row.project_id, row]))
@@ -320,15 +313,16 @@ const CodeViewContent = memo(function CodeViewContent({
     return list
   }, [machineNames, machines.rows.length, overview?.branch, projects.rows, repository, sessions.rows, worktrees.rows])
   const tree = useWorkspaceTree((active || !inDrawer) && view === 'files' ? primary?.project_id : undefined, '')
-  const openEntry = useOpenWorkspaceEntry(primary?.project_id, '', sessionId)
+  const openEntry = useOpenWorkspaceEntry(primary?.project_id, '')
   const openCommit = useCallback((sha: string, projectId: string | null | undefined) => {
     void One.Haptics.selection()
     if (!projectId) return
-    const href = sessionId && One.platform === 'ios'
-      ? `/session/${encodeURIComponent(sessionId)}/commit/${encodeURIComponent(sha)}?projectId=${encodeURIComponent(projectId)}`
-      : `/commit/${encodeURIComponent(sha)}?projectId=${encodeURIComponent(projectId)}`
-    router.push(href as Href)
-  }, [router, sessionId])
+    if (push) {
+      push({ reading: true, title: sha.slice(0, 7), content: <CommitDiff sha={sha} projectId={projectId} /> })
+      return
+    }
+    router.push(`/commit/${encodeURIComponent(sha)}?projectId=${encodeURIComponent(projectId)}` as Href)
+  }, [push, router])
   const menuItems = useMemo(() => buildCodeMenuItems({
     repositories,
     repositoryId: repository?.id,
@@ -372,7 +366,8 @@ const CodeViewContent = memo(function CodeViewContent({
   )] : [{
     type: 'menu',
     identifier: 'code-options',
-    label: 'Code options',
+    // android's bar writes a label out, and draws its usual three dots without one
+    label: IS_ANDROID ? '' : 'Code options',
     'aria-label': 'Code options',
     icon: { type: 'sfSymbol', name: 'ellipsis' },
     menu: {
@@ -396,7 +391,7 @@ const CodeViewContent = memo(function CodeViewContent({
     },
   }], [barSkin, menuItems, pickCodeOption, refreshCode])
 
-  const drawerOptions = inDrawer ? (
+  const sheetOptions = titled ? null : (
     <Swift.Menu
       testID="code-options"
       style={DISC_SIZE}
@@ -413,12 +408,9 @@ const CodeViewContent = memo(function CodeViewContent({
         )}
       </div>
     </Swift.Menu>
-  ) : null
-  const insets = useSafeAreaInsets()
-  const horizontalInset = useMemo(
-    () => ({ paddingLeft: insets.left + 20, paddingRight: insets.right + 20 }),
-    [insets.left, insets.right],
   )
+  const insets = useSafeAreaInsets()
+  const horizontalInset = useSheetEdges()
   const items = useMemo((): CodeHistoryItem[] => {
     if (view === 'files') {
       return tree.status === 'ready'
@@ -446,10 +438,12 @@ const CodeViewContent = memo(function CodeViewContent({
       session: row.sessions?.[0],
     }))
   }, [chatCommits, fixture?.nowMs, overview?.commits, primary?.project_id, tree, view])
+  const { selectedKey, select } = useSheetSelection()
   const selectItem = useCallback((item: CodeHistoryItem) => {
+    select(codeHistoryKey(item))
     if (item.kind === 'file') openEntry(item.entry)
     else openCommit(item.sha, item.projectId)
-  }, [openCommit, openEntry])
+  }, [openCommit, openEntry, select])
   const readError = view === 'chat' ? chatCommits?.error : view === 'commits' ? git.error : undefined
   const emptyRow = view === 'files' && primary ? readStatusRow(tree, 'No files') : (
     <Swift.Text
@@ -467,13 +461,21 @@ const CodeViewContent = memo(function CodeViewContent({
       swiftStyle={{ fontSize: 15, foregroundStyle: readError ? systemColor.systemRed : systemColor.secondaryLabel }}
     />
   )
+  const reviewId = active && sessionId && connection.status === 'live' ? dirtyWorktree?.worktree_id : undefined
+  const review = useReviewRead(useCallback(
+    (signal: AbortSignal) => reviewId
+      ? new TeamMachineClient({ baseUrl: connection.url, token: connection.token, pin: connection.pin }).worktreeReview(reviewId, { forge: true, signal })
+      : undefined,
+    [connection.pin, connection.token, connection.url, reviewId],
+  ), changesRefresh)
+  const pullRequest = review.data?.pull_request
   const hasDirty = showDirtyChanges && dirtyFiles.length > 0
   const hasBranches = showRecentBranches && recentBranches.length > 0
   const hasTopSection = hasDirty || hasBranches
   const commitsSectionTitle =
     view === 'files' || items.length === 0
       ? undefined
-      : inDrawer && view === 'commits' && repository
+      : !titled && view === 'commits' && repository
         ? hasTopSection
           ? `Commits in ${repository.name}`
           : repository.name
@@ -482,35 +484,31 @@ const CodeViewContent = memo(function CodeViewContent({
           : undefined
   const renderCodeItem = useCallback(
     (item: CodeHistoryItem, index: number) => (
-      <InsetListRow first={index === 0} last={index === items.length - 1} gap={0} flat={inDrawer} paddingBlock={inDrawer ? 9 : undefined}>
+      <InsetListRow first={index === 0} last={index === items.length - 1} gap={0} flat={!titled} paddingBlock={titled ? undefined : 9}>
         {item.kind === 'file' ? (
           <WorkspaceEntryLabel entry={item.entry} />
         ) : (
           <CommitRow
             {...item}
-            sha={item.shortSha}
             knownSlug={item.session ? sessionById.get(item.session)?.slug : undefined}
           />
         )}
       </InsetListRow>
     ),
-    [inDrawer, items.length, sessionById],
+    [items.length, sessionById, titled],
   )
   const listContentInset = useMemo(
-    () => ({ top: inDrawer ? 8 : insets.top + 8, bottom: insets.bottom + 12 }),
-    [inDrawer, insets.bottom, insets.top],
+    () => ({ top: titled ? insets.top + 8 : 8, bottom: insets.bottom + 12 }),
+    [titled, insets.bottom, insets.top],
   )
   const listRef = useRef<VirtualListHandle>(null)
-  const trackZeroScroll = useZeroScrollActivity(active)
-  const onListScroll = useCallback((event: ScrollEvent) => {
-    trackZeroScroll(event.phase)
-  }, [trackZeroScroll])
+  const onListScroll = useZeroListScroll(active)
   useEffect(() => {
-    if (inDrawer) return
+    if (!titled) return
     return onTabReselect('code', () => {
       listRef.current?.scrollTo({ y: -listContentInset.top, animated: true })
     })
-  }, [inDrawer, listContentInset.top])
+  }, [titled, listContentInset.top])
   const [shown, setShown] = useState(false)
   const initialRead = useZeroReadState({
     complete: git.ready,
@@ -525,65 +523,49 @@ const CodeViewContent = memo(function CodeViewContent({
       items={items}
       itemKey={codeHistoryKey}
       onSelectItem={selectItem}
+      selectedKey={selectedKey}
       renderItem={renderCodeItem}
-      onScroll={active ? onListScroll : undefined}
+      onScroll={onListScroll}
       estimatedRowHeight={62}
       // inside the chat drawer the view already sits below the dock bar, so it must not add the window's top safe area.
       contentInset={listContentInset}
       contentStyle={horizontalInset}
       header={(
         <div {...codeHeader}>
-          {!inDrawer && paceSeries.length ? (
-            <div {...paceWrap}>
-              <InsetListRow first last gap={0} paddingBlock={14}>
-                <PaceSection active={active} series={paceSeries} sessionById={sessionById} now={fixture?.nowMs} />
-              </InsetListRow>
-            </div>
-          ) : null}
-          <div {...(hasTopSection ? (inDrawer ? drawerControlsBeforeDirty : tabControlsBeforeDirty) : (inDrawer ? drawerControls : tabControls))}>
-            {inDrawer ? (
-              <div {...codeControlsRow}>
-                <div {...codeChoiceFill}>
-                  <NativeChoice
-                    label="View"
-                    options={CHAT_CODE_VIEWS}
-                    selection={view}
-                    onSelect={(value) => {
-                      setChatShown(value === 'chat')
-                      if (value !== 'chat') codeMode.set(value)
-                    }}
-                  />
-                </div>
-                {drawerOptions}
+          <WidgetSurfaceView surface="code" frame={titled ? 'card' : 'ground'} active={active} />
+          <div {...(hasTopSection ? (titled ? tabControlsBeforeDirty : drawerControlsBeforeDirty) : (titled ? tabControls : drawerControls))}>
+            <div {...codeControlsRow}>
+              <div {...codeChoiceFill}>
+                <NativeChoice
+                  label="View"
+                  options={sessionId ? CHAT_CODE_VIEWS : CODE_MODES}
+                  selection={view}
+                  onSelect={(value) => {
+                    setChatShown(value === 'chat')
+                    if (value !== 'chat') codeMode.set(value)
+                  }}
+                />
               </div>
-            ) : (
-              <NativeChoice
-                label="View"
-                options={CODE_MODES}
-                selection={view}
-                onSelect={(value) => {
-                  setChatShown(value === 'chat')
-                  if (value !== 'chat') codeMode.set(value)
-                }}
-              />
-            )}
+              {sheetOptions}
+            </div>
             {readError && items.length > 0 ? (
               <Swift.Text text={readError} swiftStyle={CODE_ERROR_TEXT} />
             ) : null}
           </div>
+          {sessionId && pullRequest ? <PullRequestRow pr={pullRequest} sessionId={sessionId} /> : null}
           {hasDirty ? (
-            <DirtyFiles files={dirtyFiles} plain={inDrawer} onOpen={openChangesDiff} />
+            <DirtyFiles files={dirtyFiles} plain={!titled} onOpen={openChangesDiff} />
           ) : null}
           {hasBranches ? (
-            <RecentBranches branches={recentBranches} plain={inDrawer} now={fixture?.nowMs} onOpen={openBranchDiff} />
+            <RecentBranches branches={recentBranches} plain={!titled} now={fixture?.nowMs} onOpen={openBranchDiff} />
           ) : null}
           {commitsSectionTitle ? (
-            <div {...(inDrawer ? (hasTopSection ? drawerSectionHeading : drawerFirstHeading) : tabSectionHeading)}>
+            <div {...(titled ? tabSectionHeading : hasTopSection ? drawerSectionHeading : drawerFirstHeading)}>
               <div {...codeSectionLabel}>{commitsSectionTitle}</div>
             </div>
           ) : null}
           {items.length === 0 && emptyRow ? (
-            inDrawer ? (
+            !titled ? (
               <div {...(hasTopSection ? drawerEmptyAfterDirty : drawerEmpty)}>{emptyRow}</div>
             ) : (
               <InsetListRow first last gap={hasTopSection ? 16 : 0}>{emptyRow}</InsetListRow>
@@ -597,48 +579,27 @@ const CodeViewContent = memo(function CodeViewContent({
   ) : null
   // in a chat's sheet the row holds the options beside the view, with no bar
   // above them; the tab names the repository in its bar.
-  const activeDiff = diffSheetState.target
-  const diffSheet = (
+  const sheetBranch = branchSheet.branch
+  const diffSheet = titled ? (
     <NativeFormSheet
-      open={diffSheetState.open}
-      onOpenChange={(next) => {
-        if (!next) closeDiff()
-      }}
-      title={activeDiff?.title ?? 'Changes'}
+      open={branchSheet.open}
+      onOpenChange={(open) => setBranchSheet((current) => ({ ...current, open }))}
+      title={sheetBranch?.label ?? 'Changes'}
       size="large"
       dismiss="done"
     >
-      {diffSheetState.open && activeDiff ? (
-        activeDiff.kind === 'changes' ? (
-          <WorktreeDiffList
-            key={diffSheetState.visit}
-            files={dirtyFiles}
-            scope="working_tree"
-            initialIndex={Math.min(activeDiff.index, Math.max(0, dirtyFiles.length - 1))}
-            worktreeId={activeDiff.worktreeId}
-            refreshKey={changesRefresh}
-            connection={connection}
-            insets={insets}
-          />
-        ) : (
-          <BranchDiffList
-            key={diffSheetState.visit}
-            worktreeId={activeDiff.worktreeId}
-            refreshKey={changesRefresh}
-            connection={connection}
-            insets={insets}
-          />
-        )
+      {branchSheet.open && sheetBranch ? (
+        <BranchDiffList worktreeId={sheetBranch.worktree.worktree_id} refreshKey={changesRefresh} connection={connection} />
       ) : null}
     </NativeFormSheet>
-  )
+  ) : null
   const content = (
     <CodeTabActiveContext.Provider value={active}>
       {list}
       {diffSheet}
     </CodeTabActiveContext.Provider>
   )
-  if (sessionId) return content
+  if (!titled) return content
   return (
     <TabStack title={repository?.name ?? 'Code'} headerRightItems={headerRightItems}>
       {content}
@@ -667,6 +628,43 @@ function fileStatusLabel(status: FileStatus): string | undefined {
     default:
       return undefined
   }
+}
+
+// a chat's pull request: its state in one line, and what can be done about it in a menu.
+function PullRequestRow({ pr, sessionId }: { pr: PullRequest; sessionId: string }) {
+  const pull = readPullRequest(pr)
+  const ask = (request: string) => {
+    setDockSheetDetent(DOCK_SHEET_MIN)
+    askAgent(sessionId, request)
+  }
+  return (
+    <div {...pullRequestSection}>
+      <Swift.Menu
+        testID="code-pull-request"
+        accessibilityLabel={`Pull request ${pull.title}, ${pull.status}`}
+        items={[
+          ...(pull.open ? [{ type: 'action' as const, id: 'watch', title: 'Ask Agent to Watch', systemImage: 'eye' as const }] : []),
+          ...pull.failed.map((check, index) => ({
+            type: 'action' as const, id: `check:${index}`, title: `Ask About ${check.name}`, systemImage: 'exclamationmark.bubble' as const,
+          })),
+          ...(pull.url ? [{ type: 'action' as const, id: 'open', title: 'Open on GitHub', systemImage: 'safari' as const }] : []),
+        ]}
+        onAction={(id) => {
+          if (id === 'open') void openExternalUrl(pull.url!)
+          else ask(id === 'watch' ? askToWatch(pr) : askAboutCheck(pr, pull.failed[Number(id.slice('check:'.length))]!))
+        }}
+      >
+        <div {...codeRow}>
+          <HostedSymbol name="arrow.triangle.branch" size={17} color={systemColor.secondaryLabel} alignment="leading" box={22} />
+          <div {...codeRowLines}>
+            <div {...codeRowTitle}>{pull.title}</div>
+            <div {...codeRowSubtitle} style={pull.open && pull.failed.length ? { color: systemColor.systemRed } : undefined}>{pull.status}</div>
+          </div>
+          <HostedSymbol name="ellipsis" size={15} color={systemColor.tertiaryLabel} />
+        </div>
+      </Swift.Menu>
+    </div>
+  )
 }
 
 function DirtyFileStats({ file }: { file: ChangedFile }) {
@@ -720,10 +718,6 @@ function DirtyFiles({ files, plain, onOpen }: { files: ChangedFile[]; plain: boo
     </div>
   )
 }
-
-type DiffSheetTarget =
-  | { kind: 'changes'; worktreeId: string; title: string; index: number }
-  | { kind: 'branch'; worktreeId: string; title: string }
 
 type RecentBranch = {
   worktree: WorktreeRow
@@ -805,13 +799,13 @@ function BranchDiffList({
   worktreeId,
   refreshKey,
   connection,
-  insets,
 }: {
   worktreeId: string
   refreshKey: number
   connection: TeamMachineConnection
-  insets: { left: number; right: number; bottom: number }
 }) {
+  const top = useSheetPageTop()
+  const edges = useSheetEdges()
   const [state, setState] = useState<
     | { status: 'loading' }
     | { status: 'unsupported' }
@@ -841,28 +835,28 @@ function BranchDiffList({
 
   if (state.status === 'loading') {
     return (
-      <div {...diffSheetStatus} style={{ paddingLeft: 20, paddingRight: 20, width: '100%' }}>
+      <div {...diffStatus} style={{ ...edges, paddingTop: top + 20 }}>
         <PlaceholderLines widths={DIFF_PLACEHOLDER_LINES} height={11} gap={10} surfaceHeight={88} />
       </div>
     )
   }
   if (state.status === 'unsupported') {
     return (
-      <div {...diffSheetStatus}>
+      <div {...diffStatus} style={{ ...edges, paddingTop: top + 20 }}>
         <span {...worktreeDiffNotice}>Update the daemon to view branch diffs</span>
       </div>
     )
   }
   if (state.status === 'error') {
     return (
-      <div {...diffSheetStatus}>
+      <div {...diffStatus} style={{ ...edges, paddingTop: top + 20 }}>
         <span {...worktreeDiffNotice}>Could not load branch diff</span>
       </div>
     )
   }
   if (state.files.length === 0) {
     return (
-      <div {...diffSheetStatus}>
+      <div {...diffStatus} style={{ ...edges, paddingTop: top + 20 }}>
         <span {...worktreeDiffNotice}>No changes on this branch</span>
       </div>
     )
@@ -875,13 +869,8 @@ function BranchDiffList({
       worktreeId={worktreeId}
       refreshKey={refreshKey}
       connection={connection}
-      insets={insets}
     />
   )
-}
-
-type DiffVirtualListHandle = {
-  scrollToIndex(options: { index: number; animated?: boolean; viewPosition?: number; viewOffset?: number }): void
 }
 
 export function WorktreeDiffList({
@@ -891,7 +880,6 @@ export function WorktreeDiffList({
   worktreeId,
   refreshKey,
   connection,
-  insets,
 }: {
   files: ChangedFile[]
   scope: 'working_tree' | 'target'
@@ -899,9 +887,7 @@ export function WorktreeDiffList({
   worktreeId: string
   refreshKey: number
   connection: TeamMachineConnection
-  insets: { left: number; right: number; bottom: number }
 }) {
-  const listRef = useRef<DiffVirtualListHandle | null>(null)
   const batched = batchesChangeSet(files)
   // a manual refresh starts a new loader, so every row asks again.
   const loader = useMemo(
@@ -909,195 +895,215 @@ export function WorktreeDiffList({
     [batched, connection, refreshKey, scope, worktreeId],
   )
   useEffect(() => () => loader.dispose(), [loader])
-  const layoutReady = useRef({ viewport: false, content: false, jumped: initialIndex === 0 })
-  const tryJump = useCallback(() => {
-    if (layoutReady.current.jumped || !layoutReady.current.viewport || !layoutReady.current.content) return
-    if (initialIndex <= 0 || initialIndex >= files.length) {
-      layoutReady.current.jumped = true
-      return
-    }
-    layoutReady.current.jumped = true
-    requestAnimationFrame(() => {
-      try {
-        listRef.current?.scrollToIndex({ index: initialIndex, animated: false, viewPosition: 0 })
-      } catch {}
-    })
-  }, [files.length, initialIndex])
+  return <DiffList files={files} initialIndex={initialIndex} loader={loader} reads={`${worktreeId}:${scope}:${refreshKey}`} />
+}
+
+// one list row: a file's heading, one piece of its patch, or the button for the rest of it.
+type DiffListRow =
+  | { kind: 'file'; key: string; file: ChangedFile; listed: ChangedFile; body: 'pieces' | 'loading' | 'none' | 'binary'; first: boolean }
+  | { kind: 'piece'; key: string; path: string; piece: PatchPiece; last: boolean }
+  | { kind: 'more'; key: string; path: string; lines: number }
+
+// changed files one under another. files that already carry their patch need no loader.
+// each piece of a patch is its own row, so the list measures and mounts code as it nears the screen.
+function DiffList({ files, initialIndex = 0, loader, reads = '', top: headerHeight, header }: {
+  files: ChangedFile[]
+  initialIndex?: number
+  loader?: WorktreeDiffLoader
+  reads?: string
+  top?: number
+  header?: ReactNode
+}) {
+  const insets = useSafeAreaInsets()
+  const sheetTop = useSheetPageTop()
+  const top = headerHeight ?? sheetTop
+  const listRef = useRef<VirtualListHandle>(null)
+  const [loaded, setLoaded] = useState<ReadonlyMap<string, ChangedFile>>(() => new Map())
+  const [shownPieces, setShownPieces] = useState<ReadonlyMap<string, number>>(() => new Map())
+  const onLoaded = useCallback((file: ChangedFile) => setLoaded((current) => new Map(current).set(file.path, file)), [])
+  const showMore = useCallback((path: string) => {
+    void One.Haptics.selection()
+    setShownPieces((current) => new Map(current).set(path, (current.get(path) ?? DIFF_PIECE_STEP) + DIFF_PIECE_STEP))
+  }, [])
+  const rows = useMemo(
+    () => files.flatMap((file, index) => diffListRows(
+      file,
+      file.patch !== undefined || !loader ? file : loaded.get(file.path) ?? loader.cached(file),
+      index === 0,
+      shownPieces.get(file.path) ?? DIFF_PIECE_STEP,
+    )),
+    [files, loaded, loader, shownPieces],
+  )
+  const renderRow = useCallback((entry: DiffListRow) => (
+    entry.kind === 'file' ? <DiffFileHeading key={`${reads}:${entry.key}`} row={entry} loader={loader} onLoaded={onLoaded} />
+    : entry.kind === 'piece' ? <DiffPiece path={entry.path} piece={entry.piece} last={entry.last} />
+    : <DiffMore path={entry.path} lines={entry.lines} onPress={showMore} />
+  ), [loader, onLoaded, reads, showMore])
+  const [startRow] = useState(() => {
+    const path = files[initialIndex]?.path
+    return Math.max(0, rows.findIndex((entry) => entry.kind === 'file' && entry.key === path))
+  })
+  useLayoutEffect(() => {
+    if (startRow > 0) listRef.current?.scrollToIndex({ index: startRow, animated: false })
+  }, [startRow])
 
   return (
     <UI.VirtualList
-      ref={listRef as ComponentProps<typeof UI.VirtualList<ChangedFile>>['ref']}
-      data-testid="worktree-diff-list"
-      items={files}
-      itemKey={(file) => file.path}
-      initialIndex={initialIndex}
-      estimatedRowHeight={180}
-      contentInset={{ bottom: 24 + insets.bottom }}
-      onViewportLayout={(size) => {
-        if (size.height > 0) {
-          layoutReady.current.viewport = true
-          tryJump()
-        }
-      }}
-      onContentLayout={(size) => {
-        if (size.height > 0) {
-          layoutReady.current.content = true
-          tryJump()
-        }
-      }}
-      renderItem={(file, index) => (
-        <WorktreeFileDiff
-          key={`${worktreeId}:${scope}:${file.path}:${refreshKey}`}
-          file={file}
-          first={index === 0}
-          loader={loader}
-          insets={insets}
-        />
-      )}
+      ref={listRef}
+      data-testid="diff-list"
+      header={header}
+      items={rows}
+      itemKey={(entry) => entry.key}
+      initialIndex={startRow}
+      measurement="exact"
+      contentInset={{ top, bottom: 24 + insets.bottom }}
+      renderItem={renderRow}
     />
   )
 }
 
-const DIFF_CHUNK_STEP = 3
+// One draws a diff of up to 40 lines whole. past that it fills a window a few lines
+// a frame, which a fling outruns, and wrapped lines change its height as they appear.
+const DIFF_PIECE_ROWS = 40
+const DIFF_PIECE_STEP = 12
 
-function countChunkDiffLines(chunks: readonly string[]): number {
+const filePieces = new WeakMap<ChangedFile, PatchPiece[] | 'none' | 'binary'>()
+
+function piecesOf(file: ChangedFile) {
+  const known = filePieces.get(file)
+  if (known) return known
+  const { patch, status } = file
+  // only real unified hunks reach the text diff, so a binary patch never turns into context rows.
+  const hunks = patch ? patchHasHunks(patch) : false
+  const pieces = status === 'binary' || (patch && !hunks && /^(?:GIT binary patch|Binary files .*\bdiffer)$/m.test(patch)) ? 'binary'
+    : patch && hunks ? splitPatchIntoPieces(patch, DIFF_PIECE_ROWS)
+    : 'none'
+  filePieces.set(file, pieces)
+  return pieces
+}
+
+function diffListRows(listed: ChangedFile, loaded: ChangedFile | undefined, first: boolean, shown: number): DiffListRow[] {
+  const { path } = listed
+  const pieces = loaded ? piecesOf(loaded) : 'loading'
+  const heading = { kind: 'file', key: path, file: loaded ?? listed, listed, first } as const
+  if (typeof pieces === 'string') return [{ ...heading, body: pieces }]
+  const rows: DiffListRow[] = [{ ...heading, body: 'pieces' }]
+  pieces.slice(0, shown).forEach((piece, index) => {
+    rows.push({ kind: 'piece', key: `${path}:${index}`, path, piece, last: index === pieces.length - 1 })
+  })
+  if (shown < pieces.length) rows.push({ kind: 'more', key: `${path}:more`, path, lines: countDiffLines(pieces.slice(shown)) })
+  return rows
+}
+
+function countDiffLines(pieces: readonly PatchPiece[]): number {
   let total = 0
-  for (const chunk of chunks) {
-    for (const line of chunk.split('\n')) {
+  for (const { patch } of pieces) {
+    for (const line of patch.split('\n')) {
       if (line.startsWith('+') || line.startsWith('-') || line.startsWith(' ')) total++
     }
   }
   return total
 }
 
-function WorktreeFileDiff({ file, first, loader, insets }: {
-  file: ChangedFile
-  first: boolean
-  loader: WorktreeDiffLoader
-  insets: { left: number; right: number }
+function DiffFileHeading({ row: { file, listed, body, first }, loader, onLoaded }: {
+  row: Extract<DiffListRow, { kind: 'file' }>
+  loader: WorktreeDiffLoader | undefined
+  onLoaded: (file: ChangedFile) => void
 }) {
-  const scheme = useSystemScheme()
-  const [loaded, setLoaded] = useState<ChangedFile | null>(() => (file.patch !== undefined ? file : loader.cached(file) ?? null))
+  const edges = useSheetEdges()
   const [error, setError] = useState(false)
-  const [visibleChunks, setVisibleChunks] = useState(DIFF_CHUNK_STEP)
-  // the change list is rebuilt on every sync, so reload only when this file's own counts move.
-  const [target, setTarget] = useState(file)
-  if (fileSignature(target) !== fileSignature(file)) setTarget(file)
+  // the change list is rebuilt on every sync, so ask again only when this file's own counts move.
+  const [target, setTarget] = useState(listed)
+  if (fileSignature(target) !== fileSignature(listed)) setTarget(listed)
   useEffect(() => {
-    setVisibleChunks(DIFF_CHUNK_STEP)
     setError(false)
     // an older daemon that ignores patches=false already included this file's patch on the list response.
-    if (target.patch !== undefined) {
-      setLoaded(target)
-      return
-    }
-    // paint the last patch at once, then replace it with this visit's answer.
-    const cached = loader.cached(target)
-    setLoaded(cached ?? null)
+    if (!loader || target.patch !== undefined) return
     const controller = new AbortController()
     loader.load(target, controller.signal).then((next) => {
       if (controller.signal.aborted) return
-      if (next) setLoaded(next)
+      if (next) onLoaded(next)
       else setError(true)
     }, () => {
-      if (!controller.signal.aborted && !cached) setError(true)
+      if (!controller.signal.aborted) setError(true)
     })
     return () => controller.abort()
-  }, [loader, target])
+  }, [loader, onLoaded, target])
 
-  const current = loaded ?? file
-  const { name, dir } = splitFilePath(current.path)
-  const status = fileStatusLabel(current.status)
+  const { name, dir } = splitFilePath(file.path)
+  const status = fileStatusLabel(file.status)
   const subtitle = [dir, status].filter(Boolean).join(', ')
-  const isBinary = useMemo(
-    () =>
-      Boolean(
-        loaded &&
-          (loaded.status === 'binary' ||
-            (loaded.patch &&
-              !patchHasHunks(loaded.patch) &&
-              /^(?:GIT binary patch|Binary files .*\bdiffer)$/m.test(loaded.patch))),
-      ),
-    [loaded],
-  )
-  // require real unified hunks before passing to the text diff renderer so binary
-  // patches never turn into synthetic context rows, and split large patches into
-  // <=160-row chunks so UI.Diff never mounts a nested 520pt VirtualList.
-  const diffChunks = useMemo(() => {
-    if (!loaded || isBinary || !loaded.patch || !patchHasHunks(loaded.patch)) return null
-    return splitPatchForNativeDiff(loaded.patch)
-  }, [isBinary, loaded])
-  const renderedChunks = useMemo(
-    () => (diffChunks ? diffChunks.slice(0, visibleChunks) : null),
-    [diffChunks, visibleChunks],
-  )
-  const hiddenLineCount = useMemo(
-    () => (diffChunks && diffChunks.length > visibleChunks ? countChunkDiffLines(diffChunks.slice(visibleChunks)) : 0),
-    [diffChunks, visibleChunks],
-  )
-  const language = useMemo(() => inferLanguageFromPath(current.path), [current.path])
-
   return (
     <div
       {...(first ? worktreeFileFirst : worktreeFile)}
-      style={{ paddingLeft: insets.left + 16, paddingRight: insets.right + 16 }}
+      style={body === 'pieces' ? { ...edges, paddingBottom: 8 } : edges}
     >
       <div {...worktreeFileHeader}>
         <div {...worktreeFileIdentity}>
           <span {...worktreeFileName}>{name}</span>
           {subtitle ? <span {...worktreeFileSubtitle}>{subtitle}</span> : null}
         </div>
-        {current.additions > 0 || current.deletions > 0 ? (
+        {file.additions > 0 || file.deletions > 0 ? (
           <div {...worktreeFileStats}>
-            {current.additions > 0 ? <span {...worktreeAddCount}>+{current.additions}</span> : null}
-            {current.deletions > 0 ? <span {...worktreeDelCount}>−{current.deletions}</span> : null}
+            {file.additions > 0 ? <span {...worktreeAddCount}>+{file.additions}</span> : null}
+            {file.deletions > 0 ? <span {...worktreeDelCount}>−{file.deletions}</span> : null}
           </div>
         ) : null}
       </div>
-      {error ? (
+      {body === 'pieces' ? null : (
         <div {...worktreeDiffPlaceholder}>
-          <span {...worktreeDiffNotice}>Could not load diff</span>
-        </div>
-      ) : loaded ? (
-        renderedChunks ? (
-          <div {...worktreeDiffCard}>
-            {renderedChunks.map((chunk, index) => (
-              <UI.Diff
-                key={`${current.path}:chunk:${index}`}
-                patch={chunk}
-                language={language}
-                layout="stacked"
-                theme={scheme}
-                showLineNumbers={false}
-                style={WORKTREE_DIFF_CHUNK}
-              />
-            ))}
-            {hiddenLineCount > 0 ? (
-              <div {...worktreeDiffMore}>
-                <CodeRow
-                  chevron="chevron.down"
-                  onPress={() => {
-                    void One.Haptics.selection()
-                    setVisibleChunks((count) => count + DIFF_CHUNK_STEP)
-                  }}
-                >
-                  <div {...viewAllLabel}>
-                    {`Show more (${hiddenLineCount.toLocaleString()} more ${hiddenLineCount === 1 ? 'line' : 'lines'})`}
-                  </div>
-                </CodeRow>
-              </div>
-            ) : null}
-          </div>
-        ) : (
-          <div {...worktreeDiffPlaceholder}>
-            <span {...worktreeDiffNotice}>{isBinary ? 'Binary file' : 'No text changes'}</span>
-          </div>
-        )
-      ) : (
-        <div {...worktreeDiffLoading}>
-          <PlaceholderLines widths={WORKTREE_CARD_PLACEHOLDER_LINES} height={8} gap={7} radius={4} />
+          {body === 'loading' && !error ? (
+            <PlaceholderLines widths={WORKTREE_CARD_PLACEHOLDER_LINES} height={8} gap={7} radius={4} />
+          ) : (
+            <span {...worktreeDiffNotice}>
+              {body === 'loading' ? 'Could not load diff' : body === 'binary' ? 'Binary file' : 'No text changes'}
+            </span>
+          )}
         </div>
       )}
+    </div>
+  )
+}
+
+const DiffPiece = memo(function DiffPiece({ path, piece, last }: { path: string; piece: PatchPiece; last: boolean }) {
+  const edges = useSheetEdges()
+  const scheme = useSystemScheme()
+  const language = useMemo(() => inferLanguageFromPath(path), [path])
+  // the height before any line wraps, held while the lines are prepared off the main thread
+  const minHeight = useMemo(
+    () => piece.patch.split('\n').reduce(
+      (sum, line) => sum + (line.startsWith('@@') ? DIFF_HUNK_BAR : /^[-+ ]/.test(line) ? DIFF_LINE : 0),
+      0,
+    ),
+    [piece],
+  )
+  return (
+    <div style={last ? { ...edges, paddingBottom: 4 } : edges}>
+      <div {...worktreeDiffLines}>
+        {/* a piece continuing the hunk above hides the bar that would announce it again */}
+        <div style={{ minHeight, marginTop: piece.continued ? -DIFF_HUNK_BAR : 0 }}>
+          <UI.Diff
+            patch={piece.patch}
+            language={language}
+            layout="stacked"
+            theme={DIFF_THEME[scheme]}
+            showLineNumbers={false}
+            style={WORKTREE_DIFF_CHUNK}
+          />
+        </div>
+      </div>
+    </div>
+  )
+})
+
+function DiffMore({ path, lines, onPress }: { path: string; lines: number; onPress: (path: string) => void }) {
+  return (
+    <div style={useSheetEdges()}>
+      <div {...worktreeDiffMore}>
+        <CodeRow chevron="chevron.down" onPress={() => onPress(path)}>
+          <div {...viewAllLabel}>{`Show more (${lines.toLocaleString()} more ${lines === 1 ? 'line' : 'lines'})`}</div>
+        </CodeRow>
+      </div>
     </div>
   )
 }
@@ -1114,11 +1120,11 @@ type CodeHistoryItem = { kind: 'file'; entry: WorkspaceEntry } | {
 }
 const codeHistoryKey = (item: CodeHistoryItem) => item.kind === 'file' ? `file:${item.entry.name}` : `commit:${item.sha}`
 const codeHeader = style(column)
-const paceWrap = style(column, { marginBottom: 14 })
 const tabControls = style(column, { gap: 8, marginBottom: 12 })
 const tabControlsBeforeDirty = style(column, { gap: 8, marginBottom: 18 })
 const drawerControls = style(column, { gap: 8, marginBottom: 10 })
 const drawerControlsBeforeDirty = style(column, { gap: 8, marginBottom: 16 })
+const pullRequestSection = style(column, { marginBottom: 16 })
 const tabDirtyHeading = style({ paddingInline: 16, paddingBottom: 6 })
 const drawerDirtyHeading = style({ paddingBottom: 4 })
 const tabSectionHeading = style({ paddingTop: 18, paddingInline: 16, paddingBottom: 6 })
@@ -1187,26 +1193,20 @@ const diffStats = style(row, { flexShrink: 0, gap: 6 })
 const diffAddStat = style(figure, { color: systemColor.systemGreen })
 const diffDelStat = style(figure, { color: systemColor.systemRed })
 const diffStatusStat = style(figure, { color: systemColor.secondaryLabel })
-const WORKTREE_DIFF_CHUNK = { borderWidth: 0, borderRadius: 0 } as const
-const worktreeDiffCard = style(column, {
-  borderRadius: 12,
-  overflow: 'hidden',
-  borderWidth: 1,
-  borderStyle: 'solid',
-  borderColor: systemColor.separator,
-})
+const WORKTREE_DIFF_CHUNK = { borderWidth: 0, borderRadius: 0, backgroundColor: 'transparent' } as const
+// the diff's sign column hangs in the margin, so its code starts under the file's name
+const DIFF_SIGN = 14
+// One's height for a hunk's bar and for one line of code
+const DIFF_HUNK_BAR = 26
+const DIFF_LINE = 19
+const worktreeDiffLines = style(column, { marginInline: -DIFF_SIGN, overflow: 'hidden' })
 const worktreeDiffMore = style(column, {
   paddingTop: 10,
   paddingBottom: 10,
-  paddingLeft: 14,
-  paddingRight: 14,
-  borderWidth: 0,
-  borderTopWidth: 1,
-  borderStyle: 'solid',
-  borderTopColor: systemColor.separator,
-  backgroundColor: systemColor.secondarySystemBackground,
+  paddingLeft: DIFF_SIGN,
+  paddingRight: DIFF_SIGN,
 })
-const diffSheetStatus = style(column, fill, { alignItems: 'center', justifyContent: 'center', paddingInline: 24 })
+const diffStatus = style(column, fill)
 const worktreeFile = style(column, { paddingTop: 18, paddingBottom: 4, gap: 8 })
 const worktreeFileFirst = style(column, { paddingTop: 8, paddingBottom: 4, gap: 8 })
 const worktreeFileHeader = style(row, { alignItems: 'center', gap: 12 })
@@ -1216,146 +1216,14 @@ const worktreeFileSubtitle = style(singleLine, { fontSize: 13, lineHeight: '18px
 const worktreeFileStats = style(row, { alignItems: 'center', gap: 6, flexShrink: 0 })
 const worktreeAddCount = style({ fontSize: 13, lineHeight: '18px', fontWeight: '600', color: systemColor.systemGreen, fontVariant: 'tabular-nums' })
 const worktreeDelCount = style({ fontSize: 13, lineHeight: '18px', fontWeight: '600', color: systemColor.systemRed, fontVariant: 'tabular-nums' })
-const worktreeDiffPlaceholder = style(column, {
-  paddingTop: 14,
-  paddingBottom: 14,
-  paddingLeft: 14,
-  paddingRight: 14,
-  borderRadius: 12,
-  backgroundColor: systemColor.secondarySystemBackground,
-})
-const worktreeDiffLoading = style(column, {
-  paddingTop: 14,
-  paddingBottom: 14,
-  paddingLeft: 14,
-  paddingRight: 14,
-  borderRadius: 12,
-  backgroundColor: systemColor.secondarySystemBackground,
-})
+const worktreeDiffPlaceholder = style(column, { paddingBlock: 6 })
 const DIFF_PLACEHOLDER_LINES = ['44%', '88%', '68%'] as const
 const WORKTREE_CARD_PLACEHOLDER_LINES = ['64%', '88%', '52%'] as const
 const worktreeDiffNotice = style({ fontSize: 13, lineHeight: '18px', color: systemColor.secondaryLabel })
 
-// how fast the default branch moves: commits per five minutes over the
-// last hour, or per hour over the last day.
-// the agents with the most commits open under it on request.
-function PaceSection({
-  active,
-  series,
-  sessionById,
-  now,
-}: {
-  active: boolean
-  series: readonly PaceSeries[]
-  sessionById: ReadonlyMap<string, { slug?: string | null }>
-  now?: number
-}) {
-  const [window, setWindow] = useState<PaceWindow>('day')
-  const [agentsShown, setAgentsShown] = useState(false)
-  const tick = useNowTick(60_000, active)
-  const at = now ?? tick
-  const pace = useMemo(() => stackedPaceSummary(series, window, at), [series, window, at])
-  const stacked = series.length > 1
-  const landed = pace.series.filter((entry) => entry.commits > 0).sort((a, b) => b.commits - a.commits)
-  return (
-    <div {...paceSection}>
-      <OverviewChart
-        caption="Commits in"
-        range={{ options: PACE_WINDOWS, selection: window, onSelect: (value) => setWindow(value as PaceWindow) }}
-        count={pace.commits}
-        unit={pace.commits === 1 ? 'commit' : 'commits'}
-        bins={pace.bins}
-        stacks={stacked ? pace.series.map((entry) => ({ color: entry.index, bins: entry.bins })) : undefined}
-        axis={chartAxis(pace.start, at, window === 'day')}
-      />
-      {stacked && landed.length ? (
-        <div {...paceLegend}>
-          {landed.map((entry) => (
-            <div key={entry.id} {...paceLegendRow}>
-              <div
-                {...paceLegendDot}
-                style={{ backgroundColor: systemColor[STACK_COLORS[entry.index % STACK_COLORS.length].system] }}
-              />
-              <div {...paceLegendName}>{entry.name}</div>
-              <div {...paceLegendCount}>{`${entry.commits} ${entry.commits === 1 ? 'commit' : 'commits'}`}</div>
-            </div>
-          ))}
-        </div>
-      ) : null}
-      <OverviewStats>
-        <OverviewStat value={String(pace.sessions)} label={pace.sessions === 1 ? 'Agent' : 'Agents'} />
-        <OverviewStat value={rate(pace.perHour)} label="Per hour" />
-        <OverviewStat
-          value={pace.busiest ? (window === 'day' ? hourLabel(pace.busiest.at) : clockTime(pace.busiest.at)) : '–'}
-          label={window === 'day' ? 'Busiest hour' : 'Busiest'}
-        />
-      </OverviewStats>
-      {pace.agents.length ? (
-        <Swift.DisclosureGroup label="Most active" isExpanded={agentsShown} onIsExpandedChange={setAgentsShown}>
-          {pace.agents.slice(0, 5).map((agent) => (
-            <PaceAgentRow
-              key={agent.session}
-              session={agent.session}
-              commits={agent.commits}
-              total={pace.agents[0].commits}
-              active={active && agentsShown}
-              knownSlug={sessionById.get(agent.session)?.slug}
-            />
-          ))}
-        </Swift.DisclosureGroup>
-      ) : null}
-    </div>
-  )
-}
-
-const paceSection = style(column, { gap: 10, width: '100%' })
-const paceLegend = style(column, { gap: 6, width: '100%' })
-const paceLegendRow = style(row, { alignItems: 'center', gap: 8, width: '100%' })
-const paceLegendDot = style({ width: 9, height: 9, borderRadius: 4.5, flexShrink: 0 })
-const paceLegendName = style(singleLine, fill, { fontSize: 17, lineHeight: '20.33px', color: systemColor.label })
-const paceLegendCount = style(singleLine, {
-  flexShrink: 0,
-  fontSize: 15,
-  lineHeight: '18px',
-  fontVariantNumeric: 'tabular-nums',
-  color: systemColor.secondaryLabel,
-})
 const codeControlsRow = style(row, { alignItems: 'center', gap: 10 })
 const codeChoiceFill = style(fill, { minWidth: 0 })
 
-const rate = (value: number) => (value >= 10 ? String(Math.round(value)) : value.toFixed(1))
-
-function PaceAgentRow({
-  session,
-  commits,
-  total,
-  active,
-  knownSlug,
-}: {
-  session: string
-  commits: number
-  total: number
-  active: boolean
-  knownSlug?: string | null
-}) {
-  const row = useSession(active && !knownSlug ? session : undefined).session
-  return (
-    <Swift.VStack alignment="leading" spacing={6}>
-      <Swift.HStack>
-        <Swift.Text text={knownSlug ?? row?.slug ?? session} swiftStyle={{ lineLimitWithOptionalInt: 1 }} />
-        <Swift.Spacer />
-        <Swift.Text text={`${commits} ${commits === 1 ? 'commit' : 'commits'}`} swiftStyle={PACE_AGENT_COUNT} />
-      </Swift.HStack>
-      <Swift.ProgressView value={commits} total={total} />
-    </Swift.VStack>
-  )
-}
-
-const PACE_WINDOWS = [
-  { value: 'hour', label: 'the last hour' },
-  { value: 'day', label: '24 hours' },
-]
-const PACE_AGENT_COUNT = { font: 'subheadline', monospacedDigit: true, foregroundStyle: systemColor.secondaryLabel } as const
 
 // a commit reads by when it landed on the branch, as a clock time under its
 // day: "Today 14:05", "Yesterday 09:12", "Oct 28 16:40".
@@ -1363,19 +1231,22 @@ const landedAt = (ms: number, now?: number) => `${dayHeading(ms, now)} ${clockTi
 
 const CodeTabActiveContext = createContext(true)
 
-function UnknownCommitAgent({
-  scope,
-  session,
-  author,
-}: {
+// who made a commit: its chat's name and model, or the git author when no chat did.
+function CommitBy({ scope, session, author, knownSlug }: {
   scope?: string
-  session: string
+  session?: string
   author?: string | null
+  knownSlug?: string | null
 }) {
   const active = useContext(CodeTabActiveContext)
   const row = useSession(active ? session : undefined).session
-  const by = row?.slug ?? session ?? author
-  return <div {...commitBy}>{[scope, by].filter(Boolean).join(', ')}</div>
+  const by = row?.slug ?? knownSlug ?? author
+  return (
+    <div {...commitWho}>
+      <div {...commitBy}>{[scope, by].filter(Boolean).join(', ')}</div>
+      {row ? <SessionMarks session={row} /> : null}
+    </div>
+  )
 }
 
 const CommitRow = memo(function CommitRow({
@@ -1383,31 +1254,23 @@ const CommitRow = memo(function CommitRow({
   when,
   session,
   author,
-  sha,
   knownSlug,
 }: {
   subject: string
   when: string
   session?: string
   author?: string | null
-  sha: string
   knownSlug?: string | null
 }) {
   const kind = commitKind(subject)
-  const by = knownSlug ?? author
   return (
     <div {...commitRow}>
       <HostedSymbol name={kind.symbol} size={17} color={kind.color} alignment="leading" box={22} />
       <div {...codeRowLines}>
         <div {...commitTitle}>{kind.title}</div>
         <div {...commitMeta}>
-          {session && !knownSlug ? (
-            <UnknownCommitAgent scope={kind.scope} session={session} author={author} />
-          ) : (
-            <div {...commitBy}>{[kind.scope, by].filter(Boolean).join(', ')}</div>
-          )}
+          <CommitBy scope={kind.scope} session={session} author={author} knownSlug={knownSlug} />
           <div {...branchAge}>{when}</div>
-          <div {...commitSha}>{sha.slice(0, 7)}</div>
         </div>
       </div>
     </div>
@@ -1417,8 +1280,8 @@ const CommitRow = memo(function CommitRow({
 const commitRow = style(row, { alignItems: 'flex-start', gap: 12 })
 const commitTitle = style(lines[2], { fontFamily: 'var(--f-family)', fontSize: 17, lineHeight: '22px', color: systemColor.label })
 const commitMeta = style(row, { alignItems: 'center', gap: 6 })
-const commitBy = style(singleLine, fill, { fontFamily: 'var(--f-family)', fontSize: 13, lineHeight: '16px', color: systemColor.secondaryLabel })
-const commitSha = style(singleLine, { flexShrink: 0, fontFamily: 'ui-monospace, Menlo, monospace', fontSize: 13, lineHeight: '16px', color: systemColor.tertiaryLabel })
+const commitWho = style(row, fill, { alignItems: 'center', gap: 5, minWidth: 0 })
+const commitBy = style(singleLine, { flexShrink: 1, minWidth: 0, fontFamily: 'var(--f-family)', fontSize: 13, lineHeight: '16px', color: systemColor.secondaryLabel })
 
 // a conventional subject, "fix(gui): keep the bar", reads as its sentence under
 // a symbol for its kind, with the scope beside its author.
@@ -1471,41 +1334,59 @@ const CHAT_CODE_VIEWS = [{ value: 'chat', label: 'This chat' }, ...CODE_MODES]
 // one commit's patch, pushed from the list under a native navigation bar
 // titled with its short sha; the subject heads the patch.
 export function CommitScreen({ sha, projectId }: { sha: string; projectId: string }) {
-  const insets = useSafeAreaInsets()
-  const top = useHeaderHeight()
-  const state = useCommitDiff(sha, projectId)
-  const files = state.status === 'ready' ? state.diff.files : []
-
   return (
-    <div {...commitScreen} data-testid="commit-screen">
+    <>
       <Stack.Screen options={{ title: sha.slice(0, 7) }} />
-      {state.status === 'loading' || state.status === 'idle' ? (
-        <div {...commitStatus} style={{ marginTop: top + 20, paddingLeft: 20, paddingRight: 20, width: '100%' }}>
-          <PlaceholderLines widths={DIFF_PLACEHOLDER_LINES} height={11} gap={10} surfaceHeight={92} />
-        </div>
-      ) : state.status === 'error' ? (
-        <span {...commitError} style={{ marginTop: top + 40 }}>
-          {state.message}
-        </span>
-      ) : (
-        <div {...commitScroll}>
-          <div {...column} style={{ paddingTop: top, paddingBottom: 24 + insets.bottom }}>
-            <span {...commitSubject}>{state.diff.subject}</span>
-            {files.length === 0 ? <MobileFileDiffEmpty /> : null}
-            {files.map((file) => (
-              <div {...commitFile} key={file.path}>
-                <MobileFileDiffHeader file={file} projectName={state.diff.repo_root.split('/').pop()} />
-                {file.diff.length ? (
-                  <MobileFileDiffRows lines={file.diff} filePath={file.path} patch={file.patch} lineKeyPrefix={`${sha}:${file.path}:`} />
-                ) : (
-                  <MobileFileDiffEmpty />
-                )}
-              </div>
-            ))}
-          </div>
+      <PageGround><CommitDiff sha={sha} projectId={projectId} top={usePageBarInset()} /></PageGround>
+    </>
+  )
+}
+
+function CommitDiff({ sha, projectId, top: headerHeight }: { sha: string; projectId: string; top?: number }) {
+  const sheetTop = useSheetPageTop()
+  const top = headerHeight ?? sheetTop
+  const edges = useSheetEdges()
+  const state = useCommitDiff(sha, projectId, true)
+  if (state.status === 'loading' || state.status === 'idle') {
+    return (
+      <div {...diffStatus} style={{ ...edges, paddingTop: top + 20 }}>
+        <PlaceholderLines widths={DIFF_PLACEHOLDER_LINES} height={11} gap={10} surfaceHeight={92} />
+      </div>
+    )
+  }
+  if (state.status === 'error') return <div {...diffStatus} style={{ ...edges, paddingTop: top + 20, color: systemColor.systemRed }}>{state.message}</div>
+  const { files, subject, sessions } = state.diff
+  return (
+    <DiffList
+      files={files}
+      top={headerHeight}
+      header={(
+        <div {...commitSubject} style={edges}>
+          {subject}
+          <CommitChat session={sessions?.[0]} />
+          {files.length ? null : <span {...worktreeDiffNotice}>No changes</span>}
         </div>
       )}
-    </div>
+    />
+  )
+}
+
+// the chat that made the commit. a tap opens it.
+function CommitChat({ session }: { session?: string }) {
+  const chat = useSession(session).session
+  if (!chat) return null
+  return (
+    <CodeRow
+      testID="commit-chat"
+      chevron="chevron.right"
+      trailing={<div {...commitModel}>{sessionModelEffortLabel(chat)}</div>}
+      onPress={() => void openMobileChat(chat.id)}
+    >
+      <div {...commitChatName}>
+        <div {...commitChatSlug}>{chat.slug ?? chat.title}</div>
+        <SessionMarks session={chat} />
+      </div>
+    </CodeRow>
   )
 }
 
@@ -1514,8 +1395,9 @@ export function CommitScreen({ sha, projectId }: { sha: string; projectId: strin
 const DISC_SYMBOL = { ...CONTROL_ROW_SYMBOL, frameWithWidthAndHeightAndAlignment: { width: 34, height: 34, alignment: 'center' } } as const
 const SHEET_FETCHING = { controlSize: 'small', padding: 9 } as const
 
-const commitSubject = style({ display: 'block', fontSize: 17, fontWeight: '600', color: systemColor.label, paddingLeft: 16, paddingRight: 16, paddingTop: 12, paddingBottom: 6 })
-const commitStatus = style(column, { alignItems: 'center' })
-const commitError = style({ display: 'block', textAlign: 'center', color: systemColor.systemRed, paddingLeft: 16, paddingRight: 16 })
+const commitSubject = style(column, { gap: 8, fontSize: 17, lineHeight: '22px', fontWeight: '600', color: systemColor.label, paddingTop: 8, paddingBottom: 6 })
+const commitChatName = style(row, { alignItems: 'center', gap: 6, minWidth: 0, minHeight: 36 })
+const commitChatSlug = style(singleLine, { flexShrink: 1, minWidth: 0, fontSize: 15, lineHeight: '20px', fontWeight: 400, color: systemColor.label })
+const commitModel = style(singleLine, { flexShrink: 0, fontSize: 15, lineHeight: '20px', fontWeight: 400, color: systemColor.secondaryLabel })
 const DISC_SIZE = { width: 34, height: 34 }
 const disc = style({ width: 34, height: 34, borderRadius: 17, backgroundColor: systemColor.tertiarySystemFill })

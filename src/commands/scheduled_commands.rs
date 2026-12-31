@@ -85,7 +85,7 @@ fn list(json: bool) -> Result<i32> {
         let scope = if here { "here" } else { "other" };
         println!(
             "{:<24} {:<8} {:<14} {:<14} {scope}",
-            entry.hook.id,
+            entry.key,
             entry
                 .options()
                 .every
@@ -113,7 +113,7 @@ fn run_once(id: &str) -> Result<i32> {
             let known: Vec<&str> = setup
                 .schedule
                 .iter()
-                .map(|entry| entry.hook.id.as_str())
+                .map(|entry| entry.key.as_str())
                 .collect();
             format!("no scheduled command `{id}` (known: {})", known.join(", "))
         })?;
@@ -124,9 +124,23 @@ fn run_once(id: &str) -> Result<i32> {
         setup.id,
         entry.options().machines.join(", "),
     );
+    if entry.options().messenger.is_some() {
+        let client = crate::commands::federated::DaemonClient::load()?;
+        let timeout = entry
+            .options()
+            .timeout
+            .map_or(300, |timeout| timeout.0.as_secs());
+        let detail: String = client.post_json_with_timeout(
+            "/api/schedules/run",
+            &serde_json::json!({ "id": entry.key }),
+            std::time::Duration::from_secs(timeout.saturating_add(30)),
+        )?;
+        println!("{detail}");
+        return Ok(0);
+    }
     let stamps = scheduled_commands::last_run_path()?;
     let mut store = scheduled_commands::LastRunStore::open(&stamps);
-    let report = scheduled_commands::fire_entry(entry, &setup.label, &setup.id, &mut store, true)?;
+    let report = scheduled_commands::fire_entry(entry, &setup.label, &setup.id, &mut store, None)?;
     println!("{}", report.detail);
     Ok(0)
 }

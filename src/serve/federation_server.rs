@@ -143,9 +143,6 @@ impl FederatedMirrorBatch {
     }
 }
 
-/// caps concurrent idempotent remote reads per (session, kind) to avoid starving the HTTP pool
-pub(super) const MAX_INFLIGHT_REMOTE_DATA_PER_SESSION: u32 = 4;
-
 pub(super) struct RemoteDataInflightGuard {
     pub(super) map: Arc<std::sync::Mutex<HashMap<String, u32>>>,
     pub(super) key: String,
@@ -170,7 +167,11 @@ pub(super) fn try_acquire_remote_data_slot(
     map: &Arc<std::sync::Mutex<HashMap<String, u32>>>,
     key: String,
 ) -> Option<RemoteDataInflightGuard> {
-    try_acquire_remote_data_slot_with_limit(map, key, MAX_INFLIGHT_REMOTE_DATA_PER_SESSION)
+    try_acquire_remote_data_slot_with_limit(
+        map,
+        key,
+        federation::MAX_INFLIGHT_REMOTE_DATA_PER_SESSION,
+    )
 }
 
 pub(super) fn try_acquire_remote_data_slot_with_limit(
@@ -522,6 +523,7 @@ async fn federation_connection(state: AppState, socket: WebSocket) {
         signature,
         event_seq_mode,
         peer_resume,
+        share_digests,
     ) = match hello {
         Ok(FedClientMsg::Hello {
             machine,
@@ -532,6 +534,7 @@ async fn federation_connection(state: AppState, socket: WebSocket) {
             signature,
             event_seq_mode,
             resume_from,
+            share_digests,
         }) => (
             machine,
             token,
@@ -541,6 +544,7 @@ async fn federation_connection(state: AppState, socket: WebSocket) {
             signature,
             event_seq_mode,
             resume_from,
+            share_digests,
         ),
         Ok(_) => {
             let _ = send_fed(
@@ -705,12 +709,48 @@ async fn federation_connection(state: AppState, socket: WebSocket) {
             "federation peer connected with unhealthy PTY retention"
         );
     }
-    if register_peer_connection(&state, Arc::clone(&peer))
+    let paired_at_ms = peer_record.paired_at_ms;
+    // a dead socket can stall the handshake, and the link it replaces needs this lock to close
+    drop(peer_record_guard);
+
+    let coord_cursors = peer
+        .cursors
+        .lock()
         .await
-        .is_some()
+        .for_reconnect(protocol_version, peer_resume);
+    let network_id = federation::sha256_hex(state.machine.id().as_bytes());
+    let hello_ack = FedServerMsg::HelloAck {
+        network_id: format!("net-{}", &network_id[..16]),
+        protocol_version: federation::FEDERATION_PROTOCOL_CURRENT,
+        protocol_min_supported: federation::FEDERATION_PROTOCOL_MIN_SUPPORTED,
+        resume_from: coord_cursors,
+        coordinator_lan: federation::current_lan_ips()
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect(),
+    };
+    let mut writer = match open_peer_link(
+        &state,
+        &peer,
+        paired_at_ms,
+        ws_tx,
+        (control_rx, bulk_rx),
+        protocol_version,
+        hello_ack,
+        share_digests,
+    )
+    .await
     {
-        tracing::info!("federation: peer {machine_id} replaced an existing connection");
-    }
+        Ok(writer) => writer,
+        Err(reason) => {
+            tracing::warn!("federation: peer {machine_id} failed handshake: {reason}");
+            return;
+        }
+    };
+    tracing::info!(
+        "federation: peer {machine_id} ({}) connected",
+        machine.label
+    );
     if state.coordinator {
         tokio::spawn(reconcile_pending_context_for_peer(
             state.clone(),
@@ -730,54 +770,27 @@ async fn federation_connection(state: AppState, socket: WebSocket) {
         ));
         tokio::spawn(flush_pending_inbox_reads(Arc::clone(&peer)));
     }
-    drop(peer_record_guard);
-    tracing::info!(
-        "federation: peer {machine_id} ({}) connected",
-        machine.label
-    );
-
-    // coordinator's stored resume cursors win over the peer's advisory resume_from
-    let coord_cursors = peer.cursors.lock().await.sessions.clone();
-    let _ = peer_resume;
-    let network_id = federation::sha256_hex(state.machine.id().as_bytes());
-    let _ = send_fed(
-        &mut ws_tx,
-        &FedServerMsg::HelloAck {
-            network_id: format!("net-{}", &network_id[..16]),
-            protocol_version: federation::FEDERATION_PROTOCOL_CURRENT,
-            protocol_min_supported: federation::FEDERATION_PROTOCOL_MIN_SUPPORTED,
-            resume_from: coord_cursors,
-            coordinator_lan: federation::current_lan_ips()
-                .iter()
-                .map(std::string::ToString::to_string)
-                .collect(),
-        },
-    )
-    .await;
     if peer.supports_fleet_endpoints() {
-        // send last cached snapshot before querying the newly connected peer whose outbound pump starts below
-        let catalog = cached_or_local_fleet_catalog(&state).await;
-        let _ = send_fed(
-            &mut ws_tx,
-            &FedServerMsg::FleetEndpoints {
-                catalog: Box::new(catalog),
-            },
-        )
-        .await;
+        // send last cached snapshot before querying the newly connected peer below
+        let catalog = Box::new(cached_or_local_fleet_catalog(&state).await);
+        let _ = peer
+            .outbound
+            .send(FedServerMsg::FleetEndpoints { catalog })
+            .await;
     }
     if !state.participant
         && peer.supports_fleet_policies()
         && let Ok(Ok(summary)) = tokio::task::spawn_blocking(crate::fleet_policies::summary).await
     {
-        let _ = send_fed(&mut ws_tx, &FedServerMsg::FleetPolicies { summary }).await;
+        let _ = peer
+            .outbound
+            .send(FedServerMsg::FleetPolicies { summary })
+            .await;
     }
     if state.coordinator && !state.participant {
         broadcast_direct_peers(&state).await;
     }
     issue_and_broadcast_fleet_membership(&state).await;
-
-    // bound each flush (FED_WRITE_STALL) so dead peer readers trigger teardown and reconnect
-    let mut writer = tokio::spawn(federation_peer_writer_loop(control_rx, bulk_rx, ws_tx));
     if peer.supports_fleet_endpoints() && !state.participant {
         tokio::spawn({
             let endpoint_state = state.clone();
@@ -834,6 +847,20 @@ async fn federation_connection(state: AppState, socket: WebSocket) {
         }
     });
 
+    let plugin_feed = tokio::spawn({
+        let writer = Arc::clone(&state.sync_writer);
+        let peer = Arc::clone(&peer);
+        async move {
+            writer
+                .feed_plugins(
+                    peer.outbound.clone(),
+                    |row| row.machine_id != peer.machine_id,
+                    |row| FedServerMsg::PluginValue { row: Box::new(row) },
+                )
+                .await;
+        }
+    });
+
     let mut rx_tally = federation::RxTally::default();
     let mut shutdown_rx = state.shutdown_rx.clone();
     let closed_because: String = loop {
@@ -872,6 +899,12 @@ async fn federation_connection(state: AppState, socket: WebSocket) {
             _ = handler_failed_rx.recv() => break "mirror write failed".into(),
             incoming = ws_rx.next() => match incoming {
                 Some(Ok(Message::Text(t))) => t,
+                Some(Ok(Message::Binary(bytes))) if protocol_version >= federation::FEDERATION_PROTOCOL_COMPACT_SESSIONS => {
+                    match decode_snapshot(&bytes) {
+                        Ok(text) => text.into(),
+                        Err(err) => break format!("invalid compressed snapshot: {err}"),
+                    }
+                }
                 Some(Ok(Message::Close(_))) | None => break "peer closed the socket".into(),
                 Some(Ok(_)) => continue,
                 Some(Err(e)) => {
@@ -946,6 +979,7 @@ async fn federation_connection(state: AppState, socket: WebSocket) {
     tracing::warn!("federation: peer {machine_id} link closed: {closed_because}");
     handler.abort();
     cursor_flush.abort();
+    plugin_feed.abort();
     peer.flush_cursors().await;
 
     let peer_record_guard = lock_peer_record(&state, &peer.machine_id).await;
@@ -978,9 +1012,68 @@ async fn federation_connection(state: AppState, socket: WebSocket) {
     }
 }
 
+/// sends the hello ack and starts the writer before publishing the link, so nothing is routed onto
+/// a link that never opens. until then the link it replaces keeps answering.
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn open_peer_link<S>(
+    state: &AppState,
+    peer: &Arc<PeerFanout>,
+    paired_at_ms: u64,
+    mut ws_tx: S,
+    (control_rx, bulk_rx): (
+        tokio::sync::mpsc::Receiver<FedServerMsg>,
+        tokio::sync::mpsc::Receiver<FedServerMsg>,
+    ),
+    protocol_version: u32,
+    hello_ack: FedServerMsg,
+    share_digests: ShareDigests,
+) -> Result<tokio::task::JoinHandle<FedWriterClose>, String>
+where
+    S: futures::Sink<Message> + Unpin + Send + 'static,
+    S::Error: std::fmt::Display + Send,
+{
+    send_server_frame(&mut ws_tx, protocol_version, &hello_ack)
+        .await
+        .map_err(|error| error.close_reason("hello_ack"))?;
+
+    let _peer_record_guard = lock_peer_record(state, &peer.machine_id).await;
+    let machine_id = peer.machine_id.clone();
+    let paired = tokio::task::spawn_blocking(move || {
+        federation::PeerRecord::stored_paired_at_ms(&machine_id)
+    })
+    .await;
+    if !matches!(paired, Ok(Ok(Some(at_ms))) if at_ms == paired_at_ms) {
+        return Err("the machine was paired again or removed during its handshake".into());
+    }
+    if let Some(current) = state.peers.read().await.get(&peer.machine_id)
+        && current.link_seq > peer.link_seq
+    {
+        return Err("a newer link opened during its handshake".into());
+    }
+    // bound each flush (FED_WRITE_STALL) so dead peer readers trigger teardown and reconnect
+    let writer = tokio::spawn(federation_peer_writer_loop(
+        control_rx,
+        bulk_rx,
+        ws_tx,
+        protocol_version,
+        Arc::clone(peer),
+    ));
+    if register_peer_connection(state, Arc::clone(peer), share_digests)
+        .await
+        .is_some()
+    {
+        tracing::info!(
+            "federation: peer {} replaced an existing connection",
+            peer.machine_id
+        );
+    }
+    Ok(writer)
+}
+
 pub(super) async fn register_peer_connection(
     state: &AppState,
     peer: Arc<PeerFanout>,
+    share_digests: ShareDigests,
 ) -> Option<Arc<PeerFanout>> {
     let machine_id = peer.machine_id.clone();
     let mut peers = state.peers.write().await;
@@ -993,17 +1086,24 @@ pub(super) async fn register_peer_connection(
             }
         }
     }
-    let supports_share_snapshot = peer.supports_share_snapshot();
+    if peer.supports_share_snapshot() {
+        state
+            .share_snapshot_pending
+            .lock()
+            .await
+            .insert(machine_id.clone(), share_digests);
+    }
     let previous = peers.insert(machine_id.clone(), peer);
     state
         .share_generation
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     drop(peers);
+    // its machine has hung up, so requests waiting on it fail now with the outcome unknown
+    if let Some(previous) = &previous {
+        previous.close_connection().await;
+    }
     state.peer_registered.notify_waiters();
     clear_retained_peer_shares_disconnected(state, &machine_id).await;
-    if supports_share_snapshot {
-        state.share_snapshot_pending.lock().await.insert(machine_id);
-    }
     previous
 }
 
@@ -1267,8 +1367,10 @@ async fn token_rotation_loop(state: AppState, peer: Arc<PeerFanout>) {
         .map_or(federation::MAX_PEER_TOKEN_AGE_MS, |age| {
             age.get().min(federation::MAX_PEER_TOKEN_AGE_MS)
         });
-    // poll often so short test windows fire promptly; decision gates on token_is_stale
-    let mut interval = time::interval(Duration::from_secs(2));
+    // scale poll cadence with the rotation window (bounded to [2s, 60s]) so short test
+    // windows fire promptly without hammering disk + spawn_blocking every 2s per peer.
+    let poll_ms = (rotate_after_ms / 10).clamp(2_000, 60_000);
+    let mut interval = time::interval(Duration::from_millis(poll_ms));
     interval.set_missed_tick_behavior(time::MissedTickBehavior::Delay);
     loop {
         interval.tick().await;
@@ -1280,20 +1382,19 @@ async fn token_rotation_loop(state: AppState, peer: Arc<PeerFanout>) {
             return;
         }
         let machine_id = peer.machine_id.clone();
-        let new_token = federation::random_hex(32);
-        let token_for_disk = new_token.clone();
-        let rotated = tokio::task::spawn_blocking(move || -> Result<Option<bool>> {
+        let rotated = tokio::task::spawn_blocking(move || -> Result<Option<Option<String>>> {
             match PeerRecord::stored_token_is_stale(&machine_id, events::now_ms(), rotate_after_ms)?
             {
                 None => return Ok(None),
-                Some(false) => return Ok(Some(false)),
+                Some(false) => return Ok(Some(None)),
                 Some(true) => {}
             }
             let Some(mut record) = PeerRecord::load(&machine_id)? else {
                 return Ok(None);
             };
-            record.rotate_token(&token_for_disk)?;
-            Ok(Some(true))
+            let new_token = federation::random_hex(32);
+            record.rotate_token(&new_token)?;
+            Ok(Some(Some(new_token)))
         })
         .await;
         let rotated = match rotated {
@@ -1310,10 +1411,10 @@ async fn token_rotation_loop(state: AppState, peer: Arc<PeerFanout>) {
         let Some(rotated) = rotated else {
             return;
         };
-        if !rotated {
+        let Some(new_token) = rotated else {
             drop(peer_record_guard);
             continue;
-        }
+        };
         tracing::info!("federation: rotated bearer for peer {}", peer.machine_id);
         permit.send(FedServerMsg::Rotate { new_token });
         drop(peer_record_guard);
@@ -1358,8 +1459,8 @@ async fn broadcast_direct_peers(state: &AppState) {
         }
     };
     let frame = direct_peer_message(&records);
-    let peers = state.peers.read().await;
-    for peer in peers.values() {
+    let peers: Vec<_> = state.peers.read().await.values().cloned().collect();
+    for peer in peers {
         let _ = peer.outbound.send(frame.clone()).await;
     }
 }
@@ -1719,14 +1820,18 @@ pub(super) async fn remote_spawn_token_lookup(
     launch_token: &str,
     deadline: tokio::time::Instant,
 ) -> Option<Result<RequestAck, PeerRequestError>> {
-    if let Some(peer) = state
-        .peers
-        .read()
-        .await
-        .get(machine_id)
-        .cloned()
-        .filter(|peer| peer.is_online())
-    {
+    // the coordinator is never its own peer, so a launch it ran itself is read from its records.
+    if machine_id == state.machine_id.as_ref() {
+        let launch_token = launch_token.to_string();
+        return Some(
+            tokio::task::spawn_blocking(move || answer_spawn_lookup(&launch_token))
+                .await
+                .map_err(anyhow::Error::from)
+                .and_then(|answered| answered)
+                .map_err(|error| PeerRequestError::Unreachable(format!("{error:#}"))),
+        );
+    }
+    if let Some(peer) = online_peer(state, machine_id).await {
         Some(
             peer_request(&peer, SPAWN_LOOKUP_TIMEOUT, {
                 let launch_token = launch_token.to_string();
@@ -1976,6 +2081,8 @@ pub(super) async fn mirror_remote_session(
                 || existing.title != record.title
                 || existing.slug_pinned != record.slug_pinned
                 || existing.parent_id != record.parent_id
+                || existing.model != record.model
+                || existing.effort != record.effort
         } else {
             true
         };
@@ -2054,24 +2161,29 @@ pub(super) async fn handle_fed_client_frame(
             let backfill = {
                 let mut mirrored = peer.sessions.write().await;
                 for incoming in &sessions {
-                    if let Some(existing) = mirrored.get(&incoming.id) {
+                    if let Some(existing) = mirrored.get_mut(&incoming.id) {
+                        // a snapshot can be the first notice of a live edit. keep event-derived
+                        // identity on unrelated snapshots.
+                        let recipe_changed = ["model", "effort"].iter().any(|key| {
+                            existing.runner_options.get(*key) != incoming.runner_options.get(*key)
+                        });
                         let changed = existing.slug != incoming.slug
                             || existing.title != incoming.title
                             || existing.slug_pinned != incoming.slug_pinned
-                            || existing.parent_id != incoming.parent_id;
-                        if changed {
-                            // refresh identity without clobbering event-applied state
-                            let mut inc = existing.clone();
-                            inc.slug = incoming.slug.clone();
-                            inc.title = incoming.title.clone();
-                            inc.slug_pinned = incoming.slug_pinned;
-                            inc.parent_id = incoming.parent_id.clone();
-                            mirrored.insert(inc.id.clone(), inc.clone());
-                            updated_identities.push(inc);
-                        }
-                    }
-                    if let Some(existing) = mirrored.get_mut(&incoming.id) {
+                            || existing.parent_id != incoming.parent_id
+                            || recipe_changed;
                         OwnerSettings::of(incoming).apply(existing);
+                        if changed {
+                            existing.slug.clone_from(&incoming.slug);
+                            existing.title.clone_from(&incoming.title);
+                            existing.slug_pinned = incoming.slug_pinned;
+                            existing.parent_id.clone_from(&incoming.parent_id);
+                            if recipe_changed {
+                                existing.model.clone_from(&incoming.model);
+                                existing.effort.clone_from(&incoming.effort);
+                            }
+                            updated_identities.push(existing.clone());
+                        }
                     }
                 }
                 sessions_to_backfill(sessions, &mirrored)
@@ -2353,32 +2465,42 @@ pub(super) async fn handle_fed_client_frame(
                 tracing::warn!("acknowledge origin inbox read: {error:#}");
             }
         }
+        FedClientMsg::PluginValue { row } => {
+            if row.machine_id == peer.machine_id {
+                state.sync_writer.copy_plugin(*row).await;
+            }
+        }
         FedClientMsg::ShareSync { machine_id, shares } => {
             if machine_id != peer.machine_id {
                 return true;
             }
             let next = accepted_peer_shares(shares);
-            // stamp machine_id so shares remain readable after their session exits
-            let upserts: Vec<(ShareItem, Option<String>)> = next
-                .values()
-                .cloned()
-                .map(|item| (item, Some(peer.machine_id.clone())))
-                .collect();
             retain_connected_peer_shares(state, &peer.machine_id, &next, crate::session::now_ms())
                 .await;
-            {
+            let upserts: Vec<(ShareItem, Option<String>)> = {
                 let mut shares = peer.shares.write().await;
                 if *shares != next {
+                    // stamp machine_id so shares remain readable after their session exits
+                    let changed = next
+                        .iter()
+                        .filter(|(share_id, item)| shares.get(*share_id) != Some(*item))
+                        .map(|(_, item)| (item.clone(), Some(peer.machine_id.clone())))
+                        .collect();
                     *shares = next;
                     state
                         .share_generation
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    changed
+                } else {
+                    Vec::new()
                 }
+            };
+            if !upserts.is_empty() {
+                let sync_writer = Arc::clone(&state.sync_writer);
+                tokio::spawn(async move {
+                    sync_writer.write_share_items_upsert(&upserts).await;
+                });
             }
-            let sync_writer = Arc::clone(&state.sync_writer);
-            tokio::spawn(async move {
-                sync_writer.write_share_items_upsert(&upserts).await;
-            });
         }
         FedClientMsg::TermStream {
             client_id,
@@ -2667,10 +2789,67 @@ pub(super) fn apply_event_to_session_record(record: &mut SessionRecord, event: &
     }
 }
 
+pub(super) fn decode_snapshot(bytes: &[u8]) -> Result<String> {
+    use std::io::Read;
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(bytes)
+        .take(FEDERATION_WS_MAX_BYTES as u64 + 1)
+        .read_to_string(&mut text)?;
+    anyhow::ensure!(
+        text.len() <= FEDERATION_WS_MAX_BYTES,
+        "oversized federation snapshot"
+    );
+    Ok(text)
+}
+
+pub(super) fn gzip_snapshot(text: &str) -> std::io::Result<Vec<u8>> {
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    gzip.write_all(text.as_bytes())?;
+    gzip.finish()
+}
+
+// large snapshots share the writer with launches, which can only preempt between frames.
+pub(super) fn server_frame(version: u32, msg: &FedServerMsg) -> Result<Message> {
+    let text = serde_json::to_string(msg)?;
+    if version >= federation::FEDERATION_PROTOCOL_GZIP_SNAPSHOTS
+        && matches!(
+            msg,
+            FedServerMsg::ShareSnapshot { .. }
+                | FedServerMsg::HelloAck { .. }
+                | FedServerMsg::ContextDeploy { .. }
+        )
+    {
+        return Ok(Message::Binary(gzip_snapshot(&text)?.into()));
+    }
+    Ok(Message::Text(text.into()))
+}
+
+pub(super) async fn send_server_frame<S>(
+    sink: &mut S,
+    version: u32,
+    msg: &FedServerMsg,
+) -> Result<(), FedWriterClose>
+where
+    S: futures::Sink<Message> + Unpin,
+    S::Error: std::fmt::Display,
+{
+    let frame = server_frame(version, msg).map_err(|_| FedWriterClose::EncodeFailed)?;
+    let (len, kind) = match &frame {
+        Message::Text(text) => (text.len(), "text"),
+        Message::Binary(bytes) => (bytes.len(), "gzip"),
+        _ => unreachable!(),
+    };
+    federation_sink_send(sink, frame, len, kind)
+        .await
+        .map(|_| ())
+        .map_err(FedWriterClose::Flush)
+}
+
 async fn send_fed(
     ws_tx: &mut futures::stream::SplitSink<WebSocket, Message>,
     msg: &FedServerMsg,
 ) -> Result<(), ()> {
-    let text = serde_json::to_string(msg).map_err(|_| ())?;
-    ws_tx.send(Message::Text(text.into())).await.map_err(|_| ())
+    send_server_frame(ws_tx, federation::FEDERATION_PROTOCOL_LEGACY, msg)
+        .await
+        .map_err(|_| ())
 }

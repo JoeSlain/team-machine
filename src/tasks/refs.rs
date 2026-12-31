@@ -219,21 +219,23 @@ pub(super) fn compact_task_storage(dir: &Path, lane: &GitTaskLane) -> Result<()>
     // only a record with an individual ref, or whose terminal state disagrees with the archive, can change it; the rest sit at their fixed point, and rereading the archive tree for thousands of them made every compaction cost minutes.
     let with_ref = task_ref_oids(lane)?;
     let archived = archive_entries(lane, lane.archive_ref())?;
-    let mut records: Vec<_> = scan_files(dir)
+    let mut record_ids: Vec<String> = scan_files_listed_cached(dir, false, &Cell::new(false))?
         .into_iter()
-        .filter(|record| {
-            with_ref.contains_key(&record.id)
-                || record.status.is_terminal() != archived.contains_key(&record.id)
+        .filter_map(|(_, cached)| {
+            let id = cached.id();
+            (with_ref.contains_key(id)
+                || cached.status().is_terminal() != archived.contains_key(id))
+            .then(|| id.to_string())
         })
         .collect();
     let mut quarantined = Vec::new();
-    let refs_lock = records
+    let refs_lock = record_ids
         .iter()
-        .any(|record| merge_lock_path(lane, &record.id).exists())
+        .any(|id| merge_lock_path(lane, id).exists())
         .then(|| lock_task_refs(lane, "local-refs").ok())
         .flatten();
-    records.retain(|record| {
-        let lock = merge_lock_path(lane, &record.id);
+    record_ids.retain(|id| {
+        let lock = merge_lock_path(lane, id);
         if !lock.exists() {
             return true;
         }
@@ -242,14 +244,14 @@ pub(super) fn compact_task_storage(dir: &Path, lane: &GitTaskLane) -> Result<()>
         {
             return true;
         }
-        quarantined.push(quarantine_entry(lane, &record.id, &lock));
+        quarantined.push(quarantine_entry(lane, id, &lock));
         false
     });
     drop(refs_lock);
-    for batch in records.chunks(64) {
+    for batch in record_ids.chunks(64) {
         let updates = batch
             .iter()
-            .map(|record| load_record(dir, &record.id))
+            .map(|id| load_record(dir, id))
             .collect::<Result<Vec<_>>>()?;
         update_task_storage(lane, &updates, true)?;
     }
@@ -574,9 +576,8 @@ pub(crate) fn cloud_lane(dir: &Path) -> Option<String> {
 pub(super) fn writable_task_lane(dir: &Path) -> Result<Option<GitTaskLane>> {
     let lane = git_lane_for_write(dir)?;
     if let Some(lane) = &lane {
-        let paused = crate::config_engine::runtime_global_engine()?
-            .tasks
-            .read_only_lanes;
+        let engine = crate::config_engine::runtime_global_engine()?;
+        let paused = &engine.tasks.read_only_lanes;
         if !paused.is_empty()
             && let Some(key) = crate::task_store::lane_key(
                 &lane.git_dir,
@@ -593,6 +594,26 @@ pub(super) fn writable_task_lane(dir: &Path) -> Result<Option<GitTaskLane>> {
     Ok(lane)
 }
 
+/// whether this process holds most of `dir`'s files parsed, as the daemon does. one that has read only a few
+/// would open every other file to answer from here. a sample of the listing tells them apart.
+pub(super) fn has_warm_task_cache(dir: &Path) -> bool {
+    let listed = listing_cache()
+        .lock()
+        .ok()
+        .and_then(|cache| cache.get(dir).map(|listing| Arc::clone(&listing.files)));
+    listed.is_some_and(|files| {
+        PARSED_TASKS.read().ok().is_some_and(|parsed| {
+            let sample = files.len().min(64);
+            let held = files
+                .values()
+                .take(sample)
+                .filter(|file| parsed.contains_key(file.path.as_os_str()))
+                .count();
+            held * 2 > sample
+        })
+    })
+}
+
 pub(super) fn cloud_records_for_read(
     dir: &Path,
     lane: &GitTaskLane,
@@ -601,6 +622,16 @@ pub(super) fn cloud_records_for_read(
     filter: &TaskFilter,
 ) -> Result<Vec<TaskRecord>> {
     refresh_cloud_lane(dir, key, false);
+    // a daemon already holds the directory listing and parsed task summaries in memory; non-terminal reads skip both the sqlite index and every unchanged terminal file on disk.
+    // a search over closed tasks reads the files' text, which neither holds.
+    let skip_index = if filter.reads_closed() {
+        !filter.words.is_empty()
+    } else {
+        has_warm_task_cache(dir)
+    };
+    if skip_index {
+        return scan_complete_matching(dir, project, filter);
+    }
     // a one-shot command parses no cache file twice only through the index: a cloud lane holds tens of thousands of files and a cold full scan outlasted finish's lane-read bound.
     let mut records = indexed_read(
         lane,
@@ -616,7 +647,7 @@ pub(super) fn cloud_records_for_read(
             Ok((scan_complete_matching(dir, project, &everything)?, false))
         },
     )?;
-    records.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
+    records.sort_by(TaskRecord::cmp_newest_first);
     Ok(records)
 }
 
@@ -709,13 +740,16 @@ pub(super) fn reconcile_stale_cloud_cache_with(
     seen: &std::collections::HashSet<String>,
     mut fetch: impl FnMut(&str) -> Result<Option<crate::fleet::FleetTask>>,
 ) -> Result<()> {
-    let open_filter = TaskFilter {
-        include_terminal: false,
-        bodies: false,
-        ..TaskFilter::everything()
-    };
-    let open = match git_lane(dir) {
-        Some(lane) => indexed_read(
+    let warm_in_memory = listing_cache()
+        .lock()
+        .is_ok_and(|cache| cache.contains_key(dir));
+    let open_ids: Vec<String> = if let Some(lane) = git_lane(dir).filter(|_| !warm_in_memory) {
+        let open_filter = TaskFilter {
+            include_terminal: false,
+            bodies: false,
+            ..TaskFilter::everything()
+        };
+        indexed_read(
             &lane,
             "cloud",
             &open_filter,
@@ -728,29 +762,37 @@ pub(super) fn reconcile_stale_cloud_cache_with(
                 };
                 Ok((scan_complete_matching(dir, None, &everything)?, false))
             },
-        )?,
-        None => scan_complete_matching(dir, None, &open_filter)?,
+        )?
+        .into_iter()
+        .map(|record| record.id)
+        .collect()
+    } else {
+        scan_files_listed_cached(dir, true, &Cell::new(false))?
+            .into_iter()
+            .filter(|(_, cached)| !cached.status().is_terminal())
+            .map(|(_, cached)| cached.id().to_string())
+            .collect()
     };
-    for record in open {
-        if seen.contains(&record.id) {
+    for id in open_ids {
+        if seen.contains(&id) {
             continue;
         }
-        let path = paths::task_record_path(dir, &record.id)?;
+        let path = paths::task_record_path(dir, &id)?;
         if cached_cloud_version(&path)?.is_none() {
             continue;
         }
-        match fetch(&record.id)? {
+        match fetch(&id)? {
             Some(task) if task.project == key => {
                 cache_cloud_fleet_task(dir, &task)?;
             }
             Some(task) => {
-                evict_cloud_cache_record(dir, &record.id, Some(task.version), None)?;
+                evict_cloud_cache_record(dir, &id, Some(task.version), None)?;
                 if let Ok(Some(home)) = configured_cloud_lane(&task.project) {
                     let _ = cache_cloud_fleet_task(&home, &task);
                 }
             }
             None => {
-                evict_cloud_cache_record(dir, &record.id, None, Some(started))?;
+                evict_cloud_cache_record(dir, &id, None, Some(started))?;
             }
         }
     }
@@ -921,8 +963,8 @@ pub(super) type SharedRefRecord = (String, Arc<TaskRecord>, String);
 /// blob the object cache already parsed need no read and no clone.
 pub(super) fn verify_task_refs(lane: &GitTaskLane, prefix: &str) -> Result<()> {
     let mut refs = listed_task_refs(lane, prefix, true, None, &Cell::new(false))?;
-    if let Ok(cache) = task_object_cache().lock() {
-        refs.retain(|(id, oid)| !cache.get(oid).is_some_and(|record| record.id == *id));
+    if let Ok(cache) = task_object_cache().read() {
+        refs.retain(|(id, oid)| !cache.get(oid).is_some_and(|cached| cached.id() == id));
     }
     if !refs.is_empty() {
         shared_records_for_refs(lane, refs, true, &Cell::new(false))?;
@@ -950,6 +992,70 @@ pub(super) fn records_for_refs_noting(
         .collect())
 }
 
+// batch promised blobs outside the refs lock. cat-file must never fetch per task.
+pub(super) fn fetch_promised_task_blobs(lane: &GitTaskLane, present: &str) -> Result<bool> {
+    let missing = present
+        .lines()
+        .filter_map(|line| line.strip_suffix(" missing"))
+        .collect::<Vec<_>>();
+    if !missing.is_empty()
+        && LOCKED_READS.get().is_none()
+        && let Some(remote) = lane.remote.as_deref()
+    {
+        let promisor = format!("remote.{remote}.promisor");
+        if git_stdout(lane, &["config", "--type=bool", "--get", &promisor])?.as_deref()
+            == Some("true")
+        {
+            let (no_promisor, no_filter) = unfiltered_fetch_config(remote);
+            git_input(
+                lane,
+                &[
+                    "-c",
+                    &no_promisor,
+                    "-c",
+                    &no_filter,
+                    "fetch",
+                    "--quiet",
+                    "--no-tags",
+                    "--no-write-fetch-head",
+                    remote,
+                    "--stdin",
+                ],
+                (missing.join("\n") + "\n").as_bytes(),
+            )
+            .context("fetch missing task objects")?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(super) fn shared_cached_for_refs(
+    lane: &GitTaskLane,
+    mut refs: Vec<(String, String)>,
+    complete: bool,
+    gaps: &Cell<bool>,
+) -> Result<Vec<(String, CachedTask, String)>> {
+    let mut cached = Vec::with_capacity(refs.len());
+    if let Ok(cache) = task_object_cache().read() {
+        refs.retain_mut(|pair| match cache.get(&pair.1) {
+            Some(entry) if entry.id() == pair.0 => {
+                let (id, oid) = std::mem::take(pair);
+                cached.push((id, entry.clone(), oid));
+                false
+            }
+            _ => true,
+        });
+    }
+    if !refs.is_empty() {
+        for (id, record, oid) in shared_records_for_refs(lane, refs, complete, gaps)? {
+            cached.push((id, CachedTask::from_record(record), oid));
+        }
+    }
+    cached.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(cached)
+}
+
 pub(super) fn shared_records_for_refs(
     lane: &GitTaskLane,
     mut refs: Vec<(String, String)>,
@@ -958,10 +1064,11 @@ pub(super) fn shared_records_for_refs(
 ) -> Result<Vec<SharedRefRecord>> {
     // a blob id names its exact content, so a task object parsed once never needs cat-file or yaml again; the daemon's lane sync rereads every task ref each pass and nearly all are unchanged.
     let mut records = Vec::with_capacity(refs.len());
-    if let Ok(cache) = task_object_cache().lock() {
-        refs.retain(|(id, oid)| match cache.get(oid) {
-            Some(record) if record.id == *id => {
-                records.push((id.clone(), Arc::clone(record), oid.clone()));
+    if let Ok(cache) = task_object_cache().read() {
+        refs.retain_mut(|pair| match cache.get(&pair.1) {
+            Some(CachedTask::Full(record)) if record.id == pair.0 => {
+                let (id, oid) = std::mem::take(pair);
+                records.push((id, Arc::clone(record), oid));
                 false
             }
             _ => true,
@@ -1038,42 +1145,8 @@ pub(super) fn shared_records_for_refs(
         .collect::<Vec<_>>()
         .join("\n")
         + "\n";
-    // inspect without implicit network work, then fetch all absent promisor
-    // blobs together. cat-file otherwise fetches one blob per task.
     let present = git_input(lane, &["cat-file", "--batch-check"], input.as_bytes())?;
-    let missing = present
-        .lines()
-        .filter_map(|line| line.strip_suffix(" missing"))
-        .collect::<Vec<_>>();
-    // no network under the refs lock: it would hold every writer out.
-    if !missing.is_empty()
-        && LOCKED_READS.get().is_none()
-        && let Some(remote) = lane.remote.as_deref()
-    {
-        let promisor = format!("remote.{remote}.promisor");
-        if git_stdout(lane, &["config", "--type=bool", "--get", &promisor])?.as_deref()
-            == Some("true")
-        {
-            let (no_promisor, no_filter) = unfiltered_fetch_config(remote);
-            git_input(
-                lane,
-                &[
-                    "-c",
-                    &no_promisor,
-                    "-c",
-                    &no_filter,
-                    "fetch",
-                    "--quiet",
-                    "--no-tags",
-                    "--no-write-fetch-head",
-                    remote,
-                    "--stdin",
-                ],
-                (missing.join("\n") + "\n").as_bytes(),
-            )
-            .context("fetch missing task objects")?;
-        }
-    }
+    fetch_promised_task_blobs(lane, &present)?;
     let timeout = locked_read_budget(TASK_GIT_LOCAL_TIMEOUT)?;
     // the batch protocol has no other bound: a wedged git stalls the reads, so the watchdog kills its group and the reads fail. the kill is detected after the wait and always propagates, even on the soft path.
     let (mut child, deadline) = match crate::session_resources::spawn_with_kill_deadline(
@@ -1239,11 +1312,258 @@ pub(super) fn shared_records_for_refs(
     Ok(records)
 }
 
+/// Compact cached view of a terminal (`done` / `canceled`) task.
+/// Keeps only the fields read by scans, filters, note flushes, ownership checks
+/// and compaction, dropping `body`, `extra`, `field_marks`, `links`, `commits`,
+/// `evidence`, `title` and `owner_status` (>95% of heap bytes across tens of
+/// thousands of archived tasks).
+pub(super) struct TerminalTaskSummary {
+    pub(super) id: Box<str>,
+    pub(super) status: TaskStatus,
+    pub(super) has_pending_notes: bool,
+    pub(super) has_slot_rule: bool,
+    pub(super) updated_at: u64,
+    pub(super) parent_id: Option<Box<str>>,
+    pub(super) project: Option<Box<str>>,
+    pub(super) origin_project: Option<Box<str>>,
+    pub(super) claimed_by: Option<Box<str>>,
+    pub(super) claimed_by_machine: Option<Box<str>>,
+    pub(super) assignees: Box<[Box<str>]>,
+    pub(super) labels: Box<[Box<str>]>,
+    pub(super) sessions: Box<[Box<str>]>,
+    pub(super) claim_history_holders: Box<[Box<str>]>,
+    pub(super) blockers: Box<[Box<str>]>,
+}
+
+impl TerminalTaskSummary {
+    pub(super) fn from_record(record: &TaskRecord) -> Self {
+        let mut holders: Vec<Box<str>> = record
+            .field_marks
+            .keys()
+            .filter_map(|key| ClaimState::decode(key))
+            .filter_map(|state| state.holder)
+            .map(String::into_boxed_str)
+            .collect();
+        holders.sort_unstable();
+        holders.dedup();
+        Self {
+            id: record.id.as_str().into(),
+            status: record.status,
+            has_pending_notes: notes::has_pending(record),
+            has_slot_rule: record.extra.contains_key("slots"),
+            updated_at: record.updated_at,
+            parent_id: record.parent_id.as_deref().map(Into::into),
+            project: record.project.as_deref().map(Into::into),
+            origin_project: record.origin_project.as_deref().map(Into::into),
+            claimed_by: record.claimed_by.as_deref().map(Into::into),
+            claimed_by_machine: record.claimed_by_machine.as_deref().map(Into::into),
+            assignees: record.assignees.iter().map(|s| s.as_str().into()).collect(),
+            labels: record.labels.iter().map(|s| s.as_str().into()).collect(),
+            sessions: record.sessions.iter().map(|s| s.as_str().into()).collect(),
+            claim_history_holders: holders.into_boxed_slice(),
+            blockers: record
+                .blockers()
+                .into_iter()
+                .map(String::into_boxed_str)
+                .collect(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) enum CachedTask {
+    Full(Arc<TaskRecord>),
+    Terminal(Arc<TerminalTaskSummary>),
+}
+
+impl CachedTask {
+    pub(super) fn from_record(record: Arc<TaskRecord>) -> Self {
+        if record.status.is_terminal() {
+            Self::Terminal(Arc::new(TerminalTaskSummary::from_record(&record)))
+        } else {
+            Self::Full(record)
+        }
+    }
+
+    pub(super) fn id(&self) -> &str {
+        match self {
+            Self::Full(r) => &r.id,
+            Self::Terminal(s) => &s.id,
+        }
+    }
+
+    pub(super) fn status(&self) -> TaskStatus {
+        match self {
+            Self::Full(r) => r.status,
+            Self::Terminal(s) => s.status,
+        }
+    }
+
+    pub(super) fn updated_at(&self) -> u64 {
+        match self {
+            Self::Full(r) => r.updated_at,
+            Self::Terminal(s) => s.updated_at,
+        }
+    }
+
+    pub(super) fn parent_id(&self) -> Option<&str> {
+        match self {
+            Self::Full(r) => r.parent_id.as_deref(),
+            Self::Terminal(s) => s.parent_id.as_deref(),
+        }
+    }
+
+    pub(super) fn claimed_by(&self) -> Option<&str> {
+        match self {
+            Self::Full(r) => r.claimed_by.as_deref(),
+            Self::Terminal(s) => s.claimed_by.as_deref(),
+        }
+    }
+
+    pub(super) fn claimed_by_machine(&self) -> Option<&str> {
+        match self {
+            Self::Full(r) => r.claimed_by_machine.as_deref(),
+            Self::Terminal(s) => s.claimed_by_machine.as_deref(),
+        }
+    }
+
+    pub(super) fn has_slot_rule(&self) -> bool {
+        match self {
+            Self::Full(r) => r.extra.contains_key("slots"),
+            Self::Terminal(s) => s.has_slot_rule,
+        }
+    }
+
+    pub(super) fn blockers(&self) -> Vec<String> {
+        match self {
+            Self::Full(r) => r.blockers(),
+            Self::Terminal(s) => s.blockers.iter().map(|b| b.to_string()).collect(),
+        }
+    }
+
+    pub(super) fn blocked_by(&self, id: &str) -> bool {
+        match self {
+            Self::Full(r) => r.blockers().iter().any(|blocker| blocker == id),
+            Self::Terminal(s) => s.blockers.iter().any(|blocker| **blocker == *id),
+        }
+    }
+
+    pub(super) fn is_cloud_authority(&self, project_override: Option<&str>) -> bool {
+        match self {
+            Self::Full(r) => r.is_cloud_authority(),
+            Self::Terminal(s) => {
+                let project = project_override.or(s.project.as_deref());
+                s.origin_project.is_none() || s.origin_project.as_deref() == project
+            }
+        }
+    }
+
+    fn assignees_sorted_equal<'a>(
+        left: impl Iterator<Item = &'a str> + Clone,
+        right: impl Iterator<Item = &'a str> + Clone,
+    ) -> bool {
+        if left.clone().eq(right.clone()) {
+            return true;
+        }
+        let mut l: Vec<&str> = left.collect();
+        let mut r: Vec<&str> = right.collect();
+        l.sort_unstable();
+        r.sort_unstable();
+        l == r
+    }
+
+    pub(super) fn matches_owner_view(&self, other: &CachedTask) -> bool {
+        if self.status() != other.status()
+            || self.claimed_by() != other.claimed_by()
+            || self.updated_at() != other.updated_at()
+        {
+            return false;
+        }
+        match (self, other) {
+            (Self::Full(a), Self::Full(b)) => Self::assignees_sorted_equal(
+                a.assignees.iter().map(String::as_str),
+                b.assignees.iter().map(String::as_str),
+            ),
+            (Self::Full(a), Self::Terminal(b)) => Self::assignees_sorted_equal(
+                a.assignees.iter().map(String::as_str),
+                b.assignees.iter().map(Box::as_ref),
+            ),
+            (Self::Terminal(a), Self::Full(b)) => Self::assignees_sorted_equal(
+                a.assignees.iter().map(Box::as_ref),
+                b.assignees.iter().map(String::as_str),
+            ),
+            (Self::Terminal(a), Self::Terminal(b)) => Self::assignees_sorted_equal(
+                a.assignees.iter().map(Box::as_ref),
+                b.assignees.iter().map(Box::as_ref),
+            ),
+        }
+    }
+
+    pub(super) fn matches_record_owner_view(&self, record: &TaskRecord) -> bool {
+        if self.status() != record.status
+            || self.claimed_by() != record.claimed_by.as_deref()
+            || self.updated_at() != record.updated_at
+        {
+            return false;
+        }
+        match self {
+            Self::Full(a) => Self::assignees_sorted_equal(
+                a.assignees.iter().map(String::as_str),
+                record.assignees.iter().map(String::as_str),
+            ),
+            Self::Terminal(a) => Self::assignees_sorted_equal(
+                a.assignees.iter().map(Box::as_ref),
+                record.assignees.iter().map(String::as_str),
+            ),
+        }
+    }
+
+    pub(super) fn mentions_owner(&self, owner: &str) -> bool {
+        match self {
+            Self::Full(r) => mentions_owner(r, owner),
+            Self::Terminal(s) => {
+                s.claimed_by.as_deref() == Some(owner)
+                    || s.assignees.iter().any(|id| id.as_ref() == owner)
+                    || s.claim_history_holders
+                        .iter()
+                        .any(|id| id.as_ref() == owner)
+            }
+        }
+    }
+
+    pub(super) fn has_pending_notes(&self) -> bool {
+        match self {
+            Self::Full(r) => notes::has_pending(r),
+            Self::Terminal(s) => s.has_pending_notes,
+        }
+    }
+
+    pub(super) fn keep_filter(&self, filter: &TaskFilter) -> bool {
+        match self {
+            Self::Full(r) => filter.keep(r),
+            Self::Terminal(s) => {
+                filter
+                    .ids
+                    .as_ref()
+                    .is_none_or(|ids| ids.contains(s.id.as_ref()))
+                    && filter.keep_fields(
+                        s.status,
+                        &s.assignees,
+                        s.claimed_by.as_deref(),
+                        &s.labels,
+                        s.parent_id.as_deref(),
+                        &s.sessions,
+                    )
+            }
+        }
+    }
+}
+
 /// the cap must hold every blob the lanes' ref scans read: archive entries plus each cache file whose bytes differ from its blob (86% of one repository's archived tasks). two lanes already hold ~43k, and a smaller cap dropped the whole map so every sync pass reread every task file cold.
 pub(super) const TASK_OBJECT_CACHE_MAX: usize = 196_608;
 
-/// parsed task objects by blob id; see [`ref_records_with`]. past the cap the map is dropped whole. a cache file whose bytes match its published blob shares this record, so lanes are held in memory once.
-pub(super) type TaskObjectCache = Mutex<std::collections::HashMap<String, Arc<TaskRecord>>>;
+/// parsed task objects by blob id; see [`ref_records_with`]. past the cap the map is dropped whole. a cache file whose bytes match its published blob shares this entry, and terminal tasks retain only their compact summary.
+pub(super) type TaskObjectCache = std::sync::RwLock<std::collections::HashMap<String, CachedTask>>;
 
 pub(super) fn task_object_cache() -> &'static TaskObjectCache {
     static CACHE: OnceLock<TaskObjectCache> = OnceLock::new();
@@ -1251,18 +1571,17 @@ pub(super) fn task_object_cache() -> &'static TaskObjectCache {
 }
 
 pub(super) fn parsed_task_object(oid: &str) -> Option<TaskRecord> {
-    task_object_cache()
-        .lock()
-        .ok()?
-        .get(oid)
-        .map(|record| TaskRecord::clone(record))
+    match task_object_cache().read().ok()?.get(oid)? {
+        CachedTask::Full(record) => Some(TaskRecord::clone(record)),
+        CachedTask::Terminal(_) => None,
+    }
 }
 
 /// the record these bytes parse to, shared with every other holder of the
 /// same bytes: one blob id names one parse.
 pub(super) fn task_from_hashed_content(oid: String, content: &str) -> Result<Arc<TaskRecord>> {
-    if let Some(known) = task_object_cache()
-        .lock()
+    if let Some(CachedTask::Full(known)) = task_object_cache()
+        .read()
         .ok()
         .and_then(|cache| cache.get(&oid).cloned())
     {
@@ -1272,26 +1591,9 @@ pub(super) fn task_from_hashed_content(oid: String, content: &str) -> Result<Arc
     Ok(share_task_object(oid, record))
 }
 
-pub(super) fn matches_owner_view(left: &TaskRecord, right: &TaskRecord) -> bool {
-    if left.status != right.status
-        || left.claimed_by != right.claimed_by
-        || left.updated_at != right.updated_at
-    {
-        return false;
-    }
-    if left.assignees == right.assignees {
-        return true;
-    }
-    let mut left: Vec<_> = left.assignees.iter().collect();
-    let mut right: Vec<_> = right.assignees.iter().collect();
-    left.sort_unstable();
-    right.sort_unstable();
-    left == right
-}
-
 pub(super) fn remember_task_object(oid: &str, record: &TaskRecord) {
     let cached = task_object_cache()
-        .lock()
+        .read()
         .is_ok_and(|cache| cache.contains_key(oid));
     if !cached {
         share_task_object(oid.to_string(), Arc::new(record.clone()));
@@ -1300,18 +1602,22 @@ pub(super) fn remember_task_object(oid: &str, record: &TaskRecord) {
 
 /// keeps an entry already held for this blob, so its sharers stay shared.
 pub(super) fn share_task_object(oid: String, record: Arc<TaskRecord>) -> Arc<TaskRecord> {
-    let Ok(mut cache) = task_object_cache().lock() else {
+    let Ok(mut cache) = task_object_cache().write() else {
         return record;
     };
     if cache.len() >= TASK_OBJECT_CACHE_MAX && !cache.contains_key(&oid) {
         cache.clear();
     }
-    cache.entry(oid).or_insert(record).clone()
+    let cached = cache
+        .entry(oid)
+        .or_insert_with(|| CachedTask::from_record(Arc::clone(&record)));
+    match cached {
+        CachedTask::Full(existing) => Arc::clone(existing),
+        CachedTask::Terminal(_) => record,
+    }
 }
 
-pub(super) fn scan_files(dir: &Path) -> Vec<TaskRecord> {
-    scan_files_with(dir, false, None, &Cell::new(false), &|_| true).unwrap_or_default()
-}
+pub(super) type CachedTaskEntry = (Arc<ListedTask>, CachedTask);
 
 /// `gaps` is set when a soft read could not read a file this time (see [`ref_records_with`]); a file that reads but does not parse is skipped without one. only records `keep` accepts are returned, so a census wanting a few open tasks does not clone every closed one.
 pub(super) fn scan_files_with(
@@ -1325,11 +1631,21 @@ pub(super) fn scan_files_with(
 }
 
 /// the complete read a session stop makes of a task directory: it reuses the last listing and fingerprints while the directory itself has not changed ([`DirStamp`]).
-pub(super) fn scan_files_stamped(
+pub(super) fn scan_files_stamped_open(
     dir: &Path,
     keep: &dyn Fn(&TaskRecord) -> bool,
 ) -> Result<Vec<TaskRecord>> {
-    scan_files_listed(dir, true, None, &Cell::new(false), keep)
+    Ok(scan_files_listed_matching(
+        dir,
+        true,
+        None,
+        &Cell::new(false),
+        &|cached| !cached.status().is_terminal(),
+        keep,
+    )?
+    .into_iter()
+    .map(Arc::unwrap_or_clone)
+    .collect())
 }
 
 /// what a directory looks like from its own inode: task writes land by rename, which moves the directory's mtime and ctime, so an unchanged stamp means no task file was added, replaced or removed.
@@ -1358,14 +1674,51 @@ pub(super) fn task_dir_stamp(dir: &Path) -> Option<DirStamp> {
     ))
 }
 
-#[derive(Debug, PartialEq, Eq)]
 pub(super) struct ListedTask {
     pub(super) path: PathBuf,
     pub(super) inode: u64,
     pub(super) fingerprint: Option<(u64, u128)>,
+    /// this version's parse. a listing keeps an unchanged file's entry, so a rescan looks nothing up.
+    parsed: OnceLock<CachedTask>,
 }
 
-#[derive(PartialEq, Eq)]
+impl ListedTask {
+    pub(super) fn new(path: PathBuf, inode: u64, fingerprint: Option<(u64, u128)>) -> Arc<Self> {
+        Arc::new(Self {
+            path,
+            inode,
+            fingerprint,
+            parsed: OnceLock::new(),
+        })
+    }
+
+    fn cached(&self) -> Option<&CachedTask> {
+        if let Some(task) = self.parsed.get() {
+            return Some(task);
+        }
+        // only a stamped file whose record matches its name is remembered.
+        let cache = PARSED_TASKS.read().ok()?;
+        let (seen, task) = cache.get(self.path.as_os_str())?;
+        (Some(*seen) == self.fingerprint).then(|| self.parsed.get_or_init(|| task.clone()))
+    }
+
+    fn task(&self, complete: bool, gaps: &Cell<bool>) -> Result<Option<CachedTask>> {
+        if let Some(task) = self.cached() {
+            return Ok(Some(task.clone()));
+        }
+        let Some(record) =
+            read_task_file_uncached(&self.path, self.fingerprint, complete, gaps, &|_| true)?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(
+            self.cached()
+                .cloned()
+                .unwrap_or_else(|| CachedTask::from_record(record)),
+        ))
+    }
+}
+
 pub(super) struct CachedListing {
     pub(super) stamp: Option<DirStamp>,
     pub(super) files: Arc<ListedTaskFiles>,
@@ -1388,7 +1741,14 @@ pub(super) fn listing_cache_path(dir: &Path) -> Option<PathBuf> {
     })
 }
 
-pub(super) fn load_persisted_listing(dir: &Path) -> Option<Arc<CachedListing>> {
+pub(super) fn load_persisted_listing(
+    dir: &Path,
+    expected: Option<DirStamp>,
+) -> Option<Arc<CachedListing>> {
+    // only on apfs can a stale listing spare a stat per unchanged inode.
+    if !DIRENT_INODE_NAMES_VERSION && expected.is_none() {
+        return None;
+    }
     let text = fs::read_to_string(listing_cache_path(dir)?).ok()?;
     let mut lines = text.lines();
     let header = lines.next()?.strip_prefix("v1\t")?;
@@ -1404,7 +1764,10 @@ pub(super) fn load_persisted_listing(dir: &Path) -> Option<Arc<CachedListing>> {
             p.next()?.parse().ok()?,
         ))
     };
-    let mut files = std::collections::HashMap::new();
+    if !DIRENT_INODE_NAMES_VERSION && stamp != expected {
+        return None;
+    }
+    let mut files = ListedTaskFiles::with_capacity(lines.clone().count());
     for line in lines {
         let mut parts = line.split('\t');
         let (name, inode, fp0, fp1) = (
@@ -1422,11 +1785,7 @@ pub(super) fn load_persisted_listing(dir: &Path) -> Option<Arc<CachedListing>> {
         };
         files.insert(
             name.into(),
-            Arc::new(ListedTask {
-                path: dir.join(name),
-                inode,
-                fingerprint,
-            }),
+            ListedTask::new(dir.join(name), inode, fingerprint),
         );
     }
     Some(Arc::new(CachedListing {
@@ -1478,7 +1837,7 @@ pub(super) fn save_persisted_listing(dir: &Path, cached: &CachedListing) {
 /// ext4 reuses freed inodes, so a deleted and recreated task could match.
 pub(super) const DIRENT_INODE_NAMES_VERSION: bool = cfg!(target_vendor = "apple");
 
-/// every `.md` file in `dir` with its fingerprint, from the cached listing while the directory's [`DirStamp`] is unchanged. the stamp is read before the listing, so a write during it leaves the stored stamp behind and the next read relists. a relist stats only entries whose inode moved: lane bookkeeping renames in the same directory every few seconds, which kept a busy lane from reading as quiet.
+/// read the stamp before listing so a concurrent write forces the next read to relist.
 pub(super) fn md_listing_stamped(dir: &Path) -> std::io::Result<Arc<CachedListing>> {
     md_listing(dir, false)
 }
@@ -1490,7 +1849,7 @@ pub(super) fn md_listing(dir: &Path, refresh: bool) -> std::io::Result<Arc<Cache
         .lock()
         .ok()
         .and_then(|cache| cache.get(dir).cloned())
-        .or_else(|| load_persisted_listing(dir));
+        .or_else(|| load_persisted_listing(dir, stamp));
     if !refresh
         && let Some(stamp) = stamp
         && let Some(previous) = &previous
@@ -1525,17 +1884,17 @@ pub(super) fn md_listing(dir: &Path, refresh: bool) -> std::io::Result<Arc<Cache
         {
             Arc::clone(previous)
         } else {
-            let path = dir.join(&name);
-            let fingerprint = task_file_fingerprint(&path);
+            // stat relative to the open directory on linux. preserve symlink target identity.
+            let fingerprint = match entry.metadata() {
+                Ok(meta) if meta.is_symlink() => task_file_fingerprint(&entry.path()),
+                Ok(meta) => task_metadata_fingerprint(&meta),
+                Err(_) => None,
+            };
             if let Some(previous) = previous.filter(|file| file.fingerprint == fingerprint) {
                 Arc::clone(previous)
             } else {
                 changed = true;
-                Arc::new(ListedTask {
-                    path,
-                    inode,
-                    fingerprint,
-                })
+                ListedTask::new(entry.path(), inode, fingerprint)
             }
         };
         files.insert(name, file);
@@ -1577,7 +1936,89 @@ pub(super) fn scan_files_listed_shared(
     gaps: &Cell<bool>,
     keep: &dyn Fn(&TaskRecord) -> bool,
 ) -> Result<Vec<Arc<TaskRecord>>> {
+    scan_files_listed_matching(dir, complete, only, gaps, &|_| true, keep)
+}
+
+/// the task files whose text holds every word. parsing is most of what a lane read costs, so a
+/// search over closed tasks parses only these; the caller still checks the parsed record.
+pub(super) fn ids_with_words(
+    dir: &Path,
+    only: Option<&BTreeSet<String>>,
+    words: &[String],
+) -> Result<BTreeSet<String>> {
+    // yaml can escape any other character inside a title
+    let plain: Vec<&str> = words
+        .iter()
+        .map(String::as_str)
+        .filter(|word| {
+            word.bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-_./".contains(&byte))
+        })
+        .collect();
+    let ids: Vec<String> = match only {
+        Some(only) => only.iter().cloned().collect(),
+        None => match md_listing_stamped(dir) {
+            Ok(listing) => listing
+                .files
+                .keys()
+                .filter_map(|name| name.to_str()?.strip_suffix(".md"))
+                .filter(|id| !matches!(*id, "INDEX" | "TASKS"))
+                .map(str::to_owned)
+                .collect(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(BTreeSet::new());
+            }
+            Err(error) => {
+                return Err(error)
+                    .with_context(|| format!("read task directory {}", dir.display()));
+            }
+        },
+    };
+    let holds_words = |id: &String| -> Result<bool> {
+        let path = paths::task_record_path(dir, id)?;
+        match fs::read_to_string(&path) {
+            Ok(content) => {
+                let content = content.to_lowercase();
+                Ok(plain.iter().all(|word| content.contains(word)))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error).with_context(|| format!("read task file {}", path.display())),
+        }
+    };
+    // opening the files is what is left to pay for, and it overlaps well.
+    std::thread::scope(|scope| {
+        let parts: Vec<_> = ids
+            .chunks(ids.len().div_ceil(4).max(1))
+            .map(|part| {
+                scope.spawn(|| {
+                    part.iter()
+                        .filter_map(|id| match holds_words(id) {
+                            Ok(true) => Some(Ok(id.clone())),
+                            Ok(false) => None,
+                            Err(error) => Some(Err(error)),
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })
+            })
+            .collect();
+        let mut found = BTreeSet::new();
+        for part in parts {
+            found.extend(part.join().expect("task text search panicked")?);
+        }
+        Ok(found)
+    })
+}
+
+pub(super) fn scan_files_listed_matching(
+    dir: &Path,
+    complete: bool,
+    only: Option<&BTreeSet<String>>,
+    gaps: &Cell<bool>,
+    keep_cached: &dyn Fn(&CachedTask) -> bool,
+    keep: &dyn Fn(&TaskRecord) -> bool,
+) -> Result<Vec<Arc<TaskRecord>>> {
     if let Some(only) = only {
+        lane_read_phase(LaneReadPhase::ReadingMatchingTasks);
         let mut candidates = Vec::with_capacity(only.len());
         let mut fingerprints = Vec::with_capacity(only.len());
         for id in only {
@@ -1591,13 +2032,38 @@ pub(super) fn scan_files_listed_shared(
             candidates.push(path);
             fingerprints.push(fingerprint);
         }
-        return scan_fingerprinted_files_shared(
+        return scan_fingerprinted_files_matching(
             candidates.iter().zip(fingerprints),
             complete,
             gaps,
+            keep_cached,
             keep,
         );
     }
+    with_task_listing(dir, complete, gaps, |listing| {
+        scan_task_listing_matching(listing, complete, gaps, keep_cached, keep)
+    })
+}
+
+/// Every task in `dir` as a cached entry (full for open tasks, compact summary
+/// for terminal tasks) without re-parsing unchanged terminal files.
+pub(super) fn scan_files_listed_cached(
+    dir: &Path,
+    complete: bool,
+    gaps: &Cell<bool>,
+) -> Result<Vec<CachedTaskEntry>> {
+    with_task_listing(dir, complete, gaps, |listing| {
+        scan_task_listing_cached(listing, complete, gaps)
+    })
+}
+
+fn with_task_listing<T>(
+    dir: &Path,
+    complete: bool,
+    gaps: &Cell<bool>,
+    read: impl FnOnce(&CachedListing) -> Result<Vec<T>>,
+) -> Result<Vec<T>> {
+    lane_read_phase(LaneReadPhase::ListingFiles);
     let listing = match md_listing_stamped(dir) {
         Ok(listing) => listing,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -1609,21 +2075,59 @@ pub(super) fn scan_files_listed_shared(
             return Ok(Vec::new());
         }
     };
-    scan_task_listing_shared(&listing, complete, gaps, keep)
+    lane_read_phase(LaneReadPhase::ReadingEntireLane);
+    read(&listing)
 }
 
-pub(super) fn scan_task_listing_shared(
+pub(super) fn scan_task_listing_cached(
     listing: &CachedListing,
     complete: bool,
     gaps: &Cell<bool>,
+) -> Result<Vec<CachedTaskEntry>> {
+    let mut entries = Vec::with_capacity(listing.files.len());
+    for (name, file) in listing.files.iter() {
+        if matches!(name.to_str(), Some("INDEX.md" | "TASKS.md")) {
+            continue;
+        }
+        if let Some(task) = file.task(complete, gaps)? {
+            entries.push((Arc::clone(file), task));
+        }
+    }
+    Ok(entries)
+}
+
+pub(super) fn scan_task_listing_matching(
+    listing: &CachedListing,
+    complete: bool,
+    gaps: &Cell<bool>,
+    keep_cached: &dyn Fn(&CachedTask) -> bool,
     keep: &dyn Fn(&TaskRecord) -> bool,
 ) -> Result<Vec<Arc<TaskRecord>>> {
-    let candidates = listing
-        .files
-        .iter()
-        .filter(|(name, _)| !matches!(name.to_str(), Some("INDEX.md" | "TASKS.md")))
-        .map(|(_, file)| (&file.path, file.fingerprint));
-    scan_fingerprinted_files_shared(candidates, complete, gaps, keep)
+    let mut records = Vec::new();
+    for (name, file) in listing.files.iter() {
+        if matches!(name.to_str(), Some("INDEX.md" | "TASKS.md")) {
+            continue;
+        }
+        if let Some(task) = file.cached() {
+            if !keep_cached(task) {
+                continue;
+            }
+            if let CachedTask::Full(record) = task {
+                if keep(record) {
+                    records.push(Arc::clone(record));
+                }
+                continue;
+            }
+        }
+        records.extend(read_task_file_uncached(
+            &file.path,
+            file.fingerprint,
+            complete,
+            gaps,
+            keep,
+        )?);
+    }
+    Ok(records)
 }
 
 pub(super) fn scan_fingerprinted_files(
@@ -1631,32 +2135,48 @@ pub(super) fn scan_fingerprinted_files(
     fingerprints: Vec<Option<(u64, u128)>>,
     complete: bool,
     gaps: &Cell<bool>,
+    keep_cached: &dyn Fn(&CachedTask) -> bool,
     keep: &dyn Fn(&TaskRecord) -> bool,
 ) -> Result<Vec<TaskRecord>> {
-    Ok(
-        scan_fingerprinted_files_shared(candidates.iter().zip(fingerprints), complete, gaps, keep)?
-            .into_iter()
-            .map(Arc::unwrap_or_clone)
-            .collect(),
-    )
+    Ok(scan_fingerprinted_files_matching(
+        candidates.iter().zip(fingerprints),
+        complete,
+        gaps,
+        keep_cached,
+        keep,
+    )?
+    .into_iter()
+    .map(Arc::unwrap_or_clone)
+    .collect())
 }
 
-pub(super) fn scan_fingerprinted_files_shared<'a>(
+pub(super) fn scan_fingerprinted_files_matching<'a>(
     candidates: impl Iterator<Item = (&'a PathBuf, Option<(u64, u128)>)>,
     complete: bool,
     gaps: &Cell<bool>,
+    keep_cached: &dyn Fn(&CachedTask) -> bool,
     keep: &dyn Fn(&TaskRecord) -> bool,
 ) -> Result<Vec<Arc<TaskRecord>>> {
     let mut records = Vec::new();
     let mut misses = Vec::new();
-    if let Ok(cache) = parsed_task_cache().lock() {
+    if let Ok(cache) = PARSED_TASKS.read() {
         for (path, fingerprint) in candidates {
             if let Some(at) = fingerprint
-                && let Some((seen, record)) = cache.get(path)
+                && let Some((seen, cached)) = cache.get(path.as_os_str())
                 && *seen == at
             {
-                if keep(record) {
-                    records.push(Arc::clone(record));
+                if !keep_cached(cached) {
+                    continue;
+                }
+                match cached {
+                    CachedTask::Full(record) => {
+                        if keep(record) {
+                            records.push(Arc::clone(record));
+                        }
+                    }
+                    CachedTask::Terminal(_) => {
+                        misses.push((path, fingerprint));
+                    }
                 }
             } else {
                 misses.push((path, fingerprint));
@@ -1666,7 +2186,7 @@ pub(super) fn scan_fingerprinted_files_shared<'a>(
         misses.extend(candidates);
     }
     for (path, fingerprint) in misses {
-        records.extend(read_task_file_shared(
+        records.extend(read_task_file_uncached(
             path,
             fingerprint,
             complete,
@@ -1697,12 +2217,22 @@ pub(super) fn read_task_file_shared(
     keep: &dyn Fn(&TaskRecord) -> bool,
 ) -> Result<Option<Arc<TaskRecord>>> {
     if let Some(at) = fingerprint
-        && let Ok(cache) = parsed_task_cache().lock()
-        && let Some((seen, record)) = cache.get(path)
+        && let Ok(cache) = PARSED_TASKS.read()
+        && let Some((seen, CachedTask::Full(record))) = cache.get(path.as_os_str())
         && *seen == at
     {
         return Ok(keep(record).then(|| Arc::clone(record)));
     }
+    read_task_file_uncached(path, fingerprint, complete, gaps, keep)
+}
+
+pub(super) fn read_task_file_uncached(
+    path: &Path,
+    fingerprint: Option<(u64, u128)>,
+    complete: bool,
+    gaps: &Cell<bool>,
+    keep: &dyn Fn(&TaskRecord) -> bool,
+) -> Result<Option<Arc<TaskRecord>>> {
     let content = match fs::read_to_string(path) {
         Ok(content) => content,
         Err(error) if complete => {
@@ -1768,17 +2298,14 @@ pub(super) fn task_metadata_fingerprint(meta: &fs::Metadata) -> Option<(u64, u12
     Some((hash.finish(), modified))
 }
 
-/// parsed task files keyed by path and live file identity: the daemon's task mirror rescans every file each tick and almost none change, so the yaml parse runs once per file version. past the cap the map is dropped whole.
-pub(super) type ParsedTaskCache =
-    Mutex<std::collections::HashMap<PathBuf, ((u64, u128), Arc<TaskRecord>)>>;
-
 // the cap must hold every task file the daemon rescans each tick: past it the map drops whole and every scan reparses the yaml (the lanes held about 20k files against the old 16_384 cap).
 pub(super) const PARSED_TASK_CACHE_MAX: usize = 131_072;
 
-pub(super) fn parsed_task_cache() -> &'static ParsedTaskCache {
-    static CACHE: OnceLock<ParsedTaskCache> = OnceLock::new();
-    CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
-}
+type ParsedTaskMap = std::collections::HashMap<std::ffi::OsString, ((u64, u128), CachedTask)>;
+type ParsedTaskCache = std::sync::RwLock<ParsedTaskMap>;
+
+static PARSED_TASKS: std::sync::LazyLock<ParsedTaskCache> =
+    std::sync::LazyLock::new(Default::default);
 
 pub(super) fn remember_parsed_task(
     path: &Path,
@@ -1798,12 +2325,86 @@ pub(super) fn remember_parsed_task(
         return Ok(());
     }
     if let Some(fingerprint) = fingerprint
-        && let Ok(mut cache) = parsed_task_cache().lock()
+        && let Ok(mut cache) = PARSED_TASKS.write()
     {
         if cache.len() >= PARSED_TASK_CACHE_MAX {
             cache.clear();
         }
-        cache.insert(path.to_path_buf(), (fingerprint, Arc::clone(record)));
+        cache.insert(
+            path.as_os_str().to_owned(),
+            (fingerprint, CachedTask::from_record(Arc::clone(record))),
+        );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod cached_task_tests {
+    use super::*;
+
+    #[test]
+    fn terminal_tasks_cache_compact_summary_and_reparse_on_demand() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut done = parse("---\nid: t-term-cache-1\ntitle: closed work\n---\n").unwrap();
+        claim_in_place(&mut done, "s0", None);
+        claim_in_place(&mut done, "s1", None);
+        done.status = TaskStatus::Done;
+        done.body = "x".repeat(4096);
+        done.assignees = vec!["s2".into()];
+        done.labels = vec!["perf".into()];
+        done.parent_id = Some("t-parent".into());
+        done.extra.insert(
+            format!("{TASK_NOTE_PREFIX}1"),
+            serde_json::json!("pending note"),
+        );
+
+        let mut open = parse("---\nid: t-open-cache-1\ntitle: active work\n---\n").unwrap();
+        open.status = TaskStatus::InProgress;
+        open.body = "active body".into();
+
+        let done_path = dir.path().join("t-term-cache-1.md");
+        let open_path = dir.path().join("t-open-cache-1.md");
+        fs::write(&done_path, to_file_string(&done).unwrap()).unwrap();
+        fs::write(&open_path, to_file_string(&open).unwrap()).unwrap();
+
+        let entries = scan_files_listed_cached(dir.path(), true, &Cell::new(false)).unwrap();
+        assert_eq!(entries.len(), 2);
+
+        let done_entry = entries
+            .iter()
+            .find(|(_, entry)| entry.id() == "t-term-cache-1")
+            .map(|(_, entry)| entry)
+            .unwrap();
+        assert!(
+            matches!(done_entry, CachedTask::Terminal(_)),
+            "terminal tasks must store compact summaries, not full records"
+        );
+        assert!(done_entry.has_pending_notes());
+        assert!(done_entry.mentions_owner("s1"));
+        assert!(done_entry.mentions_owner("s2"));
+        assert!(done_entry.mentions_owner("s0"));
+        assert!(!done_entry.mentions_owner("other"));
+        assert!(done_entry.matches_record_owner_view(&done));
+
+        let open_entry = entries
+            .iter()
+            .find(|(_, entry)| entry.id() == "t-open-cache-1")
+            .map(|(_, entry)| entry)
+            .unwrap();
+        assert!(matches!(open_entry, CachedTask::Full(_)));
+
+        // open-only filter skips terminal summary without returning it
+        let open_filter = TaskFilter {
+            include_terminal: false,
+            ..TaskFilter::everything()
+        };
+        let open_only = scan_complete_shared(dir.path(), &open_filter).unwrap();
+        assert_eq!(open_only.len(), 1);
+        assert_eq!(open_only[0].id, "t-open-cache-1");
+
+        // explicit terminal query reparses full body on demand
+        let all = scan_complete_shared(dir.path(), &TaskFilter::everything()).unwrap();
+        let reloaded = all.iter().find(|r| r.id == "t-term-cache-1").unwrap();
+        assert_eq!(reloaded.body.len(), 4096);
+    }
 }

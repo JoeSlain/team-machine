@@ -1,11 +1,13 @@
 import { spawnSync } from 'node:child_process'
 import {
-  accessSync, chmodSync, constants, linkSync, lstatSync, mkdirSync, readdirSync, readlinkSync, renameSync, rmSync,
+  accessSync, chmodSync, constants, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, renameSync, rmSync,
   statSync, symlinkSync,
 } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { basename, delimiter, dirname, join, resolve } from 'node:path'
 import {
   defineHarness,
+  type HarnessMaintenance,
   type HarnessScript,
   type HarnessUpdateResult,
   type ScriptContext,
@@ -58,6 +60,23 @@ export function run(
     stdio: ['ignore', 'pipe', 'pipe'],
     timeout,
   })
+}
+
+/** Hands a cli one prompt on stdin, away from any project, and returns what it answered. */
+export async function askCli(ctx: ScriptContext, command: string[], env: Record<string, string | undefined>, prompt: string): Promise<string> {
+  const cwd = mkdtempSync(join(tmpdir(), 'tm-ask-'))
+  try {
+    const child = Bun.spawn(command, {
+      cwd,
+      env: { ...process.env, HOME: ctx.loginHome, TM_NO_WRAP: '1', ...env },
+      stdin: new Blob([prompt]), stdout: 'pipe', stderr: 'pipe', timeout: 30_000,
+    })
+    const [answer, problem, status] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited])
+    if (status !== 0 || !answer.trim()) throw new Error((answer.trim() || problem.trim()).slice(-300) || `${basename(command[0]!)} gave no answer`)
+    return answer.trim()
+  } finally {
+    rmSync(cwd, { recursive: true, force: true })
+  }
 }
 
 export function checked(result: ReturnType<typeof run>, operation: string): string {
@@ -156,21 +175,29 @@ export function publishNativeVersion(dir: string, staged: string, version: strin
   pointLink(link, target)
 }
 
+type NativeHarnessBaseOptions = {
+  install(ctx: ScriptContext, path: string): void
+  update(ctx: ScriptContext, path: string): HarnessUpdateResult | void
+  versionEnv?: NodeJS.ProcessEnv
+}
+
+type NativeAccountHarnessOptions = NativeHarnessBaseOptions & {
+  loginHint?: string
+  login: HarnessScript['login']
+  credentials: HarnessScript['credentials']
+  signedIn: HarnessScript['signedIn']
+  prepareHome: HarnessScript['prepareHome']
+  conversation?: HarnessScript['conversation']
+  usage?: HarnessScript['usage']
+}
+
+export function nativeHarness(name: string, relative: string, options: NativeAccountHarnessOptions): HarnessScript
+export function nativeHarness(name: string, relative: string, options: NativeHarnessBaseOptions): HarnessMaintenance
 export function nativeHarness(
   name: string,
   relative: string,
-  options: {
-    install(ctx: ScriptContext, path: string): void
-    update(ctx: ScriptContext, path: string): HarnessUpdateResult | void
-    versionEnv?: NodeJS.ProcessEnv
-    loginHint?: string
-    login?: HarnessScript['login']
-    credentials?: HarnessScript['credentials']
-    signedIn?: HarnessScript['signedIn']
-    prepareHome?: HarnessScript['prepareHome']
-    usage?: HarnessScript['usage']
-  },
-) {
+  options: NativeHarnessBaseOptions & Partial<NativeAccountHarnessOptions>,
+): HarnessScript | HarnessMaintenance {
   function version({ ctx }: { ctx: ScriptContext }) {
     const path = findBinary(ctx, name, join(ctx.loginHome, relative))
     return {
@@ -204,6 +231,7 @@ export function nativeHarness(
       credentials: options.credentials,
       signedIn: options.signedIn,
       prepareHome: options.prepareHome,
+      conversation: options.conversation,
       usage: options.usage,
     })
   }

@@ -16,6 +16,11 @@ type SimpleCapabilityPurpose =
   | 'voice'
   | 'machine-probe'
   | 'fleet-read'
+  | 'account-login'
+  | 'machine-invite'
+  | 'machine-join'
+  | 'machine-rename'
+  | 'machine-update'
   | 'spawn-preview'
   | 'fleet-search'
   | 'launch-settle'
@@ -38,7 +43,8 @@ export type CapabilityRequestV1 =
   | {
       readonly purpose: 'workspace-file'
       readonly device_key_fingerprint: string
-      readonly project_id: string
+      // absent for a folder read under the machine's home
+      readonly project_id?: string
       readonly path: string
     }
   | {
@@ -75,6 +81,11 @@ export function parseCapabilityRequest(value: CloudCommandJSON): CapabilityReque
     case 'voice':
     case 'machine-probe':
     case 'fleet-read':
+    case 'machine-invite':
+    case 'machine-join':
+    case 'machine-rename':
+    case 'machine-update':
+    case 'account-login':
     case 'spawn-preview':
     case 'fleet-search':
     case 'launch-settle':
@@ -96,8 +107,8 @@ export function parseCapabilityRequest(value: CloudCommandJSON): CapabilityReque
       }
       return body as CapabilityRequestV1
     case 'workspace-file':
-      exactKeys(body, ['purpose', 'device_key_fingerprint', 'project_id', 'path'])
-      if (!resourceID(body.project_id) || !workspacePath(body.path)) {
+      exactKeys(body, ['purpose', 'device_key_fingerprint', ...('project_id' in body ? ['project_id'] : []), 'path'])
+      if (('project_id' in body && !resourceID(body.project_id)) || !workspacePath(body.path)) {
         throw new Error('invalid workspace file capability request')
       }
       return body as CapabilityRequestV1

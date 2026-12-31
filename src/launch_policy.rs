@@ -31,6 +31,48 @@ impl RunnerAccountDecisions {
         self.denials.clear();
         self.unnamed = None;
     }
+
+    /// accounts whose plan cannot run `model`, configured or, with `observed`, refused by the
+    /// provider, become ineligible, except `chosen`, the one the launcher named, whose reason is
+    /// returned so the launch can say why it may fail.
+    pub(crate) fn deny_unsupported(
+        &mut self,
+        snapshot: &crate::config_engine::EffectiveConfigSnapshot,
+        provider: &str,
+        model: &str,
+        chosen: Option<&str>,
+        observed: bool,
+    ) -> Option<String> {
+        let accounts = snapshot
+            .engine
+            .as_ref()
+            .and_then(|engine| engine.value.accounts.providers.get(provider))?;
+        let mut chosen_reason = None;
+        for (name, account) in &accounts.accounts {
+            let reason = if account
+                .unsupported_models
+                .iter()
+                .any(|unsupported| unsupported == model)
+            {
+                format!(
+                    "{provider} account `{name}` cannot run {model} (accounts.providers.{provider}.accounts.{name}.unsupported_models)"
+                )
+            } else if let Some(refusal) = observed
+                .then(|| crate::accounts::account_model_refusal(provider, name, model))
+                .flatten()
+            {
+                format!("{provider} account `{name}` cannot run {model}: {refusal}")
+            } else {
+                continue;
+            };
+            if Some(name.as_str()) == chosen {
+                chosen_reason = Some(reason);
+            } else {
+                self.denials.insert(name.clone(), reason);
+            }
+        }
+        chosen_reason
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -375,7 +417,7 @@ pub(crate) fn select_local_shell(
             local.load.as_ref(),
             local.last_seen_ms,
             &policy,
-            choice.requires_console_aqua,
+            choice.needs(),
             state.observed_at_ms,
             local_execution,
             role,

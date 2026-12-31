@@ -83,9 +83,11 @@ Model and environment used by `tm session resume` query matching.
 | Key | Type | Notes |
 | --- | --- | --- |
 | `command` | string[] | Executable and arguments before the model-specific matcher flags. |
-| `confirm_after_secs` | integer |  |
+| `confirm_after_secs` | integer | Optional age limit (in seconds since exit) after which resuming a closed session asks for confirmation. Unset (the default) never requires confirmation based on age. |
+| `confirm_after_secs_by_provider` | map<string, integer> | Optional per-provider override for `confirm_after_secs` (keyed by provider or harness name, e.g. `codex` or `claude`). A `null` entry disables age confirmation for that provider even when `confirm_after_secs` is set. |
 | `env` | map<string, string> | Extra environment handed to the spawned matcher CLI. The common case is selecting a specific account: a custom `claude` setup uses `CLAUDE_CONFIG_DIR` (work vs personal); codex uses `CODEX_HOME`; an `api://` model reads `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / etc. Without this, resume runs the bare CLI under whatever config is the default, which may have stale/absent credentials. Values expand a leading `~` and `$HOME`. Merged over the inherited environment. |
 | `model` | string | Model URI for the matcher: "sidecar:<cli>[/<model>]" \| "api://<provider>/<model>". `sidecar:pi/deepseek/deepseek-v4` runs `pi -p` headless against deepseek-v4. Unset turns the matcher off. |
+| `refuse_finished_relaunch` | boolean | When true, non-human actors are refused when relaunching or respawning a finished session. Defaults to false (opt-in). |
 
 ### `session`
 
@@ -96,7 +98,6 @@ Idle reaping, nudges, priority and close grace for sessions.
 | `agent_nice` | integer | Nice value every session on this machine starts at (0 leaves it alone). Set on a hub whose daemon serves the phone and the fleet links, so agent builds there lose the CPU to the daemon instead of stalling it. Unprivileged, so it can only lower priority. (default: `0`) |
 | `finish_refused_idle_ms` | integer | Idle time before telling a session that its finish was refused. Omit to skip the reminder. |
 | `idle_compact_minutes` | integer | Default: `0` |
-| `idle_nudge_minutes` | integer | Default: `0` |
 | `idle_reap_minutes` | integer | All three idle knobs default to `0` (disabled): a fresh machine never reaps, compacts, or nudges idle sessions unless its operator opts in explicitly (a fleet sets them in `~/.team-machine/config/defaults.yaml`). Every consumer treats `0` as off. (default: `0`) |
 | `idle_refusal_limit` | integer | Refused attempts allowed per idle action and activity epoch. Omit for a single attempt. |
 | `terminal_close_grace` | string | Default: `indefinite` |
@@ -115,6 +116,7 @@ Voice dictation transcription engine and language settings.
 
 | Key | Type | Notes |
 | --- | --- | --- |
+| `cleanup_model` | string | `<provider>/<model>` that fixes punctuation and filler after dictation; unset leaves it as heard. |
 | `custom_dictionary` | string[] |  |
 | `language` | string |  |
 | `parakeet_api_url` | string |  |
@@ -156,6 +158,12 @@ Remote phone and web access tunnel settings.
 | `pin_file` | string |  |
 | `public_url` | string | A stable public HTTPS endpoint for this daemon, advertised by `tm app connect` in preference to whatever ephemeral tunnel is running. Set this when the tunnel is managed outside Team Machine (a named Cloudflare tunnel under launchd, say): Team Machine has no `tunnel.info` for those, so without it `connect` emits only LAN/tailnet candidates and the QR is useless away from home. |
 
+### `voice`
+
+| Key | Type | Notes |
+| --- | --- | --- |
+| `command` | string[] | Program and arguments run for each voice conversation, speaking framed text and audio on stdin and stdout. |
+
 ### `worktree`
 
 Managed worktree idle windows, setup hooks and retirement cleanup.
@@ -163,6 +171,7 @@ Managed worktree idle windows, setup hooks and retirement cleanup.
 | Key | Type | Notes |
 | --- | --- | --- |
 | `archive_expire_hours` | integer | Hours a released tree's edits, untracked work and ignored evidence stay in `~/.worktrees/.archive` before the sweep purges them. Regenerable ignored output is staged at retirement for background deletion. |
+| `base_branch` | string | Branch a new tree starts from, freshly fetched, when no base is given; absent uses main. A repository whose work lands on a queue branch ahead of main names that branch. |
 | `clean_idle` | string | Idle grace before a clean published managed tree is removed. |
 | `cleanup_batch_size` | integer | Maximum background deletion commands per sweep, including strip batches. (default: `32`) |
 | `default_for_run` | boolean | When true, `tm run` creates a worktree unless `--in-place` is set. (default: `false`) |
@@ -188,6 +197,7 @@ Placement, windows, disk floors, execution targets, machine overrides and the en
 | `authorization` | object | Session permissions and the claims the daemon mints to authorize a caller. |
 | `contributor_repos` | object[] | repositories whose origin clears contributor models; every other repository is private. See specs/model-selection.md. |
 | `coordinator` | object | Retain the configured inbox destination for deployments with the old coordinator setting. The profile owns its own workspace and lifecycle. |
+| `decision_model` | object | a model that picks from given choices. setting one turns on the New Chat microphone, channel routes and `ctx.decide` in scripts; `rules/decision-model.ts` answers in its place. |
 | `diagnostics` | object | Fields: `log_filter`, `verbose`, `federation_trace` |
 | `disk` | object | Disk inventory roots behind `tm machine disk report`, as HOME-relative paths (an absolute path is used as-is). Empty is neutral: only worktree registry, trash, sidecar and temporary roots are inventoried. |
 | `effort_levels` | map<string, map<string, string>> | General effort levels mapped per model (`model -> level -> raw effort`). |
@@ -195,23 +205,23 @@ Placement, windows, disk floors, execution targets, machine overrides and the en
 | `execution_targets` | map<string, object> |  |
 | `group_permissions` | map<string, string> | Default: `{}` |
 | `lane_profile` | string | Default profile instructions for a launch with an inferred lane and no explicit profile. |
-| `launch` | object | Fields: `prepare_timeout_secs`, `runner_decide_providers` |
-| `load_governor` | object | Fields: `tick_ms`, `enabled`, `heavy_classes`, `shared_lock_dirs`, `protect`, `pass_through` |
+| `launch` | object | Fields: `prepare_timeout_secs`, `runner_decide_providers`, `simulator_repos` |
+| `load_governor` | object | Fields: `tick_ms`, `enabled`, `heavy_jobs`, `shared_lock_dirs`, `protect`, `pass_through` |
 | `machine_pools` | map<string, object> |  |
 | `machines` | map<string, object> |  |
 | `model_permission_floor_groups` | string[] | Groups whose model permission can raise a launch's selected permission set. |
 | `model_permission_groups` | map<string, string> | Default: `{}` |
-| `network` | object | Fields: `peer_labels`, `heartbeat_ms`, `disconnected_share_retention_ms`, `token_rotate_ms` |
+| `network` | object | Fields: `peer_labels`, `shown_names`, `heartbeat_ms`, `disconnected_share_retention_ms`, `token_rotate_ms` |
 | `placement` | object | Fields: `strategy`, `active_window_ms`, `minimum_free_disk_gib`, `machine_runner_exclusions`, `startup_failure_block_ms` |
 | `presentation` | object | The order surfaces offer profiles, runners and groups in. Anything a list does not name keeps its existing relative order behind the named entries, so a partial list is a promotion rather than a whitelist. |
 | `projects` | object | Fields: `roots`, `trusted` |
 | `runner_groups` | map<string, object[] \| object> | Default: `{}` |
 | `schema` | integer |  |
-| `search` | object | How long the derived search index keeps conversation events. Session headers, titles and summaries outlive the window, so an older session stays findable by what it was about; only its per-event text ages out. Unset keeps the compiled maximum so the index is always bounded. |
-| `session` | object | Fields: `finish_grace_ms`, `finish_backstop_idle_ms`, `finish_notify_retry_ms`, `restart_death_window_ms`, `cold_delivery_idle_ms` |
+| `search` | object | How long the derived search index keeps a session after its last activity. Past its window a session leaves the index entirely: header, conversation, summaries and bookkeeping. Agent sessions keep `retention_days`, which also ages conversation events out of sessions still kept; job sessions (shell and other commands) keep `job_retention_days`. Unset keeps the compiled defaults so the index is always bounded. |
+| `session` | object | Fields: `finish_grace_ms`, `finish_backstop_idle_ms`, `finish_notify_retry_ms`, `restart_death_window_ms` |
 | `tasks` | object | Task storage authority. New lanes use machine-local files by default. |
 | `terminal` | object | Fields: `history_page_kb`, `scrollback_mb`, `pty_log_max_mb` |
-| `windows` | object | Resource window policy (plans/fleet-policy.md §3): the quiet bound, the idle-heavy lending preference, and the generic dispatcher path mac work routes through. Portable work goes to automatic execution (`execution`). Empty is neutral: no dispatcher means no forced routing, and the bounds below are the minute-scale admission limits, not owner checkout paths. The dispatcher path resolves against HOME when relative. |
+| `windows` | object | Resource window policy (docs/placement.md): the quiet bound, the idle-heavy lending preference, and the generic dispatcher path mac work routes through. Portable work goes to automatic execution (`execution`). Empty is neutral: no dispatcher means no forced routing, and the bounds below are the minute-scale admission limits, not owner checkout paths. The dispatcher path resolves against HOME when relative. |
 | `worktree` | object | Fields: `fetch_timeout_secs`, `git_timeout_secs`, `setup_timeout_secs`, `lock_timeout_secs`, `share_budget_secs`, and 8 more |
 
 #### `accounts`
@@ -246,6 +256,16 @@ Retain the configured inbox destination for deployments with the old coordinator
 | `profile` | string |  |
 | `workspace` | string |  |
 
+#### `decision_model`
+
+a model that picks from given choices. setting one turns on the New Chat microphone, channel routes and `ctx.decide` in scripts; `rules/decision-model.ts` answers in its place.
+
+| Key | Type | Notes |
+| --- | --- | --- |
+| `account` | string | Cloudflare account id, for a `cloudflare/` model. |
+| `key_file` | string | file holding the service's API key, read on the machine that asks. |
+| `model` | string | `cloudflare/clef`, `cloudflare/jev` or `openrouter/jev`. |
+
 #### `diagnostics`
 
 | Key | Type | Notes |
@@ -276,6 +296,7 @@ Automatic `tm run` job routing. Empty is neutral: no dispatcher is invoked and a
 | `landing_checks` | map<string, object> | receiver-owned landing recipes, keyed by the exact authority project id. |
 | `linux_shell_slice` | string | Memory-capped systemd user slice for headless shells launched by the daemon. |
 | `local_label` | string |  |
+| `peer_environment` | map<string, string> | environment defaults for direct peer commands, resolved on the destination at launch. |
 | `prune_admission_command` | string[] | argv a builder runs exec workspace pruning under (read by the exec backend's builder-prune script); empty prunes directly. |
 | `receipts` | object | Fields: `acknowledgement_secs`, `heartbeat_secs`, `stale_secs`, `retention_secs` |
 | `shell_hook` | string | executable registered as an extra shell `PreToolUse` hook in every Claude and Codex launch (relative resolves against HOME). it may answer with a rewritten command. absent means no hook. |
@@ -286,13 +307,14 @@ Automatic `tm run` job routing. Empty is neutral: no dispatcher is invoked and a
 | --- | --- | --- |
 | `prepare_timeout_secs` | integer | upper bound on launch preparation before a session record exists. |
 | `runner_decide_providers` | string[] | account providers whose launches ask the `runner-select` rule. |
+| `simulator_repos` | string[] | repositories (checkout directory names) whose sessions run iOS simulators: placement skips a machine whose policy allows none. |
 
 #### `load_governor`
 
 | Key | Type | Notes |
 | --- | --- | --- |
 | `enabled` | boolean | Default: `false` |
-| `heavy_classes` | string[] | Default: `[]` |
+| `heavy_jobs` | object[] | kinds of process the governor may pause, each named by the first class whose rule matches; empty governs no class. |
 | `pass_through` | object[] | commands that stay runnable while the work beneath them remains governable (a CI runner, a transport carrier, an editor). |
 | `protect` | object[] | commands that stay runnable, with their ancestors and descendants (a capture that must keep its timing, an interactive host). |
 | `shared_lock_dirs` | string[] | directories of generation-numbered shared locks (`NNN.owner`, `NNN.child.*`, `NNN.released`). a job holding one is never paused. (default: `[]`) |
@@ -305,6 +327,7 @@ Automatic `tm run` job routing. Empty is neutral: no dispatcher is invoked and a
 | `disconnected_share_retention_ms` | integer | Retention for the last share snapshot from a disconnected peer. |
 | `heartbeat_ms` | integer | time between participant heartbeats, capped by the peer liveness protocol. |
 | `peer_labels` | map<string, string> | Default: `{}` |
+| `shown_names` | map<string, string> | what the app shows for a machine, by id; labels stay the handles config, schedules and commands match |
 | `token_rotate_ms` | integer | age at which a peer's bearer rotates, up to the maximum credential lifetime. |
 
 #### `placement`
@@ -337,17 +360,17 @@ The order surfaces offer profiles, runners and groups in. Anything a list does n
 
 #### `search`
 
-How long the derived search index keeps conversation events. Session headers, titles and summaries outlive the window, so an older session stays findable by what it was about; only its per-event text ages out. Unset keeps the compiled maximum so the index is always bounded.
+How long the derived search index keeps a session after its last activity. Past its window a session leaves the index entirely: header, conversation, summaries and bookkeeping. Agent sessions keep `retention_days`, which also ages conversation events out of sessions still kept; job sessions (shell and other commands) keep `job_retention_days`. Unset keeps the compiled defaults so the index is always bounded.
 
 | Key | Type | Notes |
 | --- | --- | --- |
+| `job_retention_days` | integer |  |
 | `retention_days` | integer |  |
 
 #### `session`
 
 | Key | Type | Notes |
 | --- | --- | --- |
-| `cold_delivery_idle_ms` | integer | Idle age at which an agent send requires explicit permission to wake a cold session. |
 | `finish_backstop_idle_ms` | integer | Idle time before finishing a consenting child; zero or absent disables the ordinary backstop. |
 | `finish_grace_ms` | integer | Wait after a finish mark before closing; absent leaves closure to an explicit grace. |
 | `finish_notify_retry_ms` | integer | Wait before retrying a finish notice the CLI did not send; absent disables retries. |
@@ -379,7 +402,7 @@ Task storage authority. New lanes use machine-local files by default.
 
 #### `windows`
 
-Resource window policy (plans/fleet-policy.md §3): the quiet bound, the idle-heavy lending preference, and the generic dispatcher path mac work routes through. Portable work goes to automatic execution (`execution`). Empty is neutral: no dispatcher means no forced routing, and the bounds below are the minute-scale admission limits, not owner checkout paths. The dispatcher path resolves against HOME when relative.
+Resource window policy (docs/placement.md): the quiet bound, the idle-heavy lending preference, and the generic dispatcher path mac work routes through. Portable work goes to automatic execution (`execution`). Empty is neutral: no dispatcher means no forced routing, and the bounds below are the minute-scale admission limits, not owner checkout paths. The dispatcher path resolves against HOME when relative.
 
 | Key | Type | Notes |
 | --- | --- | --- |

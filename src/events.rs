@@ -1154,7 +1154,7 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pending_question: Option<crate::session::PendingQuestion>,
     },
-    /// semantic activity decoded above the raw PTY stream (`remote.md` §5), `type`-tagged (`tool_call` / `assistant_message` / `question`). legacy rows missing `turn_id` / `source` / `confidence` default to `None` / `"unknown"` / `BestEffort` (`plans/learning-checkpoints.md`).
+    /// semantic activity decoded above the raw PTY stream, `type`-tagged (`tool_call` / `assistant_message` / `question`). legacy rows missing `turn_id` / `source` / `confidence` default to `None` / `"unknown"` / `BestEffort` (`plans/learning-checkpoints.md`).
     Activity {
         ts_ms: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1304,10 +1304,12 @@ impl Event {
             | Event::Summary { .. } => true,
             Event::Activity { activity, .. } => match activity {
                 Activity::ToolCall { .. }
+                | Activity::Note { .. }
                 | Activity::AssistantMessage { .. }
                 | Activity::ModelUsage { .. }
                 | Activity::UserMessage { .. }
                 | Activity::FileChange { .. }
+                | Activity::Plan { .. }
                 | Activity::SessionDiff { .. } => true,
                 Activity::Question { .. } | Activity::AccountQuotaRefusal { .. } => false,
             },
@@ -1488,8 +1490,12 @@ fn delivery_receipt_hashes(existing: &str) -> HashSet<String> {
     hashes
 }
 
+pub(crate) fn delivery_receipts_path(events_path: &Path) -> PathBuf {
+    events_path.with_extension("delivery-receipts")
+}
+
 pub(crate) fn recorded_delivery_hashes(events_path: &Path) -> Result<HashSet<String>> {
-    let path = events_path.with_extension("delivery-receipts");
+    let path = delivery_receipts_path(events_path);
     match std::fs::read_to_string(&path) {
         Ok(contents) => Ok(delivery_receipt_hashes(&contents)),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(HashSet::new()),
@@ -1499,7 +1505,7 @@ pub(crate) fn recorded_delivery_hashes(events_path: &Path) -> Result<HashSet<Str
 
 impl DeliveryReceipts {
     fn open(events_path: &std::path::Path) -> Result<Self> {
-        let path = events_path.with_extension("delivery-receipts");
+        let path = delivery_receipts_path(events_path);
         let existing = match std::fs::read_to_string(&path) {
             Ok(contents) => contents,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -1943,18 +1949,27 @@ fn redact_harness_text(event: &Event) -> Option<Event> {
             Activity::ToolCall {
                 args_preview,
                 result,
+                description,
                 ..
             } => {
                 *args_preview = redact(args_preview);
+                redact_opt(description);
                 if let Some(crate::activity::ToolResult::Error { message, .. }) = result {
                     redact_opt(message);
                 }
             }
-            Activity::AssistantMessage { text, .. } => *text = redact(text),
+            Activity::AssistantMessage { text, .. } | Activity::Note { text } => {
+                *text = redact(text)
+            }
             Activity::Question {
                 prompt, options, ..
             } => redact_question(prompt, options),
             Activity::FileChange { diff, .. } => redact_opt(diff),
+            Activity::Plan { steps } => {
+                for step in steps {
+                    step.title = redact(&step.title);
+                }
+            }
             Activity::AccountQuotaRefusal { message } => *message = redact(message),
             Activity::UserMessage { .. }
             | Activity::ModelUsage { .. }
@@ -2003,18 +2018,22 @@ pub fn now_ms() -> u64 {
 
 /// silently skips rows whose `kind` this build does not recognize (forward compat, `plans/learning-checkpoints.md`): an older reader must not crash on newer event variants.
 pub fn read_all(path: &std::path::Path) -> Result<Vec<Event>> {
-    read_all_with(path, false)
+    read_all_with(path, false).map(|(rows, _)| rows)
 }
 
 pub(crate) fn read_all_required(path: &std::path::Path) -> Result<Vec<Event>> {
-    read_all_with(path, true)
+    read_all_with(path, true).map(|(rows, _)| rows)
 }
 
-fn read_all_with(path: &Path, require_recovery_events: bool) -> Result<Vec<Event>> {
+/// also report whether the last row was newline-terminated, as required by usage cursors.
+pub(crate) fn read_all_with(
+    path: &Path,
+    require_recovery_events: bool,
+) -> Result<(Vec<Event>, bool)> {
     let file = match File::open(path) {
         Ok(file) => file,
         Err(error) if !require_recovery_events && error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), true));
         }
         Err(error) => {
             return Err(error).with_context(|| format!("failed to read {}", path.display()));
@@ -2023,6 +2042,7 @@ fn read_all_with(path: &Path, require_recovery_events: bool) -> Result<Vec<Event
     let mut reader = std::io::BufReader::new(file);
     let mut line = Vec::new();
     let mut out = Vec::new();
+    let mut complete = true;
     loop {
         line.clear();
         if reader
@@ -2032,6 +2052,7 @@ fn read_all_with(path: &Path, require_recovery_events: bool) -> Result<Vec<Event
         {
             break;
         }
+        complete = line.last() == Some(&b'\n');
         let line = String::from_utf8_lossy(&line);
         if line.trim().is_empty() {
             continue;
@@ -2040,10 +2061,10 @@ fn read_all_with(path: &Path, require_recovery_events: bool) -> Result<Vec<Event
             out.push(event);
         }
     }
-    Ok(out)
+    Ok((out, complete))
 }
 
-fn decode_log_event(
+pub(crate) fn decode_log_event(
     line: &str,
     path: &Path,
     require_recovery_events: bool,
@@ -2112,25 +2133,41 @@ pub fn with_peek_reads<T>(f: impl FnOnce() -> T) -> T {
 
 /// an unread log is dropped after this long so the cache holds only logs someone is looking at. a decoded log is ~1.3x its file.
 const SHARED_LOG_IDLE: Duration = Duration::from_secs(60);
-const SHARED_LOG_CACHE_BYTES: u64 = 128 * 1024 * 1024;
+
+/// perf: live logs that together exceed the cap evict each other and every read
+/// decodes a whole file again. pro-128 held 202 MB of them against 128 MB, so a
+/// machine with more memory keeps more.
+fn shared_log_cache_bytes() -> u64 {
+    static BYTES: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| {
+        // safety: sysconf reads a constant and has no other effect.
+        let (pages, size) = unsafe {
+            (
+                libc::sysconf(libc::_SC_PHYS_PAGES),
+                libc::sysconf(libc::_SC_PAGESIZE),
+            )
+        };
+        let memory = u64::try_from(pages).unwrap_or(0) * u64::try_from(size).unwrap_or(0);
+        (memory / 256).max(128 * 1024 * 1024)
+    });
+    *BYTES
+}
 
 pub fn trim_shared_logs() {
     let now = Instant::now();
+    let cap = shared_log_cache_bytes();
     let mut logs = SHARED_LOGS.lock().unwrap_or_else(|e| e.into_inner());
     let mut cached_bytes = 0_u64;
     logs.retain(|_, log| {
         log.try_lock().map_or(true, |log| {
             let bytes = log.cached_bytes();
-            if now.saturating_duration_since(log.last_read) >= SHARED_LOG_IDLE
-                || bytes > SHARED_LOG_CACHE_BYTES
-            {
+            if now.saturating_duration_since(log.last_read) >= SHARED_LOG_IDLE || bytes > cap {
                 return false;
             }
             cached_bytes = cached_bytes.saturating_add(bytes);
             true
         })
     });
-    if cached_bytes > SHARED_LOG_CACHE_BYTES {
+    if cached_bytes > cap {
         let mut oldest: Vec<_> = logs
             .iter()
             .filter_map(|(path, log)| {
@@ -2142,7 +2179,7 @@ pub fn trim_shared_logs() {
         for (_, bytes, path) in oldest {
             logs.remove(&path);
             cached_bytes = cached_bytes.saturating_sub(bytes);
-            if cached_bytes <= SHARED_LOG_CACHE_BYTES {
+            if cached_bytes <= cap {
                 break;
             }
         }
@@ -3226,6 +3263,7 @@ mod tests {
                     args_preview: format!("curl -H 'Authorization: Bearer {secret}'"),
                     status,
                     result,
+                    description: None,
                 },
             };
             let events = [
@@ -3506,6 +3544,7 @@ mod tests {
                 args_preview: "preview".into(),
                 status,
                 result: None,
+                description: None,
             },
         };
         format!("{}\n", serde_json::to_string(&event).unwrap())

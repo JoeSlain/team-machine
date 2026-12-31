@@ -2,9 +2,7 @@ import type { ReactNode } from 'react'
 import { ChevronDown, type MessageSquare } from '~/interface/icons/lucide'
 import { style } from 'one'
 import * as UI from 'one/ui'
-import { Android } from 'one/android'
 import { column, fill, row, singleLine, textSize } from '~/interface/layout'
-import { IS_ANDROID } from '~/features/tm/platform'
 import { WorkspaceMenu } from './WorkspaceMenu'
 
 const sectionColumn = style(column, { gap: 'var(--c-space-2)' })
@@ -110,9 +108,6 @@ export function Group({ children }: { children: ReactNode }) {
   )
 }
 
-// a compose row takes its height from its content and its width from layout
-const androidRow = { alignSelf: 'stretch', width: '100%' } as const
-
 export function Segmented({
   options,
   value,
@@ -129,18 +124,6 @@ export function Segmented({
   iconsOnly?: boolean
   accessibilityLabel?: string
 }) {
-  // android picks with material's segmented buttons
-  if (IS_ANDROID) {
-    return (
-      <Android.SingleChoiceSegmentedButtonRow accessibilityLabel={accessibilityLabel} style={androidRow}>
-        {options.map((option) => (
-          <Android.SegmentedButton key={option.value} selected={option.value === value} onClick={() => onChange(option.value)}>
-            <Android.Text text={option.label} />
-          </Android.SegmentedButton>
-        ))}
-      </Android.SingleChoiceSegmentedButtonRow>
-    )
-  }
   return (
     <UI.RadioGroup
       {...(stretch ? stretchSegmentedRow : segmentedRow)}

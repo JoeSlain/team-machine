@@ -1,17 +1,11 @@
 import {
-  CHILD_ROW_HEIGHT,
-  NESTED_ROW_HEIGHT,
-  SLOT_ROW_HEIGHT,
+  SHARED_ROW_HEIGHT,
   WORKFLOW_ROW_HEIGHT,
-  GROUP_GAP,
   GROUP_SEPARATOR_HEIGHT,
-  ROW_HEIGHT,
-  ROW_WITH_TASK_HEIGHT,
 } from './overviewGridNativeConstants'
-import { RETRO_ROW_HEIGHT } from './overviewRowMetrics'
+import type { OverviewRowSizes } from './overviewRowMetrics'
 import type {
   OverviewListCardItem,
-  OverviewListGroupItem,
   OverviewListChildItem,
   OverviewListItem,
   OverviewListWorkflowItem,
@@ -25,7 +19,7 @@ import {
 } from './overviewModel'
 import { isLive } from '~/features/tm/sessionView'
 import type { SessionRow } from '~/features/tm/zeroSchema'
-import type { AttentionEntry } from './needsAttention'
+import { ATTENTION_REASON, type AttentionEntry } from './needsAttention'
 import { daemonSessionSlug, sessionDisplaySlug } from './workspaceModel'
 
 function overviewGroupName(card: OverviewCardModel): string {
@@ -48,13 +42,29 @@ const EMPTY_COLLAPSED: ReadonlySet<string> = new Set()
 export const DETACHED_SHELLS_ID = 'detached-shells'
 export const RECENTLY_CLOSED_ID = 'recently-closed'
 export const NEEDS_ATTENTION_ID = 'needs-attention'
+export const PUT_AWAY_ID = 'put-away'
+const BOTS_ID = 'bots'
 const STUCK_SESSIONS_ID = 'stuck-sessions'
 // the groups a board opens collapsed
-export const DEFAULT_COLLAPSED_GROUP_IDS: ReadonlySet<string> = new Set([DETACHED_SHELLS_ID, RECENTLY_CLOSED_ID])
+export const DEFAULT_COLLAPSED_GROUP_IDS: ReadonlySet<string> = new Set([DETACHED_SHELLS_ID, PUT_AWAY_ID, RECENTLY_CLOSED_ID])
+
+// a chat is put away with its whole tree, once nobody in it has done or needed
+// anything since `before`. new activity brings it back on its own.
+function putAwayRoots(hierarchy: readonly HierarchyEntry[], before: number): ReadonlySet<string> {
+  const quiet = new Set<string>()
+  if (!before) return quiet
+  for (const { card, root } of hierarchy) if (card === root) quiet.add(root.sessionId)
+  for (const { card, root } of hierarchy) {
+    const busy = card.status !== 'idle' || card.awaiting || card.needsAttention || card.hasUnseenMessage || card.pinned || card.isParked || card.bot
+    if (busy || Math.max(card.tsMs, card.statusSinceMs, card.lastAgentMessageTsMs) >= before) quiet.delete(root.sessionId)
+  }
+  return quiet
+}
 
 export function groupedOverviewSections(
   cards: OverviewCardModel[],
   collapsedGroupIds: ReadonlySet<string> = EMPTY_COLLAPSED,
+  putAwayBefore = 0,
 ): OverviewSection[] {
   let hasWorkflow = false
   for (let i = 0; i < cards.length; i++) {
@@ -69,9 +79,24 @@ export function groupedOverviewSections(
   const sections: OverviewSection[] = []
   const groupById = new Map<string, OverviewSection>()
 
+  const quiet = putAwayRoots(hierarchy, putAwayBefore)
+  let putAway: OverviewSection | undefined
   let detached: OverviewSection | undefined
+  let bots: OverviewSection | undefined
   for (let i = 0; i < hierarchy.length; i++) {
     const entry = hierarchy[i]!
+    if (entry.root.bot) {
+      bots ??= {
+        id: BOTS_ID,
+        name: 'Bots',
+        themeName: entry.root.themeName,
+        workspaceGroupKey: BOTS_ID,
+        entries: [],
+        showListHeader: true,
+      }
+      bots.entries.push(entry)
+      continue
+    }
     const pinned = entry.root.pinned
     if (!pinned && !entry.root.isParked && !entry.hasChildren && entry.root.session.harness === 'shell') {
       detached ??= {
@@ -83,6 +108,18 @@ export function groupedOverviewSections(
         showListHeader: true,
       }
       detached.entries.push(entry)
+      continue
+    }
+    if (quiet.has(entry.root.sessionId)) {
+      putAway ??= {
+        id: PUT_AWAY_ID,
+        name: 'Put away',
+        themeName: entry.root.themeName,
+        workspaceGroupKey: PUT_AWAY_ID,
+        entries: [],
+        showListHeader: true,
+      }
+      putAway.entries.push(entry)
       continue
     }
     const id = pinned
@@ -107,7 +144,9 @@ export function groupedOverviewSections(
   }
 
   const out = pinnedSections.concat(sections)
+  if (bots) out.unshift(bots)
   if (detached) out.push(detached)
+  if (putAway) out.push(putAway)
   return out
 }
 
@@ -116,8 +155,9 @@ export function groupedOverviewItems(
   collapsedGroupIds: ReadonlySet<string> = EMPTY_COLLAPSED,
   emptyProjects: readonly OverviewEmptyProject[] = [],
   stuckCards: readonly OverviewCardModel[] = [],
+  putAwayBefore = 0,
 ): OverviewListItem[] {
-  const sections = groupedOverviewSections(cards, collapsedGroupIds)
+  const sections = groupedOverviewSections(cards, collapsedGroupIds, putAwayBefore)
   const workflows = overviewWorkflowItems(cards)
   let workflowByOwner: Map<string, OverviewListWorkflowItem[]> | undefined
   let orphanBySection: Map<string, OverviewListWorkflowItem[]> | undefined
@@ -161,9 +201,9 @@ export function groupedOverviewItems(
   }
 
   // under the projects: configured projects with no session yet, stuck sessions,
-  // then detached shells
-  const detachedAt = sections.findIndex((section) => section.id === DETACHED_SHELLS_ID)
-  const detached = detachedAt < 0 ? undefined : sections.splice(detachedAt, 1)[0]
+  // then detached shells and the chats put away
+  const lastAt = sections.findIndex((section) => section.id === DETACHED_SHELLS_ID || section.id === PUT_AWAY_ID)
+  const last = lastAt < 0 ? [] : sections.splice(lastAt)
   if (emptyProjects.length > 0) {
     const represented = new Set<string>()
     for (const section of sections) {
@@ -188,11 +228,11 @@ export function groupedOverviewItems(
       name: 'Stuck sessions',
       themeName: stuckCards[0]!.themeName,
       workspaceGroupKey: STUCK_SESSIONS_ID,
-      entries: stuckCards.map((card) => ({ card, depth: 0, root: card, jobs: '', hasChildren: false, childrenCollapsed: false })),
+      entries: stuckCards.map((card) => ({ card, depth: 0, root: card, jobs: '', hasChildren: false, childCount: 0, childrenCollapsed: false })),
       showListHeader: true,
     })
   }
-  if (detached) sections.push(detached)
+  sections.push(...last)
 
   const out: OverviewListItem[] = []
   for (let i = 0; i < sections.length; i++) {
@@ -200,7 +240,7 @@ export function groupedOverviewItems(
     const orphans = orphanBySection?.get(section.id)
     if (section.showListHeader) {
       const collapsed = collapsedGroupIds.has(section.id)
-      pushGroup(out, {
+      out.push({
         type: 'group',
         id: section.id,
         name: section.name,
@@ -218,11 +258,6 @@ export function groupedOverviewItems(
     }
   }
   return out
-}
-
-function pushGroup(out: OverviewListItem[], group: OverviewListGroupItem) {
-  if (GROUP_GAP > 0 && out.length > 0) out.push({ type: 'spacer', id: `group-gap:${group.id}`, height: GROUP_GAP })
-  out.push(group)
 }
 
 export function partitionOverviewCards(cards: readonly OverviewCardModel[]): {
@@ -244,13 +279,14 @@ export function sectionedOverviewItems(
   stuckCards: readonly OverviewCardModel[] = [],
   collapsedGroupIds: ReadonlySet<string> = EMPTY_COLLAPSED,
   emptyProjects: readonly OverviewEmptyProject[] = [],
+  putAwayBefore = 0,
 ): OverviewListItem[] {
-  const out = groupedOverviewItems(activeCards, collapsedGroupIds, emptyProjects, stuckCards)
+  const out = groupedOverviewItems(activeCards, collapsedGroupIds, emptyProjects, stuckCards, putAwayBefore)
   if (recentlyClosedCards.length === 0) return out
   const collapsed = collapsedGroupIds.has(RECENTLY_CLOSED_ID)
   const closed = closedOverviewItems(recentlyClosedCards, !collapsed)
   if (closed.count === 0) return out
-  pushGroup(out, {
+  out.push({
     type: 'group',
     id: RECENTLY_CLOSED_ID,
     name: 'Recently closed',
@@ -273,7 +309,7 @@ export function withAttentionSection(
   if (entries.length === 0) return items
   const collapsed = collapsedGroupIds.has(NEEDS_ATTENTION_ID)
   const out: OverviewListItem[] = []
-  pushGroup(out, {
+  out.push({
     type: 'group',
     id: NEEDS_ATTENTION_ID,
     name: 'Needs attention',
@@ -283,7 +319,6 @@ export function withAttentionSection(
     count: collapsed ? entries.length : undefined,
   })
   if (!collapsed) for (const { card, kind } of entries) out.push({ type: 'card', card, attention: kind })
-  if (items.length > 0 && GROUP_GAP > 0) out.push({ type: 'spacer', id: `group-gap:${NEEDS_ATTENTION_ID}`, height: GROUP_GAP })
   return out.concat(items)
 }
 
@@ -295,6 +330,19 @@ export function withAttentionMarks(items: OverviewListItem[], entries: readonly 
     if (item.type !== 'card' && item.type !== 'child') return item
     const kind = kinds.get(item.card.sessionId)
     return kind ? { ...item, attentionMark: kind } : item
+  })
+}
+
+// a folded row says when a session inside it needs the person, so folding never hides that.
+export function withFoldedNeeds(items: OverviewListItem[], entries: readonly AttentionEntry[]): OverviewListItem[] {
+  const kinds = new Map(entries.filter(({ kind }) => kind !== 'finished').map((entry) => [entry.card.sessionId, entry.kind]))
+  return items.map((item) => {
+    if ((item.type !== 'card' && item.type !== 'child') || !item.folded) return item
+    const { folded, ...row } = item
+    const waiting = folded.filter((card) => kinds.has(card.sessionId))
+    const first = waiting[0]
+    if (!first) return row
+    return { ...row, needs: waiting.length > 1 ? `${waiting.length} need you` : `${first.title} ${ATTENTION_REASON[kinds.get(first.sessionId)!].toLowerCase()}` }
   })
 }
 
@@ -380,21 +428,6 @@ function workflowRosterKey(card: OverviewCardModel): string | undefined {
   return `${card.session.machine_id || 'local'}:${workflow.run_id}`
 }
 
-// Header/filter counts use the same display units as the list: ordinary
-// sessions count once, and every workflow run counts once regardless of how
-// many implementation workers it currently owns.
-export function condensedOverviewCards(cards: OverviewCardModel[]): OverviewCardModel[] {
-  const seen = new Set<string>()
-  return cards.filter((card) => {
-    if (isOwnerlessInternalWorkflow(card)) return false
-    const key = workflowRosterKey(card)
-    if (!key) return true
-    if (seen.has(key)) return false
-    seen.add(key)
-    return true
-  })
-}
-
 function overviewWorkflowItems(cards: OverviewCardModel[]): OverviewListWorkflowItem[] {
   const groups = new Map<string, OverviewListWorkflowItem>()
   for (const card of cards) {
@@ -441,6 +474,7 @@ type HierarchyEntry = {
   root: OverviewCardModel
   jobs: string
   hasChildren: boolean
+  childCount: number
   childrenCollapsed: boolean
 }
 
@@ -550,6 +584,7 @@ export function sessionHierarchy(
         root: card,
         jobs: '',
         hasChildren: false,
+        childCount: 0,
         childrenCollapsed: hasCollapsed && collapsedGroupIds.has(sessionChildrenCollapseId(card.sessionId)),
       }
     }
@@ -581,10 +616,6 @@ export function sessionHierarchy(
 
   for (let i = 0; i < cards.length; i++) {
     const card = cards[i]!
-    if (card.pinned || card.isParked) {
-      roots.push(card)
-      continue
-    }
     const parentId = parentById.get(card.sessionId)
     if (!parentId || parentId === card.sessionId || !parentById.has(parentId) || cyclic?.has(card.sessionId)) {
       roots.push(card)
@@ -606,6 +637,7 @@ export function sessionHierarchy(
         root,
         jobs: '',
         hasChildren: false,
+        childCount: 0,
         childrenCollapsed,
       })
       return
@@ -624,17 +656,20 @@ export function sessionHierarchy(
         ;(rows ??= []).push(child)
       }
     }
-    out.push({
+    const entry: HierarchyEntry = {
       card,
       depth,
       root,
       jobs: jobs ? shellJobsLine(jobs) : '',
       hasChildren: !!rows,
+      childCount: 0,
       childrenCollapsed,
-    })
+    }
+    const at = out.push(entry)
     if (rows) {
       for (let i = 0; i < rows.length; i++) append(rows[i]!, depth + 1, root)
     }
+    entry.childCount = out.length - at
   }
   for (let i = 0; i < roots.length; i++) append(roots[i]!, 0, roots[i]!)
   return out
@@ -650,13 +685,21 @@ function appendSectionEntryItems(
   out: OverviewListItem[],
 ) {
   let hiddenBelowDepth: number | undefined
+  let folded: OverviewCardModel[] | undefined
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i]!
     if (hiddenBelowDepth !== undefined) {
-      if (entry.depth > hiddenBelowDepth) continue
+      if (entry.depth > hiddenBelowDepth) {
+        folded?.push(entry.card)
+        continue
+      }
       hiddenBelowDepth = undefined
+      folded = undefined
     }
-    if (entry.childrenCollapsed) hiddenBelowDepth = entry.depth
+    if (entry.childrenCollapsed) {
+      hiddenBelowDepth = entry.depth
+      if (entry.hasChildren) folded = []
+    }
     const item: OverviewListCardItem | OverviewListChildItem =
       entry.depth > 0
         ? {
@@ -664,7 +707,10 @@ function appendSectionEntryItems(
             card: entry.card,
             jobs: entry.jobs,
             hasChildren: entry.hasChildren,
+            childCount: entry.childCount,
             childrenCollapsed: entry.childrenCollapsed,
+            folded,
+            underBot: !!entry.root.bot,
             depth: entry.depth,
           }
         : entry.card.isParked
@@ -673,7 +719,9 @@ function appendSectionEntryItems(
               card: entry.card,
               jobs: entry.jobs,
               hasChildren: entry.hasChildren,
+              childCount: entry.childCount,
               childrenCollapsed: entry.childrenCollapsed,
+              folded,
               dimmed: true,
             }
           : {
@@ -681,7 +729,9 @@ function appendSectionEntryItems(
               card: entry.card,
               jobs: entry.jobs,
               hasChildren: entry.hasChildren,
+              childCount: entry.childCount,
               childrenCollapsed: entry.childrenCollapsed,
+              folded,
             }
     out.push(item)
     if (workflowByOwner) {
@@ -698,19 +748,16 @@ function appendSectionEntryItems(
 
 export function overviewListItemKey(item: OverviewListItem): string {
   if (item.type === 'group') return `group:${item.id}`
-  if (item.type === 'spacer') return `spacer:${item.id}`
   if (item.type === 'workflow') return `workflow:${item.id}`
-  if (item.type === 'slot') return `slot:${item.id}`
+  if (item.type === 'shared') return `shared:${item.id}`
   return item.type === 'card' && item.attention ? `attention:${item.card.sessionId}` : item.card.sessionId
 }
 
-export function overviewListItemSize(item: OverviewListItem, retro = false): number {
-  if (item.type === 'spacer') return item.height
-  if (item.type === 'group') return GROUP_SEPARATOR_HEIGHT
-  if (retro && (item.type === 'card' || item.type === 'child')) return RETRO_ROW_HEIGHT
+export function overviewListItemSize(item: OverviewListItem, sizes: OverviewRowSizes): number {
+  if (item.type === 'group') return GROUP_SEPARATOR_HEIGHT + (item.topPadding ?? 0)
   // a nested agent (not straight under a folder) is one line
-  if (item.type === 'child') return item.depth > 0 ? NESTED_ROW_HEIGHT : CHILD_ROW_HEIGHT
-  if (item.type === 'slot') return SLOT_ROW_HEIGHT
+  if (item.type === 'child') return item.depth > 0 ? sizes.nested : sizes.child
+  if (item.type === 'shared') return SHARED_ROW_HEIGHT
   if (item.type === 'workflow') return WORKFLOW_ROW_HEIGHT
-  return item.card.tasks.length ? ROW_WITH_TASK_HEIGHT : ROW_HEIGHT
+  return sizes.card
 }

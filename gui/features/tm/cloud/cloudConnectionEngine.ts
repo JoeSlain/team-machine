@@ -589,23 +589,22 @@ export async function fetchActiveCloudProjectJSON<Result>(options: {
   })
 }
 
-export async function fetchActiveCloudWorkspaceFile(options: {
-  readonly projectID: string
+// a read in a project's checkout, or under a machine's home when it names the machine instead.
+export async function fetchActiveCloudWorkspaceFile(options: ({ readonly projectID: string } | { readonly machineID: string }) & {
   readonly path: string
   readonly requestPath: string
   readonly query?: string
   readonly fetch?: FetchRequest
 }) {
-  const resolved = await requireActiveControlPlane().resolveProject(options.projectID)
+  const project = 'projectID' in options ? { project_id: options.projectID } : {}
+  const machineID = 'machineID' in options
+    ? options.machineID
+    : (await requireActiveControlPlane().resolveProject(options.projectID)).machineID
   const client = await activeCapabilityClient(
     null,
-    {
-      purpose: 'workspace-file',
-      project_id: options.projectID,
-      path: options.path,
-    },
+    { purpose: 'workspace-file', ...project, path: options.path },
     options.fetch,
-    resolved.machineID,
+    machineID,
   )
   return client.fetch(options.requestPath, options.query)
 }
@@ -677,6 +676,18 @@ export async function openActiveCloudTerminalSocket(options: {
 export async function openActiveCloudConversationSocket(sessionID: string) {
   const client = await activeCapabilityClient(sessionID, { purpose: 'conversation' })
   return client.openSessionSocket(`/api/sessions/${encodeURIComponent(sessionID)}/timeline`)
+}
+
+export async function machineRequest(machineID: string, body: unknown, action: 'login' | 'invite' | 'invite/status' | 'join' | 'rename' | 'update') {
+  const purpose = action === 'login' ? 'account-login' : action === 'invite/status' ? 'machine-invite' : `machine-${action}` as const
+  const path = action === 'login' ? '/api/accounts/login' : '/api/network/' + action
+  const client = await activeCapabilityClient(null, { purpose }, undefined, machineID)
+  const response = await client.request('POST', path, '', new TextEncoder().encode(JSON.stringify(body)), 'application/json')
+  const value = JSON.parse(new TextDecoder().decode(response.body))
+  if (response.prelude.status !== 200) {
+    throw new TeamMachineHttpError(response.prelude.status, apiErrorDetail(value), value)
+  }
+  return value
 }
 
 export async function transcribeActiveCloudVoice(options: {
@@ -771,7 +782,9 @@ async function sendActiveCloudCommandWithResult(options: {
         ? 1_800_000
         : options.kind === 'respawn'
           ? 220_000
-          : CLOUD_COMMAND_RESULT_DEADLINE_MS,
+          : options.kind === 'model-setting-save'
+            ? 120_000 // the owning machine publishes the config before it answers
+            : CLOUD_COMMAND_RESULT_DEADLINE_MS,
   })
 }
 

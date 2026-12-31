@@ -195,6 +195,8 @@ pub struct LaunchSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub slug: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub chat_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub task: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub worktree: Option<String>,
@@ -437,6 +439,11 @@ impl std::ops::DerefMut for SpawnRequest {
 /// their stdout (the REST spawn endpoint).
 pub fn spawn_detached(request: &SpawnRequest) -> Result<String> {
     spawn_detached_inner(request, SESSION_START_TIMEOUT, None)
+}
+
+/// returns once the session runs, before its harness is ready.
+pub(crate) fn spawn_detached_early(request: &SpawnRequest) -> Result<String> {
+    spawn_detached_inner(request, SESSION_START_TIMEOUT, Some(&Arc::default()))
 }
 
 pub(crate) fn spawn_detached_with_deadline(
@@ -779,9 +786,14 @@ fn spawn_detached_inner(
     } else {
         agent_lane.map(str::to_owned)
     };
-    if let Some(receipt) = receipt.as_mut()
-        && (task_context.is_some() || receipt.lane_task.is_some() || lane.is_some())
-    {
+    if let Some(receipt) = receipt.as_mut() {
+        receipt.launch_parent = match request.adopt_session_id.as_deref() {
+            Some(id) => session::load_record_readonly(id)?
+                .launch_receipt
+                .and_then(|prior| prior.launch_parent),
+            None => parent_id.clone(),
+        };
+        receipt.holder = reservation.as_ref().and_then(|role| role.holder.clone());
         receipt.lane_task.clone_from(&lane);
         if let Some(task) = &task_context {
             receipt.task_id = Some(task.record.id.clone());
@@ -924,6 +936,7 @@ fn spawn_detached_inner(
 
     let mut cmd = Command::new(current_exe());
     cmd.env_remove(crate::scheduled_commands::COMMAND_ID_ENV);
+    cmd.env_remove(crate::scheduled_commands::MESSENGER_GRANT_ENV);
     cmd.env_remove(crate::commands::respawn::SUMMARY_RESUME_ENV);
     cmd.args(session_wrapper_args(
         &launch_request,
@@ -1239,13 +1252,7 @@ fn spawn_detached_inner(
 }
 
 pub(crate) fn wait_for_initial_delivery(id: &str) -> Result<()> {
-    let record = session::load_record(id)?;
-    let launched_at_ms = if !record.harness.has_conversation_turns() {
-        record.started_at_ms
-    } else {
-        crate::session::now_ms()
-    };
-    wait_for_initial_delivery_since(id, launched_at_ms)
+    wait_for_initial_delivery_since(id, session::load_record(id)?.started_at_ms)
 }
 
 pub(crate) fn initial_delivery_pending(id: &str) -> Result<bool> {
@@ -1471,7 +1478,6 @@ pub(crate) fn run_spawn_delivery(id: &str, file: &Path) -> Result<i32> {
                         read_stdin: false,
                         priority: crate::delivery::SendPriority::Regular,
                         attachments: Vec::new(),
-                        wake_cold: false,
                         unverified: false,
                     },
                     Some(actor),
@@ -1543,7 +1549,7 @@ fn record_delivery_error(
     }
 }
 
-fn shell_script_runs_from_argv(record: &SessionRecord) -> bool {
+pub(crate) fn shell_script_runs_from_argv(record: &SessionRecord) -> bool {
     record.harness == crate::harness::Harness::Shell
         && record.runner_mode == Some(crate::config_engine::RunnerMode::Terminal)
         && !record.command.is_empty()
@@ -1888,12 +1894,7 @@ fn launch_takes_verbatim_prompt(command: &[String], runnerless: bool) -> bool {
 /// interactive shells (`tm run`) never wait and keep cooked output; agent runs always resolve a runner,
 /// agent or group.
 pub(crate) fn raw_pty_output_for(request: &SpawnRequest) -> bool {
-    request.wait
-        && request.who.is_empty()
-        && request.runner.is_none()
-        && request.agent.is_none()
-        && request.group.is_none()
-        && !request.command.is_empty()
+    request.wait && request.is_raw_command()
 }
 
 fn launch_lane_task(
@@ -2135,9 +2136,14 @@ fn apply_durable_agent_instructions(
 const STATE_WORKSPACE_ROLE_FILE: &str = "AGENTS.md";
 const STATE_WORKSPACE_ROLE_MARKER: &str = "AGENTS.md.team-machine";
 
-/// agy has no system-prompt flag and reads its role from the state workspace; every other harness gets
-/// the role through the launch, so a role file an earlier agy launch wrote would load as a second, older role
-/// after a runner change. retire exactly the bytes this launch would have written (or the bytes the
+/// agy, muse and grok read AGENTS.md from the folder they start in, and a state workspace belongs to one agent.
+fn reads_role_from_workspace(harness: crate::harness::Harness) -> bool {
+    use crate::harness::Harness;
+    matches!(harness, Harness::Agy | Harness::Muse | Harness::Grok)
+}
+
+/// claude and codex get the role through the launch, so a role file an earlier launch wrote would load as a
+/// second, older role after a runner change. retire exactly the bytes this launch would have written (or the bytes the
 /// sidecar records) and leave every other file alone: a hand-written instruction stays where its author put it.
 fn sync_state_workspace_role(
     workspace: &Path,
@@ -2166,14 +2172,14 @@ fn sync_state_workspace_role(
         recorded.as_deref() == Some(crate::federation::sha256_hex(bytes).as_str())
             || bytes == role.as_bytes()
     });
-    if harness == crate::harness::Harness::Agy {
+    if reads_role_from_workspace(harness) {
         if existing
             .as_deref()
             .is_some_and(|bytes| bytes != role.as_bytes())
             && !generated_by_team_machine
         {
             bail!(
-                "refusing to overwrite user-authored {}; move it aside so the agy launch can write the agent role",
+                "refusing to overwrite user-authored {}; move it aside so the launch can write the agent role",
                 path.display()
             );
         }
@@ -3020,7 +3026,7 @@ fn follow_unresolved_launch(
                 ));
             }
             LaunchVerdict::SettledAbsent => return FollowLaunchOutcome::SettledAbsent,
-            LaunchVerdict::Pending | LaunchVerdict::Unknown => {
+            LaunchVerdict::Pending(_) | LaunchVerdict::Unknown => {
                 std::thread::sleep(remaining().min(poll_interval));
             }
         }
@@ -3181,6 +3187,15 @@ fn run_with_receipt(mut request: SpawnRequest, retain_receipt: bool) -> Result<i
     {
         request.prompt_override = Some(AGENT_KICKOFF_PROMPT.to_string());
     }
+    // the command is stopped at this time, so it can refuse work that cannot fit.
+    if request.wait && request.is_raw_command() {
+        let limit = request.wait_timeout.unwrap_or(DEFAULT_EXEC_TIMEOUT);
+        let left = limit.saturating_sub(launched_at.elapsed());
+        request
+            .env
+            .entry("TM_EXEC_OUTER_DEADLINE_MS".to_string())
+            .or_insert_with(|| (crate::events::now_ms() + left.as_millis() as u64).to_string());
+    }
     let mut placement = placement;
     // candidates whose confirmed startup failure moved this launch along: reported in the final receipt and
     // recorded as placement blockers.
@@ -3263,7 +3278,7 @@ fn run_with_receipt(mut request: SpawnRequest, retain_receipt: bool) -> Result<i
                 }
                 FollowLaunchOutcome::TimedOut => {
                     crate::tm_eprintln!(
-                        "launch `{token}` on `{machine}` is unresolved after {timeout:?}. Check the outcome with `tm show {token}`."
+                        "launch `{token}` on `{machine}` is unresolved after {timeout:?}. It may still run. Do not relaunch. Check `tm show {token}`."
                     );
                     return Ok(124);
                 }
@@ -3402,16 +3417,7 @@ fn run_with_receipt(mut request: SpawnRequest, retain_receipt: bool) -> Result<i
         {
             crate::tm_eprintln!("could not record waited remote session `{id}`: {error:#}");
         }
-        let result = wait_for_session_output(
-            &id,
-            remote,
-            request.wait_timeout,
-            request.quiet,
-            launched_at,
-            request
-                .env
-                .contains_key(crate::child_startup::SPLIT_OUTPUT_ENV),
-        );
+        let result = wait_for_session_output(&id, remote, &request, launched_at);
         return match request.launch_token.as_deref() {
             Some(token) => record_waited_exit(token, result),
             None => result,
@@ -3601,7 +3607,15 @@ impl SpawnRequest {
             return None;
         }
         let cwd = self.cwd.as_deref().filter(|cwd| cwd.is_dir())?;
-        crate::projects::ProjectIdentity::derive(cwd)
+        self.launch_identity(cwd)
+    }
+
+    fn launch_identity(&self, cwd: &Path) -> Option<crate::projects::ProjectIdentity> {
+        let fresh = self.worktree.is_some()
+            && !self.in_place
+            && !self.is_replacement()
+            && !self.env.contains_key(WORKTREE_BASE_ENV);
+        crate::projects::ProjectIdentity::for_launch(cwd, fresh)
     }
 }
 
@@ -4461,11 +4475,7 @@ fn stop_remote_waited_session(id: &str, budget: Duration) -> Result<()> {
     })
 }
 
-pub(crate) fn stop_transferred_waited_session(
-    id: &str,
-    owner: &str,
-    started: Instant,
-) -> Result<bool> {
+pub(crate) fn stop_owned_waited_session(id: &str, owner: &str, started: Instant) -> Result<bool> {
     let budget = EXEC_CLEANUP_TIMEOUT.saturating_sub(started.elapsed());
     let path = crate::commands::federated::session_path(id, "");
     let stop_path = crate::commands::federated::session_path(id, "stop");
@@ -4797,7 +4807,12 @@ where
             LaunchVerdict::SettledAbsent => Some(Err(anyhow::anyhow!(
                 "remote launch on `{machine_id}` failed to start: target fenced the absent launch"
             ))),
-            LaunchVerdict::Pending => {
+            LaunchVerdict::Pending(detail) => {
+                if !accepted && let Some(detail) = detail {
+                    crate::tm_eprintln!(
+                        "launch `{launch_token}` on `{machine_id}` accepted, {detail}"
+                    );
+                }
                 accepted = true;
                 None
             }
@@ -4955,25 +4970,6 @@ pub(crate) fn owner_not_visible(error: &anyhow::Error) -> bool {
     })
 }
 
-pub(crate) fn wait_for_session_output(
-    id: &str,
-    machine: Option<&str>,
-    timeout: Option<Duration>,
-    quiet: bool,
-    launched_at: Instant,
-    separate_streams: bool,
-) -> Result<i32> {
-    wait_for_session_output_with_read_grace(
-        id,
-        machine,
-        timeout,
-        quiet,
-        launched_at,
-        Duration::ZERO,
-        separate_streams,
-    )
-}
-
 /// a launch already returned a session id: a later wait failure must never be read as the launch being
 /// absent and submitted again.
 #[derive(Debug)]
@@ -5005,18 +5001,16 @@ pub(crate) fn no_launch_submitted_error(error: anyhow::Error) -> anyhow::Error {
     anyhow::Error::new(NoLaunchSubmitted(error))
 }
 
-fn wait_for_session_output_with_read_grace(
+fn wait_for_session_output(
     id: &str,
     machine: Option<&str>,
-    timeout: Option<Duration>,
-    quiet: bool,
-    launched_at: Instant,
-    read_grace: Duration,
-    separate_streams: bool,
+    request: &SpawnRequest,
+    started: Instant,
 ) -> Result<i32> {
-    let run_timeout = timeout.unwrap_or(DEFAULT_EXEC_TIMEOUT);
-    let timeout = run_timeout.max(launched_at.elapsed() + read_grace);
-    let started = launched_at;
+    let timeout = request.wait_timeout.unwrap_or(DEFAULT_EXEC_TIMEOUT);
+    let separate_streams = request
+        .env
+        .contains_key(crate::child_startup::SPLIT_OUTPUT_ENV);
     let remaining = timeout.saturating_sub(started.elapsed());
     // a remote read has no time left to cross the hub; a local read needs no transport, so a launch that used
     // the whole deadline still reads once and then stops the command at the deadline instead of leaking it.
@@ -5070,15 +5064,9 @@ fn wait_for_session_output_with_read_grace(
                 let remaining = timeout.saturating_sub(started.elapsed());
                 if remaining.is_zero()
                     && owner_exit.is_none()
-                    && started.elapsed() >= run_timeout
                     && last_read_ok.is_some_and(|at| at.elapsed() < EXEC_RECENT_READ_WINDOW)
                 {
-                    return stop_at_run_deadline(
-                        id,
-                        run_timeout,
-                        Some(remote_client),
-                        &signal_guard,
-                    );
+                    return stop_at_run_deadline(id, timeout, Some(remote_client), &signal_guard);
                 }
                 if remaining.is_zero() {
                     return settle_read_deadline(id, timeout, owner_exit, last_read_error.as_ref());
@@ -5294,7 +5282,9 @@ fn wait_for_session_output_with_read_grace(
             }
             // a reason marks an abnormal end (e.g. a prompt that never reached a command which exited first), so it
             // shows even after output; its startup-output tail repeats what was just printed.
-            if !quiet && let Some(reason) = output.exit_reason {
+            if !request.quiet
+                && let Some(reason) = output.exit_reason
+            {
                 let reason = if any_output {
                     let first = reason.lines().next().unwrap_or_default();
                     first
@@ -5306,10 +5296,12 @@ fn wait_for_session_output_with_read_grace(
                 };
                 crate::tm_eprintln!("session `{id}` exited ({code}): {reason}");
             }
-            // the command is done and its output is drained: close the one-shot session now. a failed close must not
-            // rewrite a command that already succeeded, so it warns instead of failing.
-            if let Err(error) =
-                close_waited_session(id, &client, timeout.saturating_sub(started.elapsed()))
+            // the wrapper archives a hidden command itself. only visible sessions need dismissal.
+            let hidden_command =
+                request.is_raw_command() && request.env.contains_key(session::ROSTER_HIDDEN_ENV);
+            if !hidden_command
+                && let Err(error) =
+                    close_waited_session(id, &client, timeout.saturating_sub(started.elapsed()))
             {
                 crate::tm_eprintln!(
                     "warning: session `{id}` exited but could not be closed: {error:#}"
@@ -5329,7 +5321,7 @@ fn wait_for_session_output_with_read_grace(
         idle_poll = if advanced {
             EXEC_POLL_MIN
         } else {
-            std::thread::sleep(idle_poll.min(run_timeout.saturating_sub(started.elapsed())));
+            std::thread::sleep(idle_poll.min(timeout.saturating_sub(started.elapsed())));
             if started.elapsed() < EXEC_FAST_POLL_WINDOW {
                 EXEC_POLL_MIN
             } else {
@@ -5356,12 +5348,12 @@ fn wait_for_session_output_with_read_grace(
                     eprintln!("[tm exec] `{id}` has exited; reading its output");
                 }
             }
-            if started.elapsed() >= run_timeout && owner_exit.is_some() {
+            if started.elapsed() >= timeout && owner_exit.is_some() {
                 return settle_read_deadline(id, timeout, owner_exit, None);
             }
         }
-        if started.elapsed() >= run_timeout {
-            return stop_at_run_deadline(id, run_timeout, client.as_ref(), &signal_guard);
+        if started.elapsed() >= timeout {
+            return stop_at_run_deadline(id, timeout, client.as_ref(), &signal_guard);
         }
     }
 }
@@ -5431,11 +5423,7 @@ fn print_launch_picker(cwd: Option<&Path>, machine: Option<&str>) -> Result<i32>
     } else {
         let width = groups.iter().map(|group| group.id.len()).max().unwrap_or(0);
         for group in &groups {
-            print_picker_row(
-                width,
-                &group.id,
-                &group.runners().cloned().collect::<Vec<_>>().join(", "),
-            );
+            print_picker_row(width, &group.id, &group.runners.join(", "));
         }
     }
     println!();
@@ -5556,7 +5544,9 @@ fn spawn_parent_id(
     allow_implicit: bool,
     current_session: Option<String>,
 ) -> Option<String> {
-    explicit_parent.or_else(|| allow_implicit.then_some(current_session).flatten())
+    explicit_parent
+        .or_else(|| allow_implicit.then_some(current_session).flatten())
+        .map(|parent| crate::succession::current_or_self(&parent))
 }
 
 /// the session that adopts a spawn issued without an explicit parent. a plain command session with no
@@ -5866,7 +5856,7 @@ fn resolved_spawn_request_for_actor_at_target(
     let cwd = if request.exec_explicit_cwd {
         cwd
     } else {
-        let identity = crate::projects::ProjectIdentity::derive(&cwd);
+        let identity = request.launch_identity(&cwd);
         crate::projects::map_spawn_cwd_onto_local_checkout(Some(cwd), identity.as_ref())?
             .context("spawn requires a configuration cwd")?
     };
@@ -5983,7 +5973,7 @@ impl SpawnResolution<'_> {
             if let Some(agent) = request
                 .agent
                 .as_deref()
-                .filter(|_| request.runner.is_none())
+                .filter(|_| request.runner.is_none() && request.group.is_none())
             {
                 if self.snapshot.resolve_agent(agent).is_some_and(|agent| {
                     !agent.value.definition.who.is_empty()
@@ -6084,7 +6074,7 @@ impl SpawnResolution<'_> {
                         path.join(" -> ")
                     );
                     path.push(key);
-                    for entry in definition.members() {
+                    for entry in &definition.runners {
                         self.expand(
                             entry.parse::<LaunchSelector>()?.resolve(self.snapshot)?,
                             base,
@@ -6381,12 +6371,11 @@ fn resolve_spawn_candidate(
     });
 
     if selected_agent.is_some()
-        && ((ordered_strict.is_none() && request.group.is_some())
-            || (!request.command.is_empty()
-                && request.runner.is_none()
-                && request.adopt_session_id.is_none()))
+        && !request.command.is_empty()
+        && request.runner.is_none()
+        && request.adopt_session_id.is_none()
     {
-        bail!("an agent definition owns runner selection; remove --group and the inline command");
+        bail!("a profile requires a configured runner instead of an inline command");
     }
     let account_request = LaunchAccountRequest {
         model: None,
@@ -6422,7 +6411,7 @@ fn resolve_spawn_candidate(
     } else {
         crate::launch_plan::LaunchResolutionMode::Launch
     };
-    if ordered_strict.is_some() && (enclosing_group.is_some() || request.group.is_some()) {
+    if enclosing_group.is_some() || request.group.is_some() {
         via_named_agent = false;
         if let Some(policy) = model_policy.as_mut() {
             policy.via_named_agent = false;
@@ -6447,16 +6436,18 @@ fn resolve_spawn_candidate(
         required_harness,
         runner_admission: (!person || request.account.is_none()).then_some(&runner_admission),
         runner_group: false,
+        inherited_account: replacement.is_some()
+            && request.adopt_session_id.is_none()
+            && request.launch_account.is_some(),
         skip_prepare_home: false,
     };
     let runner = if let Some(runner) = request.runner.as_ref().filter(|_| ordered_strict.is_some())
     {
         let selection = crate::launch_plan::select_available_runner(
             snapshot,
-            crate::launch_plan::RunnerTiers {
+            crate::launch_plan::RunnerSet {
                 name: enclosing_group,
-                tiers: &[vec![runner.clone()]],
-                keep: 1.0,
+                ..crate::launch_plan::RunnerSet::one(runner)
             },
             agent,
             overrides,
@@ -6471,62 +6462,43 @@ fn resolve_spawn_candidate(
         }
         trace = selection.into_trace();
         Some(runner.clone())
-    } else if let Some(agent) = selected_agent {
-        if let Some(requested) = request.runner.as_deref() {
-            Some(requested.to_string())
-        } else {
-            let selected = request
-                .group
-                .as_deref()
-                .and_then(|id| snapshot.runner_group(id));
-            let (agent_tiers, agent_keep) = if let Some(group) = selected {
-                (group.tiers.clone(), group.keep)
-            } else {
-                snapshot
-                    .tiers_for_agent(&agent.value.definition)
-                    .map_err(anyhow::Error::msg)?
-            };
-            let selection = crate::launch_plan::select_runner_with_fallback(
-                snapshot,
-                crate::launch_plan::RunnerTiers {
-                    name: request
-                        .group
-                        .as_deref()
-                        .or_else(|| crate::launch_plan::agent_group_name(&agent.value.definition)),
-                    tiers: &agent_tiers,
-                    keep: agent_keep,
-                },
-                (selected.is_none()
-                    && (agent.value.definition.runner.is_some()
-                        || !agent.value.definition.runners.is_empty()))
-                .then_some(agent.value.definition.group.as_deref())
-                .flatten(),
-                Some(agent),
-                overrides,
-                Some(cwd),
-                &account_request,
-            )?;
-            let Some(runner) = selection.runner.clone() else {
-                bail!(
-                    "profile `{}` has no available runner{}",
-                    agent.qualified_id,
-                    crate::launch_plan::format_runner_skips(&selection.skipped)
-                );
-            };
-            selected_group = selected_group.or_else(|| {
-                selection
-                    .report
-                    .as_ref()
-                    .filter(|report| {
-                        !report.fallback_from.is_empty()
-                            || (agent.value.definition.runner.is_none()
-                                && agent.value.definition.runners.is_empty())
-                    })
-                    .map(|report| report.group.clone())
-            });
-            trace = selection.into_trace();
-            Some(runner)
-        }
+    } else if let Some(agent) =
+        selected_agent.filter(|_| request.runner.is_none() && request.group.is_none())
+    {
+        let definition = &agent.value.definition;
+        let (runners, ordered) = snapshot
+            .preferred_runners_for_agent(definition)
+            .map_err(anyhow::Error::msg)?;
+        let pinned = definition.runner.is_some() || !definition.runners.is_empty();
+        let selection = crate::launch_plan::select_runner_with_fallback(
+            snapshot,
+            crate::launch_plan::RunnerSet {
+                name: crate::launch_plan::agent_group_name(definition),
+                runners: &runners,
+                ordered,
+            },
+            pinned.then_some(definition.group.as_deref()).flatten(),
+            Some(agent),
+            overrides,
+            Some(cwd),
+            &account_request,
+        )?;
+        let Some(runner) = selection.runner.clone() else {
+            bail!(
+                "profile `{}` has no available runner{}",
+                agent.qualified_id,
+                crate::launch_plan::format_runner_skips(&selection.skipped)
+            );
+        };
+        selected_group = selected_group.or_else(|| {
+            selection
+                .report
+                .as_ref()
+                .filter(|report| !pinned || !report.fallback_from.is_empty())
+                .map(|report| report.group.clone())
+        });
+        trace = selection.into_trace();
+        Some(runner)
     } else {
         match (&request.runner, &request.group, request.command.is_empty()) {
             (Some(runner), None, _) => Some(runner.clone()),
@@ -6537,20 +6509,16 @@ fn resolve_spawn_candidate(
                     );
                 }
                 let definition = snapshot
-                    .engine
-                    .as_ref()
-                    .and_then(|engine| engine.value.runner_groups.get(group))
+                    .runner_group(group)
                     .with_context(|| format!("unknown runner group `{group}`"))?;
-                let preferred_tiers = preferred.as_ref().map(|runner| vec![vec![runner.clone()]]);
                 let selection = crate::launch_plan::select_runner_with_fallback(
                     snapshot,
-                    crate::launch_plan::RunnerTiers {
-                        name: preferred.is_none().then_some(group.as_str()),
-                        tiers: preferred_tiers.as_deref().unwrap_or(&definition.tiers),
-                        keep: if preferred.is_some() {
-                            1.0
-                        } else {
-                            definition.keep
+                    match preferred {
+                        Some(runner) => crate::launch_plan::RunnerSet::one(runner),
+                        None => crate::launch_plan::RunnerSet {
+                            name: Some(group),
+                            runners: &definition.runners,
+                            ordered: definition.ordered,
                         },
                     },
                     preferred.as_ref().map(|_| group.as_str()),
@@ -6687,6 +6655,19 @@ fn resolve_spawn_candidate(
     let runs_claude = crate::config::command_runs_claude(&plan.command);
     let harness = crate::harness::Harness::detect(&plan.command);
     let mut env = plan.env;
+    let machine_policy = snapshot.local_machine_policy();
+    if request.is_raw_command() {
+        if let Some(policy) = &machine_policy {
+            policy.check_exec(&request.command)?;
+        }
+        // peer exec is a hidden, machine-targeted command. the receiver owns its defaults.
+        if request.machine.is_some()
+            && request.env.contains_key(session::ROSTER_HIDDEN_ENV)
+            && let Some(engine) = &snapshot.engine
+        {
+            env.extend(engine.value.execution.peer_environment.clone());
+        }
+    }
     for (key, value) in request.env.clone() {
         if plan.compact_at.is_some() && session::RUNNER_COMPACTION_ENV_KEYS.contains(&key.as_str())
         {
@@ -6694,9 +6675,7 @@ fn resolve_spawn_candidate(
         }
         env.insert(key, value);
     }
-    if snapshot
-        .local_machine_policy()
-        .is_some_and(|policy| policy.allowed_accounts.is_some())
+    if machine_policy.is_some_and(|policy| policy.allowed_accounts.is_some())
         && let Some(account) = &plan.account
         && let Some(name) = &account.name
     {
@@ -6746,7 +6725,7 @@ fn resolve_spawn_candidate(
             snapshot,
             group,
             &binding.permissions.value,
-            agent.map(|agent| agent.scope),
+            agent.map(|agent| agent.authority_scope()),
         )?;
         Some((group, floor))
     });
@@ -6928,6 +6907,19 @@ fn resolve_spawn_candidate(
                 .join("agents")
                 .join(agent.scope.qualifier())
                 .join(&agent.id),
+            // a private tree holds the session's work and its execution target, so a model switch stays in it.
+            crate::config_engine::AgentWorkspaceKind::Path
+                if !request.lifecycle_managed
+                    && request
+                        .env
+                        .get(crate::agent_holder::SUCCEEDS_ENV)
+                        .and_then(|id| session::load_record_readonly(id).ok())
+                        .is_some_and(|record| {
+                            record.agent.as_deref() == Some(agent.qualified_id.as_str())
+                        }) =>
+            {
+                resolved_cwd
+            }
             crate::config_engine::AgentWorkspaceKind::Path => {
                 let path = agent
                     .value
@@ -6942,55 +6934,48 @@ fn resolve_spawn_candidate(
                 }
             }
         };
-        if agent.value.definition.workspace.kind == crate::config_engine::AgentWorkspaceKind::State
-            && !request.dry_run
-            && !probe
+        let role_harness = crate::harness::Harness::detect(&plan.command);
+        let state_workspace = agent.value.definition.workspace.kind
+            == crate::config_engine::AgentWorkspaceKind::State;
+        if request.lifecycle_managed
+            && !instructions.trim().is_empty()
+            && match role_harness {
+                crate::harness::Harness::Muse | crate::harness::Harness::Grok => !state_workspace,
+                crate::harness::Harness::Pi
+                | crate::harness::Harness::OpenCode
+                | crate::harness::Harness::Fx => true,
+                _ => false,
+            }
         {
+            bail!(
+                "standing agent `{}` would start on {} without its instructions; {}",
+                agent.id,
+                role_harness.as_str(),
+                if reads_role_from_workspace(role_harness) {
+                    "give it `workspace: 'state'` so they can be written there"
+                } else {
+                    "choose a model on another harness"
+                }
+            );
+        }
+        if state_workspace && !request.dry_run && !probe {
             fs::create_dir_all(&resolved_cwd).with_context(|| {
                 format!("create agent state workspace {}", resolved_cwd.display())
             })?;
-            // agy has no system-prompt flag and reads its workspace AGENTS.md: a state workspace belongs to this
-            // agent alone, so the body is written there. every other harness gets the role through the launch, so the
-            // file is reconciled rather than left with an older runner's role.
-            sync_state_workspace_role(
-                &resolved_cwd,
-                &instructions,
-                crate::harness::Harness::detect(&plan.command),
-            )?;
+            sync_state_workspace_role(&resolved_cwd, &instructions, role_harness)?;
         }
     }
     // prepare the winning launch plan's harness home once, after resolved_cwd (including agent
     // state/path workspaces) is finalized. outer selector probes skip prepareHome; dry-run/preview is readonly.
-    let harness_script_name = match harness {
-        crate::harness::Harness::Agy => Some("agy"),
-        crate::harness::Harness::Claude => Some("claude"),
-        _ => None,
-    };
-    if !probe
-        && let Some(script_name) =
-            harness_script_name.filter(|name| crate::scripts::has_account_harness(name))
-    {
-        let script_home: Option<PathBuf> = match harness {
-            crate::harness::Harness::Agy => Some(crate::activity::agy_home(&env)),
-            crate::harness::Harness::Claude => env
-                .get("CLAUDE_CONFIG_DIR")
-                .map(PathBuf::from)
-                .or_else(|| std::env::var_os("CLAUDE_CONFIG_DIR").map(PathBuf::from)),
-            _ => None,
-        };
-        let prepared = crate::scripts::harness_prepare_home(
-            script_name,
-            script_home.as_deref(),
+    if !probe {
+        let prepared = crate::session_launch::prepare_provider_home(
+            harness,
             Some(resolved_cwd.as_path()).filter(|cwd| !request.dry_run || cwd.is_dir()),
-            crate::scripts::HarnessPreparePurpose::Launch,
+            &mut env,
             request.dry_run,
         );
         match prepared {
             Ok(Some(prepared)) => {
-                for key in &prepared.env_remove {
-                    env.remove(key);
-                }
-                env.extend(prepared.env);
                 if !request.dry_run {
                     env.insert(HARNESS_HOME_PREPARED_ENV.to_string(), "1".to_string());
                 }
@@ -7010,7 +6995,7 @@ fn resolve_spawn_candidate(
                     return Err(error);
                 }
                 tracing::warn!(
-                    harness = script_name,
+                    harness = harness.as_str(),
                     "prepare harness home failed: {error:#}"
                 );
             }
@@ -7047,10 +7032,18 @@ fn resolve_spawn_candidate(
             artifact_overrides: request.artifact_overrides.clone(),
             prompt_override,
             tier_authority: request.tier_authority.clone(),
-            slug: request
-                .slug
-                .clone()
-                .or_else(|| agent.map(|agent| agent.id.clone())),
+            chat_name: request.chat_name.clone(),
+            slug: request.slug.clone().or_else(|| {
+                agent
+                    .filter(|_| request.chat_name.is_none())
+                    .filter(|agent| {
+                        request.lifecycle_managed
+                            || (!person
+                                && agent.value.definition.lifecycle.activation
+                                    != crate::config_engine::AgentActivation::Manual)
+                    })
+                    .map(|agent| agent.id.clone())
+            }),
             task: request.task.clone(),
             worktree: request.worktree.clone(),
             execution_target: request
@@ -7245,19 +7238,8 @@ fn apply_claude_read_only(request: &mut SpawnRequest) -> Result<()> {
     Ok(())
 }
 
-/// the git top-level of `cwd`, or an error when it is not a work tree. bounded through the shared
-/// metadata runner, never a second unbounded `git -C`.
 pub(crate) fn git_toplevel(cwd: &Path) -> Result<PathBuf> {
-    let out = crate::git::git_output(cwd, &["rev-parse", "--show-toplevel"])
-        .context("run git rev-parse --show-toplevel")?;
-    if !out.status.success() {
-        bail!("not a git repository: {}", cwd.display());
-    }
-    let root = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if root.is_empty() {
-        bail!("empty git top-level for {}", cwd.display());
-    }
-    Ok(PathBuf::from(root))
+    crate::git::toplevel(cwd).with_context(|| format!("not a git repository: {}", cwd.display()))
 }
 
 fn create_review_worktree(git_root: &Path) -> Result<PathBuf> {
@@ -7708,6 +7690,7 @@ pub(crate) fn placement_request(
         group: request.group.clone(),
         who: request.who.clone(),
         options: request.options.clone(),
+        selection: request.selection.clone(),
         worktree,
         in_place: request.in_place,
         explicit_machine: request.machine.clone(),
@@ -7732,6 +7715,14 @@ pub(crate) fn placement_request(
         allow_signed_out_login: request.allows_signed_out_login()
             || request.is_person_launch(&crate::events::ActionActor::current_or_local()),
         requires_console_aqua: spawn_requires_console_aqua(request),
+        requires_simulators: crate::execution_target::repo_name(cwd).is_some_and(|repo| {
+            crate::config_engine::runtime_snapshot(cwd).is_ok_and(|snapshot| {
+                snapshot
+                    .engine
+                    .as_ref()
+                    .is_some_and(|engine| engine.value.launch.simulator_repos.contains(&repo))
+            })
+        }),
         requires_local_shell,
     })
 }
@@ -7925,9 +7916,7 @@ fn spawn_remote(machine_id: &str, request: &SpawnRequest) -> Result<String> {
             // one; transport errors, busy or gateway answers and a token conflict keep it.
             if daemon_refused_launch(&error) || settled_spawn_verdict(&error) {
                 crate::launch_receipt::forget(&launch_token);
-                return Err(error.context(format!(
-                    "launch acknowledgement from `{machine}` produced no spawn reply"
-                )));
+                return Err(error.context(format!("launch on `{machine}` failed")));
             }
             return Err(
                 error.context(crate::launch_receipt::PendingLaunchReceipt::new(
@@ -8040,7 +8029,7 @@ fn dry_run(
             score: None,
             target_cwd: None,
             execution_target: None,
-            group_tier: None,
+            fallback_only: false,
             load_per_core: None,
             operating_system: None,
             reason: if request.here {
@@ -9042,6 +9031,9 @@ fn session_wrapper_args(
         args.push("--slug".to_string());
         args.push(slug.to_string());
     }
+    if let Some(name) = request.chat_name.as_deref() {
+        args.push(format!("--chat-name={name}"));
+    }
     if request.sidecars_off {
         args.push("--no-sidecars".to_string());
     }
@@ -9575,22 +9567,8 @@ fn prepare_startup_composer(
     }
     // use the wrapper's current screen, never the append-only PTY tail: erased notices remain in that tail
     // and would intercept every ready check.
-    let mut stream = crate::control::open_term_attach(
-        &record.socket_path,
-        false,
-        crate::control::TermLiveMode::Raw,
-    )?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-    let Some(crate::control::TermAttachFrame::State { ansi, .. }) =
-        crate::control::read_term_attach_frame(&mut stream)?
-    else {
-        bail!(
-            "startup terminal attachment for {} has no screen baseline",
-            record.id
-        );
-    };
-    drop(stream);
-    let screen = crate::ansi::strip(&String::from_utf8_lossy(&ansi));
+    let snapshot = crate::control::terminal_snapshot(&record.socket_path)?;
+    let screen = crate::ansi::strip(&String::from_utf8_lossy(&snapshot.ansi));
     if let Some(modal) = StartupModal::on_screen(record.harness, &screen) {
         // send, then require the screen to show the composer. a key again within a lagging repaint could cancel
         // or submit a turn, so Escape repeats only once the modal has outlasted STARTUP_MODAL_REDISMISS, and Enter
@@ -10003,9 +9981,15 @@ mod tests {
         sync_state_workspace_role(dir.path(), role, crate::harness::Harness::Claude).unwrap();
         assert!(!path.exists());
 
-        sync_state_workspace_role(dir.path(), role, crate::harness::Harness::Agy).unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), role.as_bytes());
-        assert!(marker.exists());
+        for harness in [
+            crate::harness::Harness::Agy,
+            crate::harness::Harness::Muse,
+            crate::harness::Harness::Grok,
+        ] {
+            sync_state_workspace_role(dir.path(), role, harness).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), role.as_bytes());
+            assert!(marker.exists());
+        }
         sync_state_workspace_role(dir.path(), role, crate::harness::Harness::Codex).unwrap();
         assert!(!path.exists());
         assert!(!marker.exists());
@@ -10072,7 +10056,19 @@ mod tests {
         }
     }
 
+    fn split_wait_error(timeout: Duration, started: Instant) -> anyhow::Error {
+        let wait = SpawnRequest {
+            wait_timeout: Some(timeout),
+            quiet: true,
+            env: BTreeMap::from([(crate::child_startup::SPLIT_OUTPUT_ENV.into(), "1".into())]),
+            ..request()
+        };
+        wait_for_session_output("p901030", Some("mc-fixture"), &wait, started).unwrap_err()
+    }
+
     fn waited_route_listener() -> std::net::TcpListener {
+        // create and sync the fixture identity before timing transcript reads.
+        crate::machine::Machine::load_or_init().unwrap();
         let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         crate::federation::Network {
             network_id: "net-test".into(),
@@ -10089,39 +10085,37 @@ mod tests {
         listener
     }
 
+    fn accept_waited_transcript(listener: &std::net::TcpListener) -> std::net::TcpStream {
+        use std::io::Write;
+
+        let (mut health, _) = crate::test_loopback::accept_http_request(listener, "GET /health ");
+        write!(
+            health,
+            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        crate::test_loopback::accept_http_request(
+            listener,
+            "GET /api/sessions/p901030/transcript?since=0&stderr_since=0&raw=true ",
+        )
+        .0
+    }
+
     #[test]
     fn waited_silent_route_expires_with_transport_cause() {
-        use std::io::{Read, Write};
+        use std::io::Read;
 
         let (_guard, _temporary) = crate::test_env::EnvGuard::temp_state_home();
         let listener = waited_route_listener();
         let server = std::thread::spawn(move || {
-            let (mut health, _) =
-                crate::test_loopback::accept_http_request(&listener, "GET /health ");
-            write!(
-                health,
-                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-            )
-            .unwrap();
-            let (mut stream, _) = crate::test_loopback::accept_http_request(
-                &listener,
-                "GET /api/sessions/p901030/transcript?since=0&stderr_since=0&raw=true ",
-            );
+            let mut stream = accept_waited_transcript(&listener);
             stream
                 .set_read_timeout(Some(Duration::from_secs(1)))
                 .unwrap();
             let _ = stream.read(&mut [0; 1]);
         });
         let started = Instant::now();
-        let error = wait_for_session_output(
-            "p901030",
-            Some("mc-fixture"),
-            Some(Duration::from_millis(300)),
-            true,
-            started,
-            true,
-        )
-        .unwrap_err();
+        let error = split_wait_error(Duration::from_millis(300), started);
         assert!(started.elapsed() < Duration::from_millis(900));
         let message = format!("{error:#}");
         assert!(message.contains("timed out"), "{message}");
@@ -10138,17 +10132,7 @@ mod tests {
             let (_guard, _temporary) = crate::test_env::EnvGuard::temp_state_home();
             let listener = waited_route_listener();
             let server = std::thread::spawn(move || {
-                let (mut health, _) =
-                    crate::test_loopback::accept_http_request(&listener, "GET /health ");
-                write!(
-                    health,
-                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                )
-                .unwrap();
-                let (mut first, _) = crate::test_loopback::accept_http_request(
-                    &listener,
-                    "GET /api/sessions/p901030/transcript?since=0&stderr_since=0&raw=true ",
-                );
+                let mut first = accept_waited_transcript(&listener);
                 let body = r#"{"lines":[],"raw":{"machine_id":"mc-fixture","state":"running","live":true,"exit_code":null,"exit_reason":null,"next":3,"head":3,"retained_start_offset":0,"history_truncated":false,"text":"abc","bytes_b64":"YWJj","stderr":{"next":2,"head":2,"retained_start_offset":0,"history_truncated":false,"text":"xy","bytes_b64":"eHk="}}}"#;
                 write!(
                     first,
@@ -10188,15 +10172,7 @@ mod tests {
             });
             let started = Instant::now();
             let timeout = Duration::from_millis(500);
-            let error = wait_for_session_output(
-                "p901030",
-                Some("mc-fixture"),
-                Some(timeout),
-                true,
-                started,
-                true,
-            )
-            .unwrap_err();
+            let error = split_wait_error(timeout, started);
             let message = format!("{error:#}");
             assert!(message.contains("exited with code 7"), "{message}");
             assert!(message.contains("output was not read"), "{message}");
@@ -10521,10 +10497,12 @@ mod tests {
             let error = wait_for_session_output(
                 "p901031",
                 Some("unreachable-machine"),
-                Some(Duration::from_secs(1)),
-                true,
+                &SpawnRequest {
+                    wait_timeout: Some(Duration::from_secs(1)),
+                    quiet: true,
+                    ..request()
+                },
                 launched_at,
-                false,
             )
             .unwrap_err()
             .to_string();
@@ -11054,6 +11032,7 @@ mod tests {
                                     args_preview: "git status -sb".into(),
                                     status: crate::activity::ToolStatus::Running,
                                     result: None,
+                                    description: None,
                                 },
                             })
                             .unwrap();
@@ -11543,7 +11522,7 @@ mod tests {
                 |_, _, _| {
                     calls += 1;
                     if calls == 1 {
-                        LaunchVerdict::Pending
+                        LaunchVerdict::Pending(None)
                     } else {
                         LaunchVerdict::Session("s-ok".into())
                     }
@@ -11598,7 +11577,7 @@ mod tests {
                 Duration::ZERO,
                 Duration::from_millis(1),
                 Instant::now(),
-                |_, _, _| LaunchVerdict::Pending,
+                |_, _, _| LaunchVerdict::Pending(None),
             );
             assert!(matches!(timed_out, FollowLaunchOutcome::TimedOut));
         }
@@ -11959,10 +11938,14 @@ mod tests {
                         values: vec![RunnerOptionChoice {
                             contributor: false,
                             tags: Vec::new(),
+                            prefer: None,
+                            good_for: Vec::new(),
                             compact_at: None,
                             value: OptionValue::String("high".to_string()),
                             label: "High".to_string(),
                             description: None,
+                            starts_at: None,
+                            new_chat: false,
                             compatible_with: BTreeMap::new(),
                         }],
                     },
@@ -12129,7 +12112,7 @@ mod tests {
                         score: None,
                         target_cwd: None,
                         execution_target: None,
-                        group_tier: None,
+                        fallback_only: false,
                         load_per_core: None,
                         operating_system: None,
                         reason: "best".to_string(),
@@ -12141,7 +12124,7 @@ mod tests {
                         score: None,
                         target_cwd: None,
                         execution_target: None,
-                        group_tier: None,
+                        fallback_only: false,
                         load_per_core: None,
                         operating_system: None,
                         reason: "second".to_string(),
@@ -12207,7 +12190,7 @@ mod tests {
                         score: None,
                         target_cwd: None,
                         execution_target: None,
-                        group_tier: None,
+                        fallback_only: false,
                         load_per_core: None,
                         operating_system: None,
                         reason: "best".to_string(),
@@ -12219,7 +12202,7 @@ mod tests {
                         score: None,
                         target_cwd: None,
                         execution_target: None,
-                        group_tier: None,
+                        fallback_only: false,
                         load_per_core: None,
                         operating_system: None,
                         reason: "second".to_string(),
@@ -12699,6 +12682,19 @@ mod tests {
             "an owned spawner must adopt what it launches"
         );
 
+        let mut successor = operator.clone();
+        successor.id = "operator-next".to_string();
+        crate::session::write_record(&successor).expect("successor record");
+        operator.successor_id = Some("operator-next".to_string());
+        crate::session::write_record(&operator).expect("replaced record");
+        assert_eq!(
+            spawn_parent_id(Some("operator".to_string()), true, None),
+            Some("operator-next".to_string()),
+            "a launch under a replaced parent belongs to its replacement"
+        );
+        operator.successor_id = None;
+        crate::session::write_record(&operator).expect("operator record");
+
         guard.set_var("TM_SESSION", "operator");
         assert_eq!(
             spawn_parent_id(
@@ -12983,7 +12979,6 @@ mod tests {
     fn paired_participant_fixture() -> (impl Sized, std::net::TcpListener, std::net::TcpListener) {
         let home = crate::test_env::EnvGuard::isolated_home();
         let local = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let coordinator = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let info = crate::serve::ServeInfo {
             pid: std::process::id(),
             addr: local.local_addr().unwrap().to_string(),
@@ -12995,18 +12990,7 @@ mod tests {
             serde_json::to_vec(&info).unwrap(),
         )
         .unwrap();
-        crate::federation::Network {
-            network_id: "net-test".into(),
-            name: "test".into(),
-            coordinator_url: format!("http://{}", coordinator.local_addr().unwrap()),
-            machine_token: "coordinator-token".to_string().into(),
-            joined_at_ms: 1,
-            trust_fingerprint: "fingerprint".into(),
-            encryption_enrollment: None,
-            coordinator_lan_urls: Vec::new(),
-        }
-        .persist()
-        .unwrap();
+        let coordinator = waited_route_listener();
         (home, local, coordinator)
     }
 
@@ -13093,6 +13077,7 @@ mod tests {
                     value: AgentRecord {
                         definition,
                         prompt: String::new(),
+                        repository: None,
                     },
                 }
             };

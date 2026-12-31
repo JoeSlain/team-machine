@@ -80,6 +80,41 @@ pub const WS_OPERATION_ACTIONS: &[Action] = &[
 
 /// exact method and path inventory for every daemon route. a `GET` rule also covers the `HEAD` form axum installs; `*` is used only where a nested protocol or reverse proxy accepts arbitrary verbs.
 pub const ROUTE_AUTHORIZATION_INVENTORY: &[RouteAuthorizationRule] = &[
+    rule!(
+        "POST",
+        "/api/access",
+        Principal,
+        LocalMachine,
+        [MachineRemoteAccess, MachineAdmin]
+    ),
+    rule!(
+        "POST",
+        "/api/access/request",
+        Principal,
+        LocalMachine,
+        [MachineRemoteAccess, MachineAdmin]
+    ),
+    rule!(
+        "POST",
+        "/api/access/member",
+        SelfAuthenticated,
+        HandlerResolved,
+        []
+    ),
+    rule!(
+        "GET",
+        "/api/access/member",
+        SelfAuthenticated,
+        HandlerResolved,
+        []
+    ),
+    rule!(
+        "GET",
+        "/api/access/request",
+        Principal,
+        LocalMachine,
+        [MachineRemoteAccess, MachineAdmin]
+    ),
     rule!("GET", "/health", Public, ActionPublic, []),
     rule!("GET", "/doc", Transport, ActionPublic, []),
     rule!("GET", "/api/version", Transport, ActionPublic, []),
@@ -89,6 +124,20 @@ pub const ROUTE_AUTHORIZATION_INVENTORY: &[RouteAuthorizationRule] = &[
         SelfAuthenticated,
         RouteCredential,
         []
+    ),
+    rule!(
+        "POST",
+        "/api/connect-profile",
+        Principal,
+        LocalMachine,
+        [MachineRemoteAccess, MachineAdmin]
+    ),
+    rule!(
+        "POST",
+        "/api/tunnel",
+        Principal,
+        LocalMachine,
+        [MachineRemoteAccess, MachineAdmin]
     ),
     rule!(
         "POST",
@@ -110,6 +159,13 @@ pub const ROUTE_AUTHORIZATION_INVENTORY: &[RouteAuthorizationRule] = &[
         SelfAuthenticated,
         RouteCredential,
         []
+    ),
+    rule!(
+        "POST",
+        "/api/cloud/trusted-devices/requests/{request_id}",
+        Principal,
+        LocalMachine,
+        [MachineRemoteAccess, CloudAdmin]
     ),
     rule!("GET", "/federation", SelfAuthenticated, HandlerResolved, []),
     rule!(
@@ -232,6 +288,20 @@ pub const ROUTE_AUTHORIZATION_INVENTORY: &[RouteAuthorizationRule] = &[
         [SessionContentRead]
     ),
     rule!(
+        "GET",
+        "/api/messenger/accounts/{id}/routes",
+        Principal,
+        HandlerResolved,
+        [SessionContentRead]
+    ),
+    rule!(
+        "POST",
+        "/api/messenger/accounts/{id}/routes",
+        Principal,
+        HandlerResolved,
+        [SessionSend]
+    ),
+    rule!(
         "POST",
         "/api/messenger/accounts/{id}/inbound",
         Principal,
@@ -265,6 +335,13 @@ pub const ROUTE_AUTHORIZATION_INVENTORY: &[RouteAuthorizationRule] = &[
         Principal,
         HandlerResolved,
         [SessionSend]
+    ),
+    rule!(
+        "POST",
+        "/api/schedules/run",
+        Principal,
+        LocalMachine,
+        [PolicyWrite, AutomationWrite]
     ),
     rule!(
         "GET",
@@ -386,11 +463,39 @@ pub const ROUTE_AUTHORIZATION_INVENTORY: &[RouteAuthorizationRule] = &[
         [CloudAdmin]
     ),
     rule!(
+        "POST",
+        "/api/accounts/login",
+        Principal,
+        LocalMachine,
+        [AccountWrite, SpeechTranscribe]
+    ),
+    rule!(
         "GET",
         "/api/accounts",
         Principal,
         LocalMachine,
         [AccountRead, AccountWrite]
+    ),
+    rule!(
+        "GET",
+        "/api/plugins",
+        Principal,
+        LocalMachine,
+        [FleetObserve]
+    ),
+    rule!(
+        "POST",
+        "/api/plugins",
+        Principal,
+        LocalMachine,
+        [AutomationWrite]
+    ),
+    rule!(
+        "POST",
+        "/api/plugins/actions",
+        Principal,
+        LocalMachine,
+        [AutomationWrite]
     ),
     rule!(
         "POST",
@@ -642,6 +747,13 @@ pub const ROUTE_AUTHORIZATION_INVENTORY: &[RouteAuthorizationRule] = &[
     rule!(
         "GET",
         "/api/sessions/{id}/changes",
+        Principal,
+        Session,
+        [SessionContentRead]
+    ),
+    rule!(
+        "GET",
+        "/api/sessions/{id}/secrets/{secret_id}",
         Principal,
         Session,
         [SessionContentRead]
@@ -1379,10 +1491,45 @@ pub const ROUTE_AUTHORIZATION_INVENTORY: &[RouteAuthorizationRule] = &[
     ),
     rule!(
         "GET",
+        "/ws/screen",
+        Principal,
+        HandlerResolved,
+        [MachineAdmin]
+    ),
+    rule!(
+        "GET",
+        "/ws/voice",
+        Principal,
+        HandlerResolved,
+        [MachineAdmin]
+    ),
+    rule!(
+        "GET",
         "/ws",
         Principal,
         HandlerResolved,
         WS_OPERATION_ACTIONS
+    ),
+    rule!(
+        "POST",
+        "/api/network/join",
+        Principal,
+        LocalMachine,
+        [MachineAdmin, MachineRemoteAccess]
+    ),
+    rule!(
+        "POST",
+        "/api/network/update",
+        Principal,
+        LocalMachine,
+        [MachineAdmin]
+    ),
+    rule!(
+        "POST",
+        "/api/network/invite/status",
+        Principal,
+        Network,
+        [NetworkAdmin]
     ),
     rule!(
         "POST",

@@ -2,6 +2,8 @@ import type { ShareItem } from '../types'
 import type { InboxItemRow } from '../zeroSchema'
 
 export const FEED_INBOX_KINDS = ['share', 'question', 'update']
+export const FEED_PAGE = 80
+export const FEED_UNREAD = { kinds: FEED_INBOX_KINDS, limit: 200 }
 
 export type FeedEntry = {
   key: string
@@ -14,6 +16,8 @@ export type FeedEntry = {
   messageId?: string
   share?: ShareItem
   question?: InboxItemRow
+  // a `tm app secret --show` card
+  secret?: InboxItemRow
   autoOpen?: boolean
   unread: boolean
   needsReply: boolean
@@ -24,10 +28,6 @@ export type FeedEntry = {
 }
 
 const UPDATE_PART = /:part:(\d+)\/(\d+)$/
-
-function activityMs(item: InboxItemRow): number {
-  return Math.max(item.last_repeat_ms, item.created_at_ms)
-}
 
 export function finalReplyMessageId(item: Pick<InboxItemRow, 'kind' | 'payload' | 'session_id'>): string | undefined {
   const key = item.payload?.replace_key
@@ -50,7 +50,7 @@ export function buildFeedEntries({
   const entries = new Map<string, FeedEntry>()
   for (const row of inbox) {
     const question = row.kind === 'question' ? row : undefined
-    const text = row.kind === 'update' && row.payload?.auto_open === true
+    const text = row.kind === 'update' && (row.payload?.auto_open === true || !!row.payload?.secret_shown)
     if (!question && !text && row.kind !== 'share') continue
     const replaceKey = row.payload?.replace_key
     const part = text ? replaceKey?.match(UPDATE_PART) : undefined
@@ -77,22 +77,30 @@ export function buildFeedEntries({
     if (row.kind === 'share' && !share) return
     const key = question ? `question:${question.item_id}` : share ? `share:${share.id}` : `text:${row.item_id}`
     const previous = entries.get(key)
-    const inboxIds = group.map((item) => item.item_id)
-    const unreadInboxIds = group.filter((item) => item.read_at_ms == null).map((item) => item.item_id)
-    const timestamp = Math.max(...group.map(activityMs))
+    const inboxIds = previous?.inboxIds ?? []
+    const unreadInboxIds = previous?.unreadInboxIds ?? []
+    let timestamp = previous?.timestamp ?? row.created_at_ms
+    let markdown = ''
+    let imageIds: string[] | undefined
+    for (const item of group) {
+      inboxIds.push(item.item_id)
+      if (item.read_at_ms == null) unreadInboxIds.push(item.item_id)
+      timestamp = Math.max(timestamp, item.last_repeat_ms, item.created_at_ms)
+      if (previous) continue
+      if (!question) markdown += item.body ?? ''
+      if (item.payload?.images) {
+        for (const image of item.payload.images) (imageIds ??= []).push(image.share_id)
+      }
+    }
     if (previous) {
-      previous.inboxIds.push(...inboxIds)
-      previous.unreadInboxIds.push(...unreadInboxIds)
-      previous.unread = previous.unreadInboxIds.length > 0
-      previous.timestamp = Math.max(previous.timestamp, timestamp)
+      previous.unread = unreadInboxIds.length > 0
+      previous.timestamp = timestamp
       return
     }
     const sessionId = row.session_id ?? share?.sessionId
-    const markdown = question ? '' : group.map((item) => item.body).join('')
     const body = markdown && markdown !== share?.subtitle && markdown !== share?.mimeType && markdown !== share?.url
       ? markdown
       : undefined
-    const imageIds = group.flatMap((item) => (item.payload?.images ?? []).map((image) => image.share_id))
     entries.set(key, {
       key,
       title: row.thread_title,
@@ -100,10 +108,11 @@ export function buildFeedEntries({
       createdAt: row.created_at_ms,
       timestamp,
       body,
-      imageIds: imageIds.length ? imageIds : undefined,
+      imageIds,
       messageId: finalReplyMessageId(row),
       share,
       question,
+      secret: row.payload?.secret_shown ? row : undefined,
       autoOpen: row.payload?.auto_open ?? share?.autoOpen,
       unread: unreadInboxIds.length > 0,
       needsReply: !!question && question.answered_at_ms == null,

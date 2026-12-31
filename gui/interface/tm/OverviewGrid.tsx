@@ -3,7 +3,6 @@ import {
   startTransition,
   use,
   useCallback,
-  useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
@@ -18,14 +17,13 @@ import * as UI from 'one/ui'
 import { Values, useValue, type Value } from 'one/values'
 import { settle } from './ease'
 import { messageWindowQueryLimit } from '~/features/session/selectedMessageWindowModel'
-import { IS_MACOS, IS_WEB } from '~/features/tm/platform'
+import { IS_MACOS, IS_MOBILE, IS_WEB } from '~/features/tm/platform'
 import { MESSAGE_PAGE } from '~/features/tm/storeConfig'
 import { messagesBySession } from '~/features/tm/data/message/queries'
-import { Check, Copy, Pause } from '~/interface/icons/lucide'
-import { copyText } from '~/interface/platform/siteActions'
-import { slotEffortTag } from '~/features/tm/launchWho'
 import { cancelScrollUpdate, deferWhileScrolling, useZeroScrollActivity } from '~/features/tm/zero/scrollUpdates'
 import { preloadLiveQueryView, useZeroLiveRuntime } from '~/features/tm/zeroClient'
+import { subscribeForegroundRemint } from '~/features/tm/zeroForegroundRemint'
+import { nowMs } from '~/features/tm/now'
 import { useMacStartupSettled } from '~/features/tm/macLaunchState'
 import { settleComposerFocus } from './composerFocus'
 import { useLatestRef, useStableCallback } from './useStableCallback'
@@ -34,22 +32,21 @@ import { scheduleWhenIdle } from '~/interface/platform/scheduleWhenIdle'
 import { useAppSkinId } from '~/interface/skins/skinPref'
 import { RETRO_GROUND } from '~/interface/skins/skinTokens'
 
-import { OverviewFilterRow } from './OverviewFilterRow'
 import {
-  OutlineIndent,
   OverviewAdminRow,
   OverviewChildRow,
-  OverviewSidebarRowsContext,
   OverviewWorkflowRow,
 } from './OverviewAdminRow'
-import { OVERVIEW_TOUCH_ROWS, RETRO_ROW_HEIGHT } from './overviewRowMetrics'
+import { OVERVIEW_TOUCH_ROWS, overviewRowSizes, type OverviewRowSizes } from './overviewRowMetrics'
+import { useDensity } from '~/interface/platform/densityPref'
 import { OverviewGroupSeparator } from './OverviewGroupSeparator'
+import { EmptyState } from './EmptyState'
 import { isLive } from '~/features/tm/sessionView'
 import { SubscriptionGate, type LiveSubscriptionGate } from '~/features/tm/liveSubscriptionGate'
 import { useTeamMachineConnected, useTeamMachineRosterSession, useTeamMachineSessionsRead } from '~/features/tm/store'
 import { preparePhoneChatRead, releasePhoneChatPress } from './mobile/mobileChatOpenIntent'
 import { useFeedHistoryConfig } from './mobile/feedHistoryPref'
-import { LIST_X, LIST_Y, ROW_HEIGHT, SLOT_ROW_HEIGHT } from './overviewGridNativeConstants'
+import { GROUP_GAP, LIST_X, LIST_Y } from './overviewGridNativeConstants'
 import {
   overviewListItemKey,
   overviewListItemSize,
@@ -58,6 +55,7 @@ import type { OverviewAdminRowProps, OverviewGridProps, OverviewListItem } from 
 export type { OverviewGridProps } from './overviewGridNativeTypes'
 import { MainChatReturnSelectionContext, publishMainChatOrderFromItems } from './mobile/mainChatOrder'
 import { useOverviewGridData } from './useOverviewGridData'
+import { SharedChatRow } from './access/SharedChatRow'
 import { refreshOverviewCard } from './overviewModel'
 import { useSessionHasUnseen, useSessionViewCursor } from './mobile/sessionViewCursor'
 import { useBoardSessionWindow } from './useBoardSessionWindow'
@@ -71,10 +69,9 @@ import {
 } from '~/features/tm/conformanceBoardDriver'
 import { getConformanceScenario } from '~/features/tm/conformanceScenario'
 import { onTabReselect } from './mobile/tabReselect'
-import { useMultipleSessions, usePendingReparent, type PendingReparent } from './mobile/multiSelection'
-import { useOverviewRowTitle, type OverviewRowTitle } from './overviewTitlePref'
+import { useChoosingSessions, useMultipleSessions, usePendingReparent, type PendingReparent } from './mobile/multiSelection'
 import { useShadowScheme, type ShadowScheme } from './style'
-import { clearingTabBar, column, fill, row, singleLine, textSize } from '~/interface/layout'
+import { clearingTabBar, column, fill, row, textSize } from '~/interface/layout'
 import { RetroTimelinePullSurface, RetroTimelineRefresh, type RetroRefreshHandle } from './RetroTimelineRefresh'
 import { useRetroRefreshTint } from './useRetroUIKit'
 
@@ -96,7 +93,16 @@ function sessionIdAtBoardY(
   return item && (item.type === 'card' || item.type === 'child') ? item.card.sessionId : undefined
 }
 
-const fullRow = style(column, { width: '100%' })
+const clearFilters = style(row, textSize[3], {
+  alignItems: 'center',
+  minHeight: 36,
+  paddingInline: 12,
+  borderWidth: 0,
+  backgroundColor: 'transparent',
+  color: 'var(--accent10)',
+  fontWeight: '600',
+  opacity: { default: 1, active: 0.55 },
+})
 const emptyState = style(column, fill, {
   alignItems: 'center',
   justifyContent: 'center',
@@ -106,81 +112,10 @@ const emptyState = style(column, fill, {
   gap: 'var(--c-space-2)',
 })
 const boardGround = style(column, fill)
-// a lane's next seat is one quiet 30pt line on its lead's child column, below
-// session titles in size and ink (dashed square, muted label, subtle trailing +N).
-const slotRow = style(row, fill, {
-  height: SLOT_ROW_HEIGHT,
-  minHeight: SLOT_ROW_HEIGHT,
-  alignItems: 'center',
-  gap: 7,
-  minWidth: 0,
-  overflow: 'hidden',
-  userSelect: 'none',
-  paddingRight: { default: 16, touch: 13 },
-})
-const slotIconBox = style(row, {
-  width: 12,
-  height: 12,
-  alignItems: 'center',
-  justifyContent: 'center',
-  flexShrink: 0,
-})
-const slotDashedBox = style({
-  width: 12,
-  height: 12,
-  borderRadius: 3,
-  borderWidth: 1.25,
-  borderStyle: 'dashed',
-  borderColor: 'var(--color7)',
-  flexShrink: 0,
-})
-const slotText = style(textSize[1], singleLine, {
-  flex: 1,
-  minWidth: 0,
-  fontFamily: 'system-ui',
-  fontSize: 13,
-  lineHeight: '16px',
-  fontWeight: '400',
-  color: 'var(--color9)',
-})
-const slotLabel = style(slotText, { color: 'var(--color10)' })
-const slotPlaceholder = style(slotText, { color: 'var(--color9)' })
-const slotMorePill = style(textSize[1], singleLine, {
-  flexShrink: 0,
-  fontFamily: 'system-ui',
-  fontSize: 11,
-  lineHeight: '15px',
-  fontWeight: '400',
-  color: 'var(--color8)',
-  backgroundColor: 'var(--color3)',
-  borderRadius: 6,
-  padding: '1px 6px',
-  fontVariantNumeric: 'tabular-nums',
-})
-
-const emptyTitle = style(textSize[5], { fontWeight: '800', color: 'var(--color9)' })
-
-const emptyMessage = style(textSize[3], { color: 'var(--color8)', textAlign: 'center' })
-
-const starterTitle = style(textSize[5], { fontWeight: '700', color: 'var(--color12)' })
-const starterMessage = style(textSize[3], { color: 'var(--color10)', textAlign: 'center', maxWidth: 300 })
-const starterCommand = style(row, {
-  alignItems: 'center',
-  gap: 10,
-  marginTop: 6,
-  paddingLeft: 14,
-  paddingRight: 12,
-  paddingTop: 9,
-  paddingBottom: 9,
-  borderRadius: 10,
-  backgroundColor: 'var(--color3)',
-  opacity: { active: 0.7 },
-})
-const starterCommandText = style(textSize[3], { fontFamily: 'var(--f-family-mono)', color: 'var(--color12)' })
-const STARTER_COMMAND = 'tm run'
 
 const WINDOW_ROWS_BEYOND_VIEWPORT = 4
 const INITIAL_WINDOW_ROWS = 24
+const CHAT_PRELOAD_MS = 60_000
 const MOUNT_BUFFER_VIEWPORTS =
   One.platform === 'ios' || IS_MACOS ? 2 : 3
 
@@ -196,7 +131,6 @@ type BoardRowProps = {
   onLongPressSession?: OverviewGridProps['onLongPressSession']
   getSessionMenuActions?: OverviewGridProps['getSessionMenuActions']
   onOpenSession?: OverviewGridProps['onOpenSession']
-  onConfigureSlots?: OverviewGridProps['onConfigureSlots']
   onCloseSession?: OverviewGridProps['onCloseSession']
   onStartVoice?: OverviewGridProps['onStartVoice']
   onAddSession?: OverviewGridProps['onAddSession']
@@ -207,9 +141,9 @@ type BoardRowProps = {
   listHandlesSelection: boolean
   multiSelecting: boolean
   pendingReparent: PendingReparent | null
-  rowTitle: OverviewRowTitle
   scheme: ShadowScheme
   retro: boolean
+  sizes: OverviewRowSizes
 }
 
 const BoardRow = memo(
@@ -225,7 +159,6 @@ const BoardRow = memo(
     onLongPressSession,
     getSessionMenuActions,
     onOpenSession,
-    onConfigureSlots,
     onCloseSession,
     onStartVoice,
     onAddSession,
@@ -236,11 +169,10 @@ const BoardRow = memo(
     listHandlesSelection,
     multiSelecting,
     pendingReparent,
-    rowTitle,
     scheme,
     retro,
+    sizes,
   }: BoardRowProps) {
-    const sidebar = useContext(OverviewSidebarRowsContext)
     const baseCard = 'card' in item ? item.card : undefined
     const selected = useIsValueSelected(selection, baseCard?.sessionId)
     const liveId = liveGate && baseCard && !baseCard.isParked ? baseCard.sessionId : undefined
@@ -267,8 +199,11 @@ const BoardRow = memo(
     if (item.type === 'group') {
       content = (
         <OverviewGroupSeparator
+          topPadding={item.topPadding}
+          projectId={item.projectId}
           id={item.id}
           name={item.name}
+          owner={item.owner}
           themeName={item.themeName}
           workspaceGroupKey={item.workspaceGroupKey}
           onNewChat={onNewChatInWorkspace}
@@ -278,60 +213,11 @@ const BoardRow = memo(
           onToggleCollapsed={toggleGroupCollapsed}
         />
       )
-    } else if (item.type === 'spacer') {
-      content = <div {...fullRow} style={{ height: item.height }} />
     } else if (item.type === 'workflow') {
       opacity = item.opacity ?? (item.dimmed ? 0.75 : undefined)
       content = <OverviewWorkflowRow item={item} />
-    } else if (item.type === 'slot') {
-      const open = onConfigureSlots && (() => onConfigureSlots(item.laneId, item.number))
-      const edge = sidebar ? { paddingRight: sidebar.inset + 8 } : undefined
-      const effortTag = slotEffortTag(item.effort)
-      const emptyMeta = [item.group, effortTag].filter(Boolean).join(', ')
-      const trailing = item.paused
-        ? item.pausedCount ? String(item.pausedCount) : undefined
-        : item.more > 0 ? `+${item.more}` : undefined
-      const aria = item.paused
-        ? ['Slots paused', item.pausedCount ? `${item.pausedCount} series` : undefined].filter(Boolean).join(', ')
-        : [
-            item.title ? `Next: ${item.title}` : 'Empty slot',
-            item.detail,
-            emptyMeta || undefined,
-            item.more ? `${item.more} more open` : undefined,
-          ].filter(Boolean).join(', ')
-      const slotMetaText = item.detail || item.group || undefined
-      // one flat text node avoids native flex layout crushing a nested span's sibling to one letter
-      const slotLineText = item.title
-        ? `Next: ${item.title}${slotMetaText ? `, ${slotMetaText}` : ''}`
-        : `Empty slot${emptyMeta ? `, ${emptyMeta}` : ''}`
-      const lines = item.paused ? (
-        <>
-          <OutlineIndent depth={item.depth} />
-          <div {...slotIconBox}>
-            <Pause size={11} color="color7" strokeWidth={2} />
-          </div>
-          <span {...slotPlaceholder}>Slots paused</span>
-          {trailing ? <span {...slotMorePill} aria-hidden>{trailing}</span> : null}
-        </>
-      ) : (
-        <>
-          <OutlineIndent depth={item.depth} />
-          <div {...slotDashedBox} />
-          <span {...(item.title ? slotLabel : slotPlaceholder)}>{slotLineText}</span>
-          {trailing ? <span {...slotMorePill} aria-hidden>{trailing}</span> : null}
-        </>
-      )
-      content = open ? (
-        <UI.Button
-          {...slotRow}
-          style={edge}
-          data-testid={rowKey}
-          aria-label={aria}
-          onClick={open}
-        >
-          {lines}
-        </UI.Button>
-      ) : <div {...slotRow} style={edge} data-testid={rowKey} aria-label={aria}>{lines}</div>
+    } else if (item.type === 'shared') {
+      content = <SharedChatRow item={item} testID={rowKey} />
     } else {
       const card = liveCard ?? item.card
       const live = isLive(card.session)
@@ -343,8 +229,11 @@ const BoardRow = memo(
             jobs={item.jobs}
             attentionMark={item.attentionMark}
             depth={item.depth}
+            underBot={item.underBot}
             selected={selected}
             childrenCollapsed={item.childrenCollapsed}
+            childCount={item.childCount}
+            needs={item.needs}
             onToggleChildren={item.hasChildren ? toggleSessionChildren : undefined}
             chatTarget={chatTarget}
             onSelectSession={onSelectSession}
@@ -357,7 +246,6 @@ const BoardRow = memo(
             listHandlesSelection={listHandlesSelection}
             multiSelecting={multiSelecting}
             pendingReparent={pendingReparent}
-            rowTitle={rowTitle}
             scheme={scheme}
           />
         )
@@ -370,8 +258,11 @@ const BoardRow = memo(
             jobs={item.jobs}
             attentionMark={item.attentionMark}
             attention={item.attention}
+            showProject={item.showProject}
             selected={selected}
             childrenCollapsed={item.childrenCollapsed}
+            childCount={item.childCount}
+            needs={item.needs}
             onToggleChildren={item.hasChildren ? toggleSessionChildren : undefined}
             chatTarget={chatTarget}
             onSelectSession={onSelectSession}
@@ -385,13 +276,12 @@ const BoardRow = memo(
             listHandlesSelection={listHandlesSelection}
             multiSelecting={multiSelecting}
             pendingReparent={pendingReparent}
-            rowTitle={rowTitle}
             scheme={scheme}
           />
         )
       }
     }
-    const height = overviewListItemSize(item, retro)
+    const height = overviewListItemSize(item, sizes)
     return (
       <div {...column} id={`overview-board-row:${rowKey}`} style={{ height, opacity }} ref={contentRef}>
         {content}
@@ -413,7 +303,6 @@ function boardRowPropsEqual(a: BoardRowProps, b: BoardRowProps): boolean {
     a.onLongPressSession === b.onLongPressSession &&
     a.getSessionMenuActions === b.getSessionMenuActions &&
     a.onOpenSession === b.onOpenSession &&
-    a.onConfigureSlots === b.onConfigureSlots &&
     a.onCloseSession === b.onCloseSession &&
     a.onStartVoice === b.onStartVoice &&
     a.onAddSession === b.onAddSession &&
@@ -424,9 +313,9 @@ function boardRowPropsEqual(a: BoardRowProps, b: BoardRowProps): boolean {
     a.listHandlesSelection === b.listHandlesSelection &&
     a.multiSelecting === b.multiSelecting &&
     a.pendingReparent === b.pendingReparent &&
-    a.rowTitle === b.rowTitle &&
     a.scheme === b.scheme &&
     a.retro === b.retro &&
+    a.sizes === b.sizes &&
     sameBoardItem(a.item, b.item)
   )
 }
@@ -451,6 +340,7 @@ export const OverviewGrid = memo(function OverviewGrid({
   committedSelection,
   onScrubActiveChange,
   chatTargetSessionId,
+  chatBesideList,
   centerSessionRequest,
   onSelectSession,
   onDoubleTapSession,
@@ -467,10 +357,9 @@ export const OverviewGrid = memo(function OverviewGrid({
   bottomInset = 0,
   edgeEffects,
   clippedTop = 0,
-  filter: filterProp,
+  filters,
+  onClearFilters,
   searchQuery,
-  onFilterChange,
-  hideFilterRow,
   onScrollY,
   orderResetKey,
   onRefresh,
@@ -480,16 +369,14 @@ export const OverviewGrid = memo(function OverviewGrid({
   onNewChatInWorkspace,
   launchableWorkspaceKeys,
   active = true,
-  selectedMachineIds,
   emptyProjects,
   publishMainOrder,
-  slotLanes,
-  onConfigureSlots,
   attention,
 }: OverviewGridProps) {
   const listRef = useRef<VirtualListHandle | null>(null)
   const retro = useAppSkinId() === 'retro'
-  const rowHeight = retro ? RETRO_ROW_HEIGHT : ROW_HEIGHT
+  const sizes = overviewRowSizes(useDensity(), retro)
+  const rowHeight = sizes.card
   const ownRefreshRef = useRef<RetroRefreshHandle>(null)
   const refreshRef = externalRefreshRef ?? ownRefreshRef
   const retroRefresh = retro && !!onRefresh
@@ -513,42 +400,35 @@ export const OverviewGrid = memo(function OverviewGrid({
   }, [liveGateInstance, liveSessions])
   const overscan = useMacListOverscan(MOUNT_BUFFER_VIEWPORTS)
   const oneNative = One.platform === 'ios'
-  const hasHeader = !!header && (!oneNative || (headerActive && headerHeight > 0))
-  const restingHeaderHeight = oneNative ? 0 : headerHeight
-  const topInset = frameTopInset + (hasHeader ? headerHeight : restingHeaderHeight)
+  const hasHeader = !!header && headerActive && headerHeight > 0
+  const topInset = frameTopInset + (hasHeader ? headerHeight : 0)
   const {
-    activeFilter,
     heldCards,
     listItems: modelItems,
     groupToggled,
-    rosterCount,
-    setFilter,
     toggleGroupCollapsed,
     toggleSessionChildren: toggleSessionChildrenState,
-    workspaces,
   } = useOverviewGridData({
     cards,
     recentlyClosedCards,
     stuckCards,
-    filter: filterProp,
+    filters,
     searchQuery,
-    onFilterChange,
     orderResetKey,
-    selectedMachineIds,
     emptyProjects,
-    slotLanes,
     attention,
-    needWorkspaces: !hideFilterRow,
   })
   // a retro timeline is one plain table: its section bars sit flush on the rows above
-  const listItems = useMemo(() => retro ? modelItems.filter((item) => item.type !== 'spacer') : modelItems, [modelItems, retro])
+  const listItems = useMemo(() => retro || !GROUP_GAP ? modelItems : modelItems.map((item, index) =>
+    index > 0 && item.type === 'group' ? { ...item, topPadding: GROUP_GAP } : item
+  ), [modelItems, retro])
   useEffect(() => {
     if (publishMainOrder) publishMainChatOrderFromItems(listItems)
   }, [listItems, publishMainOrder])
   // the frame can extend above the clipped viewport during a split seam drag.
   const [listHeight, setListHeight] = useState(0)
   const sessionWindowHeight = listHeight || INITIAL_WINDOW_ROWS * rowHeight
-  const itemEnds = useMemo(() => overviewItemEnds(listItems, retro), [listItems, retro])
+  const itemEnds = useMemo(() => overviewItemEnds(listItems, sizes), [listItems, sizes])
   const fallbackSelection = useValue(selectedSessionId ?? '')
   const selection = externalSelection ?? fallbackSelection
   const committedSignal = committedSelection ?? (externalSelection ? selection : undefined)
@@ -566,19 +446,24 @@ export const OverviewGrid = memo(function OverviewGrid({
     committedSignal ?? selectedSessionId,
     chatTargetSessionId,
   )
-  const scrollYRef = useRef(-clippedTop + restingHeaderHeight)
+  const scrollYRef = useRef(-clippedTop)
   const draggingRef = useRef(false)
   const mountedCount = useRef(INITIAL_WINDOW_ROWS)
   const recordRange = useCallback(({ first, end }: { first: number; end: number }) => {
     mountedCount.current = end - first
   }, [])
   const startupSettled = useMacStartupSettled()
-  const preloadPhoneChats = oneNative && active && publishMainOrder
-  const preloadVisibleChatRows = preloadPhoneChats || (IS_MACOS && startupSettled && active && !!onDoubleTapSession)
+  const preloadPhoneChats = IS_MOBILE && active && publishMainOrder
+  // a press readies the chat a tap would push. beside the list that would take the chat
+  // on screen out of its conversation at the start of every scroll.
+  const preparePressedChat = preloadPhoneChats && !chatBesideList
+  // the chats list keeps the transcripts on screen warm so opening one is a warm switch
+  const preloadVisibleChatRows = preloadPhoneChats || ((IS_MACOS || IS_WEB) && startupSettled && active && publishMainOrder)
   const feedPage = useFeedHistoryConfig().page
-  const preloadLimit = messageWindowQueryLimit(IS_MACOS ? Math.min(feedPage, MESSAGE_PAGE) : feedPage)
+  // the same first window a selected chat opens with (useSelectedMessageWindow): a full page only for a phone open
+  const preloadLimit = messageWindowQueryLimit(IS_MOBILE ? feedPage : Math.min(feedPage, MESSAGE_PAGE))
   const zeroRuntime = useZeroLiveRuntime()
-  const preloads = useRef(new Map<string, () => void>())
+  const preloads = useRef(new Map<string, { release: () => void; expires: number }>())
   const cancelPreload = useRef<(() => void) | undefined>(undefined)
   const preloadVisibleChats = useStableCallback(() => {
     if (!preloadVisibleChatRows) return false
@@ -592,8 +477,9 @@ export const OverviewGrid = memo(function OverviewGrid({
       topInset,
       0,
     )
-    for (const [id, release] of current) {
-      if (visible.has(id)) continue
+    const now = nowMs()
+    for (const [id, { release, expires }] of current) {
+      if (visible.has(id) && expires > now) continue
       release()
       current.delete(id)
     }
@@ -601,15 +487,15 @@ export const OverviewGrid = memo(function OverviewGrid({
     const activeId = readSelectedId()
     for (const id of visible) {
       if (id === activeId || current.has(id)) continue
-      if ((oneNative || IS_MACOS) && startedPreload) return true
+      // native zero collects the visible queries in one pull when registered in the same turn.
+      if (startedPreload && !preloadPhoneChats) return true
       const entry = zeroRuntime?.getView(messagesBySession, {
         session_id: id,
         limit: preloadLimit,
-      }, { ttl: '1m' })
+      }, { ttl: CHAT_PRELOAD_MS })
       if (entry) {
         startedPreload = true
-        // warm the ttl window without holding live background IVM subscriptions for every sidebar chat.
-        current.set(id, preloadLiveQueryView(entry))
+        current.set(id, { release: preloadLiveQueryView(entry), expires: now + CHAT_PRELOAD_MS })
       }
     }
     return false
@@ -621,7 +507,7 @@ export const OverviewGrid = memo(function OverviewGrid({
       return
     }
     if (!preloadVisibleChats()) return
-    // yield between iOS transcript preloads so newly visible rows can paint.
+    // yield between desktop transcript preloads so newly visible rows can paint.
     const frame = requestAnimationFrame(preloadWhenSettled)
     cancelPreload.current = () => cancelAnimationFrame(frame)
   }, [preloadVisibleChats])
@@ -636,12 +522,14 @@ export const OverviewGrid = memo(function OverviewGrid({
   })
   useEffect(() => {
     const current = preloads.current
+    const unsubscribe = preloadPhoneChats && subscribeForegroundRemint(updatePreloads)
     return () => {
+      if (unsubscribe) unsubscribe()
       cancelPendingPreload()
-      for (const release of current.values()) release()
+      for (const { release } of current.values()) release()
       current.clear()
     }
-  }, [cancelPendingPreload, preloadLimit, preloadVisibleChatRows, zeroRuntime])
+  }, [cancelPendingPreload, preloadLimit, preloadPhoneChats, preloadVisibleChatRows, updatePreloads, zeroRuntime])
   useEffect(() => {
     if (listHeight) updatePreloads()
   }, [listHeight, listItems, preloadLimit, preloadVisibleChatRows, updatePreloads, zeroRuntime])
@@ -652,7 +540,7 @@ export const OverviewGrid = memo(function OverviewGrid({
   const selectSession = useStableCallback((id: string) => onSelectSession?.(id))
   const multiSelecting = useMultipleSessions().length > 0
   const pendingReparent = usePendingReparent()
-  const choosingParent = multiSelecting || pendingReparent !== null
+  const choosingParent = useChoosingSessions()
   const usesNativeTable = oneNative
   // placement taps stay on the list, so only navigation should select a native cell
   const listHandlesSelection = usesNativeTable && !choosingParent
@@ -793,7 +681,7 @@ export const OverviewGrid = memo(function OverviewGrid({
   const startRefresh = useStableCallback(() => refreshRef.current?.start())
   const touchStart = (event: TouchEvent) => {
     const touch = event.touches[0]
-    if (!touch || event.touches.length !== 1 || scrollYRef.current > restingHeaderHeight + 1) return
+    if (!touch || event.touches.length !== 1 || scrollYRef.current > 1) return
     webPull.current = { x: touch.clientX, y: touch.clientY, distance: 0 }
   }
   const touchMove = (event: TouchEvent) => {
@@ -817,12 +705,12 @@ export const OverviewGrid = memo(function OverviewGrid({
   }
   const contentContainerStyle = useMemo(
     () => ({
-      paddingTop: frameTopInset + restingHeaderHeight,
+      paddingTop: frameTopInset,
       paddingRight: LIST_X,
       paddingBottom: clearingTabBar(bottomInset + LIST_Y),
       paddingLeft: LIST_X,
     }),
-    [bottomInset, frameTopInset, restingHeaderHeight]
+    [bottomInset, frameTopInset]
   )
   // the list's frame can be taller than the window its parent actually shows,
   // with the excess clipped off the TOP (the overview board is laid out at its
@@ -844,12 +732,12 @@ export const OverviewGrid = memo(function OverviewGrid({
     }
   }, [onContentLayout])
   const measureContentRow = useSize(onContentRowLayout)
-  const firstContent = listItems.find((item) => item.type !== 'spacer')
+  const firstContent = listItems[0]
   const firstContentKey = firstContent && overviewListItemKey(firstContent)
   const searching = !!searchQuery?.trim()
   const emptyComponent = useMemo(
-    () => <OverviewGridEmptyState allEmpty={heldCards.length === 0} searching={searching} onLayout={onContentRowLayout} />,
-    [heldCards.length, onContentRowLayout, searching]
+    () => <OverviewGridEmptyState allEmpty={heldCards.length === 0} searching={searching} onClearFilters={onClearFilters} onLayout={onContentRowLayout} />,
+    [heldCards.length, onClearFilters, onContentRowLayout, searching]
   )
 
   const lastHandledCenterTokenRef = useRef(0)
@@ -863,8 +751,8 @@ export const OverviewGrid = memo(function OverviewGrid({
     if (boardToppedRef.current || !boardFramedRef.current || !boardFilledRef.current) return
     boardToppedRef.current = true
     toppedClippedTopRef.current = clippedTopRef.current
-    listRef.current?.scrollTo({ y: -clippedTopRef.current + restingHeaderHeight, animated: false })
-  }, [clippedTopRef, restingHeaderHeight])
+    listRef.current?.scrollTo({ y: -clippedTopRef.current, animated: false })
+  }, [clippedTopRef])
   // the board mounts on a window-height seed and the split's measured clipped top
   // commits a render later. a new inset leaves UIScrollView's offset where it was,
   // so a board still resting at its first top would open short of it, with the
@@ -874,16 +762,16 @@ export const OverviewGrid = memo(function OverviewGrid({
     const topped = toppedClippedTopRef.current
     if (topped === null || topped === clippedTop) return
     toppedClippedTopRef.current = null
-    if (Math.abs(scrollYRef.current - (-topped + restingHeaderHeight)) >= 1) return
+    if (Math.abs(scrollYRef.current + topped) >= 1) return
     toppedClippedTopRef.current = clippedTop
-    listRef.current?.scrollTo({ y: -clippedTop + restingHeaderHeight, animated: false })
-  }, [clippedTop, restingHeaderHeight])
+    listRef.current?.scrollTo({ y: -clippedTop, animated: false })
+  }, [clippedTop])
   useEffect(
     () =>
       onTabReselect('chats', () => {
-        listRef.current?.scrollTo({ y: -clippedTopRef.current + restingHeaderHeight, animated: true })
+        listRef.current?.scrollTo({ y: -clippedTopRef.current, animated: true })
       }),
-    [clippedTopRef, restingHeaderHeight],
+    [clippedTopRef],
   )
   const listHeightRef = useRef(0)
   const listHeightTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
@@ -945,7 +833,6 @@ export const OverviewGrid = memo(function OverviewGrid({
     lastHandledCenterTokenRef.current = centerSessionRequest.token
   }, [centerSessionRequest, clippedTop, listHeight, listItems])
 
-  const rowTitle = useOverviewRowTitle()
   const scheme = useShadowScheme()
   // a session can have two rows (its Needs attention copy), so the one clicked keeps the highlight
   const [pickedKey, setPickedKey] = useState<string>()
@@ -962,17 +849,23 @@ export const OverviewGrid = memo(function OverviewGrid({
     }
     return undefined
   }, [choosingParent, listItems, pickedKey, selectedSessionId])
-  const returnSessionId = oneNative && publishMainOrder ? use(MainChatReturnSelectionContext) : ''
+  const returnSessionId = IS_MOBILE && publishMainOrder ? use(MainChatReturnSelectionContext) : ''
+  // the row tapped to open the chat, still lit as you slide back to it. the list centers this row when
+  // it is off screen, so a chat opened any other way names none and the list stays where you left it.
+  const tappedKeyRef = useRef<string | undefined>(undefined)
+  useEffect(() => {
+    if (!returnSessionId) tappedKeyRef.current = undefined
+  }, [returnSessionId])
   const navigationSelectionKey = useMemo(() => {
-    if (!returnSessionId || selectedItemKey !== undefined) return undefined
-    const item = listItems.find(
-      (entry) => (entry.type === 'card' || entry.type === 'child') && entry.card.sessionId === returnSessionId,
-    )
-    return item ? overviewListItemKey(item) : undefined
+    const tapped = tappedKeyRef.current
+    if (!returnSessionId || selectedItemKey !== undefined || !tapped) return undefined
+    return listItems.some((item) =>
+      'card' in item && item.card.sessionId === returnSessionId && overviewListItemKey(item) === tapped) ? tapped : undefined
   }, [listItems, returnSessionId, selectedItemKey])
   const handleSelectListItem = useCallback(
     (item: OverviewListItem) => {
       if (item.type !== 'card' && item.type !== 'child') return
+      tappedKeyRef.current = overviewListItemKey(item)
       if (selectedSessionId !== undefined) setPickedKey(overviewListItemKey(item))
       ;(onSelectSession ?? onOpenSession)?.(item.card.sessionId)
     },
@@ -995,7 +888,6 @@ export const OverviewGrid = memo(function OverviewGrid({
         onLongPressSession={onLongPressSession}
         getSessionMenuActions={getSessionMenuActions}
         onOpenSession={onOpenSession}
-        onConfigureSlots={onConfigureSlots}
         onCloseSession={onCloseSession}
         onStartVoice={onStartVoice}
         onAddSession={onAddSession}
@@ -1006,9 +898,9 @@ export const OverviewGrid = memo(function OverviewGrid({
         listHandlesSelection={listHandlesSelection}
         multiSelecting={multiSelecting}
         pendingReparent={pendingReparent}
-        rowTitle={rowTitle}
         scheme={scheme}
         retro={retro}
+        sizes={sizes}
       />
     )
   }, [
@@ -1021,7 +913,6 @@ export const OverviewGrid = memo(function OverviewGrid({
     listHandlesSelection,
     onAddSession,
     onCloseSession,
-    onConfigureSlots,
     measureContentRow,
     onDoubleTapSession,
     onLongPressSession,
@@ -1029,9 +920,9 @@ export const OverviewGrid = memo(function OverviewGrid({
     onOpenSession,
     onStartVoice,
     pendingReparent,
-    rowTitle,
     retro,
     scheme,
+    sizes,
     selectSession,
     selection,
     toggleGroupCollapsed,
@@ -1057,7 +948,7 @@ export const OverviewGrid = memo(function OverviewGrid({
       }
       return
     }
-    if (!pressIntent || !preloadPhoneChats || choosingParent) return
+    if (!pressIntent || choosingParent) return
     const item = listItems[index]
     if (!item || (item.type !== 'card' && item.type !== 'child') || overviewListItemKey(item) !== key) return
     const sessionId = item.card.sessionId
@@ -1066,7 +957,7 @@ export const OverviewGrid = memo(function OverviewGrid({
     preparePhoneChatRead(sessionId)
   })
   useLayoutEffect(() => {
-    if (!preloadPhoneChats) return
+    if (!preparePressedChat) return
     const board = boardRef.current
     board?.addEventListener('one:table-highlight', warmHighlightedChat)
     return () => {
@@ -1075,14 +966,14 @@ export const OverviewGrid = memo(function OverviewGrid({
       pressedChat.current = undefined
       if (pressed) releasePhoneChatPress(pressed.sessionId)
     }
-  }, [preloadPhoneChats, warmHighlightedChat])
+  }, [preparePressedChat, warmHighlightedChat])
 
   const listHeader = useMemo(
     () =>
       hasHeader ? (
-        <div {...column} style={{ height: headerHeight, marginTop: -restingHeaderHeight }}>{header}</div>
+        <div {...column} style={{ height: headerHeight }}>{header}</div>
       ) : undefined,
-    [hasHeader, header, headerHeight, restingHeaderHeight],
+    [hasHeader, header, headerHeight],
   )
   const listRefresh = useMemo(
     () => (onRefresh ? { refreshing: !!refreshing, onRefresh: retroRefresh ? startRefresh : onRefresh, offset: topInset } : undefined),
@@ -1174,9 +1065,6 @@ export const OverviewGrid = memo(function OverviewGrid({
         userSelect: scrubHandlers ? 'none' : undefined,
       }}
     >
-      {hideFilterRow ? null : (
-        <OverviewFilterRow workspaces={workspaces} total={rosterCount} active={activeFilter} onSelect={setFilter} />
-      )}
       {IS_WEB && retroRefresh && onRefresh ? (
         <RetroTimelinePullSurface ref={refreshRef} top={topInset} restingY={0} onRefresh={onRefresh}>{list}</RetroTimelinePullSurface>
       ) : <>
@@ -1202,14 +1090,15 @@ export const OverviewGrid = memo(function OverviewGrid({
 const OverviewGridEmptyState = memo(function OverviewGridEmptyState({
   allEmpty,
   searching,
+  onClearFilters,
   onLayout,
 }: {
   allEmpty: boolean
   searching: boolean
+  onClearFilters?: () => void
   onLayout: (width: number, height: number) => void
 }) {
   const measure = useSize(onLayout)
-  const [copied, setCopied] = useState(false)
   // an empty board says nothing until sync has delivered the fleet's real rows:
   // connecting comes before the first pull lands, so wait for the session read.
   const synced = useTeamMachineConnected()
@@ -1218,32 +1107,17 @@ const OverviewGridEmptyState = memo(function OverviewGridEmptyState({
   if (allEmpty && !searching) {
     return (
       <div {...emptyState} data-testid="overview-empty-global" ref={measure}>
-        <span {...starterTitle}>Start your first agent</span>
-        <span {...starterMessage}>Tap + to start a chat, or run this in Terminal on your Mac.</span>
-        <UI.Button
-          {...starterCommand}
-          data-testid="overview-starter-command"
-          aria-label={`Copy ${STARTER_COMMAND}`}
-          onClick={() => {
-            void copyText(STARTER_COMMAND).then((ok) => setCopied(ok !== false))
-          }}
-        >
-          <span {...starterCommandText}>{STARTER_COMMAND}</span>
-          {copied ? <Check size={15} color="var(--green10)" /> : <Copy size={15} color="var(--color10)" />}
-        </UI.Button>
+        <EmptyState art="chats" title="No chats yet" message="Chats you start appear here." />
       </div>
     )
   }
   return (
     <div {...emptyState} data-testid={allEmpty ? 'overview-empty-global' : 'overview-empty-workspace'} ref={measure}>
-      <span {...emptyTitle}>
-        {searching ? 'No matching chats' : 'No chats in this workspace'}
-      </span>
-      {searching ? null : (
-        <span {...emptyMessage}>
-          Pick another workspace, or All.
-        </span>
-      )}
+      <EmptyState
+        art={searching ? 'search' : 'chats'}
+        title="No matching chats"
+      />
+      {searching || !onClearFilters ? null : <UI.Button {...clearFilters} onClick={onClearFilters}>Clear Filters</UI.Button>}
     </div>
   )
 })

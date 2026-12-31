@@ -187,6 +187,9 @@ pub enum HookOperation {
 #[derive(Debug, Clone, Default, Deserialize, schemars::JsonSchema)]
 #[serde(default)]
 pub struct HookOptions {
+    pub title: Option<String>,
+    pub description: Option<String>,
+    pub model_runs: Option<String>,
     pub machines: Vec<String>,
     pub env: std::collections::BTreeMap<String, String>,
     pub cwd: Option<String>,
@@ -196,8 +199,16 @@ pub struct HookOptions {
     pub timeout: Option<HookDuration>,
     pub notify: Option<String>,
     pub notify_success: bool,
+    pub messenger: Option<ScheduleMessenger>,
     pub required: bool,
     pub background: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleMessenger {
+    pub account: String,
+    pub channels: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, schemars::JsonSchema)]
@@ -255,12 +266,13 @@ impl HookFile {
             let entry: Hook = serde_json::from_value(value.clone())
                 .with_context(|| format!("invalid hook {}", index + 1))?;
             ensure!(
-                !entry.id.is_empty()
-                    && entry
-                        .id
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte)),
-                "hook {} needs an id containing letters, digits, hyphens, underscores or dots",
+                entry.id.split('/').all(|part| {
+                    !matches!(part, "" | "." | "..")
+                        && part
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+                }),
+                "hook {} needs slash-separated id segments of letters, digits, hyphens, underscores or dots",
                 index + 1
             );
             ensure!(
@@ -357,6 +369,16 @@ impl Hook {
     }
 
     fn check_schedule(&self, options: &HookOptions) -> Result<()> {
+        if let Some(messenger) = &options.messenger {
+            ensure!(
+                self.event == HookEvent::Schedule
+                    && matches!(self.operation, HookOperation::Run { .. })
+                    && !messenger.account.is_empty()
+                    && !messenger.channels.is_empty(),
+                "hook `{}` needs a scheduled command and a messenger account and channels",
+                self.id
+            );
+        }
         let configured = usize::from(options.every.is_some()) + usize::from(options.cron.is_some());
         if self.event == HookEvent::Schedule {
             ensure!(

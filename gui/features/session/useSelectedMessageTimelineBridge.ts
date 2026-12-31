@@ -22,7 +22,6 @@ export function useSelectedMessageTimelineBridge({
   selectedTimelineResult,
   snapshotNextSeq,
   setModel,
-  requireInitialWindow = false,
 }: {
   fixtureOnly: boolean
   selectedSessionId?: string
@@ -30,7 +29,6 @@ export function useSelectedMessageTimelineBridge({
   selectedTimelineResult: QueryResultLike
   snapshotNextSeq: number
   setModel: Dispatch<SetStateAction<TeamMachineViewModel>>
-  requireInitialWindow?: boolean
 }) {
   const sessionId = normalizeSelectedSessionId(selectedSessionId)
   const queryComplete = selectedTimelineResult?.type === 'complete'
@@ -44,8 +42,6 @@ export function useSelectedMessageTimelineBridge({
   })
   const firstWindowReady =
     fixtureOnly ||
-    !requireInitialWindow ||
-    !sessionId ||
     shouldPublishSelectedTimeline({
       queryComplete,
       localRowCount: selectedTimelineEntries.length,

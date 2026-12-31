@@ -41,6 +41,7 @@ export type SessionWorkflow = {
 export type RestartPolicy = 'off' | 'same_group' | 'same_model'
 
 export type ChatControls = {
+  named?: boolean
   throttle_ms: number
   next_wake: boolean
   restart_policy: RestartPolicy | null
@@ -95,6 +96,7 @@ const session = table('session')
       prompt: string
       options?: { label: string; description?: string }[]
       approval?: boolean
+      accepts_text?: boolean
     }>().optional(),
     summarize_available: boolean(),
     summarizer_status: string().optional(),
@@ -290,6 +292,8 @@ const machine = table('machine')
     gpu_busy_percent: number().optional(),
     memory_available_bytes: number().optional(),
     disk_free_bytes: number().optional(),
+    // job volume total, present only when that volume is not HOME's filesystem.
+    external_disk_total_bytes: number().optional(),
     home_disk_free_bytes: number().optional(),
     windows: json<{
       heavy_held: number
@@ -315,15 +319,19 @@ const machine = table('machine')
   })
   .primaryKey('machine_id')
 
-export type DashboardMetric = { label: string; value: string }
-
-const machine_dashboard = table('machine_dashboard')
+const plugin_value = table('plugin_value')
   .columns({
+    id: string(),
+    plugin: string(),
+    scope: string(),
     machine_id: string(),
-    updated_at_ms: number(),
-    metrics: json<DashboardMetric[]>(),
+    values: json<import('../../../packages/team-machine/src/plugins').WidgetPublish['values']>(),
+    sources: json<import('../../../packages/team-machine/src/plugins').WidgetSource[]>(),
+    published_at_ms: number(),
+    run_at_ms: number(),
+    error: string().optional(),
   })
-  .primaryKey('machine_id')
+  .primaryKey('id')
 
 // provider accounts and the scheduled harness inventory for each machine.
 const machine_account = table('machine_account')
@@ -428,6 +436,7 @@ const machine_config_catalog = table('machine_config_catalog')
     project_id: string().optional(),
     agent_catalog: json<ApiAgentCatalog>(),
     workflow_catalog: json<ApiWorkflowCatalog>(),
+    plugin_catalog: json<import('../widgets/widgetModel').WidgetDefinition[]>().optional(),
     fleet_configuration: json<import('./fleetPolicy').FleetConfiguration>().optional(),
   })
   .primaryKey('machine_config_catalog_id')
@@ -550,7 +559,7 @@ const local_server = table('local_server')
   })
   .primaryKey('server_id')
 
-// Durable tasks (`plans/tasks-feature.md`), projected each reconcile tick from
+// Durable tasks, projected each reconcile tick from
 // the File backend (`.team-machine/tasks/<id>.md`) by the daemon
 // (`SyncWriter::write_task_upsert`) with a prune so a deleted task file
 // disappears. Array/object fields are jsonb. Lane 1: small reactive structured
@@ -738,7 +747,7 @@ export const teamMachineZeroSchema = createSchema({
     machine,
     machine_storage,
     machine_resource_history,
-    machine_dashboard,
+    plugin_value,
     machine_account,
     mutation_receipt,
     machine_task_slots,
@@ -794,6 +803,16 @@ export const teamMachineZeroSchema = createSchema({
 // embedded writer needs. keep that storage contract beside the logical schema;
 // the generator carries it into Rust's install document so existing stores are
 // migrated through the same fingerprinted path as tables and columns.
+// tables the app no longer reads but released apps still subscribe to. one unknown
+// table rejects a client's whole pull, so the daemon keeps serving these empty
+// until no supported App Store version names them.
+export const RELEASED_APP_TABLES = {
+  // iPhone apps before 1.0.12
+  machine_dashboard: table('machine_dashboard')
+    .columns({ machine_id: string(), updated_at_ms: number(), metrics: json() })
+    .primaryKey('machine_id').schema,
+}
+
 export const TEAM_MACHINE_SQLITE_INDEXES = {
   session: [
     ['state', 'exited_at_ms', 'id'],
@@ -880,6 +899,7 @@ export type MachineWithStorage = MachineRow & { readonly storage?: MachineStorag
 export type MachineAgentRow = Row<(typeof teamMachineZeroSchema)['tables']['machine_agent']>
 export type MachineAccountRow = Row<(typeof teamMachineZeroSchema)['tables']['machine_account']>
 export type MachineConfigCatalogRow = Row<(typeof teamMachineZeroSchema)['tables']['machine_config_catalog']>
+export type PluginValueRow = Row<(typeof teamMachineZeroSchema)['tables']['plugin_value']>
 export type SiteRow = Row<(typeof teamMachineZeroSchema)['tables']['site']>
 export type ShareItemRow = Row<(typeof teamMachineZeroSchema)['tables']['share_item']>
 export type InboxItemRow = Row<(typeof teamMachineZeroSchema)['tables']['inbox_item']>

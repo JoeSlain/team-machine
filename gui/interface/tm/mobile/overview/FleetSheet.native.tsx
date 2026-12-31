@@ -3,8 +3,8 @@ import { useState } from 'react'
 import { isLive } from '~/features/tm/sessionView'
 import type { SessionRow } from '~/features/tm/zeroSchema'
 import { useMachineConfigCatalogGlobals, useMachineConfigCatalogRow, useMachines, useProjects } from '~/features/workspace/useWorkspace'
-import { NativeChoice, NativeForm, NativeSection } from '~/ui/NativeChoice.ios'
-import { NativeFormSheet } from '../../NativeFormSheet.ios'
+import { NativeChoice, NativeForm, NativeSection } from '~/ui/NativeChoice.native'
+import { NativeFormSheet } from '../../NativeFormSheet.native'
 import type { LaneSlots } from '~/features/tasks/taskSlots'
 import { RowButton } from '../next/RowButton.native'
 import { FleetPoliciesSheet } from './FleetPoliciesSheet.native'
@@ -124,7 +124,7 @@ function FleetProfiles({ preferredMachineId }: { preferredMachineId?: string }) 
                 <InfoRow
                   key={group.id}
                   title={group.id}
-                  detail={group.tiers.map((tier) => tier.map((id) => byId.get(id) ?? id).join(', ')).join(' → ')}
+                  detail={group.runners.map((id) => byId.get(id) ?? id).join(', ')}
                 />
               ))}
             </NativeSection>

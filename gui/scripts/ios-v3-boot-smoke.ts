@@ -1,6 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { availableParallelism, loadavg, tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
 type Candidate = {
@@ -29,6 +29,7 @@ export async function bootPhoneSimulator(candidate?: Candidate, simulatorOut?: s
   let sim: string | undefined
   let bundle: string | undefined
   let installed = false
+  let started = false
   try {
     const app = join(out, 'ios-simulator/PeachReactHost.app')
     if (candidate?.simulatorApp) {
@@ -63,16 +64,20 @@ export async function bootPhoneSimulator(candidate?: Candidate, simulatorOut?: s
       run('codesign', ['-f', '-s', '-', '--deep', app])
     }
     bundle = run('plutil', ['-extract', 'CFBundleIdentifier', 'raw', '-o', '-', plist])
-    const claimEnvironment = { ...process.env, SIM_CLAIM_RESULT_ONLY: '1', SIM_CLAIM_NO_ROUTE: '1' }
-    const claimed = run(claim, ['wait-claim', '--type', 'iPhone 17 Pro', '--every', '5', ...owner], 300_000, claimEnvironment)
-      .match(/^SIM_CLAIM_RESULT ([\da-f-]{36})$/im)?.[1]
+    // about two minutes on one simulator over the cap, so long test runs never discard a finished build.
+    const claimEnvironment = { ...process.env, SIM_CLAIM_RESULT_ONLY: '1', SIM_CLAIM_NO_ROUTE: '1', SIM_CLAIM_EXTRA: '1' }
+    const waited = spawnSync(claim, ['wait-claim', '--type', 'iPhone 17 Pro', '--every', '5', ...owner], {
+      cwd: gui, encoding: 'utf8', timeout: 900_000, env: claimEnvironment, stdio: ['ignore', 'pipe', 'inherit'],
+    })
+    if (waited.error && 'code' in waited.error && waited.error.code === 'ETIMEDOUT') throw new SimulatorBusy()
+    const claimed = waited.stdout.match(/^SIM_CLAIM_RESULT ([\da-f-]{36})$/im)?.[1]
     if (!claimed) throw new Error('Could not claim a local iPhone simulator')
     sim = claimed
     const simctl = (command: string, ...args: string[]) => run('xcrun', ['simctl', command, claimed, ...args])
-    spawnSync('xcrun', ['simctl', 'boot', sim], { stdio: 'ignore', timeout: 15_000 })
+    started = spawnSync('xcrun', ['simctl', 'boot', sim], { stdio: 'ignore', timeout: 15_000 }).status === 0
     run('xcrun', ['simctl', 'bootstatus', sim, '-b'], 90_000)
     spawnSync('xcrun', ['simctl', 'uninstall', sim, bundle], { stdio: 'ignore', timeout: 15_000 })
-    simctl('install', app)
+    run('xcrun', ['simctl', 'install', sim, app], 90_000)
     installed = true
     const data = simctl('get_app_container', bundle, 'data')
     const updates = join(data, 'Library/Application Support/one-v3-updates')
@@ -94,9 +99,19 @@ export async function bootPhoneSimulator(candidate?: Candidate, simulatorOut?: s
         failed: {},
       }))
     }
-    const launched = run('xcrun', ['simctl', 'launch', sim, bundle], 30_000, {
-      ...process.env, SIMCTL_CHILD_TM_FIXTURE_ONLY: '1',
-    })
+    // just after a boot, simctl reports an install as done while ios is still registering the app, and a launch
+    // then starts nothing. an app that cannot start fails every attempt.
+    let launched = ''
+    for (const deadline = Date.now() + 10_000; !launched;) {
+      try {
+        launched = run('xcrun', ['simctl', 'launch', sim, bundle], 30_000, {
+          ...process.env, SIMCTL_CHILD_TM_FIXTURE_ONLY: '1',
+        })
+      } catch (error) {
+        if (Date.now() > deadline || !String(error).includes('did not return a process handle')) throw error
+        await Bun.sleep(250)
+      }
+    }
     const pid = Number(launched.match(/:\s*(\d+)\s*$/)?.[1])
     const journal = Bun.file(join(data, 'Documents/team-machine-diagnostics.jsonl'))
     const axe = join(framework, 'scripts/lib/axe-input.sh')
@@ -105,13 +120,19 @@ export async function bootPhoneSimulator(candidate?: Candidate, simulatorOut?: s
       PATH: `/opt/homebrew/bin:${process.env.PATH ?? ''}`,
       AXE_DESCRIBE_SECONDS: '8',
     }
-    const describe = () =>
-      spawnSync(axe, ['describe-ui', '--udid', sim!], {
+    let looks: string[] = []
+    const describe = () => {
+      const started = Date.now()
+      const result = spawnSync(axe, ['describe-ui', '--udid', sim!], {
         encoding: 'utf8',
         env: axeEnv,
         maxBuffer: 16 * 1024 * 1024,
         timeout: 10_000,
       })
+      const ids = [...(result.stdout ?? '').matchAll(/"AXUniqueId"\s*:\s*"([^"]+)"/g)].map((match) => match[1])
+      looks.push(`${Date.now() - started} ms, status ${result.status}: ${[...new Set(ids)].slice(0, 12).join(' ')}`)
+      return result
+    }
     const assertHealthy = async (stdout: string | undefined) => {
       if (Number.isInteger(pid) && pid > 0) {
         try {
@@ -135,48 +156,39 @@ export async function bootPhoneSimulator(candidate?: Candidate, simulatorOut?: s
         throw new Error('Phone boot smoke hit the app error boundary')
       }
     }
-    const findTabFrame = (stdout: string, label: string) => {
-      let found: { x: number; y: number; width: number; height: number } | undefined
-      const visit = (node: unknown) => {
-        if (!node || typeof node !== 'object' || found) return
-        const rec = node as Record<string, unknown>
-        if (
-          (rec.role === 'AXRadioButton' || rec.role === 'AXButton') &&
-          (rec.AXLabel === label || rec.title === label) &&
-          rec.frame &&
-          typeof rec.frame === 'object'
-        ) {
-          const f = rec.frame as Record<string, unknown>
-          const width = typeof f.width === 'number' ? f.width : 0
-          const height = typeof f.height === 'number' ? f.height : 0
-          if (width > 0 && height > 0) {
-            found = {
-              x: typeof f.x === 'number' ? f.x : 0,
-              y: typeof f.y === 'number' ? f.y : 0,
-              width,
-              height,
-            }
-            return
-          }
-        }
-        if (Array.isArray(rec.children)) rec.children.forEach(visit)
+    type Frame = { x: number; y: number; width: number; height: number }
+    type Node = { AXUniqueId?: string; frame?: Frame; children?: Node[] }
+    const dashboardDockFrame = (nodes: Node[]): Frame | undefined => {
+      for (const { AXUniqueId, frame, children } of nodes) {
+        if (AXUniqueId === 'next-dock-dashboard' && frame && frame.width > 0 && frame.height > 0) return frame
+        const nested = children && dashboardDockFrame(children)
+        if (nested) return nested
       }
-      const parsed: unknown = JSON.parse(stdout)
-      if (Array.isArray(parsed)) parsed.forEach(visit)
-      return found
     }
 
-    const deadline = Date.now() + 35_000
-    let tab: { x: number; y: number; width: number; height: number } | undefined
-    while (Date.now() < deadline) {
-      await Bun.sleep(600)
-      const result = describe()
-      await assertHealthy(result.stdout)
-      if (result.status !== 0 || !result.stdout.includes('overview-admin-list')) continue
-      tab = findTabFrame(result.stdout, 'Dashboard')
-      if (tab) break
+    // reads the screen until `find` answers. a read a loaded Mac never answered says nothing
+    // about the app, so it does not use up the time; a frozen app still fails at two minutes
+    const waitFor = async <T>(name: string, ms: number, find: (screen: string) => T | undefined): Promise<T> => {
+      const opened = Date.now()
+      let deadline = opened + ms
+      let answered = false
+      looks = []
+      while (Date.now() < deadline) {
+        await Bun.sleep(500)
+        const started = Date.now()
+        const result = describe()
+        if (result.status === 0) answered = true
+        else deadline = Math.min(opened + 120_000, deadline + Date.now() - started)
+        await assertHealthy(result.stdout)
+        const found = result.status === 0 ? find(result.stdout) : undefined
+        if (found) return found
+      }
+      const load = Math.round(loadavg()[0]!)
+      if (!answered && load > 2 * availableParallelism()) throw new SimulatorBusy(`This Mac never answered a screen read at load ${load}`)
+      throw new Error(`Phone boot smoke did not reach ${name}\n${looks.join('\n')}`)
     }
-    if (!tab) throw new Error('Phone boot smoke did not reach Chats with Dashboard tab')
+    const tab = await waitFor('Home with Dashboard dock button', 35_000, (screen) =>
+      screen.includes('overview-admin-list') ? dashboardDockFrame(JSON.parse(screen)) : undefined)
     if (candidate && JSON.parse(readFileSync(state, 'utf8')).records[candidate.id]?.proven !== true) {
       throw new Error(`Phone boot smoke did not run OTA ${candidate.id}`)
     }
@@ -203,25 +215,28 @@ export async function bootPhoneSimulator(candidate?: Candidate, simulatorOut?: s
     if (tap.status !== 0) {
       throw new Error(`Phone boot smoke failed to tap Dashboard tab: status ${tap.status} signal ${tap.signal} ${tap.error?.message ?? ''} ${tap.stderr}`)
     }
-    const tabDeadline = Date.now() + 12_000
-    while (Date.now() < tabDeadline) {
-      await Bun.sleep(500)
-      const result = describe()
-      await assertHealthy(result.stdout)
-      if (result.status === 0 && result.stdout.includes('next-dashboard-list')) {
-        console.log(`Phone boot smoke opened Chats and Dashboard${candidate ? ` from OTA ${candidate.id}` : ''}`)
-        return
-      }
-    }
-    throw new Error('Phone boot smoke did not reach Dashboard after tab switch')
+    await waitFor('Dashboard after tab switch', 12_000, (screen) => screen.includes('widget-dashboard') || undefined)
+    console.log(`Phone boot smoke opened Home and Dashboard${candidate ? ` from OTA ${candidate.id}` : ''}`)
   } finally {
     if (sim && bundle && installed) {
       spawnSync('xcrun', ['simctl', 'terminate', sim, bundle], { stdio: 'ignore', timeout: 10_000 })
       spawnSync('xcrun', ['simctl', 'uninstall', sim, bundle], { stdio: 'ignore', timeout: 15_000 })
     }
+    if (sim && started) spawnSync('xcrun', ['simctl', 'shutdown', sim], { stdio: 'ignore', timeout: 30_000 })
     if (sim) spawnSync(claim, ['release', sim, ...owner], { stdio: 'inherit', timeout: 40_000 })
     rmSync(temp, { recursive: true, force: true })
   }
 }
 
-if (import.meta.main) await bootPhoneSimulator(undefined, process.argv[2])
+/** this Mac cannot run the smoke now; the phone build retries on another host. */
+export class SimulatorBusy extends Error {
+  constructor(message = 'Every local iPhone simulator stayed claimed for 5 minutes') { super(message) }
+}
+
+if (import.meta.main) {
+  await bootPhoneSimulator(undefined, process.argv[2]).catch((error) => {
+    if (!(error instanceof SimulatorBusy)) throw error
+    console.error(error.message)
+    process.exit(75)
+  })
+}

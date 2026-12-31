@@ -10,7 +10,8 @@
 
 import type { ActivityStatus, MachineKind, Participant } from './types'
 import { providerLabel } from './providerLabel'
-import { cleanSessionLabel, isMeaningfulSessionTitle } from './sessionTitle'
+import type { ApiSessionView } from './api'
+import { chatName, cleanSessionLabel, isMeaningfulSessionTitle } from './sessionTitle'
 import type { MachineRow, SessionRow } from './zeroSchema'
 
 export function selfMachineId(machineRows: readonly MachineRow[]): string {
@@ -227,16 +228,11 @@ function truncateLabel(text: string, max: number): string {
   return `${text.slice(0, Math.max(0, max - 3)).trimEnd()}...`
 }
 
-// stable tab/list title — prefers the daemon's prompt-derived title (title.rs),
-// falls back to harness + short id. Mirrors titleForSession in store.tsx (which
-// the model still uses until it's deleted). Never falls back to the rolling
-// summary headline (live status, not identity — see store.tsx for the rationale).
-export function sessionTitle(s: SessionRow): string {
+export function sessionTitle(s: SessionRow | ApiSessionView): string {
+  const name = chatName(s)
+  if (name) return s.awaiting_answer ? `${name} — needs answer` : name
   const command = s.command?.[0] || s.harness || 'agent'
   const base = sessionBaseTitle(s.harness || basename(command))
-  // the slug IS the title — an explicit `--slug` or the first-prompt-derived
-  // slug (mirrors display_title in commands/list.rs). Prefer it, then the
-  // prompt-derived title, then the anonymous harness + short id.
   const derived = isMeaningfulSessionTitle(s.slug)
     ? s.slug.trim()
     : isMeaningfulSessionTitle(s.title)

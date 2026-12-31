@@ -587,6 +587,7 @@ fn trash_is_directory(trash: &Path) -> bool {
 
 const TRASH_MARKER_FILE: &str = ".tm-trash";
 const ARCHIVE_STRIPPED_FILE: &str = ".tm-archive-compacted";
+const ARCHIVE_STRIP_PLAN_FILE: &str = ".tm-archive-strip-plan";
 const ARCHIVE_SOURCE_PATHS_FILE: &str = ".tm-restorable-source";
 const ARCHIVE_SALVAGE_FILE: &str = ".tm-salvage";
 const ARCHIVE_SALVAGE_FAILED_FILE: &str = ".tm-salvage-failed";
@@ -822,6 +823,7 @@ pub(crate) fn retire_created_worktree_locked(
 /// a retirement past its rename: the tree sits in its entry and the receipt is
 /// persisted as `ArchivePending`; staging output and the finish record remain.
 struct MovedRetirement {
+    source_index: Option<tempfile::TempDir>,
     pending: ManagedWorktree,
     dest: PathBuf,
     repository: PathBuf,
@@ -856,6 +858,7 @@ fn begin_retirement_locked(
     let globs = Config::load_for_cwd(path)?.worktree.evidence_globs;
     let dest =
         prepare_retirement_entry(path, managed, &repository, service.repo_id(), retains_files)?;
+    let mut source_index = None;
     let prepare_pending = (|| -> Result<(ManagedWorktree, crate::disk_cache::MaintenanceLock)> {
         let mut pending = managed.clone();
         // a published branch may be deleted below; retain its final source for resume.
@@ -916,6 +919,8 @@ fn begin_retirement_locked(
                 let snapshot = String::from_utf8(snapshot.stdout)?;
                 git(path, &["update-ref", &index_ref, snapshot.trim()])?;
                 pending.safety_refs.push(index_ref);
+            } else if conflicted.is_empty() {
+                source_index = Some(scratch);
             }
         }
         let Some(fence) = service.try_retirement_fence(&managed.managed_worktree_id)? else {
@@ -974,6 +979,7 @@ fn begin_retirement_locked(
     fs::File::open(path.parent().context("worktree has no parent")?)?.sync_all()?;
     fs::File::open(&dest)?.sync_all()?;
     Ok(MovedRetirement {
+        source_index,
         pending,
         dest,
         repository,
@@ -990,6 +996,7 @@ fn finish_retirement(
     lock: Option<RepoLock>,
 ) -> Result<PathBuf> {
     let MovedRetirement {
+        source_index,
         mut pending,
         dest,
         repository,
@@ -1019,7 +1026,7 @@ fn finish_retirement(
     let ignored_output = regenerable_ignored_entries(ignored, &globs);
     if !ignored_output.is_empty() {
         let output = dest.join(RETIRED_OUTPUT_DIR);
-        fs::create_dir(&output)?;
+        fs::create_dir(&output).with_context(|| format!("create {}", output.display()))?;
         // keep each entry's original relative path: a bare index hid a dotenv
         // file from name-based guards, and evidence readers could not tell
         // output to avoid from output to read.
@@ -1028,7 +1035,8 @@ fn finish_retirement(
             let source = tree.join(relative);
             let staged = output.join(relative);
             if let Some(parent) = staged.parent() {
-                fs::create_dir_all(parent)?;
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("create {}", parent.display()))?;
             }
             fs::rename(&source, &staged)
                 .with_context(|| format!("stage ignored output {}", source.display()))?;
@@ -1065,14 +1073,25 @@ fn finish_retirement(
                 pending.managed_worktree_id
             ),
             Some(deadline),
+            source_index
+                .as_ref()
+                .map(|dir| ArchiveScan::Reuse(dir.path().join("index"))),
         ) {
             Ok(source) => {
-                for paths in source.chunks(512) {
+                // the hook receives absolute paths. leave half the macOS argument limit for the environment and wrapper.
+                let batch = if cfg!(target_os = "macos") {
+                    let longest = source.iter().map(String::len).max().unwrap_or(0);
+                    (512 * 1024 / (tree.as_os_str().len() + longest + 2 + size_of::<usize>()))
+                        .clamp(1, 2048)
+                } else {
+                    512
+                };
+                for paths in source.chunks(batch) {
                     let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                         tracing::warn!(entry = %dest.display(), "retired source compaction left for the trash drain");
                         break;
                     };
-                    let mut command = archive_strip_command(&dest.join("tree"), paths);
+                    let mut command = archive_strip_command(&tree, paths);
                     command.stdout(Stdio::piped()).stderr(Stdio::piped());
                     match crate::session_resources::run_command_with_timeout(command, left) {
                         Ok(output) if output.status.success() => {}
@@ -1117,34 +1136,17 @@ fn finish_retirement(
         &repository,
         &["worktree", "unlock", &pending.canonical_path],
     )?;
-    // recovery custody is durable. drain regenerable output now; a deferred
-    // drain stays for the sweep, without delaying this removal or touching tree.
-    if !ignored_output.is_empty() && ProcessPins::load().hold_detail(&dest).is_none() {
-        match configured_worktree_delete() {
-            Ok(hook) => {
-                let mut command = match hook {
-                    Some(hook) => {
-                        let output = dest.join(RETIRED_OUTPUT_DIR);
-                        let mut command = guarded_delete_command(&output);
-                        command.arg(hook).arg("--entries").arg(output);
-                        command
-                    }
-                    None => archive_strip_command(&dest, &[RETIRED_OUTPUT_DIR.to_string()]),
-                };
-                std::os::unix::process::CommandExt::process_group(&mut command, 0);
-                match command
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                {
-                    Ok(mut child) => {
-                        std::thread::spawn(move || child.wait());
-                    }
-                    Err(error) => {
-                        tracing::warn!(entry = %dest.display(), %error, "retired output drain left for the sweep")
-                    }
-                }
+    // the guarded drain checks holders after admission, when a queued delete can actually run.
+    if !ignored_output.is_empty() {
+        let mut guard = guarded_delete_command(&dest);
+        guard
+            .arg(crate::worktree_delete_guard::RETIRED_OUTPUT)
+            .arg(&pending.managed_worktree_id);
+        let mut command = strip_command(guard, &dest, &[RETIRED_OUTPUT_DIR.to_string()]);
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        match command.stdout(Stdio::null()).stderr(Stdio::null()).spawn() {
+            Ok(mut child) => {
+                std::thread::spawn(move || child.wait());
             }
             Err(error) => {
                 tracing::warn!(entry = %dest.display(), %error, "retired output drain left for the sweep")
@@ -1152,6 +1154,35 @@ fn finish_retirement(
         }
     }
     Ok(dest)
+}
+
+pub(crate) fn check_retired_output(entry: &Path, id: &str) -> Result<()> {
+    let bin = entry.parent().context("missing retirement bin")?;
+    anyhow::ensure!(
+        trash_is_directory(bin)
+            && plain_directory(entry)
+            && plain_directory(&entry.join(RETIRED_OUTPUT_DIR)),
+        "retired output changed"
+    );
+    let marker = trash_marker(entry).context("missing retirement marker")?;
+    anyhow::ensure!(
+        marker.worktree_id.as_deref() == Some(id),
+        "retirement identity changed"
+    );
+    let service = open_retired_entry_repository(&marker, entry)?;
+    let _registry = service.try_lock()?.context("repository busy")?;
+    let _fence = service
+        .try_retirement_fence(id)?
+        .context("retirement busy")?;
+    let retired = retired_trash_record(&service, &marker, entry)?;
+    anyhow::ensure!(
+        record_belongs_to_active_state(&retired),
+        "foreign retirement"
+    );
+    if let Some(detail) = ProcessPins::load().hold_detail(entry) {
+        bail!("{detail}");
+    }
+    Ok(())
 }
 
 fn retirement_entry_landed(entry: &Path) -> bool {
@@ -1256,8 +1287,15 @@ fn resume_archive_pending_locked(
     // tree left the path. whatever stands at the path now is another
     // incarnation, not the tree this receipt governs.
     let landed = retirement_entry_landed(&entry);
-    match ReleaseSource::read(service, path) {
-        Ok(source) if !landed => Some(resume_pending_source_locked(
+    let owns_path = match service.find_managed_by_path(path) {
+        Ok(Some(owner)) => owner == *managed,
+        _ => return Some(kept("cannot verify worktree ownership; kept for repair")),
+    };
+    if !landed && !owns_path {
+        return Some(kept("worktree retirement identity changed"));
+    }
+    if !landed && let Ok(source) = ReleaseSource::read(service, path) {
+        return Some(resume_pending_source_locked(
             service,
             managed,
             session_id,
@@ -1269,11 +1307,11 @@ fn resume_archive_pending_locked(
             receipt,
             &entry,
             &kept,
-        )),
-        _ => Some(resume_pending_moved_locked(
-            service, managed, live, &entry, landed, &kept,
-        )),
+        ));
     }
+    Some(resume_pending_moved_locked(
+        service, managed, live, &entry, landed, owns_path, &kept,
+    ))
 }
 
 /// Finish an interrupted retirement whose source still stands: the receipt's entry is the only destination, and only for a clean, published, unheld tree. Mirrors the tail of `commit_retirement_locked`.
@@ -1426,6 +1464,7 @@ fn resume_pending_moved_locked(
     live: &LiveSessions,
     entry: &Path,
     landed: bool,
+    owns_path: bool,
     kept: &dyn Fn(&str) -> ReleaseReport,
 ) -> ReleaseReport {
     let path = Path::new(&managed.canonical_path);
@@ -1472,13 +1511,18 @@ fn resume_pending_moved_locked(
     if let Err(error) = service.persist_managed(&done) {
         return kept(&format!("interrupted retirement resume failed: {error:#}"));
     }
-    // the interrupted finish never released git's "archive pending" lock, and
-    // prune skips locked registrations, so the record of the moved path would
-    // outlive its tree until someone ran git by hand.
-    let repository = service.repo_root();
-    let _ = git(repository, &["worktree", "unlock", &managed.canonical_path]);
-    let _ = git(repository, &["worktree", "prune"]);
-    crate::worktrees::invalidate_worktree_list_cache(repository);
+    // git unlocks by path, which can already belong to a different checkout.
+    if owns_path
+        && fs::symlink_metadata(path.join(".git"))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        && fs::read_to_string(Path::new(&managed.git_dir).join("locked"))
+            .is_ok_and(|reason| reason.trim() == "archive pending")
+    {
+        let repository = service.repo_root();
+        let _ = git(repository, &["worktree", "unlock", &managed.canonical_path]);
+        let _ = git(repository, &["worktree", "prune"]);
+        crate::worktrees::invalidate_worktree_list_cache(repository);
+    }
     // the entry keeps its archive-window receipt; the sweep drains it next pass.
     ReleaseReport {
         path: managed.canonical_path.clone(),
@@ -1495,11 +1539,24 @@ fn resume_stranded_retirements(
     service: &GitOperations,
     live: &LiveSessions,
     report: &mut SweepReport,
-    stranded: Vec<ManagedWorktree>,
+    only: Option<&Path>,
     apply: bool,
 ) -> Result<()> {
-    for candidate in stranded {
+    // a path can name several interrupted retirements as well as the current checkout.
+    for candidate in service.list_current_managed()? {
         let path = Path::new(&candidate.canonical_path);
+        if candidate.lifecycle != ManagedLifecycle::ArchivePending
+            || only.is_some_and(|target| target != path)
+            || !record_belongs_to_active_state(&candidate)
+            || (!candidate
+                .retirement
+                .as_ref()
+                .is_some_and(|receipt| retirement_entry_landed(Path::new(&receipt.entry_path)))
+                && fs::symlink_metadata(path).is_ok()
+                && open_for_path(path).ok().flatten().is_some())
+        {
+            continue;
+        }
         // a dry run only observes: resuming renames the tree and persists the
         // ledger, so it reports the pending retirement and touches nothing.
         if !apply {
@@ -1511,9 +1568,7 @@ fn resume_stranded_retirements(
         live.prepare_holders(path, Some(&candidate))?;
         let resume_marker = pre_read_resume_marker(&candidate);
         let _lock = service.lock()?;
-        let Some(managed) = service.find_managed_by_path(path)? else {
-            continue;
-        };
+        let managed = service.inspect_worktree(&candidate.managed_worktree_id)?;
         if managed != candidate {
             continue;
         }
@@ -1702,7 +1757,7 @@ fn reconcile_superseded_marker(
     let held = root.join(".held");
     let mut detail = "superseded retirement marker; apply preserves it in .held".to_string();
     if apply {
-        fs::create_dir_all(&held)?;
+        fs::create_dir_all(&held).with_context(|| format!("create {}", held.display()))?;
         anyhow::ensure!(
             plain_directory(&held),
             "retirement evidence hold is not a plain directory"
@@ -1716,7 +1771,7 @@ fn reconcile_superseded_marker(
             std::process::id(),
             now_ms()
         ));
-        fs::create_dir(&bucket)?;
+        fs::create_dir(&bucket).with_context(|| format!("create {}", bucket.display()))?;
         let destination = bucket.join(entry.file_name().unwrap());
         fs::rename(entry, &destination)?;
         fs::File::open(&bucket)?.sync_all()?;
@@ -1881,7 +1936,7 @@ fn empty_trash_at_worktree_roots_with_output(
                 ));
             }
             remaining -= 1;
-            let window = retirement_window(false)?;
+            let window = retirement_window(false, None, None)?;
             phase("deleting retired files at background priority");
             let fence = try_entry_fence(entry)
                 .map_err(std::io::Error::other)?
@@ -1996,16 +2051,14 @@ fn deletion_output(output: std::process::Output) -> std::io::Result<std::process
 const RETIREMENT_WINDOW_WAIT_SECS: u64 = 60;
 const RETIREMENT_WINDOW_POLL_MS: u64 = 250;
 
-fn retirement_window(parallel: bool) -> std::io::Result<crate::windows::BackgroundWindow> {
-    retirement_window_until(parallel, None)
-}
-
-fn retirement_window_until(
+fn retirement_window(
     parallel: bool,
     deadline_secs: Option<u64>,
+    drain_entry: Option<&Path>,
 ) -> std::io::Result<crate::windows::BackgroundWindow> {
     use crate::windows::BackgroundWindow;
 
+    let disk_pressure = drain_entry.is_some_and(below_maintenance_floor);
     let wait_budget = match deadline_secs {
         Some(epoch_secs) => {
             Duration::from_secs(epoch_secs.saturating_sub(now_ms() / 1000).saturating_sub(5))
@@ -2013,8 +2066,12 @@ fn retirement_window_until(
         None => Duration::from_secs(RETIREMENT_WINDOW_WAIT_SECS),
     };
     retirement_window_with(
-        || match BackgroundWindow::try_acquire_child("worktree archive cleanup", parallel)
-            .map_err(std::io::Error::other)?
+        || match BackgroundWindow::try_acquire_child(
+            "worktree archive cleanup",
+            parallel,
+            disk_pressure,
+        )
+        .map_err(std::io::Error::other)?
         {
             crate::windows::BackgroundAcquire::Granted(window) => Ok(Ok(*window)),
             crate::windows::BackgroundAcquire::Denied(reason) => Ok(Err(reason)),
@@ -2068,14 +2125,17 @@ fn retirement_window_with<T>(
 }
 
 fn run_retirement_command(
+    entry: &Path,
     mut command: Command,
     lock: &crate::disk_cache::MaintenanceLock,
     deadline_secs: Option<u64>,
     parallel: bool,
 ) -> std::io::Result<std::process::Output> {
-    let window = retirement_window_until(parallel, deadline_secs)?;
+    let window = retirement_window(parallel, deadline_secs, Some(entry))?;
     if let Some(deadline) = deadline_secs {
         command.env("TM_TRASH_STEP_DEADLINE", deadline.to_string());
+        // wait within this step's deadline instead of failing immediately when another drain holds the lock.
+        command.env("TM_TRASH_DRAIN_WAIT", "1");
     }
     if parallel {
         command.env("TM_PRUNE_DELETE_SLOTS", PARALLEL_DELETE_SLOTS.to_string());
@@ -2123,7 +2183,9 @@ const PARALLEL_DELETE_SLOTS: usize = crate::windows::BACKGROUND_CHILD_CORES;
 /// priority, keeping every ignored entry that may hold evidence, so an archive
 /// costs about the untracked work it exists for. a stamp beside the marker
 /// records the strip; an entry held by a live process waits for a later sweep.
-/// an error row ends this batch only when deletion itself was deferred.
+/// an error row ends this batch only when deletion itself was deferred. a
+/// deferred strip leaves its remaining paths in a plan beside the marker, and
+/// the retry resumes it while no planned file changed since the scan began.
 fn strip_retired_output(
     entry: &Path,
     marker: &TrashMarker,
@@ -2144,6 +2206,43 @@ fn strip_retired_output(
         action,
         detail,
     };
+    let plan = entry.join(ARCHIVE_STRIP_PLAN_FILE);
+    let scope = if dependencies_only {
+        "dependencies"
+    } else {
+        "all"
+    };
+    let changed_at =
+        |file: fs::Metadata| file.ctime().saturating_mul(1_000_000_000) + file.ctime_nsec();
+    let planned = fs::read(&plan).ok().and_then(|bytes| {
+        let mut records = bytes.strip_suffix(b"\0")?.split(|byte| *byte == 0);
+        let scanned_at = (records.next()? == scope.as_bytes()).then(|| {
+            std::str::from_utf8(records.next()?)
+                .ok()?
+                .parse::<i64>()
+                .ok()
+        })??;
+        records
+            .map(|path| {
+                let path = std::str::from_utf8(path).ok()?;
+                // a wholly ignored directory is dropped for its name, never for its bytes.
+                (path.ends_with('/')
+                    || fs::symlink_metadata(tree.join(path))
+                        .map_or(true, |file| changed_at(file) < scanned_at))
+                .then(|| path.to_string())
+            })
+            .collect::<Option<Vec<_>>>()
+    });
+    let resumed = planned.is_some();
+    // the scan is dated by a file on the entry's own volume: a file's change time comes from the filesystem's clock, which trails the system clock.
+    let scanned_at = (!resumed)
+        .then(|| {
+            fs::write(&plan, b"")
+                .and_then(|()| fs::metadata(&plan))
+                .ok()
+        })
+        .flatten()
+        .map(changed_at);
     let regenerable = (|| -> Result<Vec<String>> {
         let service = open_retired_entry_repository(marker, entry)?;
         let repo = service.repo_root();
@@ -2153,12 +2252,26 @@ fn strip_retired_output(
             retired_trash_record(&service, marker, entry)?
         };
         let snapshot = format!("refs/recovery/worktrees/{}", retired.managed_worktree_id);
-        let head = if retired.safety_refs.contains(&snapshot) {
-            snapshot
-        } else {
-            format!("{snapshot}-head")
-        };
-        let ignored = archived_ignored_entries(repo, &tree, &head)?;
+        let head = format!("{snapshot}-head");
+        if let Some(planned) = planned {
+            // planned source stays recoverable only while its pinned head does.
+            let pinned = format!("{head}^{{commit}}");
+            recovery::git_checked(repo, &["rev-parse", "--verify", "--quiet", &pinned], None)?;
+            return Ok(planned);
+        }
+        // the snapshot protects force-added files under ignored directories. only the pinned head can prove source recoverable.
+        let saved = retired.safety_refs.contains(&snapshot);
+        let refresh = (saved && !dependencies_only)
+            .then(|| recovery::TemporaryGitIndex::create("archive-strip"))
+            .transpose()?;
+        let status = archived_status(
+            repo,
+            &tree,
+            if saved { &snapshot } else { &head },
+            None,
+            refresh.as_ref().map(ArchiveScan::Refresh),
+        )?;
+        let (_, ignored) = parse_nontracked(&status);
         // a tree's config resolves through its primary checkout, so these are
         // the globs that sent it to the archive.
         let globs = Config::load_for_cwd(repo)?.worktree.evidence_globs;
@@ -2172,22 +2285,28 @@ fn strip_retired_output(
             })
             .collect::<Vec<_>>();
         if !dependencies_only {
-            let source = restorable_source_paths(
+            let scan = match &refresh {
+                Some(index) => ArchiveScan::Reuse(index.index_path()),
+                None => ArchiveScan::SameHead(status),
+            };
+            disposable.extend(restorable_source_paths(
                 repo,
                 entry,
-                &format!(
-                    "refs/recovery/worktrees/{}-head",
-                    retired.managed_worktree_id
-                ),
+                &head,
                 None,
-            )?;
-            disposable.extend(source);
+                Some(scan),
+            )?);
         }
+        // chunks leave from the end, and ignored output is the space worth freeing first.
+        disposable.reverse();
         Ok(disposable)
     })();
-    let regenerable = match regenerable {
+    let mut regenerable = match regenerable {
         Ok(regenerable) => regenerable,
         Err(error) => {
+            if !resumed {
+                let _ = fs::remove_file(&plan);
+            }
             return Ok(Some(row(
                 ReleaseAction::Kept,
                 format!("archive; ignored output kept: {error:#}"),
@@ -2196,19 +2315,42 @@ fn strip_retired_output(
     };
     // staged under the repository lock from the live index and evidence globs; deletion holds only the maintenance window and drain lock, including during the recovery grace.
     let staged = fs::symlink_metadata(entry.join(RETIRED_OUTPUT_DIR)).is_ok();
-    let commands = staged
-        .then(|| archive_strip_command(entry, &[RETIRED_OUTPUT_DIR.to_string()]))
-        .into_iter()
-        .chain(
-            regenerable
-                .chunks(512)
-                .map(|chunk| archive_strip_command(&tree, chunk)),
-        );
-    for command in commands {
+    let dropped = regenerable.len() + usize::from(staged);
+    if let Some(scanned_at) = scanned_at {
+        let records = [scope, &scanned_at.to_string()]
+            .into_iter()
+            .chain(regenerable.iter().map(String::as_str))
+            .flat_map(|record| record.bytes().chain([0]))
+            .collect::<Vec<u8>>();
+        // a strip that cannot keep its plan scans again on the retry.
+        let _ = crate::paths::atomic_write_private(&plan, &records);
+    }
+    let mut output_pending = staged;
+    while output_pending || !regenerable.is_empty() {
+        // a finished chunk is cut off the end of the plan in place.
+        let rest = regenerable.len().saturating_sub(512);
+        let command = if output_pending {
+            archive_strip_command(entry, &[RETIRED_OUTPUT_DIR.to_string()])
+        } else {
+            archive_strip_command(&tree, &regenerable[rest..])
+        };
         match run(command) {
-            Ok(output) if output.status.success() => {}
+            Ok(output) if output.status.success() => {
+                if !std::mem::take(&mut output_pending) {
+                    let done: usize = regenerable.drain(rest..).map(|path| path.len() + 1).sum();
+                    let _ = fs::OpenOptions::new()
+                        .write(true)
+                        .open(&plan)
+                        .and_then(|file| {
+                            file.set_len(file.metadata()?.len().saturating_sub(done as u64))
+                        });
+                }
+            }
             outcome => {
                 let deferred = outcome.as_ref().is_err_and(is_cleanup_deferral);
+                if !deferred {
+                    let _ = fs::remove_file(&plan);
+                }
                 let reason = match outcome {
                     Ok(output) => format!(
                         "{}: {}",
@@ -2233,13 +2375,11 @@ fn strip_retired_output(
             format!("archive; strip stamp not written: {error}"),
         )));
     }
-    Ok((staged || !regenerable.is_empty()).then(|| {
+    let _ = fs::remove_file(&plan);
+    Ok((dropped > 0).then(|| {
         row(
             ReleaseAction::Pruned,
-            format!(
-                "archive; dropped {} regenerable entries, edits and evidence kept",
-                regenerable.len() + usize::from(staged)
-            ),
+            format!("archive; dropped {dropped} regenerable entries, edits and evidence kept"),
         )
     }))
 }
@@ -2247,7 +2387,10 @@ fn strip_retired_output(
 /// remove tree-relative paths at background priority. rm never follows a
 /// link, so a linked dependency directory loses only its link.
 fn archive_strip_command(tree: &Path, paths: &[String]) -> Command {
-    let mut command = guarded_delete_command(tree);
+    strip_command(guarded_delete_command(tree), tree, paths)
+}
+
+fn strip_command(mut command: Command, tree: &Path, paths: &[String]) -> Command {
     match configured_worktree_delete() {
         Ok(Some(hook)) => {
             command.arg(hook).arg("--entries");
@@ -2394,9 +2537,6 @@ fn drain_retired_entries(
         }
         let young = now_ms().saturating_sub(marker.trashed_at_ms) < expire_ms;
         let trash_young = now_ms().saturating_sub(marker.trashed_at_ms) < trash_expire_ms;
-        // the host-wide holder scan waits until an entry is about to be
-        // deleted; a held or uninspectable entry then reports why below
-        // instead of vanishing from the sweep without a row.
         let retired = (|| -> Result<_> {
             let service = open_retired_entry_repository(&marker, &path)?;
             let observed = retired_trash_record(&service, &marker, &path)?;
@@ -2426,16 +2566,22 @@ fn drain_retired_entries(
             } else {
                 None
             };
+            // inspect holders only for deletion candidates, before taking the repository lock.
+            let disposable = head.is_some();
+            let retained = blocked && !disposable;
+            let held = (!retained).then(|| pins.hold_detail(&path)).flatten();
             // a busy repository defers only this entry to a later sweep; a
             // wait here would hold the root-wide drain lock for every entry.
             let Some(registry_lock) = service.try_lock()? else {
                 bail!("trash repository is busy; a later sweep retries this entry");
             };
-            let record = retired_trash_record(&service, &marker, &path)?;
-            let disposable = head.is_some() && record == observed;
-            Ok((service, registry_lock, record, disposable))
+            anyhow::ensure!(
+                retired_trash_record(&service, &marker, &path)? == observed,
+                "retirement changed during inspection; kept for the next sweep"
+            );
+            Ok((service, registry_lock, observed, disposable, retained, held))
         })();
-        let (service, registry_lock, mut record, disposable) = match retired {
+        let (service, registry_lock, mut record, disposable, retained, held) = match retired {
             Ok(retired) => retired,
             Err(error)
                 if ((error.is::<RepositoryGone>() && !retirement_entry_landed(&path))
@@ -2469,7 +2615,6 @@ fn drain_retired_entries(
                                 &marker.original_path,
                                 &path,
                             ) {
-                                record_salvage_failure(&path, &error);
                                 report.rows.push(ReleaseReport {
                                     path: path.to_string_lossy().into_owned(),
                                     worktree_id: marker.worktree_id,
@@ -2478,6 +2623,9 @@ fn drain_retired_entries(
                                         "trash; receipt missing, kept, source not salvaged to origin: {error:#}"
                                     ),
                                 });
+                                if defer_or_record_salvage_failure(&path, &error) {
+                                    return false;
+                                }
                                 continue;
                             } else {
                                 "receipt missing, source clean or salvaged to origin"
@@ -2548,7 +2696,7 @@ fn drain_retired_entries(
         // an older receipt can have retained a clean interrupted creation unconditionally: prove recoverability from archived bytes and fresh remote refs instead.
         if disposable
             && !dry_run
-            && pins.hold_detail(&path).is_none()
+            && held.is_none()
             && let Some(receipt) = record.retirement.as_mut()
             && receipt.retains_files
         {
@@ -2557,13 +2705,7 @@ fn drain_retired_entries(
                 continue;
             }
         }
-        let receipt_holds = record
-            .retirement
-            .as_ref()
-            .is_none_or(|receipt| receipt.retains_files);
-        if !disposable
-            && ((young && (archive_dir || receipt_holds)) || (!archive_dir && trash_young))
-        {
+        if retained {
             drop(registry_lock);
             if dry_run {
                 continue;
@@ -2592,7 +2734,7 @@ fn drain_retired_entries(
         {
             continue;
         }
-        if let Some(detail) = pins.hold_detail(&path) {
+        if let Some(detail) = held {
             report.rows.push(ReleaseReport {
                 path: path.to_string_lossy().into_owned(),
                 worktree_id: marker.worktree_id,
@@ -2636,13 +2778,15 @@ fn drain_retired_entries(
                 &path,
             )
         {
-            record_salvage_failure(&path, &error);
             report.rows.push(ReleaseReport {
                 path: path.to_string_lossy().into_owned(),
                 worktree_id: marker.worktree_id,
                 action: ReleaseAction::Kept,
                 detail: format!("trash; kept, source not salvaged to origin: {error:#}"),
             });
+            if defer_or_record_salvage_failure(&path, &error) {
+                return false;
+            }
             continue;
         }
         if let Err(error) = fs::remove_file(path.join(ARCHIVE_SALVAGE_FAILED_FILE))
@@ -2858,7 +3002,9 @@ impl MovedWorktree {
             ],
             None,
         )?;
-        let dir = tempfile::tempdir()?;
+        // pack-objects renames its temporary pack from the shared object store.
+        let packs = move_git(&root, &["rev-parse", "--git-path", "objects/pack"], None)?;
+        let dir = tempfile::tempdir_in(root.join(packs))?;
         let prefix = dir.path().join("move");
         let pack_id = move_git_input(
             &root,
@@ -2967,6 +3113,7 @@ pub(crate) fn recreate_moved_worktree(
     project: &Path,
     session_id: &str,
     tree: &MovedWorktree,
+    person: bool,
 ) -> Result<PathBuf> {
     let cwd = moved_worktree_path(project, session_id, tree)?;
     let mut root = cwd.clone();
@@ -2989,6 +3136,11 @@ pub(crate) fn recreate_moved_worktree(
                 .context("target branch has work outside the moved session")?;
             git(project, &["branch", "-f", &tree.branch, base])?;
         }
+        // under the machine's own floor a person's move brings the source only, so it adds little.
+        let tight = person
+            && crate::windows::WorktreeDiskGuard::resolve(&root)?
+                .check()
+                .is_err();
         let service = crate::commands::worktree::open_service(project)?;
         let receipt = service.create_worktree(crate::git_operations::CreateWorktree {
             branch: tree.branch.clone(),
@@ -3005,7 +3157,8 @@ pub(crate) fn recreate_moved_worktree(
             creator_session: Some(session_id.to_string()),
             request_id: format!("move-{session_id}-{}", session::now_ms()),
             existing_branch: existing,
-            no_hydrate: tree.execution.is_some(),
+            no_hydrate: tight || tree.execution.is_some(),
+            person,
             root: root.parent().map(Path::to_path_buf),
             ..Default::default()
         })?;
@@ -3050,18 +3203,19 @@ pub(crate) fn recreate_moved_worktree(
     Ok(cwd)
 }
 
+/// a fresh relaunch whose cwd is gone and was never a managed tree starts in its project checkout; a resume keeps its hook's own fallback.
 pub(crate) fn recover_relaunch_worktree(
     record: &session::SessionRecord,
 ) -> Result<RelaunchWorktree> {
     let context = session::config_resolution_cwd(record);
-    recover_worktree(record, context, RELAUNCH_FINALIZER_WAIT)
+    recover_worktree(record, context, RELAUNCH_FINALIZER_WAIT, true)
 }
 
 pub(crate) fn try_recover_resume_worktree(
     record: &session::SessionRecord,
     context: &Path,
 ) -> Result<RelaunchWorktree> {
-    recover_worktree(record, context, Duration::ZERO)
+    recover_worktree(record, context, Duration::ZERO, false)
 }
 
 pub(crate) fn relaunch_lifecycle(path: &Path, context: &Path) -> Result<Option<ManagedLifecycle>> {
@@ -3081,20 +3235,19 @@ fn recover_worktree(
     record: &session::SessionRecord,
     context: &Path,
     retirement_wait: Duration,
+    unmanaged_to_checkout: bool,
 ) -> Result<RelaunchWorktree> {
-    let note = recreate_relaunch_worktree(record, context, retirement_wait).with_context(|| {
-        format!(
-            "cannot relaunch session {} in {}; its source was kept",
-            record.id, record.cwd
-        )
-    })?;
-    let path = Path::new(&record.cwd);
-    finish_interrupted_relaunch_tree(path, &record.id)?;
-    let _fence = hold_relaunch_worktree(path, context)?;
-    Ok(RelaunchWorktree {
-        cwd: path.to_path_buf(),
-        note,
-    })
+    let recovered =
+        recreate_relaunch_worktree(record, context, retirement_wait, unmanaged_to_checkout)
+            .with_context(|| {
+                format!(
+                    "cannot relaunch session {} in {}; its source was kept",
+                    record.id, record.cwd
+                )
+            })?;
+    finish_interrupted_relaunch_tree(&recovered.cwd, &record.id)?;
+    let _fence = hold_relaunch_worktree(&recovered.cwd, context)?;
+    Ok(recovered)
 }
 
 /// a relaunch cut off while it recreated this session's tree leaves that creation Planned; the next relaunch finishes it instead of refusing every retry.
@@ -3248,16 +3401,42 @@ fn recreate_relaunch_worktree(
     record: &session::SessionRecord,
     context: &Path,
     retirement_wait: Duration,
-) -> Result<Option<String>> {
+    unmanaged_to_checkout: bool,
+) -> Result<RelaunchWorktree> {
     let path = Path::new(&record.cwd);
     if path.is_dir() {
-        return Ok(None);
+        return Ok(RelaunchWorktree {
+            cwd: path.to_path_buf(),
+            note: None,
+        });
     }
-    let Some(service) = open_for_path(context)? else {
-        bail!("no repository found for removed worktree");
+    let service = open_for_path(context)?;
+    let managed = match &service {
+        Some(service) => service.find_managed_by_path(path)?,
+        None => None,
     };
-    let Some(managed) = service.find_managed_by_path(path)? else {
-        bail!("no managed record for removed worktree");
+    let (service, managed) = match (service, managed) {
+        (Some(service), Some(managed)) => (service, managed),
+        (Some(_), None) if !unmanaged_to_checkout => {
+            bail!("no managed record for removed worktree")
+        }
+        (service, _) => {
+            let checkout = match service {
+                Some(service) => service.repo_root().to_path_buf(),
+                None if unmanaged_to_checkout && context != path && context.is_dir() => {
+                    context.to_path_buf()
+                }
+                None => bail!("no repository found for removed worktree"),
+            };
+            return Ok(RelaunchWorktree {
+                note: Some(format!(
+                    "{RECOVERY_NOTE_MARKER} Your previous workspace {} no longer exists and was not a managed worktree, so this session starts in the project checkout at {}. Its uncommitted work was unreachable.",
+                    path.display(),
+                    checkout.display()
+                )),
+                cwd: checkout,
+            });
+        }
     };
     // a retirement that persisted its `ArchivePending` receipt but never recorded the finish would strand a relaunch for the whole window (the source is already aside); finalize it first, as the sweep does.
     let managed = if managed.lifecycle == ManagedLifecycle::ArchivePending {
@@ -3324,9 +3503,42 @@ fn recreate_relaunch_worktree(
         .file_name()
         .and_then(|name| name.to_str())
         .context("worktree path has no name")?;
-    let root = path.parent().context("worktree path has no root")?;
+    // a root that is gone (a detached volume, a moved policy root) cannot take the tree back, so it
+    // moves to the current managed root under the same name.
+    let root = path
+        .parent()
+        .context("worktree path has no root")?
+        .to_path_buf();
+    let root = if root.is_dir() {
+        root
+    } else {
+        managed_worktree_root()?
+    };
+    let target = root.join(name);
+    let relocated = target != path;
+    if relocated && fs::symlink_metadata(&target).is_ok() {
+        // a relocation cut off after creating its tree resumes there.
+        finish_interrupted_relaunch_tree(&target, &record.id)?;
+        if !service.find_managed_by_path(&target)?.is_some_and(|tree| {
+            tree.lifecycle == ManagedLifecycle::Active
+                && tree.creator_session.as_deref() == Some(record.id.as_str())
+        }) {
+            bail!(
+                "{} is unreachable and {} is already taken",
+                path.display(),
+                target.display()
+            );
+        }
+        return Ok(RelaunchWorktree {
+            note: Some(relocated_note(path, &target, &managed.branch)),
+            cwd: target,
+        });
+    }
     // git can retain a registration after external deletion: remove only this absent tree's registration; a lock or live branch holder refuses recovery. a prune after the directory went missing leaves the ledger Active with no registration and no index, so nothing staged needs preserving and only the release is skipped.
-    if managed.lifecycle == ManagedLifecycle::Active || Path::new(&managed.git_dir).exists() {
+    // a relocation leaves an unreachable tree's registration, lock and index for its volume's return.
+    if !relocated
+        && (managed.lifecycle == ManagedLifecycle::Active || Path::new(&managed.git_dir).exists())
+    {
         let _lock = service.lock()?;
         if service
             .inspect_worktree(&managed.managed_worktree_id)
@@ -3382,7 +3594,8 @@ fn recreate_relaunch_worktree(
         creator_session: Some(record.id.clone()),
         request_id: session::mint_launch_token(),
         detach: !on_branch,
-        root: Some(root.to_path_buf()),
+        force: relocated,
+        root: Some(root),
         ..Default::default()
     })?;
     if !matches!(
@@ -3404,20 +3617,20 @@ fn recreate_relaunch_worktree(
             .as_deref()
             .context("recovery has no worktree id")?,
     )?;
-    if Path::new(&recovered.canonical_path) != path {
+    if Path::new(&recovered.canonical_path) != target {
         bail!(
-            "original worktree path changed during recovery; preserved recovered source at {}",
+            "worktree path changed during recovery; preserved recovered source at {}",
             recovered.canonical_path
         );
     }
     // a recreate on the same branch or the archive's pinned head continues the same committed lineage, so retained scratch (probes, captures) comes back with the tree. strictly additive: nothing present is overwritten and anything unproven stays note-only. runs before the setup kick so the install reconciles the restored tree.
     let restored = if on_branch || branch_lost_head {
-        restore_relaunch_working_files(&managed, path)
+        restore_relaunch_working_files(&managed, &target)
     } else {
         0
     };
     // unlike `tm git worktree add`, no caller follows this path, so without an explicit kick the recreated tree's pending install sits dormant and resumed sessions find node_modules missing. restart it detached; a failed kick never fails the resume.
-    let setup_note = restart_setup_for_recovered_tree(&service, path, &recovered);
+    let setup_note = restart_setup_for_recovered_tree(&service, &target, &recovered);
     let archive_note = match (archived_files, restored) {
         (Some(entry), count) if count > 0 => format!(
             " Recovered {count} working files from {entry}/tree; anything else you need is still there."
@@ -3427,12 +3640,26 @@ fn recreate_relaunch_worktree(
         ),
         (None, _) => String::new(),
     };
-    Ok(Some(format!(
-        "{} Recreated your removed managed worktree at {} from {}. Your session and native conversation continue.{archive_note}{setup_note}",
-        RECOVERY_NOTE_MARKER,
-        path.display(),
-        source
-    )))
+    let note = if relocated {
+        relocated_note(path, &target, source)
+    } else {
+        format!(
+            "{RECOVERY_NOTE_MARKER} Recreated your removed managed worktree at {} from {source}. Your session and native conversation continue.",
+            path.display(),
+        )
+    };
+    Ok(RelaunchWorktree {
+        note: Some(format!("{note}{archive_note}{setup_note}")),
+        cwd: target,
+    })
+}
+
+fn relocated_note(old: &Path, new: &Path, source: &str) -> String {
+    format!(
+        "{RECOVERY_NOTE_MARKER} Your managed worktree {} is unreachable, so this session continues in a fresh managed worktree at {} from {source}. Uncommitted work in the old tree was unreachable and is not carried over.",
+        old.display(),
+        new.display(),
+    )
 }
 
 /// Opening line of the relaunch recovery note. A native resume drops its first prompt, so the note also stages as pending context; this marker recognizes it (and clears stale copies) without touching idle-start deferred prompts.
@@ -3726,6 +3953,13 @@ pub(crate) fn release_own_attachment_as(
     Ok(managed)
 }
 
+fn attachment_record(service: &GitOperations, path: &Path) -> Result<Option<ManagedWorktree>> {
+    // an archived checkout can leave its path to a new, unmanaged worktree.
+    Ok(service.find_managed_by_path(path)?.filter(|record| {
+        record.lifecycle == ManagedLifecycle::Active || !service.receipt_retired_at(record, path)
+    }))
+}
+
 pub fn attach_session(path: &Path, session_id: &str) -> Result<()> {
     if inside_primary_checkout(path) {
         return Ok(());
@@ -3736,11 +3970,12 @@ pub fn attach_session(path: &Path, session_id: &str) -> Result<()> {
     // the ledger is written atomically, so an unlocked read answers whether
     // this path is managed. a primary checkout never is, and a launch there
     // must not wait on a repository lock another operation holds.
-    if service.find_managed_by_path(path)?.is_none() {
+    if attachment_record(&service, path)?.is_none() {
         return Ok(());
     }
+    let _attachments = service.lock_attachments(path)?;
     let _lock = service.lock()?;
-    let Some(mut managed) = service.find_managed_by_path(path)? else {
+    let Some(mut managed) = attachment_record(&service, path)? else {
         return Ok(());
     };
     if managed.lifecycle != ManagedLifecycle::Active {
@@ -3764,7 +3999,7 @@ pub fn attach_launch(path: &Path, session_id: &str, caller: Option<&str>) -> Res
     if let Some(caller) = caller.filter(|id| crate::session_id::is_canonical(id))
         && !inside_primary_checkout(path)
         && let Some(service) = open_for_path(path)?
-        && service.find_managed_by_path(path)?.is_some()
+        && attachment_record(&service, path)?.is_some()
     {
         let local = crate::machine::this_machine_id();
         let owner = if session::load_record(caller).ok().is_some_and(|record| {
@@ -4012,10 +4247,12 @@ impl SuccessorCustody {
         }
         if !unadopted.is_empty() {
             if let Some((predecessor, request_id)) = staged {
-                bail!(
+                // settling adopts every tree first, so one left over joined since: settle again.
+                return Err(CustodyChanged(format!(
                     "successor `{successor}` is staged pending custody settlement; finish it with `tm session respawn {predecessor} --settle-request {request_id}` on source machine {} instead of adopting from the staged successor (nothing was stopped; the staged successor holds input until its link commits)",
                     crate::machine::this_machine_id().unwrap_or_default(),
-                );
+                ))
+                .into());
             }
             bail!(
                 "successor `{successor}` has no verified custody of {}: run `tm git worktree adopt <path>` --machine {} from that successor for each before stopping the original holder (nothing was stopped)",
@@ -4057,90 +4294,9 @@ impl std::fmt::Display for CustodyChanged {
 
 impl std::error::Error for CustodyChanged {}
 
-/// Trees whose exit release would snapshot ownerless work: dirty or unpublished commits with no other live holder and no open task naming the tree. `tm finish` refuses on these instead of producing another orphan snapshot. Local evidence first (git status, local refs, live session rows, ledger, lock files) so a loaded host or unreachable remote never strands a finisher; only a clean tree that still reads unpublished gets one bounded remote read via the shared publication check, which fails closed. Unknown holder evidence keeps the tree, like the releaser.
-pub(crate) fn finish_custody_blockers(record: &session::SessionRecord) -> Result<Vec<String>> {
-    let trees = successor_custody_inventory(std::slice::from_ref(record), false)?;
-    if trees.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mounts = crate::windows::configured_local_policy()?.storage_mounts;
-    let live = LiveSessions::load()?;
-    let mut blockers = Vec::new();
-    for tree in &trees {
-        // a retirement that moved the root aside left its receipt and nothing on disk to lose; git failing in a missing directory reads as dirty. only a tree proven gone counts; a stalled or unmounted volume keeps it.
-        if tree_directory(&tree.path, &mounts) == TreeDirectory::Gone {
-            continue;
-        }
-        let dirty = finish_worktree_is_dirty(&tree.path);
-        let mut unpublished = locally_unpublished(&tree.path);
-        if unpublished && !dirty && drift::unpublished_local_commits(&tree.path) == Some(0) {
-            unpublished = false;
-        }
-        if !dirty && !unpublished {
-            continue;
-        }
-        if tree.managed.as_ref().is_some_and(|managed| {
-            scheduled_exit_owner(managed).is_some_and(|owner| owner == record.id)
-        }) || finish_tree_kept(&live, tree, &record.id)?
-        {
-            continue;
-        }
-        let mut states = Vec::new();
-        if dirty {
-            states.push("uncommitted changes");
-        }
-        if unpublished {
-            states.push("unpublished commits");
-        }
-        blockers.push(format!("{} ({})", tree.path.display(), states.join(", ")));
-    }
-    blockers.sort();
-    Ok(blockers)
-}
-
-/// Whether anything besides the finisher keeps `tree`: another live session in it, a live or unanswerable holder, a human lock, or an open task naming it. The finisher's own shell or child cannot take custody on exit; the process scan is left to exit release since it would always see the finisher's harness.
-fn finish_tree_kept(live: &LiveSessions, tree: &CustodyTree, caller: &str) -> Result<bool> {
-    if live
-        .owners_of(&tree.path)
-        .iter()
-        .any(|id| !is_caller(id, Some(caller)))
-    {
-        return Ok(true);
-    }
-    if task_keeps_tree(
-        tree.managed.as_ref().and_then(|m| m.task_id.as_deref()),
-        &tree.path,
-    ) {
-        return Ok(true);
-    }
-    if human_lock(&tree.path)? {
-        return Ok(true);
-    }
-    let mut holders = Vec::new();
-    if let Some(managed) = tree.managed.as_ref() {
-        holders.extend(managed.attached_sessions.iter().cloned());
-        holders.extend(managed.creator_session.iter().cloned());
-    }
-    if let Some(holder) = lock_reason(&tree.path)?
-        .as_deref()
-        .and_then(|reason| reason.strip_prefix(LOCK_REASON_PREFIX).map(str::to_owned))
-    {
-        holders.push(holder);
-    }
-    for holder in holders {
-        if is_caller_or_child(&holder, caller) {
-            continue;
-        }
-        match live.holder_state(&holder)? {
-            HolderState::Live | HolderState::WaitingForPeer => return Ok(true),
-            HolderState::Dead => {}
-        }
-    }
-    Ok(false)
-}
-
 pub(crate) struct WorktreeHolders {
     pub(crate) in_use: bool,
+    pub(crate) holder: Option<String>,
     // keep adoption serialized with the adapter's cleanup, not just its census.
     _lock: Option<RepoLock>,
 }
@@ -4159,6 +4315,7 @@ pub(crate) fn registered_holders(path: &Path, except: Option<&str>) -> Result<Wo
         }
         return Ok(WorktreeHolders {
             in_use: false,
+            holder: None,
             _lock: None,
         });
     }
@@ -4169,7 +4326,8 @@ pub(crate) fn registered_holders(path: &Path, except: Option<&str>) -> Result<Wo
     )?;
     let mut holders = WorktreeHolders {
         in_use: false,
-        _lock: Some(service.lock()?),
+        holder: None,
+        _lock: Some(service.lock_attachments(path)?),
     };
     let Some(managed) = service.find_managed_by_path(path)? else {
         return Ok(holders);
@@ -4187,6 +4345,7 @@ pub(crate) fn registered_holders(path: &Path, except: Option<&str>) -> Result<Wo
         }
         if live.holder_state(holder)? != HolderState::Dead {
             holders.in_use = true;
+            holders.holder = Some(id.to_owned());
             break;
         }
     }
@@ -4217,84 +4376,6 @@ pub(crate) fn held_worktree_paths(record: &session::SessionRecord) -> Result<Vec
         }
     }
     Ok(paths)
-}
-
-fn finish_gate_git(path: &Path, args: &[&str]) -> Option<String> {
-    crate::git::git_output(path, args)
-        .ok()
-        .filter(|output| output.status.success())
-        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
-}
-
-// every commit in HEAD but not in `base` already has its patch there:
-// `git cherry` marks those `-`, so no `+` line means nothing unlanded.
-// an unknown base or no merge base proves nothing and stays unpublished.
-fn patch_landed(path: &Path, base: &str) -> bool {
-    crate::drift::cherry_landed(path, base, "HEAD")
-}
-
-// the remote default branch behind a local-only read: each remote's
-// advertised default first, then the `origin/main` land writes to.
-fn remote_default_base(path: &Path) -> Option<String> {
-    let git = |args: &[&str]| finish_gate_git(path, args);
-    for remote in git(&["remote"])
-        .unwrap_or_default()
-        .lines()
-        .map(str::trim)
-        .filter(|name| !name.is_empty())
-        .map(str::to_string)
-        .collect::<Vec<_>>()
-    {
-        if let Some(head) = git(&["symbolic-ref", &format!("refs/remotes/{remote}/HEAD")])
-            && !head.is_empty()
-        {
-            return Some(head);
-        }
-    }
-    git(&["rev-parse", "--verify", "refs/remotes/origin/main"])
-        .map(|_| "refs/remotes/origin/main".to_string())
-}
-
-/// Local-only publication proof for the finish gate: ahead of the known upstream, or (no upstream) HEAD contained in no remote-tracking ref. Never touches the network: a stale ref errs toward unpublished. No remotes or an unborn HEAD is not unpublished. `tm run land` cherry-picks under a new sha, so a landed worker reads ahead with its old sha contained nowhere: patch-ids (`git cherry` with no `+`) prove that case published in both branches.
-fn locally_unpublished(path: &Path) -> bool {
-    let git = |args: &[&str]| finish_gate_git(path, args);
-    let Ok(head) = crate::git::git_output(path, &["rev-parse", "--verify", "HEAD"]) else {
-        return true;
-    };
-    if !head.status.success() {
-        return false;
-    }
-    let head = String::from_utf8_lossy(&head.stdout);
-    let head = head.trim();
-    let Some(remotes) = git(&["remote"]) else {
-        return true;
-    };
-    if remotes.is_empty() {
-        return false;
-    }
-    // a local upstream (`git checkout -b` off main records one) says nothing
-    // about the remote, so only a remote-tracking upstream proves anything.
-    if let Some(upstream) = git(&["rev-parse", "--symbolic-full-name", "@{upstream}"])
-        && upstream.starts_with("refs/remotes/")
-    {
-        let ahead = git(&["rev-list", "--count", &format!("{upstream}..HEAD")])
-            .and_then(|count| count.parse::<u64>().ok())
-            .is_none_or(|count| count > 0);
-        if !ahead {
-            return false;
-        }
-        return !patch_landed(path, &upstream);
-    }
-    // pushed without a tracking ref still counts as published.
-    if git(&["for-each-ref", "--format=%(objectname)", "refs/remotes"])
-        .is_some_and(|tips| tips.lines().any(|tip| tip == head))
-    {
-        return false;
-    }
-    if git(&["branch", "-r", "--contains", "HEAD"]).is_some_and(|branches| !branches.is_empty()) {
-        return false;
-    }
-    remote_default_base(path).is_none_or(|base| !patch_landed(path, &base))
 }
 
 /// Adopt every custody tree of `targets` for `successor`, so a fresh respawn
@@ -4509,18 +4590,12 @@ fn successor_custody_inventory(
                 continue;
             }
             if directory == TreeDirectory::Unknown {
-                // a creator-only tree has no work to read here; a holder's tree
-                // may sit on a volume that returns with unpublished work, so a
-                // handoff refuses before it launches rather than at adoption.
-                if !explicit_holder {
+                // a creator-only tree has no work to read here. a holder's tree
+                // may sit on a volume that returns with unpublished work: a
+                // finish keeps it, and a handoff, which cannot adopt it, leaves
+                // its registration and lock for the sweep to read on return.
+                if !explicit_holder || strict {
                     continue;
-                }
-                if strict {
-                    bail!(
-                        "cannot prove worktree {} is gone (its directory is unreachable, not deleted); \
-                         nothing was launched or stopped",
-                        path.display()
-                    );
                 }
             }
             // creator-only custody protects work at stake, just as release_hold
@@ -4947,7 +5022,7 @@ fn release_missing_source(
 ) -> Result<Option<ReleaseReport>> {
     let (service, found_record, _entry) = found;
     if explicit {
-        authorize_explicit_release(&service, session_id, cwd)?;
+        authorize_explicit_release(&service, session_id, cwd, &found_record)?;
     }
     let live = LiveSessions::load()?;
     live.prepare_holders(cwd, Some(&found_record))?;
@@ -4975,14 +5050,10 @@ fn release_missing_source(
             .attached_sessions
             .retain(|id| !is_caller(id, Some(session_id)));
         service.persist_managed(&initial)?;
+    } else {
+        authorize_explicit_release(&service, session_id, cwd, &initial)?;
     }
-    // a grant revoked while this waited for the lock refuses here.
-    if explicit {
-        authorize_explicit_release(&service, session_id, cwd)?;
-    }
-    let Some(managed) = service.find_managed_by_path(cwd)? else {
-        return Ok(None);
-    };
+    let managed = initial;
     let reason = if explicit {
         "explicit remove"
     } else {
@@ -5042,7 +5113,10 @@ fn release_on_exit(
             .find_managed_by_path(cwd)?
             .context("path is not a managed worktree")?;
         if managed.lifecycle != ManagedLifecycle::Active
-            || service.existing_worktree_source(cwd)? != managed
+            || service
+                .selected_source_plan(cwd, managed.clone())?
+                .active_source()?
+                != managed
         {
             bail!("remote removal requires a current active managed worktree");
         }
@@ -5170,19 +5244,15 @@ fn release_on_exit(
             "worktree changed while checking release evidence",
         )));
     }
-    // a grant revoked while this waited for the lock refuses here.
+    // identity_unchanged selected this exact record again under the lock.
+    // grants can change independently while the release waits.
+    let managed = initial;
     if let Some(verify) = remote_verify {
-        let managed = service
-            .find_managed_by_path(cwd)?
-            .context("managed worktree disappeared")?;
         let actor = verify(&managed)?;
         enforce_explicit_release(&actor, &managed)?;
     } else if explicit {
-        authorize_explicit_release(&service, session_id, cwd)?;
+        authorize_explicit_release(&service, session_id, cwd, &managed)?;
     }
-    let Some(managed) = service.find_managed_by_path(cwd)? else {
-        return Ok(None);
-    };
     // an explicit refusal leaves the owner's durable claim intact; implicit
     // exit detached its claim above, and the hold never counts the caller.
     let report = release_unattached_observed(
@@ -5229,7 +5299,6 @@ fn release_terminal_planned(
     live.prepare_holders(cwd, Some(managed))?;
     let observation = ReleaseObservation::read(service, cwd)?;
     let _lock = service.lock()?;
-    authorize_explicit_release(service, session_id, cwd)?;
     if observation.source.managed.as_ref() != Some(managed)
         || !observation.unchanged(service, cwd)?
     {
@@ -5239,6 +5308,7 @@ fn release_terminal_planned(
             "planned worktree changed during release",
         ));
     }
+    authorize_explicit_release(service, session_id, cwd, managed)?;
     // a planned receipt can outlive creation while its branch advances. only
     // release needs to accept that progress: adoption still verifies the exact
     // creation base before publishing an interrupted checkout as active.
@@ -5357,7 +5427,6 @@ fn release_failed_creation(
     live.prepare_holders(cwd, Some(managed))?;
     let observation = ReleaseObservation::read(service, cwd)?;
     let _lock = service.lock()?;
-    authorize_explicit_release(service, session_id, cwd)?;
     let current = service.inspect_worktree(&managed.managed_worktree_id)?;
     if current != *managed
         || service.inspect_operation(&managed.creation_operation)? != receipt
@@ -5370,10 +5439,11 @@ fn release_failed_creation(
             "worktree changed while checking release evidence",
         ));
     }
+    authorize_explicit_release(service, session_id, cwd, managed)?;
     let output = Command::new("git")
         .arg("-C")
         .arg(cwd)
-        .args(["status", "--porcelain=v1", "-z", "--untracked-files=all"])
+        .args(["status", "--porcelain=v1", "-z", "--untracked-files=normal"])
         .output()
         .context("failed creation status")?;
     let authored = !output.status.success()
@@ -5506,48 +5576,41 @@ fn reconcile_for_explicit_remove_as(
     Ok(plan.recorded)
 }
 
-fn authorize_explicit_release(service: &GitOperations, session_id: &str, cwd: &Path) -> Result<()> {
-    let actor = crate::authorization::local_actor_for_cwd(now_ms(), cwd)?;
-    authorize_explicit_release_as(service, &actor, session_id, cwd)
-}
-
-fn authorize_explicit_release_as(
+fn authorize_explicit_release(
     service: &GitOperations,
-    actor: &crate::authorization::Actor,
     session_id: &str,
     cwd: &Path,
+    recorded: &ManagedWorktree,
 ) -> Result<()> {
+    let actor = crate::authorization::local_actor_for_cwd(now_ms(), cwd)?;
     if actor.kind != crate::authorization::ActorKind::AgentSession
         || actor.id != session_id
         || !crate::session_id::is_canonical(&actor.id)
-        || service.find_managed_by_path(cwd)?.is_none()
     {
         return Ok(());
     }
-    let managed = match service.existing_worktree_source(cwd) {
+    let source = service
+        .selected_source_plan(cwd, recorded.clone())
+        .and_then(|plan| plan.active_source());
+    let managed = match source {
         Ok(managed) => managed,
-        Err(first) => {
-            // interrupted creation and retirement keep their stored authority.
-            // the lifecycle path must prove the transition before mutation.
-            match service.find_managed_by_path(cwd)? {
-                Some(record)
-                    if matches!(
-                        record.lifecycle,
-                        ManagedLifecycle::ArchivePending
-                            | ManagedLifecycle::Planned
-                            | ManagedLifecycle::NeedsRecovery
-                    ) =>
-                {
-                    record
-                }
-                _ => return Err(first),
-            }
+        // interrupted creation and retirement keep their stored authority.
+        Err(_)
+            if matches!(
+                recorded.lifecycle,
+                ManagedLifecycle::ArchivePending
+                    | ManagedLifecycle::Planned
+                    | ManagedLifecycle::NeedsRecovery
+            ) =>
+        {
+            recorded.clone()
         }
+        Err(error) => return Err(error),
     };
     if actor.machine_id.as_deref() != Some(managed.machine_id.as_str()) {
         return Ok(());
     }
-    enforce_explicit_release(actor, &managed)
+    enforce_explicit_release(&actor, &managed)
 }
 
 fn enforce_explicit_release(
@@ -5615,11 +5678,17 @@ fn release_hold_with_idle(
     {
         return Ok(Hold::Held("session exit grace".into()));
     }
-    if human_lock(path)? {
+    let task_held =
+        !idle_expired && task_keeps_tree(managed.and_then(|m| m.task_id.as_deref()), path);
+    let lock = lock_reason(path)?;
+    if lock
+        .as_deref()
+        .is_some_and(|reason| !reason.starts_with(LOCK_REASON_PREFIX))
+    {
         // the canonical retirement writer marks its intermediate state with the literal `archive pending` lock before persisting the receipt, so an interrupted retirement carries that mark instead of an owner lock. only a ledger `ArchivePending` record resumes through this hold (it re-validates its receipt before and re-checks its lock after); any other non-tm lock still holds.
         let own_pending_mark = managed
             .is_some_and(|m| m.lifecycle == ManagedLifecycle::ArchivePending)
-            && lock_reason(path)?.as_deref() == Some("archive pending");
+            && lock.as_deref() == Some("archive pending");
         if !own_pending_mark {
             return Ok(Hold::Held("human git worktree lock".into()));
         }
@@ -5627,12 +5696,12 @@ fn release_hold_with_idle(
     if idle_expired {
         return Ok(pins.hold_detail(path).map_or(Hold::Free, Hold::Held));
     }
-    if task_keeps_tree(managed.and_then(|m| m.task_id.as_deref()), path) {
+    if task_held {
         return Ok(Hold::Held("open task still owns this tree".into()));
     }
     let now = now_ms();
-    let lock_holder = lock_reason(path)?
-        .and_then(|reason| reason.strip_prefix(LOCK_REASON_PREFIX).map(str::to_owned));
+    let lock_holder =
+        lock.and_then(|reason| reason.strip_prefix(LOCK_REASON_PREFIX).map(str::to_owned));
     let holders = lock_holder
         .iter()
         .map(|holder| (holder, "locked by"))
@@ -5681,7 +5750,7 @@ fn release_hold_with_idle(
 /// End the process shapes a tree's own lifecycle leaves behind, so an orphan of its own making never blocks its removal: an ssh control master (`ssh: <path> [mux]`) a fetch or push left behind once its parent exited (ppid 1), matched by shape since git-lfs's socket and git's default `ControlPath` both end in `[mux]`; and an xcodebuildmcp daemon (`.../xcodebuildmcp/.../build/daemon.js`, always ppid 1), which idles ten minutes after its last call and counts when its cwd is the tree or inside it. A process of a finished session that outlived it (ppid 1, `TM_SESSION` proving that session owns it, its record no longer live) and holds the tree is that session's leftover too; a live session's processes are never touched. Attribution is `ps -eo pid,ppid,args` first, matching cwd second, as any other reap on this machine. Returns whether it attempted to end anything, so the caller re-checks the hold.
 fn reap_safe_holders(path: &Path, pins: &ProcessPins) -> bool {
     let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut ps_cmd = Command::new("ps");
+    let mut ps_cmd = tm_machine::program::command("ps");
     ps_cmd.args(["-eo", "pid=,ppid=,args="]).current_dir("/");
     let Ok(ps) = ps_cmd.output() else {
         return false;
@@ -5771,7 +5840,9 @@ fn finished_session_orphans(tree: &Path, pins: &ProcessPins, ps_text: &str) -> V
         let Some(start_ms) = crate::session_resources::process_start_ms(pid) else {
             continue;
         };
-        let Some(session) = crate::process_env::process_claimed_session(pid) else {
+        let Some(session) = crate::process_env::process_claimed_session(pid)
+            .map(|named| crate::succession::process_heir(&named))
+        else {
             continue;
         };
         if !crate::session_id::is_canonical(&session) {
@@ -5798,7 +5869,7 @@ fn stop_own_setup(managed: &ManagedWorktree) -> bool {
     if managed.pending_setup.is_none() {
         return false;
     }
-    let mut ps_cmd = Command::new("ps");
+    let mut ps_cmd = tm_machine::program::command("ps");
     ps_cmd
         .args(["-eo", "pid=,args="])
         .current_dir("/")
@@ -5876,19 +5947,6 @@ fn same_session(holder: &str, caller: Option<&str>) -> bool {
         holder.split('@').next() == caller.split('@').next() && is_caller(holder, Some(caller))
     })
 }
-
-fn is_caller_or_child(holder: &str, caller: &str) -> bool {
-    if is_caller(holder, Some(caller)) {
-        return true;
-    }
-    if holder.contains('@') {
-        return false;
-    }
-    session::load_record(holder)
-        .ok()
-        .is_some_and(|record| record.parent_id.as_deref() == Some(caller))
-}
-
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
 struct PendingExitRelease {
     path: String,
@@ -6203,17 +6261,6 @@ fn prune_retired_entry_with_deadline(
         .context("retirement entry is being drained elsewhere; entry preserved")?;
     let marker = trash_marker(entry).context("retirement marker changed; entry preserved")?;
     let pins = ProcessPins::load();
-    if let Ok(service) = open_retired_entry_repository(&marker, entry)
-        && let Some(row) = reconcile_superseded_marker(&service, &marker, entry, &pins, apply)?
-    {
-        if apply {
-            forget_gone_entry_fence(entry);
-        }
-        return Ok(SweepReport {
-            rows: vec![row],
-            ..SweepReport::default()
-        });
-    }
     // a deleted repository leaves nothing to observe; the drain below decides
     // that case from the expiry window alone, and a record missing from a live
     // repository also on that repository's proof of the source. an unreadable
@@ -6245,10 +6292,23 @@ fn prune_retired_entry_with_deadline(
                 }
                 Some((service, record))
             }
-            Err(error) if is_not_found_error(&error) || compact => {
-                return Ok(kept_unconfirmed(&error));
+            Err(error) => {
+                if let Some(row) =
+                    reconcile_superseded_marker(&service, &marker, entry, &pins, apply)?
+                {
+                    if apply {
+                        forget_gone_entry_fence(entry);
+                    }
+                    return Ok(SweepReport {
+                        rows: vec![row],
+                        ..SweepReport::default()
+                    });
+                }
+                if is_not_found_error(&error) || compact {
+                    return Ok(kept_unconfirmed(&error));
+                }
+                return Err(error);
             }
-            Err(error) => return Err(error),
         },
         Err(error) if error.is::<RepositoryGone>() => None,
         Err(error) if error.is::<RegistryRecordMissing>() => {
@@ -6307,7 +6367,7 @@ fn prune_retired_entry_with_deadline(
                 &pins,
                 &mut capacity,
                 &mut |command| {
-                    run_retirement_command(command, &lock, delete_deadline_secs, parallel)
+                    run_retirement_command(entry, command, &lock, delete_deadline_secs, parallel)
                 },
                 !archive,
             );
@@ -6346,7 +6406,7 @@ fn prune_retired_entry_with_deadline(
                     "maintenance batch complete; entry preserved",
                 ));
             }
-            run_retirement_command(command, &lock, delete_deadline_secs, parallel)
+            run_retirement_command(entry, command, &lock, delete_deadline_secs, parallel)
         },
         &pins,
         bin,
@@ -6420,6 +6480,8 @@ fn broken_owned_worktrees(snapshot: &drift::DriftSnapshot, live: &LiveSessions) 
     broken_owned
 }
 
+const SNAPSHOTTED_IDLE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+
 fn sweep_with_snapshot_scoped(
     snapshot: &drift::DriftSnapshot,
     apply: bool,
@@ -6482,6 +6544,9 @@ fn sweep_with_snapshot_scoped(
                         _ => {}
                     }
                 }
+                if maintenance {
+                    resume_stranded_retirements(&service, &live, &mut report, None, apply)?;
+                }
                 let ledger = service.managed_by_canonical_path()?;
                 for root in extra_retirement_roots_from_records(
                     ledger
@@ -6492,35 +6557,7 @@ fn sweep_with_snapshot_scoped(
                         extra_roots.push(root);
                     }
                 }
-                // a post-rename source has no row: the scan only sees live
-                // checkouts, and its row cannot open a repository. finalize
-                // stranded pending retirements once per opened repository,
-                // under the same resume and fences as any release.
-                let stranded: Vec<ManagedWorktree> = ledger
-                    .values()
-                    .filter(|managed| {
-                        if !maintenance
-                            || managed.lifecycle != ManagedLifecycle::ArchivePending
-                            || !record_belongs_to_active_state(managed)
-                        {
-                            return false;
-                        }
-                        let path = Path::new(&managed.canonical_path);
-                        fs::symlink_metadata(path).is_err()
-                            || open_for_path(path).ok().flatten().is_none()
-                            || service.receipt_retired_at(managed, path)
-                    })
-                    .cloned()
-                    .collect();
-                let may_resume = apply && !stranded.is_empty();
-                resume_stranded_retirements(&service, &live, &mut report, stranded, apply)?;
-                // a resume may persist a new receipt; do not retain its
-                // pre-mutation index for the row scan.
-                entry.insert(if may_resume {
-                    service.managed_by_canonical_path()?
-                } else {
-                    ledger
-                })
+                entry.insert(ledger)
             }
         };
         if is_primary(row) {
@@ -6757,7 +6794,26 @@ fn sweep_with_snapshot_scoped(
             true
         } else if unmanaged_strict {
             // never on a lock claim, never on unpublished work: only a clean tree idle past the long grace whose commits the remote is asked for again here. the scan reports zero unpublished commits for a checkout with no remotes, which reads as published, but that door counts all of its history as unpublished, so trusting the row would remove local-only commits on a timer. a stale lock from a dead session still pins the tree; `prune --all` releases it. the clean grace, not the dirty one: a clean published tree holds nothing to lose, and hand-made proof trees (7 GB each) filled the host waiting out a day.
-            lock_holder.is_none() && clean && idle.as_millis() > u128::from(clean_idle)
+            // an explicit remove that found edits left a snapshot and the tree; a week untouched ends that wait. refs are named by folder alone, so the snapshot must match this tree.
+            lock_holder.is_none()
+                && published
+                && if clean {
+                    idle.as_millis() > u128::from(clean_idle)
+                } else {
+                    idle > SNAPSHOTTED_IDLE
+                        && git(
+                            path,
+                            &[
+                                // a matching diff rewrites the index, which reads as a fresh write.
+                                "-c",
+                                "diff.autoRefreshIndex=false",
+                                "diff",
+                                "--quiet",
+                                &format!("refs/recovery/{}", unmanaged_snapshot_name(path)),
+                            ],
+                        )
+                        .is_ok()
+                }
         } else if clean {
             managed
                 .as_ref()
@@ -6798,7 +6854,13 @@ fn sweep_with_snapshot_scoped(
             ));
             continue;
         }
-        if unmanaged_strict && observation.unpublished {
+        if unmanaged_strict
+            && (observation.unpublished
+                || (observation.dirty()
+                    && observation.source.last_write_ms(path).is_none_or(|at| {
+                        u128::from(now_ms.saturating_sub(at)) <= SNAPSHOTTED_IDLE.as_millis()
+                    })))
+        {
             continue;
         }
         let creation = if let Some(managed) = managed.as_ref().filter(|m| interrupted_creation(m)) {
@@ -6920,7 +6982,7 @@ fn sweep_with_snapshot_scoped(
             report.rows.push(ReleaseReport {
                 path: row.path.clone(),
                 worktree_id: managed.as_ref().map(|m| m.managed_worktree_id.clone()),
-                action: if clean {
+                action: if clean || unmanaged_strict {
                     ReleaseAction::Removed
                 } else {
                     ReleaseAction::Preserved
@@ -7514,7 +7576,7 @@ fn release_unmanaged_locked(
     let unpublished = observation.unpublished;
     let mut preserved_refs = Vec::new();
     if dirty || unpublished || force_preserve {
-        let name = format!("worktrees/unmanaged-{}", unmanaged_slug(path));
+        let name = unmanaged_snapshot_name(path);
         let refname = format!("refs/recovery/{name}");
         let snapshot_ref = match recovery::preserve_tracked_worktree(
             &display,
@@ -7635,6 +7697,10 @@ fn release_unmanaged_locked(
 
 /// Directory names are user input; refnames are not. Keep what git allows and
 /// flatten the rest, so the snapshot ref always writes.
+fn unmanaged_snapshot_name(path: &Path) -> String {
+    format!("worktrees/unmanaged-{}", unmanaged_slug(path))
+}
+
 fn unmanaged_slug(path: &Path) -> String {
     let name = path
         .file_name()
@@ -7773,17 +7839,22 @@ impl ProcessPins {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         #[cfg(target_os = "macos")]
-        let program = Path::new("/usr/sbin/lsof");
-        #[cfg(not(target_os = "macos"))]
-        let program = Path::new("lsof");
-        phase("inspecting process files and cwd (5s deadline)");
-        // a loaded host can stall the host-wide scan past the first deadline. a timeout says nothing about holders, so rerun it once with a longer deadline; any other failure still holds the tree.
-        let mut snapshot = match Self::scan_with(program, Duration::from_secs(5)) {
-            Err(error) if error.contains("timed out") => {
-                phase("process inspection timed out; retrying (30s deadline)");
-                Self::scan_with(program, Duration::from_secs(30))?
+        let mut snapshot = {
+            let program = Path::new("/usr/sbin/lsof");
+            phase("inspecting process files and cwd (5s deadline)");
+            // a loaded host can stall the host-wide scan past the first deadline. a timeout says nothing about holders, so rerun it once with a longer deadline; any other failure still holds the tree.
+            match Self::scan_with(program, Duration::from_secs(5)) {
+                Err(error) if error.contains("timed out") => {
+                    phase("process inspection timed out; retrying (30s deadline)");
+                    Self::scan_with(program, Duration::from_secs(30))?
+                }
+                result => result?,
             }
-            result => result?,
+        };
+        #[cfg(not(target_os = "macos"))]
+        let mut snapshot = {
+            phase("inspecting /proc files, cwd and maps");
+            scan_proc_pins(Instant::now() + Duration::from_secs(30))?
         };
         if !snapshot.pins.iter().any(|pin| pin.command == "git") {
             return Ok(snapshot);
@@ -7802,50 +7873,41 @@ impl ProcessPins {
         Ok(snapshot)
     }
 
+    #[cfg(target_os = "macos")]
     fn scan_with(program: &Path, budget: Duration) -> std::result::Result<ProcessSnapshot, String> {
         Self::scan_with_runner(program, budget, Self::scan_files)
     }
 
+    #[cfg(target_os = "macos")]
     fn scan_with_runner(
         program: &Path,
         budget: Duration,
         runner: impl Fn(&Path, &[&str], Instant) -> std::result::Result<ProcessSnapshot, String> + Sync,
     ) -> std::result::Result<ProcessSnapshot, String> {
-        #[cfg(target_os = "macos")]
-        {
-            // -X bypasses vm traversal and cwd inspection; the other scan
-            // selects only cwd, thread cwd and mappings. run the disjoint
-            // inspections together under the same deadline, rather than one
-            // unrestricted walk through all host process resources.
-            let deadline = Instant::now() + budget;
-            let (files, special) = std::thread::scope(|scope| {
-                let files = scope.spawn(|| runner(program, &["-X"], deadline));
-                let special = runner(program, &["-d", "cwd,twd,txt"], deadline);
-                (files.join(), special)
-            });
-            let mut snapshot =
-                files.map_err(|_| "file holder inspection panicked".to_string())??;
-            let special = special?;
-            snapshot.pins.extend(special.pins);
-            snapshot
-                .inaccessible_mounts
-                .extend(special.inaccessible_mounts);
-            let mut seen = std::collections::HashSet::new();
-            snapshot
-                .pins
-                .retain(|pin| seen.insert((pin.pid.clone(), pin.path.clone())));
-            Ok(snapshot)
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            // on linux -X skips tcp/udp inspection but retains cwd and mappings. lsof lists every renamed thread as its own process with every mapping, which made the walk outlast both deadlines on a loaded builder. -K i reports each process once; threads that unshared their cwd or fd table are read from /proc below, in under 1s.
-            let deadline = Instant::now() + budget;
-            let mut snapshot = runner(program, &["-X", "-K", "i"], deadline)?;
-            snapshot.pins.extend(thread_only_pins(deadline)?);
-            Ok(snapshot)
-        }
+        // -X bypasses vm traversal and cwd inspection; the other scan
+        // selects only cwd, thread cwd and mappings. run the disjoint
+        // inspections together under the same deadline, rather than one
+        // unrestricted walk through all host process resources.
+        let deadline = Instant::now() + budget;
+        let (files, special) = std::thread::scope(|scope| {
+            let files = scope.spawn(|| runner(program, &["-X"], deadline));
+            let special = runner(program, &["-d", "cwd,twd,txt"], deadline);
+            (files.join(), special)
+        });
+        let mut snapshot = files.map_err(|_| "file holder inspection panicked".to_string())??;
+        let special = special?;
+        snapshot.pins.extend(special.pins);
+        snapshot
+            .inaccessible_mounts
+            .extend(special.inaccessible_mounts);
+        let mut seen = std::collections::HashSet::new();
+        snapshot
+            .pins
+            .retain(|pin| seen.insert((pin.pid.clone(), pin.path.clone())));
+        Ok(snapshot)
     }
 
+    #[cfg(target_os = "macos")]
     fn scan_files(
         program: &Path,
         selection: &[&str],
@@ -7869,6 +7931,7 @@ impl ProcessPins {
         )
     }
 
+    #[cfg(any(target_os = "macos", test))]
     fn inspect_output(
         output: std::io::Result<std::process::Output>,
     ) -> std::result::Result<ProcessSnapshot, String> {
@@ -7878,7 +7941,15 @@ impl ProcessPins {
         // and unsuccessful scans still hold every tree.
         let mut inaccessible_mounts = Vec::new();
         let known_warnings = stderr.lines().all(|line| {
-            if line.trim() == "Output information may be incomplete." {
+            let detail = line.trim();
+            // a dead mount also gets the device number lsof took from the mount table.
+            let assumed_device = detail
+                .strip_prefix("assuming \"dev=")
+                .and_then(|rest| rest.strip_suffix("\" from mount table"))
+                .is_some_and(|dev| {
+                    !dev.is_empty() && dev.bytes().all(|byte| byte.is_ascii_hexdigit())
+                });
+            if assumed_device || detail == "Output information may be incomplete." {
                 return !inaccessible_mounts.is_empty();
             }
             let Some((filesystem, mount)) = line
@@ -8097,29 +8168,30 @@ fn without_own_git_readers(
         .collect()
 }
 
-/// paths a non-leader thread holds that its process does not. threads
-/// normally share one cwd and fd table, but unshare(CLONE_FS) and
-/// unshare(CLONE_FILES) give a thread its own, and `lsof -K i` reads only the
-/// leader's. unreadable entries (exited tasks, other users' processes) are
-/// skipped, as lsof reports them without a path.
+/// read cwd, executable, descriptors and file mappings straight from `/proc`:
+/// `lsof` stats every descriptor and fuse/overlay mount on loaded linux builders
+/// and stalls past the pass timeout.
 #[cfg(not(target_os = "macos"))]
-fn thread_only_pins(deadline: Instant) -> std::result::Result<Vec<ProcessPin>, String> {
-    fn links(dir: &Path) -> std::collections::HashMap<String, PathBuf> {
-        let mut found = std::collections::HashMap::new();
-        for name in ["cwd", "root"] {
+fn scan_proc_pins(deadline: Instant) -> std::result::Result<ProcessSnapshot, String> {
+    fn collect_links(dir: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        for name in ["cwd", "root", "exe"] {
             if let Ok(target) = fs::read_link(dir.join(name)) {
-                found.insert(name.to_owned(), target);
+                found.push(target);
             }
         }
         for fd in fs::read_dir(dir.join("fd")).into_iter().flatten().flatten() {
             if let Ok(target) = fs::read_link(fd.path()) {
-                found.insert(format!("fd/{}", fd.file_name().to_string_lossy()), target);
+                found.push(target);
             }
         }
         found
     }
     let own = std::process::id().to_string();
-    let mut out = Vec::new();
+    let mut seen: std::collections::HashSet<(String, PathBuf)> = std::collections::HashSet::new();
+    let mut canonical: std::collections::HashMap<PathBuf, PathBuf> =
+        std::collections::HashMap::new();
+    let mut pins = Vec::new();
     let processes =
         fs::read_dir("/proc").map_err(|error| format!("could not read /proc: {error}"))?;
     for process in processes.flatten() {
@@ -8130,41 +8202,57 @@ fn thread_only_pins(deadline: Instant) -> std::result::Result<Vec<ProcessPin>, S
         if Instant::now() > deadline {
             return Err("process inspection timed out".to_string());
         }
-        let Ok(tasks) = fs::read_dir(process.path().join("task")) else {
-            continue;
-        };
-        let held = links(&process.path());
-        let command = fs::read_to_string(process.path().join("comm"))
+        let proc_dir = process.path();
+        let command = fs::read_to_string(proc_dir.join("comm"))
             .unwrap_or_default()
             .trim_end()
             .to_owned();
         if command == "watchman" || command == "mutagen" {
             continue;
         }
-        for task in tasks
+        let mut raw_paths = collect_links(&proc_dir);
+        if let Ok(maps) = fs::read_to_string(proc_dir.join("maps")) {
+            for line in maps.lines() {
+                if let Some(index) = line.find('/') {
+                    let mapped = &line[index..];
+                    let mapped = mapped.strip_suffix(" (deleted)").unwrap_or(mapped);
+                    raw_paths.push(PathBuf::from(mapped));
+                }
+            }
+        }
+        for task in fs::read_dir(proc_dir.join("task"))
+            .into_iter()
+            .flatten()
             .flatten()
             .filter(|task| task.file_name() != pid.as_str())
         {
-            for (name, path) in links(&task.path()) {
-                if held.get(&name) == Some(&path)
-                    || !path.starts_with("/")
-                    || path.starts_with("/dev/")
-                {
-                    continue;
-                }
-                out.push(ProcessPin {
+            raw_paths.extend(collect_links(&task.path()));
+        }
+        for raw in raw_paths {
+            if !raw.starts_with("/") || raw.starts_with("/dev/") {
+                continue;
+            }
+            let path = canonical
+                .entry(raw)
+                .or_insert_with_key(|raw| fs::canonicalize(raw).unwrap_or_else(|_| raw.clone()))
+                .clone();
+            if seen.insert((pid.clone(), path.clone())) {
+                pins.push(ProcessPin {
                     pid: pid.clone(),
                     command: command.clone(),
-                    path: fs::canonicalize(&path).unwrap_or(path),
+                    path,
                 });
             }
         }
     }
-    Ok(out)
+    Ok(ProcessSnapshot {
+        pins,
+        inaccessible_mounts: Vec::new(),
+    })
 }
 
 fn process_parents() -> std::result::Result<std::collections::HashMap<u32, u32>, String> {
-    let mut cmd = Command::new("ps");
+    let mut cmd = tm_machine::program::command("ps");
     cmd.args(["-eo", "pid=,ppid="])
         .current_dir("/")
         .stdout(Stdio::piped())
@@ -8215,6 +8303,7 @@ fn pins_descend_from(
 /// canonicalized once, so repeated fds do not multiply filesystem work.
 /// every `n` line counts, whatever its `f` type: cwd, twd (per-thread cwd),
 /// txt (mapped executable) and open files all pin the tree.
+#[cfg(any(target_os = "macos", test))]
 fn parse_lsof_paths(text: &str) -> Vec<ProcessPin> {
     let own = std::process::id().to_string();
     let mut pid = "";
@@ -8729,16 +8818,29 @@ impl ReleaseSource {
     }
 
     fn read(service: &GitOperations, path: &Path) -> Result<Self> {
+        Self::read_with_head(service, path, |_| ()).map(|(source, ())| source)
+    }
+
+    fn read_with_head<T>(
+        service: &GitOperations,
+        path: &Path,
+        on_head: impl FnOnce(&[u8]) -> T,
+    ) -> Result<(Self, T)> {
         let read_git = |args: &[&str]| Self::read_git(path, args);
-        Ok(Self {
-            managed: service.find_managed_by_path(path)?,
-            lock: lock_reason(path)?,
-            head: read_git(&["rev-parse", "HEAD"])?,
+        let managed = service.find_managed_by_path(path)?;
+        let lock = lock_reason(path)?;
+        let head = read_git(&["rev-parse", "HEAD"])?;
+        let evidence = on_head(&head);
+        let source = Self {
+            managed,
+            lock,
+            head,
             status: Self::read_status(path)?,
             git_dir: read_git(&["rev-parse", "--path-format=absolute", "--git-dir"])?,
             common_dir: read_git(&["rev-parse", "--path-format=absolute", "--git-common-dir"])?,
             head_ref: read_git(&["rev-parse", "--symbolic-full-name", "HEAD"])?,
-        })
+        };
+        Ok((source, evidence))
     }
 
     fn read_status(path: &Path) -> Result<Vec<u8>> {
@@ -8800,17 +8902,7 @@ impl ReleaseSource {
     }
 
     fn unchanged(&self, service: &GitOperations, path: &Path) -> Result<bool> {
-        if !is_linked_worktree_root(path) {
-            return Ok(false);
-        }
-        let current = Self::read(service, path)?;
-        Ok(self.managed == current.managed
-            && self.lock == current.lock
-            && self.head == current.head
-            && self.status == current.status
-            && self.git_dir == current.git_dir
-            && self.common_dir == current.common_dir
-            && self.head_ref == current.head_ref)
+        Ok(is_linked_worktree_root(path) && *self == Self::read(service, path)?)
     }
 }
 
@@ -8830,22 +8922,33 @@ impl ReleaseObservation {
         remotes: &drift::RemoteRefs,
     ) -> Result<Self> {
         phase("checking release evidence");
-        let source = ReleaseSource::read(service, path)?;
-        Ok(Self {
-            unpublished: remotes
-                .unpublished_ref_commits(path, "HEAD")
-                .is_none_or(|count| count > 0),
-            source,
+        // probe the captured commit while status walks the tree, before taking the release lock.
+        std::thread::scope(|scope| {
+            let (source, proof) = ReleaseSource::read_with_head(service, path, |head| {
+                let head = head.to_vec();
+                scope.spawn(move || Self::unpublished(&head, path, remotes))
+            })?;
+            let unpublished = proof.join().unwrap_or(true);
+            Ok(Self {
+                source,
+                unpublished,
+            })
         })
     }
 
     fn from_source(source: ReleaseSource, path: &Path, remotes: &drift::RemoteRefs) -> Self {
+        let unpublished = Self::unpublished(&source.head, path, remotes);
         Self {
-            unpublished: remotes
-                .unpublished_ref_commits(path, "HEAD")
-                .is_none_or(|count| count > 0),
             source,
+            unpublished,
         }
+    }
+
+    fn unpublished(head: &[u8], path: &Path, remotes: &drift::RemoteRefs) -> bool {
+        std::str::from_utf8(head.trim_ascii_end())
+            .ok()
+            .and_then(|head| remotes.unpublished_ref_commits(path, head))
+            .is_none_or(|count| count > 0)
     }
 
     fn unchanged(&self, service: &GitOperations, path: &Path) -> Result<bool> {
@@ -9323,47 +9426,6 @@ fn worktree_is_dirty(path: &Path) -> bool {
         .unwrap_or(true)
 }
 
-pub(crate) fn finish_worktree_is_dirty(path: &Path) -> bool {
-    let output = crate::git::git_output(
-        path,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-    );
-    let Ok(output) = output else { return true };
-    if !output.status.success() {
-        return true;
-    }
-    let mut unstaged_modified = Vec::new();
-    for row in output.stdout.split(|byte| *byte == 0) {
-        if row.is_empty() {
-            continue;
-        }
-        if let Some(relative) = row.strip_prefix(b"?? ") {
-            let Ok(name) = std::str::from_utf8(relative) else {
-                return true;
-            };
-            if !crate::activity::is_generated_agy_plugin_file(&path.join(name), relative) {
-                return true;
-            }
-            continue;
-        }
-        if let Some(relative) = row.strip_prefix(b" M ")
-            && let Ok(name) = std::str::from_utf8(relative)
-        {
-            unstaged_modified.push(name);
-            continue;
-        }
-        return true;
-    }
-    if unstaged_modified.is_empty() {
-        return false;
-    }
-    // --no-optional-locks leaves stat/smudge mismatches unrefreshed in the index;
-    // verify actual content against HEAD so unchanged regenerations read clean.
-    let mut args = vec!["diff", "--quiet", "HEAD", "--"];
-    args.extend(unstaged_modified);
-    !crate::git::git_output(path, &args).is_ok_and(|output| output.status.success())
-}
-
 /// Genuinely untracked work only: gitignored build and dependency output
 /// (node_modules, dist, target, ...) is reproducible and does not justify the
 /// archive window below. A tree whose only non-clean
@@ -9416,14 +9478,6 @@ fn nontracked_entries(path: &Path) -> Result<(bool, Vec<String>)> {
     Ok(parse_nontracked(&output.stdout))
 }
 
-/// the ignored entries of an archived tree. the sweep may already have pruned
-/// its admin directory, so this reads it as a work tree of the repository's
-/// common dir and pinned retirement head. an empty index would misclassify
-/// force-added tracked files under ignored directories as disposable output.
-fn archived_ignored_entries(repository: &Path, tree: &Path, head: &str) -> Result<Vec<String>> {
-    Ok(parse_nontracked(&archived_status(repository, tree, head, None)?).1)
-}
-
 const LFS_POINTER_MAX_BYTES: u64 = 1024;
 
 /// whether a materialized file is exactly the LFS object its committed pointer names.
@@ -9454,9 +9508,10 @@ fn restorable_source_paths(
     entry: &Path,
     head: &str,
     deadline: Option<Instant>,
+    scan: Option<ArchiveScan<'_>>,
 ) -> Result<Vec<String>> {
     let tree = entry.join("tree");
-    let status = archived_status(repository, &tree, head, deadline)?;
+    let status = archived_status(repository, &tree, head, deadline, scan)?;
     let compacted = compacted_source_paths(&tree)?;
     let (source, _) =
         archived_unchanged_source(repository, &tree, head, &status, &compacted, deadline)?;
@@ -9578,14 +9633,30 @@ fn archived_unchanged_source(
             paths.push(path);
         }
     }
-    for batch in candidates.chunks(128) {
-        let mut command = Command::new("git");
+    if !candidates.is_empty() {
+        // git reads C-quoted names, one per line. keep arbitrary unix filenames in a single bounded hash pass.
+        let mut input = std::io::BufWriter::new(tempfile::tempfile()?);
+        for (path, _) in &candidates {
+            let absolute = tree.join(path);
+            let bytes = absolute.as_os_str().as_encoded_bytes();
+            if bytes.starts_with(b"\"") || bytes.contains(&b'\n') || bytes.contains(&b'\r') {
+                input.write_all(b"\"")?;
+                for byte in bytes {
+                    write!(input, "\\{byte:03o}")?;
+                }
+                input.write_all(b"\"")?;
+            } else {
+                input.write_all(bytes)?;
+            }
+            input.write_all(b"\n")?;
+        }
+        input.rewind()?;
+        let mut command = tm_machine::git::command("git");
         command
             .arg("-C")
             .arg(repository)
-            .args(["hash-object", "--no-filters", "--"])
-            .args(batch.iter().map(|(path, _)| tree.join(path)))
-            .stdin(Stdio::null())
+            .args(["hash-object", "--no-filters", "--stdin-paths"])
+            .stdin(input.into_inner()?)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let output = match deadline {
@@ -9609,12 +9680,12 @@ fn archived_unchanged_source(
             .split(|byte| *byte == b'\n')
             .filter(|hash| !hash.is_empty())
             .collect();
-        if hashes.len() != batch.len() {
+        if hashes.len() != candidates.len() {
             bail!("raw archive hash returned an incomplete batch");
         }
-        for ((path, oid), hash) in batch.iter().zip(hashes) {
+        for ((path, oid), hash) in candidates.into_iter().zip(hashes) {
             if hash == oid.as_bytes() {
-                paths.push(path.clone());
+                paths.push(path);
             }
         }
     }
@@ -9622,22 +9693,50 @@ fn archived_unchanged_source(
     Ok((paths, complete))
 }
 
+enum ArchiveScan<'a> {
+    SameHead(Vec<u8>),
+    Refresh(&'a recovery::TemporaryGitIndex),
+    Reuse(PathBuf),
+}
+
 fn archived_status(
     repository: &Path,
     tree: &Path,
     head: &str,
     deadline: Option<Instant>,
+    scan: Option<ArchiveScan<'_>>,
 ) -> Result<Vec<u8>> {
-    // a full-tree status is minutes of one core; a quiet measurement must not share the host with it.
     if crate::windows::quiet_active() {
         bail!("archived tree scan deferred for a quiet window");
     }
+    // reuse stat data only from an ordinary index. skipped or assume-unchanged files need a fresh scan.
+    let fresh;
+    let (index, refresh) = match scan {
+        Some(ArchiveScan::SameHead(status)) => return Ok(status),
+        Some(ArchiveScan::Refresh(index)) => (index.index_path(), true),
+        Some(ArchiveScan::Reuse(path))
+            if recovery::git_checked(repository, &["ls-files", "-v", "-z"], Some(&path))?
+                .stdout
+                .split(|b| *b == 0)
+                .all(|row| row.is_empty() || row.starts_with(b"H ")) =>
+        {
+            (path, false)
+        }
+        _ => {
+            fresh = recovery::TemporaryGitIndex::create("archive-strip")?;
+            (fresh.index_path(), false)
+        }
+    };
     let common = git_common_dir(repository).context("archive repository is unavailable")?;
-    let index = crate::recovery::TemporaryGitIndex::create("archive-strip")?;
-    crate::recovery::git_checked(repository, &["read-tree", head], Some(&index.index_path()))?;
+    recovery::git_checked(
+        repository,
+        &["read-tree", "--reset", "-i", head],
+        Some(&index),
+    )?;
     let mut command = Command::new("git");
     command
-        .arg("--no-optional-locks")
+        // keep refreshed stats only in the private index that will be reset to the other ref.
+        .env("GIT_OPTIONAL_LOCKS", if refresh { "1" } else { "0" })
         .arg("--git-dir")
         .arg(&common)
         .arg("--work-tree")
@@ -9651,7 +9750,7 @@ fn archived_status(
             "--ignore-submodules=none",
             "--no-renames",
         ])
-        .env("GIT_INDEX_FILE", index.index_path())
+        .env("GIT_INDEX_FILE", &index)
         .current_dir(tree)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -9728,7 +9827,7 @@ fn retired_source_head_if_clean(
         None,
     )?;
     let head = String::from_utf8(head.stdout)?.trim().to_string();
-    let status = archived_status(service.repo_root(), &tree, &head, None)?;
+    let status = archived_status(service.repo_root(), &tree, &head, None, None)?;
     let compacted = compacted_source_paths(&tree)?;
     if status
         .split(|byte| *byte == 0)
@@ -9772,20 +9871,22 @@ fn is_pushed_salvage_receipt(receipt: &str) -> bool {
 }
 
 /// the failure marker must not recreate an entry another deleter already removed.
-fn record_salvage_failure(entry: &Path, error: &anyhow::Error) {
+fn defer_or_record_salvage_failure(entry: &Path, error: &anyhow::Error) -> bool {
     if error
         .downcast_ref::<std::io::Error>()
         .is_some_and(is_cleanup_deferral)
-        || !entry.is_dir()
     {
-        return;
+        return true;
     }
-    if let Err(write_error) = crate::paths::atomic_write_private(
-        &entry.join(ARCHIVE_SALVAGE_FAILED_FILE),
-        format!("{error:#}").as_bytes(),
-    ) {
+    if entry.is_dir()
+        && let Err(write_error) = crate::paths::atomic_write_private(
+            &entry.join(ARCHIVE_SALVAGE_FAILED_FILE),
+            format!("{error:#}").as_bytes(),
+        )
+    {
         tracing::warn!(entry = %entry.display(), %write_error, "could not record salvage failure");
     }
+    false
 }
 
 /// push the retired tree's uncommitted tracked and untracked source to a
@@ -9806,7 +9907,7 @@ fn salvage_retired_source(
     if !plain_directory(&tree) {
         return Ok(());
     }
-    let window = retirement_window(true)?;
+    let window = retirement_window(true, None, None)?;
     let repository = service.repo_root();
     let base = crate::recovery::git_checked(
         repository,
@@ -9971,7 +10072,7 @@ fn inside_primary_checkout(path: &Path) -> bool {
     }
 }
 
-fn is_primary_path(path: &Path) -> bool {
+pub(crate) fn is_primary_path(path: &Path) -> bool {
     git_common_dir(path)
         .and_then(|common| primary_checkout(&common))
         .is_some_and(|primary| paths_equal(&primary, path))
@@ -9991,21 +10092,7 @@ fn is_linked_worktree_root(path: &Path) -> bool {
 }
 
 pub(crate) fn git_common_dir(path: &Path) -> Option<PathBuf> {
-    let output = Command::new("git")
-        .args(["-C"])
-        .arg(path)
-        .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let dir = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    if dir.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(dir))
-    }
+    crate::git::common_dir(path).ok()
 }
 
 pub(crate) fn primary_checkout(common_dir: &Path) -> Option<PathBuf> {
@@ -10083,6 +10170,46 @@ fn now_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dead_mount_warnings_hold_only_trees_on_that_mount() {
+        use std::os::unix::process::ExitStatusExt;
+        let scan = |code: i32, stderr: &str| {
+            ProcessPins::inspect_output(Ok(std::process::Output {
+                status: std::process::ExitStatus::from_raw(code << 8),
+                stdout: b"p7\ncbun\nfcwd\nn/fixture/busy\n".to_vec(),
+                stderr: stderr.as_bytes().to_vec(),
+            }))
+        };
+        let assumed = "      assuming \"dev=1000014\" from mount table\n";
+        let warning = format!(
+            "lsof: WARNING: can't stat() hfs file system /fixture/dead-vol\n      \
+             Output information may be incomplete.\n{assumed}"
+        );
+        let snapshot = scan(0, &warning).unwrap();
+        assert!(
+            snapshot
+                .paths_for(Path::new("/fixture/dead-vol/tree"))
+                .is_err()
+        );
+        assert_eq!(
+            snapshot
+                .paths_for(Path::new("/fixture/busy"))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            snapshot
+                .paths_for(Path::new("/fixture/clean"))
+                .unwrap()
+                .is_empty()
+        );
+
+        assert!(scan(1, &warning).is_err());
+        assert!(scan(0, assumed).is_err());
+        assert!(scan(0, &format!("{warning}lsof: WARNING: something new\n")).is_err());
+    }
 
     fn git_ok(dir: &Path, args: &[&str]) {
         let status = Command::new("git")
@@ -10405,6 +10532,18 @@ mod tests {
             !landed_path.exists(),
             "work pushed to main is published, whatever the local branch is called"
         );
+        git_ok(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                &landed.managed.canonical_path,
+                "HEAD",
+            ],
+        );
+        attach_session(&landed_path, "next-worker").expect("launch in reused path");
+        assert!(lock_reason(&landed_path).unwrap().is_none());
     }
 
     #[test]
@@ -10916,7 +11055,8 @@ mod tests {
             managed.managed_worktree_id
         );
         assert!(
-            restorable_source_paths(&repo, &moved.dest, &head_ref, Some(Instant::now())).is_err(),
+            restorable_source_paths(&repo, &moved.dest, &head_ref, Some(Instant::now()), None)
+                .is_err(),
             "expired compaction deadline must bound restorable_source_paths"
         );
         drop(moved);
@@ -10979,7 +11119,7 @@ mod tests {
                 .as_os_str()
         );
         assert!(!planned.exists());
-        let moved = recreate_moved_worktree(&target, "session-moving", &transfer).unwrap();
+        let moved = recreate_moved_worktree(&target, "session-moving", &transfer, false).unwrap();
         assert_eq!(moved, planned);
         assert_eq!(
             fs::read_to_string(moved.join("work.txt")).unwrap(),
@@ -10998,7 +11138,7 @@ mod tests {
             execution
         );
         assert_eq!(
-            recreate_moved_worktree(&target, "session-moving", &transfer).unwrap(),
+            recreate_moved_worktree(&target, "session-moving", &transfer, false).unwrap(),
             moved
         );
     }
@@ -11200,9 +11340,15 @@ mod tests {
 
         let holders = registered_holders(&path, Some(&finisher.id)).unwrap();
         assert!(holders.in_use);
-        assert!(service.try_lock().unwrap().is_none());
+        let attachment = service.attachment_lock_path(&path).unwrap();
+        let can_join = || {
+            crate::disk_cache::MaintenanceLock::try_acquire(&attachment)
+                .unwrap()
+                .is_some()
+        };
+        assert!(service.try_lock().unwrap().is_some() && !can_join());
         drop(holders);
-        assert!(service.try_lock().unwrap().is_some());
+        assert!(can_join());
 
         drop(finisher_guard);
         finisher.state = crate::state::State::Exited;
@@ -11293,6 +11439,8 @@ mod tests {
         let locked = tree("locked");
         let recent = tree("recent");
         let cwd_live = tree("cwd-live");
+        let snapshotted = tree("snapshotted");
+        let snapshotted_recent = tree("snapshotted-recent");
         for branch in [
             "br-old-clean",
             "br-hours-clean",
@@ -11300,10 +11448,33 @@ mod tests {
             "br-locked",
             "br-recent",
             "br-cwd-live",
+            "br-snapshotted",
+            "br-snapshotted-recent",
         ] {
             git_ok(&repo, &["merge", "-q", "--ff-only", branch]);
         }
         git_ok(&repo, &["push", "-q", "origin", "HEAD:refs/heads/main"]);
+
+        // an explicit remove snapshots edits and leaves the tree. only one then sits for over a week.
+        for path in [&snapshotted, &snapshotted_recent] {
+            fs::write(path.join("README.md"), "edit\n").unwrap();
+            let kept = release_unmanaged(path, "closer", false).unwrap();
+            assert_eq!(kept.action, ReleaseAction::Preserved, "{kept:?}");
+        }
+        let week_old = std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60);
+        let git_dir = PathBuf::from(git_stdout(&snapshotted, &["rev-parse", "--git-dir"]).trim());
+        for path in [
+            snapshotted.join("README.md"),
+            snapshotted.clone(),
+            git_dir.join("HEAD"),
+            git_dir.join("logs/HEAD"),
+            git_dir.join("index"),
+        ] {
+            fs::File::open(&path)
+                .unwrap()
+                .set_modified(week_old)
+                .unwrap();
+        }
 
         // a live lock holder elsewhere and a live session standing in its tree.
         let elsewhere = root.path().join("elsewhere");
@@ -11334,6 +11505,7 @@ mod tests {
 
         let old_ms = now_ms().saturating_sub(26 * 60 * 60 * 1000);
         let hours_ms = now_ms().saturating_sub(2 * 60 * 60 * 1000);
+        let week_ms = now_ms().saturating_sub(8 * 24 * 60 * 60 * 1000);
         let row = |path: &Path, dirty_total: usize, unpub_count: u32, owner_at: u64| {
             drift::WorktreeDrift {
                 unpublished_local_commits: Some(unpub_count),
@@ -11357,6 +11529,8 @@ mod tests {
                 row(&locked, 0, 0, old_ms),
                 row(&recent, 0, 0, now),
                 row(&cwd_live, 0, 0, old_ms),
+                row(&snapshotted, 1, 0, week_ms),
+                row(&snapshotted_recent, 1, 0, week_ms),
                 row(&managed_live, 0, 0, old_ms),
             ],
             now,
@@ -11400,6 +11574,14 @@ mod tests {
             "a clean published tree past the clean grace is gone: {report:?}"
         );
         assert!(
+            !snapshotted.exists(),
+            "a snapshotted tree untouched for a week is gone: {report:?}"
+        );
+        assert!(
+            !ref_missing(&repo, "refs/recovery/worktrees/unmanaged-snapshotted"),
+            "its snapshot ref stays"
+        );
+        assert!(
             ref_missing(&repo, "refs/recovery/worktrees/unmanaged-old-clean"),
             "a clean tree writes no snapshot ref: {report:?}"
         );
@@ -11413,6 +11595,10 @@ mod tests {
             (&locked, "a lock keeps the tree"),
             (&recent, "a recent touch keeps the tree"),
             (&cwd_live, "a live cwd keeps the tree"),
+            (
+                &snapshotted_recent,
+                "a write within the week keeps a snapshotted tree",
+            ),
             (
                 &managed_live,
                 "a live creator and lock keep an idle managed tree",
@@ -11871,69 +12057,11 @@ mod tests {
             &["switch", "-q", "-c", "tm/work", "--track", "origin/main"],
         );
         commit("work");
-        assert!(locally_unpublished(&work));
         assert!(drift::unpublished_local_commits(&work) != Some(0));
         git_ok(&work, &["push", "-q", "-u", "origin", "tm/work"]);
-        assert!(
-            locally_unpublished(&work),
-            "the narrow refspec stores no tracking ref"
-        );
         assert!(drift::unpublished_local_commits(&work) == Some(0));
         commit("more");
         assert!(drift::unpublished_local_commits(&work) != Some(0));
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn finishing_worker_respects_live_parent_worktree_custody() {
-        let _home = crate::machine::TempStateHome::new();
-        let root = tempfile::tempdir().unwrap();
-        let repo = seeded_repo(root.path());
-        let created = crate::commands::worktree::ensure(
-            &repo,
-            "parent-custody",
-            None,
-            Some("HEAD"),
-            false,
-            false,
-        )
-        .unwrap();
-        let path = PathBuf::from(&created.managed.canonical_path);
-        let (parent, _parent_guard, _) = live_session("s-parent-custody", repo.clone());
-        let (mut child, _child_guard, _) = live_session("s-child-custody", path.clone());
-        child.parent_id = Some(parent.id.clone());
-        crate::session::write_record_at(&crate::paths::record_path(&child.id).unwrap(), &child)
-            .unwrap();
-        let (mut helper, _helper_guard, _) = live_session("s-helper-custody", repo.clone());
-        helper.parent_id = Some(child.id.clone());
-        crate::session::write_record_at(&crate::paths::record_path(&helper.id).unwrap(), &helper)
-            .unwrap();
-        let live = LiveSessions::load().unwrap();
-        let mut managed = created.managed;
-        managed.creator_session = Some(parent.id.clone());
-        managed.attached_sessions = vec![parent.id.clone(), child.id.clone()];
-        let mut tree = CustodyTree {
-            repository: repo,
-            path: path.clone(),
-            managed: Some(managed),
-            lock: None,
-        };
-        assert!(finish_tree_kept(&live, &tree, &child.id).unwrap());
-        assert!(matches!(
-            release_hold(
-                &path,
-                tree.managed.as_ref(),
-                &live,
-                &ProcessPins::load(),
-                Some(&child.id)
-            )
-            .unwrap(),
-            Hold::Held(_)
-        ));
-        let managed = tree.managed.as_mut().unwrap();
-        managed.creator_session = Some(child.id.clone());
-        managed.attached_sessions = vec![child.id.clone(), helper.id.clone()];
-        assert!(!finish_tree_kept(&live, &tree, &child.id).unwrap());
     }
 
     #[test]
@@ -11998,7 +12126,7 @@ mod tests {
     /// a locked registered tree whose directory is gone under a present parent
     /// holds nothing to carry, but one whose parent is gone too may sit on an
     /// unmounted volume that returns with unpublished work, so it is never
-    /// proven gone: a handoff refuses before launch and a finish keeps it.
+    /// proven gone: a handoff leaves it registered and a finish keeps it.
     #[cfg(unix)]
     #[test]
     fn custody_inventory_skips_a_vanished_tree_but_not_an_absent_volume() {
@@ -12058,9 +12186,8 @@ mod tests {
         );
 
         fs::remove_dir_all(volume.join("nested")).unwrap();
-        let error = successor_custody_inventory(&targets, true)
-            .expect_err("a tree under an absent parent is not proven gone");
-        assert!(error.to_string().contains("cannot prove"), "{error:#}");
+        let handoff = successor_custody_inventory(&targets, true).unwrap();
+        assert!(handoff.is_empty(), "{:?}", present(&handoff));
         let finishing = successor_custody_inventory(&targets, false).unwrap();
         assert_eq!(present(&finishing), vec![stranded_path]);
     }
@@ -12080,65 +12207,6 @@ mod tests {
             tree_directory(&tree, &[mountpoint]),
             TreeDirectory::Unknown,
             "an empty directory is not the declared mount"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn finish_worktree_treats_unchanged_content_filter_rewrite_as_clean() {
-        let root = tempfile::tempdir().expect("temp root");
-        let repo = root.path().join("repo");
-        fs::create_dir_all(&repo).unwrap();
-        let git = |args: &[&str]| {
-            let status = Command::new("git")
-                .arg("-C")
-                .arg(&repo)
-                .args(["-c", "user.name=t", "-c", "user.email=t@e"])
-                .args(args)
-                .status()
-                .expect("git run");
-            assert!(status.success(), "git {args:?} failed");
-        };
-        git(&["init", "-q"]);
-        git(&["config", "filter.smudgetest.clean", "tr A-Z a-z"]);
-        git(&["config", "filter.smudgetest.smudge", "tr a-z A-Z"]);
-        fs::write(
-            repo.join(".gitattributes"),
-            "generated.ts filter=smudgetest
-",
-        )
-        .unwrap();
-        fs::write(
-            repo.join("generated.ts"),
-            "export const x = 1;
-",
-        )
-        .unwrap();
-        git(&["add", ".gitattributes", "generated.ts"]);
-        git(&["commit", "-q", "-m", "init"]);
-
-        // writing clean-form bytes directly creates a size/stat mismatch vs smudged checkout
-        // that status --porcelain=v1 flags as unstaged M while diff HEAD sees identical content.
-        fs::write(
-            repo.join("generated.ts"),
-            "export const x = 1;
-",
-        )
-        .unwrap();
-        assert!(
-            !finish_worktree_is_dirty(&repo),
-            "unchanged clean content must not block finish"
-        );
-
-        fs::write(
-            repo.join("generated.ts"),
-            "export const x = 2;
-",
-        )
-        .unwrap();
-        assert!(
-            finish_worktree_is_dirty(&repo),
-            "real content change must still block finish"
         );
     }
 
@@ -12231,6 +12299,54 @@ mod tests {
     }
 
     #[test]
+    fn deferred_archive_strip_resumes_its_plan_and_keeps_a_later_edit() {
+        let (_home, _root, repo) = pending_repo();
+        let created = crate::commands::worktree::ensure(
+            &repo,
+            "strip-plan",
+            None,
+            Some("HEAD"),
+            false,
+            false,
+        )
+        .unwrap();
+        let path = PathBuf::from(&created.managed.canonical_path);
+        fs::write(path.join("local-note.txt"), "owner work\n").unwrap();
+        on_explicit_remove("session-strip-plan", &path)
+            .unwrap()
+            .unwrap();
+        let record = crate::commands::worktree::open_service(&repo)
+            .unwrap()
+            .inspect_worktree(&created.managed.managed_worktree_id)
+            .unwrap();
+        let entry = PathBuf::from(record.retirement.unwrap().entry_path);
+        let marker = trash_marker(&entry).unwrap();
+        let strip = |run: &mut dyn FnMut(Command) -> std::io::Result<std::process::Output>| {
+            strip_retired_output(
+                &entry,
+                &marker,
+                &ProcessPins::load(),
+                &mut |_| true,
+                &mut |command| run(command),
+                false,
+            )
+        };
+        let busy = || Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+        let plan = entry.join(ARCHIVE_STRIP_PLAN_FILE);
+        assert!(strip(&mut |_| busy()).is_err());
+        let scanned = fs::read(&plan).unwrap();
+        assert!(scanned.ends_with(b"\0README.md\0"), "{scanned:?}");
+        assert!(strip(&mut |_| busy()).is_err());
+        assert_eq!(fs::read(&plan).unwrap(), scanned);
+
+        let source = entry.join("tree/README.md");
+        fs::write(&source, "owner edit\n").unwrap();
+        strip(&mut |mut command| command.output()).unwrap();
+        assert_eq!(fs::read_to_string(&source).unwrap(), "owner edit\n");
+        assert!(entry.join(ARCHIVE_STRIPPED_FILE).exists() && !plan.exists());
+    }
+
+    #[test]
     fn expired_archive_rechecks_publication_after_a_salvage_failure() {
         let (_home, root, repo) = pending_repo();
         git_ok(
@@ -12270,7 +12386,12 @@ mod tests {
             serde_json::to_vec(&marker).unwrap(),
         )
         .unwrap();
-        fs::write(entry.join(ARCHIVE_SALVAGE_FAILED_FILE), "push refused\n").unwrap();
+        let busy = std::io::Error::from(std::io::ErrorKind::Interrupted);
+        assert!(defer_or_record_salvage_failure(&entry, &busy.into()));
+        assert!(!entry.join(ARCHIVE_SALVAGE_FAILED_FILE).exists());
+        let refused = anyhow::anyhow!("push refused");
+        assert!(!defer_or_record_salvage_failure(&entry, &refused));
+        assert!(entry.join(ARCHIVE_SALVAGE_FAILED_FILE).exists());
 
         let drain = || {
             let mut report = SweepReport::default();

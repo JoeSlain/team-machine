@@ -245,7 +245,7 @@ pub fn heavy_occupants(policy: &MachinePolicy) -> u32 {
 }
 
 fn console_listening(port: u16) -> bool {
-    Command::new("lsof")
+    tm_machine::program::command("lsof")
         .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-t"])
         .output()
         .is_ok_and(|output| !output.stdout.is_empty())

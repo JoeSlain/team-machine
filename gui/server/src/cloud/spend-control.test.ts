@@ -1,6 +1,6 @@
 import { afterEach, expect, test } from 'bun:test'
 
-import { startIsolatedEdge, type IsolatedEdge } from './isolated-edge'
+import { ISOLATED_EDGE_STARTUP_MS, startIsolatedEdge, type IsolatedEdge } from './isolated-edge'
 
 const edges: IsolatedEdge[] = []
 
@@ -95,7 +95,7 @@ test('only the operator can change limits and reset preserves usage', async () =
       usage: { windowUnits: 71, dayUnits: 91 },
     },
   })
-})
+}, ISOLATED_EDGE_STARTUP_MS)
 
 function spend(
   edge: IsolatedEdge,

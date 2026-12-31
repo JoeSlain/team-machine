@@ -22,7 +22,6 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
-use base64::Engine as _;
 
 use crate::config::{Config, TunnelConfig};
 use crate::crypto::constant_time_eq;
@@ -102,7 +101,7 @@ pub enum TunnelSetup {
 
 pub fn run(request: TunnelRequest) -> Result<i32> {
     match request {
-        TunnelRequest::Start => start(),
+        TunnelRequest::Start => start(true),
         TunnelRequest::Stop => stop(),
         TunnelRequest::Status { json } => status(json),
         TunnelRequest::Setup(cmd) => setup(cmd),
@@ -174,7 +173,7 @@ pub(crate) struct DirectCarrierInfo {
     header_revision: u8,
 }
 
-const DIRECT_CARRIER_HEADER_REVISION: u8 = 2;
+const DIRECT_CARRIER_HEADER_REVISION: u8 = 3;
 
 fn direct_carrier_info_path() -> Result<PathBuf> {
     Ok(crate::paths::state_dir()?.join("direct-carrier.info"))
@@ -339,7 +338,7 @@ fn evict_carrier_predecessor(port: u16, expected: Option<&DirectCarrierInfo>) ->
 }
 
 fn is_carrier_process(pid: u32, min_age: Duration) -> bool {
-    let Ok(output) = Command::new("ps")
+    let Ok(output) = tm_machine::program::command("ps")
         .args(["-o", "uid=,etime=,args=", "-p", &pid.to_string()])
         .output()
     else {
@@ -374,7 +373,7 @@ fn listening_pids(port: u16) -> Vec<u32> {
             .args(["-H", "-ltnp", &format!("sport = :{port}")])
             .output()
     } else {
-        Command::new("lsof")
+        tm_machine::program::command("lsof")
             .args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fp"])
             .output()
     };
@@ -629,7 +628,7 @@ pub fn ensure_running() -> Result<bool> {
     Ok(true)
 }
 
-fn start() -> Result<i32> {
+pub(crate) fn start(report: bool) -> Result<i32> {
     let config = Config::load().context("load config")?;
     let cfg = config.tunnel.as_ref().ok_or_else(|| {
         anyhow!("tunnel is not configured. Run `tm daemon tunnel setup pin <PIN>` first.")
@@ -640,14 +639,18 @@ fn start() -> Result<i32> {
     validate_cloudflared()?;
 
     if let Some(info) = running_info() {
-        println!("tunnel is already running ({})", info.url);
+        if report {
+            println!("tunnel is already running ({})", info.url);
+        }
         return Ok(0);
     }
     crate::supervisor::clear_failure(&crate::paths::state_dir()?, "tunnel")?;
     remove_tunnel_info();
 
     spawn_detached_runner()?;
-    eprintln!("starting tunnel…");
+    if report {
+        eprintln!("starting tunnel…");
+    }
 
     let deadline = Instant::now() + CLOUDFLARED_STARTUP_TIMEOUT + Duration::from_secs(5);
     let info = loop {
@@ -665,9 +668,12 @@ fn start() -> Result<i32> {
     };
 
     match info {
-        Some(info) => print_start_banner(&info, &pin, cfg),
+        Some(info) if report => print_start_banner(&info, &pin, cfg),
+        Some(_) => {}
         None => {
-            eprintln!("tunnel did not come up in time; check `tm daemon tunnel logs`");
+            if report {
+                eprintln!("tunnel did not come up in time; check `tm daemon tunnel logs`");
+            }
             return Ok(1);
         }
     }
@@ -1621,7 +1627,9 @@ fn handle_connection(
     // capability requests carry their own proof (verified by the sidecar) and never present the PIN, so they obey the credentialed lockout up front and are not exposed to the anonymous class. for the PIN path, authenticate the PIN before consulting the lockout: a valid credential must never be refused because the IP was previously locked, and a correct PIN clears both classes. the PIN arrives as a header (REST) or query param (WebSocket/WebView cannot set headers), mirroring the daemon's access_token. a signed peer machine is like a capability request: its own credential, authorized upstream. snapshot at authentication so incomplete headers cannot retain a revoked credential.
     let pin = pin.read().unwrap().clone();
     let paired_machine = is_paired_machine_request(&header_block);
-    if capability || paired_machine {
+    // an invited person has no PIN: the sidecar and daemon check the sealed packet, and neither gets our bearer.
+    let sidecar = capability || is_member_request(&header_block);
+    if sidecar || paired_machine {
         if throttle_locked(throttle, &client_key, CredentialClass::Presented) {
             let _ = stream.write_all(RESP_429);
             return;
@@ -1630,7 +1638,10 @@ fn handle_connection(
         let presented = header_value(&header_block, "x-team-machine-pin")
             .map(str::to_string)
             .or_else(|| request_query_pin(&header_block).map(str::to_string))
-            .or_else(|| zero_subprotocol_pin(&header_block))
+            .or_else(|| {
+                header_value(&header_block, "sec-websocket-protocol")
+                    .and_then(crate::serve::token_from_sync_subprotocol)
+            })
             .or_else(|| authorization_bearer(&header_block).map(str::to_string));
         let authorized = if pin.is_empty() {
             false
@@ -1732,11 +1743,7 @@ fn handle_connection(
         header_block.push_str("\r\nContent-Length: 0");
     }
 
-    let selected_target = if capability {
-        capability_target
-    } else {
-        target
-    };
+    let selected_target = if sidecar { capability_target } else { target };
     let mut upstream = match TcpStream::connect(selected_target) {
         Ok(s) => {
             let _ = s.set_nodelay(true);
@@ -1754,7 +1761,7 @@ fn handle_connection(
     // inject the daemon's bearer for a PIN-authenticated client, which has none. a PIN is not a daemon credential, so one presented as `Authorization` (Zero's HTTP sync has no other header) is replaced like no header; any other Authorization is the client's own. a paired machine is excluded: it authenticates by signature, and injecting the daemon's credential into a request we have not verified would hand it what the signature check decides.
     let authorization_carried_the_pin = authorization_bearer(&header_block)
         .is_some_and(|value| constant_time_eq(value.as_bytes(), pin.as_bytes()));
-    let token = if !capability
+    let token = if !sidecar
         && !paired_machine
         && (authorization_carried_the_pin || header_value(&header_block, "authorization").is_none())
     {
@@ -1803,11 +1810,8 @@ fn handle_connection(
         if !upgraded {
             // no session was established: pass the daemon's answer through and close both sockets as the normal path does; client to daemon is never pumped, so the connection cannot become a pipe.
             loop {
-                let Some(timeout) = remaining_before(deadline) else {
-                    return;
-                };
-                let _ = upstream.set_read_timeout(Some(timeout));
-                let _ = stream.set_write_timeout(Some(timeout));
+                let _ = upstream.set_read_timeout(Some(PROXY_HTTP_DEADLINE));
+                let _ = stream.set_write_timeout(Some(PROXY_HTTP_DEADLINE));
                 match upstream.read(&mut chunk) {
                     Ok(0) | Err(_) => return,
                     Ok(read) => {
@@ -1863,13 +1867,11 @@ fn handle_connection(
         }
     }
     // do not half-close the write side: the daemon's HTTP server treats an early write-FIN as a client cancellation and aborts the response. `Connection: close` makes the daemon close after responding and the copy loop sees that EOF.
+    // use PROXY_HTTP_DEADLINE as an idle per-chunk I/O timeout so large streaming downloads outlive 60s total while stalled streams still abort.
     let mut chunk = [0u8; 8192];
     loop {
-        let Some(timeout) = remaining_before(http_deadline) else {
-            return;
-        };
-        let _ = upstream.set_read_timeout(Some(timeout));
-        let _ = stream.set_write_timeout(Some(timeout));
+        let _ = upstream.set_read_timeout(Some(PROXY_HTTP_DEADLINE));
+        let _ = stream.set_write_timeout(Some(PROXY_HTTP_DEADLINE));
         let read = match upstream.read(&mut chunk) {
             Ok(0) => return,
             Ok(read) => read,
@@ -1945,6 +1947,14 @@ fn is_capability_request(header_block: &str) -> bool {
             })
         })
         .unwrap_or(false)
+}
+
+/// the one route a person we invited may reach, matched exactly: the sidecar serves nothing else without capability proof.
+fn is_member_request(header_block: &str) -> bool {
+    let mut line = header_block.lines().next().unwrap_or_default().split(' ');
+    let (method, path) = (line.next(), line.next());
+    path == Some("/api/access/member")
+        && (method == Some("POST") || method == Some("GET") && is_websocket_upgrade(header_block))
 }
 
 /// a complete paired-machine credential set: another Mac signs every request with the ed25519 key recorded at pairing and has no reason to know the phone's PIN (demanding one would hand the fleet a human secret or leave `list`, `send` and `attach` without a tunnel route).
@@ -2057,57 +2067,6 @@ fn authorization_bearer(headers: &str) -> Option<&str> {
     let value = header_value(headers, "authorization")?;
     let bearer = value.strip_prefix("Bearer ")?.trim();
     (!bearer.is_empty()).then_some(bearer)
-}
-
-/// Zero cannot put auth in a custom WebSocket header or query string, so the mobile client puts the PIN in the encoded subprotocol field Zero uses for its token.
-fn zero_subprotocol_pin(headers: &str) -> Option<String> {
-    let raw = header_value(headers, "sec-websocket-protocol")?;
-    for part in raw.split(',') {
-        let part = part.trim();
-        if part.is_empty() {
-            continue;
-        }
-        let decoded = match percent_decode(part) {
-            Some(s) => s,
-            None => continue,
-        };
-        let bytes = match base64::engine::general_purpose::STANDARD.decode(decoded.as_bytes()) {
-            Ok(bytes) => bytes,
-            Err(_) => continue,
-        };
-        let json: serde_json::Value = match serde_json::from_slice(&bytes) {
-            Ok(json) => json,
-            Err(_) => continue,
-        };
-        if let Some(pin) = json.get("authToken").and_then(|v| v.as_str())
-            && !pin.is_empty()
-        {
-            return Some(pin.to_string());
-        }
-    }
-    None
-}
-
-fn percent_decode(s: &str) -> Option<String> {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'%' {
-            if i + 2 >= bytes.len() {
-                return None;
-            }
-            let hi = (bytes[i + 1] as char).to_digit(16)?;
-            let lo = (bytes[i + 2] as char).to_digit(16)?;
-            out.push(((hi << 4) | lo) as u8);
-            i += 3;
-        } else {
-            out.push(b);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
 }
 
 fn gate_for(attempt: &mut Attempt, class: CredentialClass) -> &mut Gate {
@@ -2245,6 +2204,27 @@ mod tests {
             );
             assert!(response.starts_with("HTTP/1.1 200 OK"));
             assert!(response.ends_with("sidecar"));
+
+            // an invited person reaches the sidecar on their own route and nothing else.
+            let member = |target: &str| {
+                send_request(
+                    port,
+                    &format!("{target} HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n\r\njoin"),
+                )
+            };
+            assert!(member("POST /api/access/member").ends_with("join"));
+            for refused in [
+                "GET /api/access/member",
+                "POST /api/access/member?x",
+                "POST /api/access/member/../sessions",
+                "POST /api/access",
+            ] {
+                let response = member(refused);
+                assert!(
+                    response.starts_with("HTTP/1.1 403") || response.starts_with("HTTP/1.1 429"),
+                    "{refused}: {response}"
+                );
+            }
         }
 
         {

@@ -6,6 +6,10 @@ import { Clock, RefreshCw, TriangleAlert } from '~/interface/icons/lucide'
 import { HandWavingIcon } from '~/interface/icons/phosphor/HandWavingIcon'
 import { singleLine, text } from '~/interface/layout'
 import type { AttentionKind } from './needsAttention'
+import { OVERVIEW_TOUCH_ROWS } from './overviewRowMetrics'
+
+// the iPhone's ink for an idle chat
+const READ_INK = 0.76
 
 const chatTitle = style(text, singleLine, {
   minWidth: 0, flex: 1, fontFamily: 'var(--f-family)', color: 'var(--sidebar-row-title, var(--color12))',
@@ -27,6 +31,8 @@ export type OverviewChatTitleProps = {
   font: ReturnType<typeof style>
   fontWeight: '400' | '600'
   opacity?: number
+  // nothing new to read, so a desktop list steps its ink back
+  read?: boolean
 }
 
 export function AttentionMarkIcon({ kind, size }: { kind: AttentionKind; size: number }) {
@@ -82,9 +88,10 @@ function HandoffMarkIcon({ size }: { size: number }) {
   return <RefreshCw size={size - 1} color="color9" style={{ flexShrink: 0 }} />
 }
 
-export function OverviewChatTitle({ text, icon, attention, handingOff, font, fontWeight, opacity }: OverviewChatTitleProps) {
+export function OverviewChatTitle({ text, icon, attention, handingOff, font, fontWeight, opacity, read }: OverviewChatTitleProps) {
   // a native list fades the ink rather than the layer
   const dimInk = One.platform === 'ios' && opacity !== undefined && opacity < 1
+  const ink = dimInk ? opacity : read && !OVERVIEW_TOUCH_ROWS ? READ_INK : undefined
   return (
     <>
       {handingOff ? <HandoffMarkIcon size={WAVE_SIZE} /> : attention ? <AttentionMarkIcon kind={attention} size={WAVE_SIZE} /> : null}
@@ -95,7 +102,7 @@ export function OverviewChatTitle({ text, icon, attention, handingOff, font, fon
         {...font}
         style={{
           fontWeight,
-          color: dimInk ? `color-mix(in srgb, var(--color12) ${opacity * 100}%, transparent)` : undefined,
+          color: ink ? `color-mix(in srgb, var(--color12) ${ink * 100}%, transparent)` : undefined,
           opacity: dimInk ? undefined : opacity,
         }}
       >

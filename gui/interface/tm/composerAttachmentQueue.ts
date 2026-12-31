@@ -3,6 +3,7 @@ import { randomID } from '~/features/tm/encryption/random'
 import { pendingSessionLaunch, waitForPendingSession } from '~/features/tm/pendingSessionLaunch'
 import { messageWithAttachments, type Attachment } from './composerModel'
 import { getComposerDraft } from './composerDrafts'
+import { MARKUP_MIME, type Markup } from './markup/marks'
 
 const uploads = new Map<string, Promise<Attachment>>()
 
@@ -23,8 +24,13 @@ export async function stageComposerAttachment(input: StoreAttachmentInput): Prom
   }
 }
 
-export async function uploadComposerAttachment(sessionId: string, attachment: Attachment): Promise<Attachment> {
-  if (!attachment.pendingUpload) return attachment
+async function finishAttachment(sessionId: string, attachment: Attachment): Promise<Attachment> {
+  const stored = attachment.pendingUpload ? await uploadPending(sessionId, attachment) : attachment
+  const marked = attachment.markup ? await drawMarkup(sessionId, stored, attachment.markup) : stored
+  return { ...marked, marker: attachment.marker }
+}
+
+function uploadPending(sessionId: string, attachment: Attachment) {
   const key = attachment.id!
   let upload = uploads.get(key)
   if (!upload) {
@@ -33,7 +39,15 @@ export async function uploadComposerAttachment(sessionId: string, attachment: At
     uploads.set(key, upload)
     void upload.catch(() => uploads.delete(key))
   }
-  return { ...await upload, marker: attachment.marker }
+  return upload
+}
+
+async function drawMarkup(sessionId: string, picture: Attachment, markup: Markup) {
+  const marked = await storeAttachment({
+    sessionId, name: picture.name, type: MARKUP_MIME, text: JSON.stringify({ source: picture.id, ...markup }),
+  })
+  if (marked.kind !== 'image') throw new Error('Update Team Machine on this chat’s machine to send a marked up picture.')
+  return marked
 }
 
 // delivery owns the identity handoff: never send placeholder ids or local paths.
@@ -53,8 +67,8 @@ export async function sendComposerMessage(
       deliveredDraftAttachments = migrated.attachments
     }
   }
-  const uploaded = attachments.some((attachment) => attachment.pendingUpload)
-    ? await Promise.all(attachments.map((attachment) => uploadComposerAttachment(targetId, attachment)))
+  const uploaded = attachments.some((attachment) => attachment.pendingUpload || attachment.markup)
+    ? await Promise.all(attachments.map((attachment) => finishAttachment(targetId, attachment)))
     : attachments
   const payload = messageWithAttachments(text, uploaded)
   beforeSubmit?.(targetId, deliveredDraftAttachments)

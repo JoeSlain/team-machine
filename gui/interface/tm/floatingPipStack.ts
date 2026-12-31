@@ -18,26 +18,30 @@ import {
 } from './floatingCardGeometry'
 
 export const EXP_MARGIN = 12
+const COVER_MARGIN = 6
 // the expanded deck's actions are a glass sheet tucked under
 // the card, the card's width, with flat cells edge to edge. two rows of
-// labeled cells upright; one thin row of icons when the phone is on its side.
+// labeled cells; one thin row of icons in a window too short for them, a phone on its side.
+const COMPACT_MAX_HEIGHT = 500
 export const DECK_ACTION_CELL_H = 50
 export const DECK_ACTION_COMPACT_H = 44
+// the sheet's rounded bottom corners eat into the last row, so the sheet runs a
+// little past the buttons to keep that row reading as tall as the first.
+const DECK_SHEET_FOOT = 6
+export const DECK_ACTIONS_H = DECK_ACTION_CELL_H + DECK_SHEET_FOOT
 // the outer glass rounds about 15% less than the card.
 export const DECK_SHEET_RADIUS = 27
 export function pipDeckHost(stackKey: number, part: 'actions' | 'reply') {
   return `pip-deck-${stackKey}-${part}`
 }
 export function deckActionsCompact(screen: Screen) {
-  return screen.w > screen.h
+  return screen.w > screen.h && screen.h < COMPACT_MAX_HEIGHT
 }
 export function deckActionsHeight(screen: Screen) {
-  return deckActionsCompact(screen) ? DECK_ACTION_COMPACT_H : 2 * DECK_ACTION_CELL_H
+  return deckActionsCompact(screen) ? DECK_ACTION_COMPACT_H : DECK_ACTION_CELL_H
 }
-// the sheet's rounded bottom corners eat into the last row, so the sheet runs a
-// little past the buttons to keep that row reading as tall as the first.
 export function deckSheetFoot(screen: Screen) {
-  return deckActionsCompact(screen) ? 0 : 6
+  return deckActionsCompact(screen) ? 0 : DECK_SHEET_FOOT
 }
 // the actions stay a thumb's reach above the screen's bottom edge, and at least
 // a small gap above a bottom safe area that already rises past that.
@@ -57,24 +61,51 @@ export const DECK_HEADER_COMPACT_H = 40
 export function deckHeaderHeight(screen: Screen) {
   return deckActionsCompact(screen) ? DECK_HEADER_COMPACT_H : DECK_HEADER_H
 }
-export function deckExpandedFrame(screen: Screen, insets: Insets): Rect {
+// the open Duo has room for the app beside an open card, so the card keeps the
+// feed's narrower shape against the edge it is docked on.
+export const BESIDE_CARD_W = 340
+const BESIDE_MARGIN = 16
+// 'pane' is no card at all: the content fills the window's right half beside the chat,
+// flat on the chat's own ground, clear of the system's bar and side column.
+export type CardSide = 'left' | 'right' | 'pane'
+export const sidePaneLeft = (screen: Screen) => Math.round(screen.w / 2)
+export function deckExpandedFrame(screen: Screen, insets: Insets, beside?: CardSide): Rect {
   const bottom = insets.safeBottom ?? insets.bottom
+  if (beside === 'pane') {
+    const x = sidePaneLeft(screen)
+    const y = insets.safeTop ?? insets.top
+    return { x, y, w: screen.w - x - insets.right, h: screen.h - y }
+  }
+  if (beside) {
+    const y = Math.max(insets.safeTop ?? insets.top, BESIDE_MARGIN) + deckHeaderHeight(screen)
+    return {
+      x: beside === 'left' ? insets.left + MINI_MARGIN : screen.w - insets.right - MINI_MARGIN - BESIDE_CARD_W,
+      y,
+      w: BESIDE_CARD_W,
+      h: screen.h - y - deckActionsHeight(screen) - deckSheetFoot(screen) - Math.max(bottom, BESIDE_MARGIN),
+    }
+  }
+  // the Duo's cover display keeps its status and tabs in a side rail, with no
+  // bar above or below, so its card takes the height beside the rail, down to the
+  // bottom safe area: the system takes touches there from the last row of buttons.
+  if (screen.w < screen.h && (insets.left > 0 || insets.right > 0)) {
+    const y = COVER_MARGIN + deckHeaderHeight(screen)
+    return {
+      x: insets.left + COVER_MARGIN,
+      y,
+      w: screen.w - insets.left - insets.right - COVER_MARGIN * 2,
+      h: screen.h - y - deckActionsHeight(screen) - deckSheetFoot(screen) - Math.max(bottom, COVER_MARGIN),
+    }
+  }
   const full = expandedFrame(screen, { ...insets, top: insets.safeTop ?? insets.top, bottom }, EXP_MARGIN)
   const gap = deckActionsCompact(screen) ? EXP_BAND_BOTTOM_GAP : Math.max(EXP_BAND_BOTTOM_GAP, EXP_BAND_BOTTOM_REACH - bottom)
   const actions = deckActionsHeight(screen) + deckSheetFoot(screen) + gap
   // the header starts just under the safe area, where the card's top margin was.
   const header = deckHeaderHeight(screen) - EXP_MARGIN + 4
-  const height = full.h - actions - header
-  // a portrait display with a side status rail has no bottom bar. center the
-  // card, its header and its action rows together in the remaining height.
-  const hasSideRail = screen.w < screen.h && (insets.left > 0 || insets.right > 0)
-  const titleTop = full.y + header - deckHeaderHeight(screen)
-  const actionsBottom = full.y + header + height + deckActionsHeight(screen)
-  const verticalOffset = hasSideRail ? Math.max(0, (screen.h - actionsBottom - titleTop) / 2) : 0
   return {
     ...full,
-    y: full.y + header + verticalOffset,
-    h: height,
+    y: full.y + header,
+    h: full.h - actions - header,
   }
 }
 // the mini deck card — kept compact (the "small" site size the design likes). Every
@@ -466,6 +497,10 @@ export type PipDeckActions = {
 export type FloatingPipStackProps = {
   screen: Screen
   dockInsets: Insets
+  // the edge an open card sits against on the open Duo, leaving the app usable beside it.
+  beside?: CardSide
+  // the pane beside the chat, while another page covers the chat.
+  hidden?: boolean
   pos: FloatingPipStackPosition
   onArchive: () => void
   onClose: () => void

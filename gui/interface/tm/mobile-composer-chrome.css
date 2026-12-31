@@ -180,6 +180,20 @@
   pointer-events: none;
 }
 
+.tm-composer-glass-controls > .tm-composer-rest-actions {
+  /* four of the card's own icons between two to write and one to talk */
+  flex: 4;
+  height: 34px;
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+}
+
+.tm-composer-glass-controls > .tm-composer-row[data-even] {
+  gap: 0;
+  justify-content: space-around;
+}
+
 .tm-composer-card[data-retro-reply] .tm-composer-body {
   padding-inline: 12px;
 }
@@ -332,8 +346,10 @@
   z-index: 1;
   display: flex;
   align-items: center;
-  gap: 7px;
-  padding: 0 7px;
+  gap: 14px;
+  /* its text starts where the message does, and its last button ends with send */
+  padding: 11px 7px 0 18px;
+  margin-bottom: -7px;
   font: 12px/18px var(--f-family);
 }
 
@@ -346,7 +362,9 @@
 }
 
 .tm-composer-text-button {
-  padding: 0;
+  /* a full-height target around the small label */
+  padding: 9px 3px;
+  margin: -9px -3px;
   border: 0;
   background: transparent;
   font: 700 12px/18px var(--f-family);

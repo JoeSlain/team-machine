@@ -1,5 +1,6 @@
-import { useWindowSize } from 'one'
-import { useSafeAreaInsets } from 'one'
+import { useSafeAreaInsets, useWindowSize } from 'one'
+
+export { useFoldable } from './foldable'
 
 // the Duo's cover display is portrait with its status bar in a column down the
 // right edge. it never shows the phone's split layout, so chats open full screen from the plain list.

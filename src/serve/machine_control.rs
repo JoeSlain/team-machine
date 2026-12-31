@@ -418,45 +418,57 @@ pub(super) async fn machine_launch_lookup_handler(
         .map_err(|error| ApiError::internal(format!("launch lookup join: {error}")))?
         .map_err(|error| ApiError::internal(format!("{error:#}")))?
     } else {
-        let peer = {
-            let peers = state.peers.read().await;
-            peers
-                .get(machine_id)
-                .filter(|peer| peer.is_online())
-                .map(Arc::clone)
-        };
-        let Some(peer) = peer else {
-            // without a cloud lane the only route is the federation link; say it is down, since the launch's outcome is unknown, not refused.
-            if !crate::commands::cloud_writer::command_transport_available() {
-                return Err(fleet_error_to_api(crate::fleet::FleetError::new(
+        let started = tokio::time::Instant::now();
+        let reconnect_until = started + SPAWN_LOOKUP_TIMEOUT;
+        let peer = if let Some(peer) = online_peer(&state, machine_id).await {
+            peer
+        } else {
+            let unavailable = if crate::commands::cloud_writer::command_transport_available() {
+                match fetch_remote_launch_until(
+                    &state,
+                    &actor,
+                    machine_id,
+                    &launch_token,
+                    settle,
+                    session::now_ms().saturating_add(30_000),
+                )
+                .await
+                {
+                    Ok(response) => {
+                        bind_launch_lookup_owner(&state, machine_id, &response).await?;
+                        return Ok(axum::Json(response));
+                    }
+                    Err(error) if error.fleet_route_unavailable() => error,
+                    Err(error) => return Err(error),
+                }
+            } else {
+                fleet_error_to_api(crate::fleet::FleetError::new(
                     crate::fleet::FleetErrorCode::RouteUnavailable,
                     format!(
                         "no live federation link to `{machine_id}` and this machine has no cloud lane; the launch outcome is unknown, so do not relaunch: retry the lookup once the link returns"
                     ),
-                )));
-            }
-            let response = fetch_remote_launch_until(
-                &state,
-                &actor,
-                machine_id,
-                &launch_token,
-                settle,
-                session::now_ms().saturating_add(30_000),
-            )
-            .await?;
-            bind_launch_lookup_owner(&state, machine_id, &response).await?;
-            return Ok(axum::Json(response));
+                ))
+            };
+            online_peer_until(&state, machine_id, reconnect_until, None)
+                .await
+                .ok_or(unavailable)?
         };
-        let token = launch_token;
-        peer_request(&peer, MACHINE_LOOKUP_TIMEOUT, move |request_id| {
-            FedServerMsg::SpawnLookup {
-                request_id,
-                launch_token: token,
-                read_only: !settle,
-            }
-        })
-        .await
-        .map_err(|error| ApiError {
+        let remaining = || MACHINE_LOOKUP_TIMEOUT.saturating_sub(started.elapsed());
+        let lookup = |request_id| FedServerMsg::SpawnLookup {
+            request_id,
+            launch_token: launch_token.clone(),
+            read_only: !settle,
+        };
+        let mut answer = peer_request(&peer, remaining(), lookup).await;
+        if matches!(answer, Err(PeerRequestError::Unreachable(_)))
+            && (!peer.is_online() || peer.control.is_closed())
+            && tokio::time::Instant::now() < reconnect_until
+            && let Some(next) =
+                online_peer_until(&state, machine_id, reconnect_until, Some(peer.link_seq)).await
+        {
+            answer = peer_request(&next, remaining(), lookup).await;
+        }
+        answer.map_err(|error| ApiError {
             status: StatusCode::BAD_GATEWAY,
             message: error.to_string(),
         })?
@@ -812,15 +824,35 @@ pub(super) async fn machine_account_credential_handler(
         crate::authorization::Action::AccountWrite,
         &crate::authorization::Resource::machine(&machine_id),
     )?;
-    let payload = apply_local_or_route_machine_action(
-        &state,
-        &actor,
-        &machine_id,
-        federation::MachineAction::AccountCredentialSave {
-            change: Box::new(change),
-        },
-    )
-    .await?;
+    let payload = if machine_id == state.machine_id.as_ref() {
+        let commit =
+            tokio::task::spawn_blocking(move || crate::account_credentials::apply_change(change))
+                .await
+                .map_err(|_| ApiError::internal("Could not save the account."))?
+                .map_err(ApiError::from)?;
+        serde_json::json!({"saved":true,"commit":commit})
+    } else {
+        if crate::global_context::credential_writer().map_err(ApiError::from)? != machine_id {
+            return Err(ApiError::bad_request(
+                "This machine is not the fleet writer.",
+            ));
+        }
+        let receipt = cloud_command(
+            &state,
+            machine_id.clone(),
+            None,
+            crate::fleet::CommandKind::AccountCredentialSave,
+            serde_json::to_value(change)
+                .map_err(|_| ApiError::bad_request("Invalid account change."))?,
+            None,
+        )
+        .await
+        .map_err(fleet_error_to_api)?;
+        receipt
+            .get("payload")
+            .cloned()
+            .ok_or_else(|| ApiError::internal("Missing account receipt."))?
+    };
     Ok(axum::Json(MachineActionResp {
         machine_id,
         payload,
@@ -1217,7 +1249,6 @@ async fn move_session_to_machine(
             &source,
             &target,
             body.account.as_deref(),
-            body.replace,
         )
         .await
     })
@@ -1513,6 +1544,7 @@ pub(super) async fn apply_session_move(
             },
             &machine_id,
         )?;
+        let person = crate::events::ActionActor::from(&actor).speaks_for_a_person();
         Ok(match action {
             SessionMoveAction::LaunchReplacement { .. } => unreachable!(),
             SessionMoveAction::FinishReplacement {
@@ -1553,21 +1585,15 @@ pub(super) async fn apply_session_move(
                 }
                 serde_json::json!({ "ready": true })
             }
-            SessionMoveAction::Prepare {
-                session_id,
-                target,
-                replace,
-            } => serde_json::to_value(mv::prepare(&session_id, &target, replace)?)?,
-            SessionMoveAction::Preflight { requirements } => {
-                serde_json::to_value(mv::preflight(&requirements)?)?
+            SessionMoveAction::Prepare { session_id, target } => {
+                serde_json::to_value(mv::prepare(&session_id, &target)?)?
             }
-            SessionMoveAction::Release {
-                session_id,
-                target,
-                replace,
-            } => {
+            SessionMoveAction::Preflight { requirements } => {
+                serde_json::to_value(mv::preflight(&requirements, person)?)?
+            }
+            SessionMoveAction::Release { session_id, target } => {
                 mv::ensure_move_driver_survives(&session_id, Some(&actor.id), None)?;
-                match mv::release(&session_id, &target, replace)? {
+                match mv::release(&session_id, &target)? {
                     Some(manifest) => serde_json::json!({
                         "files": manifest.files.len(),
                         "bytes": manifest.files.iter().map(|file| file.size).sum::<u64>(),
@@ -1591,6 +1617,7 @@ pub(super) async fn apply_session_move(
                 &source_machine,
                 &session_id,
                 account.as_deref(),
+                person,
             )?)?,
             SessionMoveAction::Finalize { session_id } => {
                 mv::retire(&session_id)?;

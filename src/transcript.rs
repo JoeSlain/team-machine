@@ -362,12 +362,13 @@ pub fn logical_bounds(path: &Path) -> Result<(u64, u64)> {
 }
 
 pub(crate) fn retained_start(path: &Path) -> Result<u64> {
-    static MEMO: crate::session::StampedMemo<[Option<crate::session::FileVersion>; 2], u64> =
-        crate::session::StampedMemo::new();
-    let stamp = [
-        crate::session::file_version(&suffixed(path, ".rotation.json"))?,
-        crate::session::file_version(&suffixed(path, ".1"))?,
-    ];
+    use crate::session::{FileVersion, StampedMemo, file_version};
+    static MEMO: StampedMemo<(FileVersion, Option<FileVersion>), u64> = StampedMemo::new();
+    // the writer publishes the manifest before the first segment. only it can advance the offset.
+    let Some(manifest) = file_version(&suffixed(path, ".rotation.json"))? else {
+        return Ok(0);
+    };
+    let stamp = (manifest, file_version(&suffixed(path, ".1"))?);
     MEMO.get_or_read(path, stamp, || Ok(logical_bounds(path)?.0))
 }
 
@@ -755,12 +756,14 @@ mod tests {
             let dir = tempfile::tempdir().expect("tempdir");
             let path = dir.path().join("session.pty.log");
             let transcript = Transcript::create_with_max_bytes(path.clone(), 16).expect("create");
+            assert_eq!(retained_start(&path).unwrap(), 0);
             transcript.write(b"abcdefghij");
             transcript.write(b"klmnopqrst");
 
             let (retained, head) = logical_bounds(&path).expect("bounds");
             assert_eq!(head, 20, "logical head must not reset after rotation");
             assert_eq!(retained, 12);
+            assert_eq!(retained_start(&path).unwrap(), retained);
             let full = read_logical_range(&path, retained, head).expect("retained range");
             assert_eq!(full.bytes, b"mnopqrst");
             assert!(!full.truncated);

@@ -7,7 +7,6 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 
 use crate::config_engine::LoadGovernorSettings;
-use crate::process_classifier::{comm_base, is_heavy_job};
 use crate::session::{ScopeFilter, SessionRecord};
 
 #[path = "placement_metrics.rs"]
@@ -26,6 +25,8 @@ struct PausedProcess {
     started_at_ms: u64,
     #[serde(default)]
     supervisor: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    yield_to_queue: bool,
 }
 
 impl PausedProcess {
@@ -58,7 +59,12 @@ impl PausedProcess {
 pub(crate) fn paused_jobs() -> anyhow::Result<u32> {
     let mut ledger = PauseLedger::default();
     ledger.read()?;
-    Ok(ledger.jobs.len().try_into().unwrap_or(u32::MAX))
+    // a pause yielding capacity must not itself block the waiting grant.
+    Ok(ledger
+        .jobs
+        .keys()
+        .filter(|root| !ledger.yielding(**root))
+        .count() as u32)
 }
 
 #[derive(Debug, Default)]
@@ -67,6 +73,12 @@ struct PauseLedger {
 }
 
 impl PauseLedger {
+    fn yielding(&self, root: u32) -> bool {
+        self.jobs
+            .get(&root)
+            .is_some_and(|members| members.iter().any(|p| p.yield_to_queue))
+    }
+
     fn path() -> anyhow::Result<std::path::PathBuf> {
         crate::home_layout::GOVERNOR_PAUSES.path()
     }
@@ -97,12 +109,30 @@ impl PauseLedger {
     }
 
     fn pause(&mut self, root: u32, members: &[&ProcessRawEntry]) -> anyhow::Result<bool> {
+        self.pause_for(root, members, None)
+    }
+
+    fn pause_for(
+        &mut self,
+        root: u32,
+        members: &[&ProcessRawEntry],
+        yielding_session: Option<&str>,
+    ) -> anyhow::Result<bool> {
         let quiet_background = cfg!(target_os = "macos")
             && crate::windows::configured_local_policy()
                 .is_ok_and(|policy| policy.quiet_background_jobs);
         // registration and signalling share the admission lock: protect the exact holder, never its
         // workload, and keep its timer and cleanup running.
         crate::windows::with_gate(|state| {
+            if let Some(session) = yielding_session
+                && (state.heavy_queue().next().is_none()
+                    || state.grants.iter().any(|grant| {
+                        grant.session.as_deref() == Some(session)
+                            || members.iter().any(|p| p.pid == grant.holder_pid)
+                    }))
+            {
+                return Ok(false);
+            }
             if quiet_background
                 && state
                     .grants
@@ -120,7 +150,7 @@ impl PauseLedger {
                 .collect();
             supervisors.extend(window_ancestors(state));
             supervisors.extend(crate::windows::quiet_members(state));
-            self.pause_under_gate(root, members, &supervisors)?;
+            self.pause_under_gate(root, members, &supervisors, yielding_session.is_some())?;
             Ok(true)
         })?
     }
@@ -130,6 +160,7 @@ impl PauseLedger {
         root: u32,
         members: &[&ProcessRawEntry],
         supervisors: &HashSet<(u32, u64)>,
+        yield_to_queue: bool,
     ) -> anyhow::Result<()> {
         let previous = self.jobs.get(&root).cloned().unwrap_or_default();
         let mut retained = previous.clone();
@@ -168,6 +199,7 @@ impl PauseLedger {
                 pid,
                 started_at_ms,
                 supervisor: supervisors.contains(&(pid, started_at_ms)),
+                yield_to_queue: pid == root && yield_to_queue,
             });
         }
         if targets.is_empty() && retained == previous {
@@ -381,25 +413,27 @@ impl ProcessMatcher {
     }
 
     fn matches(&self, proc: &ProcessRawEntry) -> bool {
-        self.command
-            .as_ref()
-            .is_none_or(|re| re.is_match(&proc.comm_base))
-            && self.args.as_ref().is_none_or(|re| re.is_match(&proc.args))
+        self.matches_parts(&proc.comm_base, &proc.args)
+    }
+
+    fn matches_parts(&self, base: &str, args: &str) -> bool {
+        self.command.as_ref().is_none_or(|re| re.is_match(base))
+            && self.args.as_ref().is_none_or(|re| re.is_match(args))
             && !self
                 .unless_command
                 .as_ref()
-                .is_some_and(|re| re.is_match(&proc.comm_base))
+                .is_some_and(|re| re.is_match(base))
     }
 }
 
 #[derive(Default)]
-struct Protection {
+pub(crate) struct Protection {
     protect: Vec<ProcessMatcher>,
     pass_through: Vec<ProcessMatcher>,
 }
 
 impl Protection {
-    fn from_settings(settings: &LoadGovernorSettings) -> Self {
+    pub(crate) fn from_settings(settings: &LoadGovernorSettings) -> Self {
         let compile = |rules: &[crate::config_engine::ProcessRule]| {
             rules
                 .iter()
@@ -418,6 +452,74 @@ impl Protection {
 
     fn passes(&self, proc: &ProcessRawEntry) -> bool {
         self.pass_through.iter().any(|rule| rule.matches(proc))
+    }
+
+    /// a protect rule matches this executable and its arguments: keep it and its descendants runnable.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn protects_command(&self, base: &str, args: &str) -> bool {
+        self.protect
+            .iter()
+            .any(|rule| rule.matches_parts(base, args))
+    }
+
+    /// a pass-through rule matches this executable and its arguments: keep this process runnable while judging descendants on their own.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn passes_command(&self, base: &str, args: &str) -> bool {
+        self.pass_through
+            .iter()
+            .any(|rule| rule.matches_parts(base, args))
+    }
+}
+
+pub(crate) fn comm_base(comm: &str) -> String {
+    let raw = comm.trim();
+    raw.rsplit('/').next().unwrap_or(raw).to_lowercase()
+}
+
+/// the engine's own binaries are wrappers, never jobs; their children classify on their own.
+fn is_tm_control_base(base: &str) -> bool {
+    matches!(base, "tm" | "tm-agent" | "team-machine")
+}
+
+struct HeavyClass {
+    class: String,
+    deadline_bound: bool,
+    simulator: bool,
+    processes: Vec<ProcessMatcher>,
+}
+
+/// the configured heavy job classes; the first whose rule matches names a process.
+struct HeavyClasses(Vec<HeavyClass>);
+
+impl HeavyClasses {
+    pub(crate) fn from_settings(settings: &LoadGovernorSettings) -> Self {
+        Self(
+            settings
+                .heavy_jobs
+                .iter()
+                .map(|class| HeavyClass {
+                    class: class.class.clone(),
+                    deadline_bound: class.deadline_bound,
+                    simulator: class.simulator,
+                    processes: class
+                        .processes
+                        .iter()
+                        .filter_map(|rule| ProcessMatcher::new(rule).ok())
+                        .collect(),
+                })
+                .collect(),
+        )
+    }
+
+    // simulator ancestry is exclusive: an app inside a simulator keeps an ordinary name.
+    fn classify(&self, proc: &ProcessRawEntry, sim_ancestor: bool) -> Option<&HeavyClass> {
+        self.0.iter().find(|class| {
+            if sim_ancestor {
+                class.simulator
+            } else {
+                class.processes.iter().any(|rule| rule.matches(proc))
+            }
+        })
     }
 }
 
@@ -497,7 +599,6 @@ pub struct LoadGovernorStatus {
 pub struct GovernorSettingsSummary {
     pub enabled: bool,
     pub floor_idle_percent: f64,
-    pub ceiling_peer_idle_percent: f64,
     pub sustained_window_seconds: u64,
     pub cooldown_seconds: u64,
     pub idle_alert_threshold_percent: f64,
@@ -536,14 +637,12 @@ pub struct GovernedJob {
     pub deadline_bound: bool,
     pub warned_at_ms: u64,
     pub paused_at_ms: Option<u64>,
-    pub target_peer_id: Option<String>,
-    pub target_peer_label: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, utoipa::ToSchema)]
 pub struct GovernorHistoryEntry {
     pub ts_ms: u64,
-    /// "pause", "resume", "job_exited"
+    /// "warn", "pause", "resume", "job_exited"
     pub action: String,
     pub pid: u32,
     pub comm: String,
@@ -667,6 +766,8 @@ struct GovernorInnerState {
     recovered: bool,
     pauses: PauseLedger,
     paused_cpu_percent: HashMap<u32, f64>,
+    /// when each session was last warned, so one stretch of pressure warns it once.
+    warned: HashMap<String, u64>,
 }
 
 impl GovernorInnerState {
@@ -830,13 +931,16 @@ impl LoadGovernor {
             governor: GovernorSettingsSummary {
                 enabled: settings.enabled,
                 floor_idle_percent: inner.thresholds.idle_floor_percent,
-                ceiling_peer_idle_percent: inner.thresholds.peer_idle_floor_percent,
                 sustained_window_seconds: inner.thresholds.sustained_window_seconds,
                 cooldown_seconds: inner.thresholds.sustained_window_seconds,
                 idle_alert_threshold_percent: inner.idle_thresholds.idle_alert_threshold_percent,
                 idle_alert_window_seconds: inner.idle_thresholds.idle_alert_window_seconds,
                 idle_alert_cooldown_seconds: inner.idle_thresholds.idle_alert_cooldown_seconds,
-                heavy_classes: settings.heavy_classes,
+                heavy_classes: settings
+                    .heavy_jobs
+                    .iter()
+                    .map(|class| class.class.clone())
+                    .collect(),
                 sustained_start_ms: inner.clocks.sustained_start_ms,
                 last_action_ms: inner.clocks.last_action_ms,
                 last_cleared_ms: inner.clocks.last_cleared_ms,
@@ -871,13 +975,12 @@ impl LoadGovernor {
                 inner.recovered = true;
             }
         }
-        let machine = state.machine.clone();
-        match tokio::task::spawn_blocking(move || {
+        match tokio::task::spawn_blocking(|| {
             #[cfg(target_os = "macos")]
             if let Err(error) = quiet_priority::recover() {
                 tracing::warn!(%error, "cannot recover quiet window priorities");
             }
-            crate::windows::watchdog::maintain(&machine)
+            crate::windows::watchdog::maintain()
         })
         .await
         {
@@ -902,14 +1005,24 @@ impl LoadGovernor {
                 .iter()
                 .map(|machine| {
                     let load = machine.load.as_ref();
-                    serde_json::json!({
+                    let windows = load.and_then(|load| load.windows.as_ref());
+                    let mut row = serde_json::json!({
                         "machine_id": machine.machine_id,
                         "label": machine.label,
                         "online": machine.online,
                         "sampled_at_ms": load.and_then(|load| load.sampled_at_ms),
                         "cpu_idle_percent": load.and_then(|load| load.cpu_idle_percent),
-                        "heavy_waiting": load.and_then(|load| load.windows.as_ref()).map(|windows| windows.heavy_waiting),
-                    })
+                        "heavy_waiting": windows.map(|w| w.heavy_waiting),
+                    });
+                    if let Some(w) = windows.filter(|w| w.heavy_waiting > 0) {
+                        row["cores"] = serde_json::json!(load.map(|l| l.cores));
+                        row["heavy_reserved_cores"] = w.heavy_reserved_cores.into();
+                        row["heavy_waiting_cores"] = w.heavy_waiting_cores.into();
+                        if !w.heavy_wait_reasons.is_empty() {
+                            row["heavy_wait_reasons"] = serde_json::json!(w.heavy_wait_reasons);
+                        }
+                    }
+                    row
                 })
                 .collect();
             let result = (|| -> anyhow::Result<()> {
@@ -962,11 +1075,11 @@ impl LoadGovernor {
             return;
         }
 
-        let machines = match observed_machines {
-            Some(machines) => machines,
-            None => crate::serve::build_machines(state).await,
-        };
         if state.coordinator && !state.participant {
+            let machines = match observed_machines {
+                Some(machines) => machines,
+                None => crate::serve::build_machines(state).await,
+            };
             let quota_healthy = tokio::task::spawn_blocking(|| {
                 let Ok(cfg) = crate::config_engine::runtime_global_snapshot() else {
                     return false;
@@ -999,7 +1112,7 @@ impl LoadGovernor {
                         memory_pressure_reported: load
                             .is_some_and(|load| load.memory_pressure.is_some()),
                         quiet_held: load
-                            .and_then(|load| load.windows)
+                            .and_then(|load| load.windows.as_ref())
                             .is_some_and(|windows| windows.quiet),
                         excluded,
                     }
@@ -1074,15 +1187,16 @@ impl LoadGovernor {
             }
         }
         let quiet_held = load.windows.as_ref().is_some_and(|windows| windows.quiet);
-        let mut inner = self.state.lock().await;
-        if cfg!(target_os = "macos")
-            && quiet_held
+        // such a host runs outside work at background priority during a quiet grant instead of
+        // pausing it.
+        let quiet_background = cfg!(target_os = "macos")
             && engine.as_ref().is_some_and(|engine| {
                 engine
                     .machine_policy(state.machine.id(), state.machine.label())
                     .quiet_background_jobs
-            })
-        {
+            });
+        let mut inner = self.state.lock().await;
+        if quiet_held && quiet_background {
             let roots: Vec<_> = inner.pauses.jobs.keys().copied().collect();
             for root in roots {
                 if let Err(error) = inner.resume_job(
@@ -1103,25 +1217,29 @@ impl LoadGovernor {
                 .placement
                 == crate::config_engine::MachinePlacement::Excluded
         });
+        let waiting_cores = load
+            .windows
+            .as_ref()
+            .filter(|w| w.heavy_waiting > 0)
+            .and_then(|_| crate::windows::snapshot().ok())
+            .and_then(|windows| windows.heavy_queue().map(|entry| entry.cores).min());
         let observation = policy::Observation {
             observed_at_ms: now_ms,
-            machine_id: state.machine.id().into(),
             local_idle_percent: local_cpu_idle,
             cores: load.cores,
+            waiting_cores,
+            heavy_idle_percent: waiting_cores
+                .and_then(|_| tm_machine::machine::read_fresh_placement_cache(now_ms).ok())
+                .and_then(|cache| cache.local_heavy_minimum_idle_percent),
             quiet_held,
+            quiet_waiting: !quiet_background
+                && load
+                    .windows
+                    .as_ref()
+                    .is_some_and(|windows| windows.quiet_waiting),
             builder_only,
             paused_count: inner.pauses.jobs.len(),
             clocks: inner.clocks,
-            machines: machines
-                .into_iter()
-                .map(|machine| policy::Peer {
-                    machine_id: machine.machine_id,
-                    label: machine.label,
-                    online: machine.online,
-                    last_seen_ms: machine.last_seen_ms,
-                    cpu_idle_percent: machine.load.and_then(|load| load.cpu_idle_percent),
-                })
-                .collect(),
             jobs: None,
         };
         let (mut observation, initial) = match policy::evaluate(observation).await {
@@ -1184,7 +1302,7 @@ impl LoadGovernor {
         }
         // a job pauses for the heavy work inside it; once none is left, holding the rest frees no
         // cpu.
-        let heavy_jobs = attribution.heavy_jobs(&settings.heavy_classes);
+        let heavy_jobs = attribution.heavy_jobs(&HeavyClasses::from_settings(&settings));
         let hollow: Vec<u32> = inner
             .jobs
             .values()
@@ -1260,13 +1378,14 @@ impl LoadGovernor {
             .filter_map(|job| {
                 Some(policy::Paused {
                     root_pid: job.root_pid,
+                    yield_to_queue: inner.pauses.yielding(job.root_pid),
                     paused_at_ms: job.paused_at_ms?,
                     cpu_percent: inner.paused_cpu_percent.get(&job.root_pid).copied(),
                     deadline_bound: job.deadline_bound,
                 })
             })
             .collect();
-        let candidates = if initial.inspect_candidates {
+        let candidates = if initial.inspect_candidates && !heavy_jobs.is_empty() {
             let holders = lock_holders.get_or_insert_with(|| {
                 if quiet_held {
                     Vec::new()
@@ -1274,6 +1393,10 @@ impl LoadGovernor {
                     shared_lock_holders(&settings.shared_lock_dirs)
                 }
             });
+            let windows = match crate::windows::snapshot() {
+                Ok(windows) => windows,
+                Err(error) => return inner.recover_from_policy_failure(&error),
+            };
             heavy_jobs
                 .values()
                 .filter(|job| !inner.pauses.jobs.contains_key(&job.job_root))
@@ -1285,7 +1408,22 @@ impl LoadGovernor {
                         .map(|p| p.cpu_percent)
                         .sum(),
                     deadline_bound: job.deadline_bound,
+                    command: job.command,
+                    classified: job.heavy_kind != "exec",
                     holds_shared_lock: attribution.holds_shared_lock(job.job_root, holders),
+                    priority: windows
+                        .grants
+                        .iter()
+                        .filter(|grant| {
+                            grant.kind == crate::windows::WindowKind::Heavy
+                                && ((job.command
+                                    && grant.session.as_ref() == Some(&job.session_id))
+                                    || attribution
+                                        .tree(job.job_root)
+                                        .any(|proc| proc.pid == grant.holder_pid))
+                        })
+                        .map(|grant| i64::from(grant.priority.max(grant.boost.unwrap_or(i32::MIN))))
+                        .max(),
                 })
                 .collect()
         } else {
@@ -1314,96 +1452,170 @@ impl LoadGovernor {
                 }
             }
         }
-        let Some(action) = plan.pause else { return };
-        let target = &heavy_jobs[&action.root_pid];
-        if !quiet_held
-            && attribution.holds_shared_lock(
-                target.job_root,
-                &shared_lock_holders(&settings.shared_lock_dirs),
-            )
-        {
+        if plan.warn.is_empty() && plan.pause.is_none() {
             return;
         }
-        let target_cpu = observation
-            .jobs
-            .expect("observed jobs")
-            .candidates
-            .into_iter()
-            .find(|job| job.root_pid == target.job_root)
-            .expect("validated policy job")
-            .cpu_percent;
-        let members: Vec<_> = attribution.members(target.job_root).collect();
-        match inner.pauses.pause(target.job_root, &members) {
-            Ok(true) => {}
-            Ok(false) => return,
-            Err(error) => {
-                tracing::error!(
-                    "[load-governor] pause job {} failed: {error:#}",
-                    target.job_root
-                );
-                return;
+        inner
+            .warned
+            .retain(|_, at| now_ms.saturating_sub(*at) < WARN_COOLDOWN_MS);
+        // (action, job, journal reason, notice): journaled with the alternative they name.
+        let mut notices = Vec::new();
+        for action in plan.warn {
+            let job = governed(&heavy_jobs[&action.root_pid], now_ms);
+            if inner.warned.contains_key(&job.session_id)
+                || inner
+                    .jobs
+                    .values()
+                    .any(|held| held.session_id == job.session_id && held.paused_at_ms.is_some())
+            {
+                continue;
             }
+            inner.warned.insert(job.session_id.clone(), now_ms);
+            let notice = format!(
+                "[load-governor] Your {} job {} may be paused soon: {}.",
+                job.heavy_kind, job.root_pid, action.reason
+            );
+            notices.push(("warn", job, action.reason, Some(notice)));
         }
-        let best_peer = plan
-            .peer
-            .and_then(|peer| Some((peer.machine_id, peer.label, peer.cpu_idle_percent?)));
-        let best_peer = best_peer.as_ref();
-        let existed = inner.jobs.contains_key(&target.job_root);
-        let job = inner
-            .jobs
-            .entry(target.job_root)
-            .or_insert_with(|| GovernedJob {
-                root_pid: target.job_root,
-                comm: target.comm.clone(),
-                session_id: target.session_id.clone(),
-                session_slug: target.session_slug.clone(),
-                heavy_kind: target.heavy_kind.to_string(),
-                deadline_bound: target.deadline_bound,
-                warned_at_ms: now_ms,
-                paused_at_ms: None,
-                target_peer_id: best_peer.map(|peer| peer.0.clone()),
-                target_peer_label: best_peer.map(|peer| peer.1.clone()),
-            });
-        job.paused_at_ms = Some(now_ms);
-        let job = job.clone();
-        inner.paused_cpu_percent.insert(job.root_pid, target_cpu);
-        let reason = format!("paused {} processes {}", members.len(), action.reason);
-        tracing::warn!(
-            "[load-governor] paused job {} of session {}: {reason}",
-            job.root_pid,
-            job.session_id
-        );
-        inner.clocks.last_action_ms = Some(now_ms);
-        inner.record(history(
-            now_ms,
-            "pause",
-            &job,
-            reason,
-            local_cpu_idle,
-            best_peer,
-        ));
-        if !existed {
+        'pause: {
+            let Some(action) = plan.pause else {
+                break 'pause;
+            };
+            let target = &heavy_jobs[&action.root_pid];
+            if !quiet_held
+                && attribution.holds_shared_lock(
+                    target.job_root,
+                    &shared_lock_holders(&settings.shared_lock_dirs),
+                )
+            {
+                break 'pause;
+            }
+            let target_cpu = observation
+                .jobs
+                .expect("observed jobs")
+                .candidates
+                .into_iter()
+                .find(|job| job.root_pid == target.job_root)
+                .expect("validated policy job")
+                .cpu_percent;
+            let members: Vec<_> = attribution.members(target.job_root).collect();
+            let yielding_session = action.yield_to_queue.then_some(target.session_id.as_str());
+            match inner
+                .pauses
+                .pause_for(target.job_root, &members, yielding_session)
+            {
+                Ok(true) => {}
+                Ok(false) => break 'pause,
+                Err(error) => {
+                    tracing::error!(
+                        "[load-governor] pause job {} failed: {error:#}",
+                        target.job_root
+                    );
+                    break 'pause;
+                }
+            }
+            let existed = inner.jobs.contains_key(&target.job_root);
+            let job = inner
+                .jobs
+                .entry(target.job_root)
+                .or_insert_with(|| governed(target, now_ms));
+            job.paused_at_ms = Some(now_ms);
+            let job = job.clone();
+            inner.paused_cpu_percent.insert(job.root_pid, target_cpu);
+            let reason = format!("paused {} processes {}", members.len(), action.reason);
+            tracing::warn!(
+                "[load-governor] paused job {} of session {}: {reason}",
+                job.root_pid,
+                job.session_id
+            );
+            inner.clocks.last_action_ms = Some(now_ms);
             let cause = if quiet_held {
-                "while a quiet measurement window runs on this machine; run heavy work with `tm run --window heavy` or on another host".to_string()
+                "while a quiet measurement window runs on this machine".to_string()
             } else {
                 format!("on sustained pressure ({local_cpu_idle:.1}% idle)")
             };
-            let mut msg = format!(
-                "[load-governor] Paused your {} job {} {cause}. It resumes when CPU pressure eases.",
-                job.heavy_kind, job.root_pid
-            );
-            drop(inner);
-            let session_id = job.session_id.clone();
-            if let Ok(Some(notice)) = tokio::task::spawn_blocking(move || {
-                crate::execution_target::pressure_offer(&session_id)
-            })
-            .await
-            {
-                msg.push('\n');
-                msg.push_str(&notice);
-            }
-            crate::serve::safe_send_governor_notice(state, &job.session_id, &msg).await;
+            let notice = (!existed).then(|| {
+                format!(
+                    "[load-governor] Paused your {} job {} {cause}. It resumes when CPU pressure eases.",
+                    job.heavy_kind, job.root_pid
+                )
+            });
+            notices.push(("pause", job, reason, notice));
         }
+        if notices.is_empty() {
+            return;
+        }
+        let mac = best_mac(state).await;
+        let peer = mac.as_ref().map(|(peer, _)| peer);
+        let mut sends = Vec::new();
+        for (action, job, reason, notice) in notices {
+            inner.record(history(now_ms, action, &job, reason, local_cpu_idle, peer));
+            sends.extend(notice.map(|notice| (job.session_id, notice)));
+        }
+        drop(inner);
+        for (session_id, mut notice) in sends {
+            let id = session_id.clone();
+            let linux =
+                tokio::task::spawn_blocking(move || crate::execution_target::pressure_offer(&id))
+                    .await
+                    .ok()
+                    .flatten();
+            notice.push('\n');
+            notice.push_str(&move_hint(mac.as_ref(), linux));
+            crate::serve::safe_send_governor_notice(state, &session_id, &notice).await;
+        }
+    }
+}
+
+/// a stretch of pressure warns a session once; flapping around the floor does not repeat it.
+const WARN_COOLDOWN_MS: u64 = 30 * 60_000;
+
+fn governed(target: &HeavyJobCandidate, now_ms: u64) -> GovernedJob {
+    GovernedJob {
+        root_pid: target.job_root,
+        comm: target.comm.clone(),
+        session_id: target.session_id.clone(),
+        session_slug: target.session_slug.clone(),
+        heavy_kind: target.heavy_kind.clone(),
+        deadline_bound: target.deadline_bound,
+        warned_at_ms: now_ms,
+        paused_at_ms: None,
+    }
+}
+
+/// the Mac where heavy work starts soonest, as `tm machine place` ranks it: (machine id, label,
+/// cpu idle) and the cores it admits now.
+async fn best_mac(state: &crate::serve::AppState) -> Option<((String, String, f64), f64)> {
+    let snapshot = crate::serve::current_fleet_state(state).await.ok()?;
+    let local = state.machine.id().to_string();
+    tokio::task::spawn_blocking(move || {
+        let (label, cores) = crate::commands::window::best_heavy_mac(&snapshot, &local)
+            .inspect_err(|error| {
+                tracing::warn!("[load-governor] placement ranking failed: {error:#}")
+            })
+            .ok()??;
+        let machine = snapshot
+            .machines
+            .into_iter()
+            .find(|machine| machine.label == label)?;
+        let idle = machine.load.and_then(|load| load.cpu_idle_percent)?;
+        Some(((machine.machine_id, label, idle), cores))
+    })
+    .await
+    .ok()?
+}
+
+/// where the work can go: the session's Linux shell target when its tree has one, and the best Mac.
+fn move_hint(mac: Option<&((String, String, f64), f64)>, linux: Option<String>) -> String {
+    let mac = match mac {
+        Some(((_, label, _), cores)) => format!(
+            "For Mac-only work, {label} admits heavy work now ({cores:.0} cores free): `tm run --machine {label} --window heavy -- <command>` runs it in {label}'s checkout of this project, so push first."
+        ),
+        None => "No other Mac admits heavy work right now.".to_string(),
+    };
+    match linux {
+        Some(linux) => format!("{linux} {mac}"),
+        None => mac,
     }
 }
 
@@ -1418,13 +1630,14 @@ pub fn load_governor_settings() -> LoadGovernorSettings {
 
 #[derive(Debug)]
 struct HeavyJobCandidate {
+    command: bool,
     pid: u32,
     job_root: u32,
     root_age_secs: u64,
     comm: String,
     session_id: String,
     session_slug: Option<String>,
-    heavy_kind: &'static str,
+    heavy_kind: String,
     deadline_bound: bool,
 }
 
@@ -1454,7 +1667,7 @@ struct ProcessRawEntry {
 fn snapshot_system_processes(
     claims: &[crate::session_resources::SimClaim],
 ) -> Vec<ProcessRawEntry> {
-    let output = match std::process::Command::new("ps")
+    let output = match tm_machine::program::command("ps")
         .args(["-eo", "pid=,ppid=,uid=,etime=,%cpu=,args="])
         .output()
     {
@@ -1517,13 +1730,7 @@ fn snapshot_system_processes(
             row.sim_owner = Some(claim.session.clone());
         }
     }
-    for row in rows.iter_mut().filter(|row| {
-        row.comm_base == "git"
-            || (row.uid == own_uid
-                && crate::windows::is_dev_server_words(
-                    &row.args.split_whitespace().collect::<Vec<_>>(),
-                ))
-    }) {
+    for row in rows.iter_mut().filter(|row| row.comm_base == "git") {
         if let Ok(argv) = crate::process_env::process_arguments(row.pid) {
             row.argv = Some(
                 argv.iter()
@@ -1596,12 +1803,18 @@ impl<'a> Attribution<'a> {
         sessions: &'a [SessionRecord],
         protection: &'a Protection,
     ) -> Self {
-        // `headless == false` marks interactive; a headless shell session is a detached command
-        // worker, the heavy-job population.
+        // an inline login shell also has a headless pty wrapper.
+        let sessions = sessions.iter().filter(|s| {
+            s.headless
+                && (s.harness != crate::harness::Harness::Shell
+                    || s.command_streams
+                    || (s.roster_hidden != Some(true)
+                        && !crate::shell_argv::is_bare_shell(&s.command)))
+        });
         let mut session_by_pid = HashMap::new();
         let mut wrapper_pids = HashSet::new();
         let local_machine = crate::machine::this_machine_id();
-        for session in sessions.iter().filter(|s| s.headless) {
+        for session in sessions.clone() {
             if session
                 .machine_id
                 .as_deref()
@@ -1609,7 +1822,13 @@ impl<'a> Attribution<'a> {
             {
                 continue;
             }
-            session_by_pid.insert(session.pid, session);
+            // a command's leader is part of its job. root at the wrapper's child
+            // so parallel workers contribute to one cpu reading.
+            if session.wrapper_pid.is_none()
+                || !crate::commands::spawn::shell_script_runs_from_argv(session)
+            {
+                session_by_pid.insert(session.pid, session);
+            }
             if let Some(wpid) = session.wrapper_pid {
                 session_by_pid.insert(wpid, session);
                 wrapper_pids.insert(wpid);
@@ -1649,22 +1868,16 @@ impl<'a> Attribution<'a> {
             wrapper_pids.insert(pid);
         }
         let session_by_id: HashMap<&str, &SessionRecord> = sessions
-            .iter()
-            .filter(|s| s.headless)
             .flat_map(|s| {
                 std::iter::once((s.id.as_str(), s)).chain(s.slug.as_deref().map(|slug| (slug, s)))
             })
             .collect();
         let mut protected_roots = HashSet::new();
         let mut protected_ancestors = HashSet::new();
-        for proc in processes.iter().filter(|proc| {
-            is_quiet_work(proc)
-                || protection.protects(proc)
-                || proc
-                    .argv
-                    .as_deref()
-                    .is_some_and(crate::windows::is_dev_server_command)
-        }) {
+        for proc in processes
+            .iter()
+            .filter(|proc| is_quiet_work(proc) || protection.protects(proc))
+        {
             protected_roots.insert(proc.pid);
             let mut current = proc.ppid;
             for _ in 0..40 {
@@ -1745,20 +1958,7 @@ impl<'a> Attribution<'a> {
             {
                 sim_ancestor = true;
             }
-            if matches!(
-                pbase,
-                "terminal"
-                    | "iterm2"
-                    | "ghostty"
-                    | "alacritty"
-                    | "kitty"
-                    | "wezterm"
-                    | "tmux"
-                    | "screen"
-                    | "mosh"
-                    | "login"
-            ) || user_owned_process(parent)
-            {
+            if user_owned_process(parent) {
                 return None;
             }
             // a heavy hook check under a push pauses as its own job below the innermost transport
@@ -1832,26 +2032,32 @@ impl<'a> Attribution<'a> {
         Some(self.lineage(proc, false)?.session)
     }
 
-    fn heavy_jobs(&self, heavy_classes: &[String]) -> HashMap<u32, HeavyJobCandidate> {
+    fn heavy_jobs(&self, classes: &HeavyClasses) -> HashMap<u32, HeavyJobCandidate> {
         let mut jobs = HashMap::<_, HeavyJobCandidate>::new();
         let order = |proc: &ProcessRawEntry| (proc.etime_secs, std::cmp::Reverse(proc.pid));
         for proc in self.proc_map.values().filter(|proc| proc.uid != 0) {
             let Some(lineage) = self.lineage(proc, true).filter(|l| !l.protected) else {
                 continue;
             };
-            let Some(heavy_kind) = is_heavy_job(
-                &proc.comm_base,
-                &proc.args,
-                lineage.sim_ancestor,
-                heavy_classes,
-            ) else {
+            // tm control wrappers are not jobs; spawned children classify on their own comm
+            if is_tm_control_base(&proc.comm_base) {
                 continue;
-            };
-            let mut deadline_bound =
-                matches!(heavy_kind, "playwright" | "test_runner" | "simulator");
+            }
+            let command = crate::commands::spawn::shell_script_runs_from_argv(lineage.session);
+            let (heavy_kind, mut deadline_bound) =
+                match classes.classify(proc, lineage.sim_ancestor) {
+                    Some(class) => (class.class.as_str(), class.deadline_bound),
+                    None if command && proc.pid == lineage.job_root && !lineage.sim_ancestor => {
+                        ("exec", false)
+                    }
+                    None => continue,
+                };
             if let Some(current) = jobs.get_mut(&lineage.job_root) {
                 deadline_bound |= current.deadline_bound;
-                if order(proc) >= order(self.proc_map[&current.pid]) {
+                if heavy_kind == "exec"
+                    || (current.heavy_kind != "exec"
+                        && order(proc) >= order(self.proc_map[&current.pid]))
+                {
                     current.deadline_bound = deadline_bound;
                     continue;
                 }
@@ -1859,13 +2065,14 @@ impl<'a> Attribution<'a> {
             jobs.insert(
                 lineage.job_root,
                 HeavyJobCandidate {
+                    command,
                     pid: proc.pid,
                     job_root: lineage.job_root,
                     root_age_secs: self.proc_map[&lineage.job_root].etime_secs,
                     comm: proc.comm_base.clone(),
                     session_id: lineage.session.id.clone(),
                     session_slug: lineage.session.slug.clone(),
-                    heavy_kind,
+                    heavy_kind: heavy_kind.into(),
                     deadline_bound,
                 },
             );
@@ -1923,6 +2130,11 @@ mod tests {
                 rule(
                     None,
                     Some(r"(?:^|\s)drive\s+_playwright-tab-host(?:\s|$)"),
+                    None,
+                ),
+                rule(
+                    js,
+                    Some(r"^\S+\s+(?:run\s+)?(?:\S*/)?dev(?:-inner)?(?:\.ts)?(?:\s|$)"),
                     None,
                 ),
             ],
@@ -2000,6 +2212,7 @@ mod tests {
             pid,
             started_at_ms: started_at_ms + 1,
             supervisor: false,
+            yield_to_queue: false,
         };
         recycled.signal(libc::SIGSTOP).unwrap();
         assert!(
@@ -2271,9 +2484,21 @@ mod tests {
         .unwrap()
     }
 
+    fn fleet_classes() -> HeavyClasses {
+        HeavyClasses::from_settings(&serde_json::from_str(FLEET_CLASSES).unwrap())
+    }
+
+    const FLEET_CLASSES: &str = r#"{"heavy_jobs": [
+        {"class": "xcodebuild", "processes": [{"command": "^(?:xcodebuild|ibtool|actool|agvtool)$|^xctest"}]},
+        {"class": "test_runner", "deadline_bound": true, "processes": [{"command": "^(?:vitest|jest|pytest|mocha|ava|playwright|ctest)$"}, {"command": "^(?:node|bun|npx|pnpm|yarn|npm)$", "args": "^\\S+(?:\\s+-\\S+)*\\s+(?:--test(?:\\s|$)|(?:(?:run|exec|x)(?:\\s+-\\S+)*\\s+)?(?:(?:vitest|jest|mocha|ava|playwright|pytest|ctest|test|check)(?:\\s|$)|(?:test|check)[:-]|\\S*/(?:vitest|jest|mocha)(?:\\.m?js)?(?:\\s|$)|\\S*/node_modules/(?:vitest|jest)/))"}, {"command": "^deno$", "args": "^\\S+(?:\\s+-\\S+)*\\s+(?:test|check)(?:\\s|$)"}, {"command": "^(?:python3?|pypy3?|python3\\.\\d+)$", "args": "\\s(?:pytest|unittest)(?:\\s|$)|\\s-m\\s*(?:pytest|unittest|test)(?:\\s|$)"}, {"command": "^cargo$", "args": "^\\S+(?:\\s+[-+]\\S+)*\\s+(?:test|nextest|bench)(?:\\s|$)"}, {"command": "^go$", "args": "^\\S+(?:\\s+-\\S+)*\\s+test(?:\\s|$)"}]},
+        {"class": "compiler", "processes": [{"command": "^(?:rustc|cargo|clang|clang\\+\\+|swiftc|swift-frontend|swift|rustdoc|go|gcc|g\\+\\+|cc1|cc1plus|ld|lld|cmake|ninja|wasm-opt|esbuild|tsc|make|gmake|bazel|buck2|sccache|ccache)$|^ld64"}]},
+        {"class": "playwright", "deadline_bound": true, "processes": [{"command": "^(?:google chrome|chrome|chromium|headless_shell|brave)|^(?:safari|firefox|arc|edge|microsoft edge|opera|vivaldi)$", "args": "playwright|puppeteer"}, {"command": "^(?:node|bun|deno|npx|pnpm|yarn|npm|python3?|pypy3?|python3\\.\\d+)$", "args": "playwright test"}, {"command": "^electron"}]},
+        {"class": "ffmpeg", "processes": [{"command": "^(?:ffmpeg|ffprobe|handbrakecli)$"}]}
+    ]}"#;
+
     fn newest(ps: &str, sessions: &[SessionRecord]) -> Option<HeavyJobCandidate> {
         Attribution::new(&parse_ps_output(ps), sessions, &FLEET)
-            .heavy_jobs(&[])
+            .heavy_jobs(&fleet_classes())
             .into_values()
             .next()
     }
@@ -2282,7 +2507,7 @@ mod tests {
     fn governor_pauses_only_owned_eligible_jobs() {
         {
             let sessions = [session("s1", 1000, 1000, true)];
-            let mut processes = parse_ps_output(
+            let processes = parse_ps_output(
                 "
  1000 1 501 10:00 0.0 tm _session
  1001 1000 501 53:00 1.0 zsh -c start_stack_and_run_build
@@ -2293,9 +2518,8 @@ mod tests {
  1006 1005 501 00:01 95.0 rustc big.rs
 ",
             );
-            processes[2].argv = Some(["/path/to/bun", "run", "dev"].map(str::to_string).to_vec());
             let attribution = Attribution::new(&processes, &sessions, &FLEET);
-            let jobs = attribution.heavy_jobs(&[]);
+            let jobs = attribution.heavy_jobs(&fleet_classes());
             assert_eq!(jobs.keys().copied().collect::<Vec<_>>(), vec![1005]);
             let members: Vec<_> = attribution.members(1005).map(|proc| proc.pid).collect();
             assert_eq!(members, vec![1005, 1006]);
@@ -2303,7 +2527,7 @@ mod tests {
 
         {
             let sessions = [session("s1", 1000, 1000, true)];
-            let mut processes = parse_ps_output(
+            let processes = parse_ps_output(
                 "
  1000 1 501 10:00 0.0 tm _session
  1001 1000 501 53:00 1.0 zsh -c start_stack
@@ -2314,24 +2538,7 @@ mod tests {
  1006 1001 501 00:10 90.0 cargo build
 ",
             );
-            processes[2].argv = Some(
-                [
-                    "bun",
-                    "src/env.ts",
-                    "--",
-                    "bun",
-                    "scripts/dev/dev-supervised.ts",
-                    "dev:factory:inner",
-                ]
-                .map(str::to_string)
-                .to_vec(),
-            );
-            processes[3].argv = Some(
-                ["bun", "scripts/dev/dev-inner.ts"]
-                    .map(str::to_string)
-                    .to_vec(),
-            );
-            let jobs = Attribution::new(&processes, &sessions, &FLEET).heavy_jobs(&[]);
+            let jobs = Attribution::new(&processes, &sessions, &FLEET).heavy_jobs(&fleet_classes());
             assert_eq!(jobs.keys().copied().collect::<Vec<_>>(), vec![1006]);
         }
 
@@ -2386,10 +2593,9 @@ mod tests {
             let ps = "1000 1 501 10:00 0.0 tm _session\n1001 1000 501 09:50 0.0 claude\n2000 1 501 00:20 100.0 Electron\n";
             let mut processes = parse_ps_output(ps);
             processes[2].owner_session = Some("ses-1".into());
-            let classes = vec!["browser_test".into()];
             let select = |processes: &[ProcessRawEntry]| {
                 Attribution::new(processes, &sessions, &FLEET)
-                    .heavy_jobs(&classes)
+                    .heavy_jobs(&fleet_classes())
                     .into_values()
                     .next()
             };
@@ -2463,7 +2669,7 @@ mod tests {
         );
             processes[2].responsible = Some(1001);
             let attribution = Attribution::new(&processes, &sessions, &FLEET);
-            let jobs = attribution.heavy_jobs(&[]);
+            let jobs = attribution.heavy_jobs(&fleet_classes());
             assert_eq!(jobs.keys().copied().collect::<Vec<_>>(), vec![3000]);
             assert!(attribution.members(2000).next().is_none());
 
@@ -2493,7 +2699,7 @@ mod tests {
                 .to_vec(),
             );
             let attribution = Attribution::new(&standalone, &sessions, &FLEET);
-            let jobs = attribution.heavy_jobs(&[]);
+            let jobs = attribution.heavy_jobs(&fleet_classes());
             assert_eq!(jobs.keys().copied().collect::<Vec<_>>(), vec![3000]);
             assert!(attribution.members(2000).next().is_none());
             assert!(attribution.members(2100).next().is_none());
@@ -2595,7 +2801,7 @@ mod tests {
             }
             let find = |processes: &[ProcessRawEntry]| {
                 Attribution::new(processes, &sessions, &FLEET)
-                    .heavy_jobs(&[])
+                    .heavy_jobs(&fleet_classes())
                     .into_values()
                     .next()
             };
@@ -2724,7 +2930,7 @@ mod tests {
             ["hash-object".to_string(), "--stdin".to_string()],
             "the subcommand follows the spaced value"
         );
-        let ps = std::process::Command::new("ps")
+        let ps = tm_machine::program::command("ps")
             .args(["-p", &pid.to_string(), "-o", "args="])
             .output()
             .expect("ps argv fixture");

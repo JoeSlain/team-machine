@@ -194,7 +194,7 @@ impl Durable {
     }
 
     fn summary_chunk(&self, id: &str, headline: &str, body: &str) {
-        let path = crate::chunks::chunks_path_read_only(SCOPE, id).unwrap();
+        let path = crate::chunks::chunks_path(SCOPE, id).unwrap();
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(
             &path,
@@ -377,6 +377,7 @@ fn session_record(id: &str, machine_id: &str, events_path: PathBuf) -> SessionRe
         provider_limit_wedge: None,
         awaiting_since_ms: None,
         latest_summary: None,
+        last_error: None,
         activity_status: None,
         last_action: None,
         last_action_ts_ms: None,
@@ -457,6 +458,7 @@ fn write_event_log(path: &Path, exchanges: usize, start_ms: u64) {
                 args_preview: format!("file-{index}.rs"),
                 status: ToolStatus::Running,
                 result: None,
+                description: None,
             },
         ));
         push(activity(
@@ -468,6 +470,7 @@ fn write_event_log(path: &Path, exchanges: usize, start_ms: u64) {
                 args_preview: format!("file-{index}.rs"),
                 status: ToolStatus::Done,
                 result: None,
+                description: None,
             },
         ));
         push(activity(
@@ -775,7 +778,10 @@ async fn a_rebuild_never_writes_to_the_durable_sources() {
             .await,
         "the first reconcile still owes the final update"
     );
-    durable.writer.mirror_live_session_if_due(&live).await;
+    durable
+        .writer
+        .mirror_live_session_if_due(&live, false)
+        .await;
     assert!(
         durable
             .writer

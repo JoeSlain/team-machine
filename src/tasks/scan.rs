@@ -2,117 +2,44 @@ use super::*;
 
 /// scan every `*.md` task file in `dir`. a `project` tags every task: the directory is authoritative for scope, whatever the frontmatter cached. malformed files are skipped, never fatal; `INDEX.md`/`TASKS.md` are ignored.
 pub fn scan(dir: &Path, project: Option<&str>) -> Vec<TaskRecord> {
-    let mut out = scan_files(dir);
-    for record in &mut out {
-        if project.is_some() {
-            record.project = project.map(str::to_string);
-        }
-    }
-    out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
+    scan_shared(dir)
+        .into_iter()
+        .map(|task| {
+            let mut record = Arc::unwrap_or_clone(task);
+            if let Some(project) = project {
+                record.project = Some(project.to_owned());
+            }
+            record
+        })
+        .collect()
+}
+
+/// same order as scan, without copying task bodies or overriding their cached project.
+pub(crate) fn scan_shared(dir: &Path) -> Vec<Arc<TaskRecord>> {
+    let mut out = scan_files_listed_shared(dir, false, None, &Cell::new(false), &|_| true)
+        .unwrap_or_default();
+    out.sort_by(|a, b| a.cmp_newest_first(b));
     out
 }
 
-/// the frontmatter fields a [`TaskFilter`] reads; `id` and `title` stay required as in [`parse`] so the same files are skipped.
-#[derive(Deserialize, Clone)]
-pub(super) struct FilterFields {
-    pub(super) id: String,
-    // presence is the check; the value is unused.
-    #[allow(dead_code)]
-    pub(super) title: serde::de::IgnoredAny,
-    #[serde(default)]
-    pub(super) status: TaskStatus,
-    #[serde(default)]
-    pub(super) assignees: Vec<String>,
-    #[serde(default)]
-    pub(super) claimed_by: Option<String>,
-    #[serde(default)]
-    pub(super) sessions: Vec<String>,
-    #[serde(default)]
-    pub(super) labels: Vec<String>,
-    #[serde(default)]
-    pub(super) parent_id: Option<String>,
-}
-
-/// how many tasks in `dir`'s cache `filter` keeps, parsing only filter fields and sharding wide lanes across threads (a full [`scan`] parses and sorts everything). a file corrupt outside the filter fields may count here while a full scan skips it.
+/// how many tasks in `dir`'s cache `filter` keeps. reuses the warm in-memory
+/// task cache in the daemon and the sqlite read index in cold one-shot CLIs
+/// instead of keeping a second full-lane frontmatter cache.
 pub(crate) fn count_matching(dir: &Path, filter: &TaskFilter) -> usize {
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(_) => return 0,
-    };
-    let mut paths = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("md") {
-            continue;
-        }
-        if path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| matches!(name, "INDEX.md" | "TASKS.md"))
-        {
-            continue;
-        }
-        paths.push(path);
-    }
-    if paths.is_empty() {
-        return 0;
-    }
-    // one worker per few hundred files so wide lanes stop serializing behind one yaml parser.
-    let workers = paths.len().div_ceil(500).clamp(1, 8);
-    let chunk = paths.len().div_ceil(workers);
-    std::thread::scope(|scope| {
-        paths
-            .chunks(chunk)
-            .map(|paths| {
-                scope.spawn(move || {
-                    let mut count = 0;
-                    for path in paths {
-                        let Some(fields) = filter_fields(path) else {
-                            continue;
-                        };
-                        if filter.keep_fields(
-                            fields.status,
-                            &fields.assignees,
-                            fields.claimed_by.as_deref(),
-                            &fields.labels,
-                            fields.parent_id.as_deref(),
-                            &fields.sessions,
-                        ) {
-                            count += 1;
-                        }
-                    }
-                    count
-                })
-            })
-            .collect::<Vec<_>>()
-            .into_iter()
-            .map(|handle| handle.join().unwrap_or(0))
-            .sum()
-    })
-}
-
-/// parsed once per file version: every empty listing counts every other lane, and those files rarely change.
-pub(super) fn filter_fields(path: &Path) -> Option<FilterFields> {
-    type Cache = Mutex<std::collections::HashMap<PathBuf, ((u64, u128), Option<FilterFields>)>>;
-    static CACHE: std::sync::LazyLock<Cache> = std::sync::LazyLock::new(Default::default);
-    const MAX: usize = 131_072;
-    let stamp = crate::session::file_fingerprint(path)?;
-    if let Some((seen, fields)) = CACHE.lock().unwrap_or_else(|e| e.into_inner()).get(path)
-        && *seen == stamp
+    if has_warm_task_cache(dir)
+        && let Ok(listing) = md_listing_stamped(dir)
+        && let Ok(entries) = scan_task_listing_cached(&listing, false, &Cell::new(false))
     {
-        return fields.clone();
+        return entries
+            .into_iter()
+            .filter(|(_, cached)| cached.keep_filter(filter))
+            .count();
     }
-    let content = fs::read_to_string(path).ok()?;
-    let fields = split_frontmatter(&content)
-        .ok()
-        .and_then(|(yaml, _)| serde_yaml::from_str::<FilterFields>(&yaml).ok())
-        .filter(|fields| !fields.id.trim().is_empty());
-    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if cache.len() >= MAX {
-        cache.clear();
-    }
-    cache.insert(path.to_path_buf(), (stamp, fields.clone()));
-    fields
+    let no_bodies = TaskFilter {
+        bodies: false,
+        ..filter.clone()
+    };
+    scan_dir_indexed(dir, None, &no_bodies).map_or(0, |records| records.len())
 }
 
 pub(crate) fn scan_complete(dir: &Path, project: Option<&str>) -> Result<Vec<TaskRecord>> {
@@ -124,20 +51,21 @@ pub(crate) fn scan_complete_matching(
     project: Option<&str>,
     filter: &TaskFilter,
 ) -> Result<Vec<TaskRecord>> {
-    let mut out: Vec<_> = scan_complete_shared(dir, filter)?
+    let mut records = scan_complete_shared(dir, filter)?;
+    records.sort_by(|a, b| a.cmp_newest_first(b));
+    Ok(records
         .into_iter()
-        .map(Arc::unwrap_or_clone)
-        .collect();
-    for record in &mut out {
-        if !filter.bodies {
-            record.body = String::new();
-        }
-        if project.is_some() {
-            record.project = project.map(str::to_string);
-        }
-    }
-    out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
-    Ok(out)
+        .map(|task| {
+            let mut record = Arc::unwrap_or_clone(task);
+            if !filter.bodies {
+                record.body = String::new();
+            }
+            if let Some(project) = project {
+                record.project = Some(project.to_owned());
+            }
+            record
+        })
+        .collect())
 }
 
 /// read via the lane's sqlite read index when available, else a full file scan.
@@ -179,7 +107,7 @@ pub(crate) fn scan_dir_indexed(
                 record.project = project.map(str::to_string);
             }
         }
-        records.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
+        records.sort_by(TaskRecord::cmp_newest_first);
         return Ok(records);
     }
     scan_complete_matching(dir, project, filter)
@@ -195,6 +123,14 @@ pub(crate) fn scan_subtree_indexed(
     if let Some(lane) = git_lane(dir) {
         if let Some(key) = cloud_key(&lane) {
             refresh_cloud_lane(dir, &key, false);
+            if has_warm_task_cache(dir) {
+                return select_subtree_entries(
+                    scan_complete_entries(dir, None)?,
+                    root,
+                    include_root,
+                    include_terminal,
+                );
+            }
             return indexed_read_subtree(
                 &lane,
                 "cloud",
@@ -239,17 +175,60 @@ pub(crate) fn scan_subtree_indexed(
             },
         );
     }
-    let filter = TaskFilter {
-        bodies: false,
-        ..TaskFilter::everything()
-    };
-    let records = scan_complete_matching(dir, None, &filter)?;
-    Ok(select_subtree_records(
-        records,
+    select_subtree_entries(
+        scan_complete_entries(dir, None)?,
         root,
         include_root,
         include_terminal,
-    ))
+    )
+}
+
+fn select_subtree_entries(
+    entries: Vec<MirrorEntry>,
+    root: &str,
+    include_root: bool,
+    include_terminal: bool,
+) -> Result<(Vec<TaskRecord>, BTreeSet<String>)> {
+    let mut terminal = BTreeSet::new();
+    let mut root_entry = None;
+    let mut children: HashMap<Option<&str>, Vec<usize>> = HashMap::new();
+    for (idx, entry) in entries.iter().enumerate() {
+        if entry.status().is_terminal() {
+            terminal.insert(entry.id().to_owned());
+        }
+        if include_root && entry.id() == root {
+            root_entry = Some(idx);
+            continue;
+        }
+        children.entry(entry.parent_id()).or_default().push(idx);
+    }
+    let mut seen: BTreeSet<&str> = BTreeSet::from([root]);
+    let mut pending: Vec<&str> = vec![root];
+    let mut wanted = Vec::new();
+    if let Some(idx) = root_entry {
+        wanted.push(idx);
+    }
+    while let Some(id) = pending.pop() {
+        if let Some(kids) = children.get(&Some(id)) {
+            for &idx in kids {
+                let kid = &entries[idx];
+                if seen.insert(kid.id()) {
+                    pending.push(kid.id());
+                    if include_terminal || !kid.status().is_terminal() {
+                        wanted.push(idx);
+                    }
+                }
+            }
+        }
+    }
+    let mut result = Vec::with_capacity(wanted.len());
+    for idx in wanted {
+        let mut record = Arc::unwrap_or_clone(entries[idx].materialize()?);
+        record.body.clear();
+        result.push(record);
+    }
+    result.sort_by(TaskRecord::cmp_newest_first);
+    Ok((result, terminal))
 }
 
 pub(super) fn select_subtree_records(
@@ -291,7 +270,7 @@ pub(super) fn select_subtree_records(
             }
         }
     }
-    result.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
+    result.sort_by(TaskRecord::cmp_newest_first);
     (result, terminal)
 }
 
@@ -299,11 +278,17 @@ pub(crate) fn scan_complete_shared(
     dir: &Path,
     filter: &TaskFilter,
 ) -> Result<Vec<Arc<TaskRecord>>> {
-    scan_files_listed_shared(
+    let found = if filter.reads_closed() && !filter.words.is_empty() {
+        Some(ids_with_words(dir, filter.ids.as_deref(), &filter.words)?)
+    } else {
+        None
+    };
+    scan_files_listed_matching(
         dir,
         true,
-        filter.ids.as_deref(),
+        found.as_ref().or(filter.ids.as_deref()),
         &Cell::new(false),
+        &|cached| cached.keep_filter(filter),
         &|task| filter.keep(task),
     )
 }
@@ -314,15 +299,22 @@ pub(super) fn read_only_task_remote(git_dir: &Path) -> Option<String> {
         git_dir: git_dir.to_path_buf(),
         remote: None,
     };
-    git_stdout(&probe, &["config", "--get", "team-machine.tasksRemote"])
-        .ok()
-        .flatten()
-        .or_else(|| {
-            git_stdout(&probe, &["remote", "get-url", "origin"])
+    // every board read asks this for every project
+    crate::git::cached_read(
+        format!("task-remote\0{}", git_dir.display()),
+        crate::git::CHECKOUT_TTL,
+        || {
+            git_stdout(&probe, &["config", "--get", "team-machine.tasksRemote"])
                 .ok()
                 .flatten()
-                .map(|_| "origin".to_string())
-        })
+                .or_else(|| {
+                    git_stdout(&probe, &["remote", "get-url", "origin"])
+                        .ok()
+                        .flatten()
+                        .map(|_| "origin".to_string())
+                })
+        },
+    )
 }
 
 pub(super) fn read_only_project_cloud_key(git_dir: &Path, dir: &Path) -> Option<String> {
@@ -336,22 +328,20 @@ pub(super) fn scan_cloud_durable(
     key: &str,
     project: Option<&str>,
 ) -> Result<Vec<TaskRecord>> {
-    let mut records = if crate::task_store::uses_local_authority()? {
-        let mut out = Vec::new();
-        crate::task_store::scan_zero_authority(Some(key), 0, false, |task| {
-            let mut record = crate::task_store::VersionedTask::try_from(&task)?.record;
-            if let Some(project) = project {
-                record.project = Some(project.to_string());
-            }
-            out.push(record);
-            Ok(())
-        })?;
-        out
-    } else {
-        scan_complete(dir, project)?
-    };
-    records.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
-    Ok(records)
+    if !crate::task_store::uses_local_authority()? {
+        return scan_complete(dir, project);
+    }
+    let mut out = Vec::new();
+    crate::task_store::scan_zero_authority(Some(key), 0, false, |task| {
+        let mut record = crate::task_store::VersionedTask::try_from(&task)?.record;
+        if let Some(project) = project {
+            record.project = Some(project.to_string());
+        }
+        out.push(record);
+        Ok(())
+    })?;
+    out.sort_by(TaskRecord::cmp_newest_first);
+    Ok(out)
 }
 
 /// every task the durable sources behind `root` hold, writing nothing. [`scan`] reads the derived cache, which a fresh clone or wiped `.git/team-machine/tasks` lacks while `refs/team-machine/tasks/*` holds every task; this reads the lane's configured authority instead.
@@ -402,7 +392,7 @@ pub(crate) fn scan_durable_matching(
         || lane_input_hashes(&dir, &lane),
         |only| Ok((scan_durable_only(&git_dir, project, only)?, false)),
     )?;
-    records.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
+    records.sort_by(TaskRecord::cmp_newest_first);
     Ok(records)
 }
 
@@ -503,23 +493,6 @@ pub(super) fn scan_durable_with_scope(
     };
     let cache_dir = lane_cache_dir(&lane);
     let from_snapshot = snapshot.is_some();
-    let mut cache = match snapshot {
-        Some(snapshot) => {
-            anyhow::ensure!(
-                only.is_none() && owner == Some(snapshot.owner.as_str()),
-                "cache snapshot does not match its census"
-            );
-            snapshot.mentioned
-        }
-        None => scan_files_listed_shared(&cache_dir, true, only, &Cell::new(false), &|_| true)?,
-    };
-    // this lane's refs hold the claims it last accepted; the cache fold must not re-pick another lineage's owner over them.
-    let read_refs = |prefix: &str| {
-        let gaps = Cell::new(false);
-        let refs = listed_task_refs(&lane, prefix, true, only, &gaps)?;
-        shared_records_for_refs(&lane, refs, true, &gaps)
-    };
-    let local = read_refs(lane.task_prefix())?;
     let output = git_output(
         &lane,
         &[
@@ -550,19 +523,113 @@ pub(super) fn scan_durable_with_scope(
             prefixes.insert(format!("{remote}/{leaf}/"));
         }
     }
-    let mut remote = Vec::new();
-    for prefix in prefixes {
-        remote.extend(read_refs(&prefix)?);
-    }
-    // a merge can revive a historical claim or combine an assignment with another copy's status, so keep every copy of any task mentioning the owner (claim history included), then fold normally.
-    let candidates = owner.map(|owner| {
-        cache
-            .iter()
-            .chain(local.iter().chain(&remote).map(|(_, record, _)| record))
-            .filter(|record| mentions_owner(record, owner))
-            .map(|record| record.id.clone())
-            .collect::<BTreeSet<_>>()
-    });
+    // when scoping to one owner without an explicit id set, inspect compact cached summaries first so tens of thousands of unrelated terminal tasks never re-parse from disk or git blobs.
+    let (mut cache, local, remote, candidates) = if let (Some(owner), None) = (owner, only) {
+        let mut candidate_ids = BTreeSet::new();
+        let mut cache_records = Vec::new();
+        match snapshot {
+            Some(snapshot) => {
+                anyhow::ensure!(
+                    snapshot.owner == owner,
+                    "cache snapshot does not match its census"
+                );
+                for record in snapshot.mentioned {
+                    if mentions_owner(&record, owner) {
+                        candidate_ids.insert(record.id.clone());
+                    }
+                    cache_records.push(record);
+                }
+            }
+            None => {
+                for (_, entry) in scan_files_listed_cached(&cache_dir, true, &Cell::new(false))? {
+                    if entry.mentions_owner(owner) {
+                        candidate_ids.insert(entry.id().to_string());
+                    }
+                }
+            }
+        }
+        let read_cached_refs = |prefix: &str| {
+            let gaps = Cell::new(false);
+            let refs = listed_task_refs(&lane, prefix, true, None, &gaps)?;
+            shared_cached_for_refs(&lane, refs, true, &gaps)
+        };
+        let local_cached = read_cached_refs(lane.task_prefix())?;
+        let mut remote_cached = Vec::new();
+        for prefix in &prefixes {
+            remote_cached.extend(read_cached_refs(prefix)?);
+        }
+        for (id, entry, _) in local_cached.iter().chain(&remote_cached) {
+            if entry.mentions_owner(owner) {
+                candidate_ids.insert(id.clone());
+            }
+        }
+        let materialize_refs = |entries: Vec<(String, CachedTask, String)>| {
+            let mut out = Vec::new();
+            let mut missing = Vec::new();
+            for (id, entry, oid) in entries {
+                if !candidate_ids.contains(&id) {
+                    continue;
+                }
+                match entry {
+                    CachedTask::Full(record) => out.push((id, record, oid)),
+                    CachedTask::Terminal(_) => missing.push((id, oid)),
+                }
+            }
+            if !missing.is_empty() {
+                out.extend(shared_records_for_refs(
+                    &lane,
+                    missing,
+                    true,
+                    &Cell::new(false),
+                )?);
+            }
+            Ok::<_, anyhow::Error>(out)
+        };
+        let local = materialize_refs(local_cached)?;
+        let remote = materialize_refs(remote_cached)?;
+        if !from_snapshot && !candidate_ids.is_empty() {
+            cache_records = scan_files_listed_shared(
+                &cache_dir,
+                true,
+                Some(&candidate_ids),
+                &Cell::new(false),
+                &|_| true,
+            )?;
+        }
+        (cache_records, local, remote, Some(candidate_ids))
+    } else {
+        let cache = match snapshot {
+            Some(snapshot) => {
+                anyhow::ensure!(
+                    only.is_none() && owner == Some(snapshot.owner.as_str()),
+                    "cache snapshot does not match its census"
+                );
+                snapshot.mentioned
+            }
+            None => scan_files_listed_shared(&cache_dir, true, only, &Cell::new(false), &|_| true)?,
+        };
+        // this lane's refs hold the claims it last accepted; the cache fold must not re-pick another lineage's owner over them.
+        let read_refs = |prefix: &str| {
+            let gaps = Cell::new(false);
+            let refs = listed_task_refs(&lane, prefix, true, only, &gaps)?;
+            shared_records_for_refs(&lane, refs, true, &gaps)
+        };
+        let local = read_refs(lane.task_prefix())?;
+        let mut remote = Vec::new();
+        for prefix in prefixes {
+            remote.extend(read_refs(&prefix)?);
+        }
+        // a merge can revive a historical claim or combine an assignment with another copy's status, so keep every copy of any task mentioning the owner (claim history included), then fold normally.
+        let candidates = owner.map(|owner| {
+            cache
+                .iter()
+                .chain(local.iter().chain(&remote).map(|(_, record, _)| record))
+                .filter(|record| mentions_owner(record, owner))
+                .map(|record| record.id.clone())
+                .collect::<BTreeSet<_>>()
+        });
+        (cache, local, remote, candidates)
+    };
     if from_snapshot {
         // a ref copy can name the owner where its cache copy does not; read those cache files by path.
         let held: BTreeSet<String> = cache.iter().map(|record| record.id.clone()).collect();
@@ -599,7 +666,7 @@ pub(super) fn scan_durable_with_scope(
             record.project = project.map(str::to_string);
         }
     }
-    out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
+    out.sort_by(TaskRecord::cmp_newest_first);
     Ok(out)
 }
 
@@ -617,6 +684,8 @@ pub(crate) struct TaskFilter {
     /// whether each kept task must carry its body; without bodies, unchanged tasks answer from the read index.
     pub bodies: bool,
     pub ids: Option<Arc<BTreeSet<String>>>,
+    /// lowercase words a task's id, title and body must all hold between them; needs `bodies`.
+    pub words: Vec<String>,
 }
 
 impl TaskFilter {
@@ -630,7 +699,25 @@ impl TaskFilter {
             parent_ids: Vec::new(),
             bodies: true,
             ids: None,
+            words: Vec::new(),
         }
+    }
+
+    /// open tasks stay parsed in memory; closed ones are read from their files.
+    pub(super) fn reads_closed(&self) -> bool {
+        self.include_terminal || self.status.is_some_and(|status| status.is_terminal())
+    }
+
+    pub(crate) fn search_words(text: &str) -> Vec<String> {
+        text.split_whitespace().map(str::to_lowercase).collect()
+    }
+
+    pub(crate) fn finds(&self, id: &str, title: &str, body: &str) -> bool {
+        if self.words.is_empty() {
+            return true;
+        }
+        let text = format!("{id} {title} {body}").to_lowercase();
+        self.words.iter().all(|word| text.contains(word.as_str()))
     }
 
     pub(crate) fn keeps_everything(&self) -> bool {
@@ -643,15 +730,20 @@ impl TaskFilter {
             && self.parent_ids.is_empty()
     }
 
-    pub(super) fn keep_fields(
+    pub(super) fn keep_fields<S: AsRef<str>>(
         &self,
         status: TaskStatus,
-        assignees: &[String],
+        assignees: &[S],
         claimed_by: Option<&str>,
-        labels: &[String],
+        labels: &[S],
         parent_id: Option<&str>,
-        sessions: &[String],
+        sessions: &[S],
     ) -> bool {
+        match self.status {
+            Some(wanted) if status != wanted => return false,
+            None if !self.include_terminal && status.is_terminal() => return false,
+            _ => {}
+        }
         if !self.parent_ids.is_empty()
             && !self
                 .parent_ids
@@ -660,25 +752,24 @@ impl TaskFilter {
         {
             return false;
         }
-        if !self.labels.iter().all(|label| labels.contains(label)) {
+        if !self
+            .labels
+            .iter()
+            .all(|label| labels.iter().any(|item| item.as_ref() == label))
+        {
             return false;
         }
-        match self.status {
-            Some(wanted) if status != wanted => return false,
-            None if !self.include_terminal && status.is_terminal() => return false,
-            _ => {}
-        }
         (self.assignees.is_empty() && self.released_by.is_none())
-            || self
-                .assignees
-                .iter()
-                .any(|who| assignees.contains(who) || claimed_by == Some(who.as_str()))
+            || self.assignees.iter().any(|who| {
+                assignees.iter().any(|item| item.as_ref() == who)
+                    || claimed_by == Some(who.as_str())
+            })
             || (claimed_by.is_none()
                 && !status.is_terminal()
                 && self
                     .released_by
                     .as_ref()
-                    .is_some_and(|id| sessions.contains(id)))
+                    .is_some_and(|id| sessions.iter().any(|item| item.as_ref() == id)))
     }
 
     pub(crate) fn keep(&self, task: &TaskRecord) -> bool {
@@ -737,12 +828,71 @@ pub(super) fn read_lane_index_stamp(connection: &rusqlite::Connection) -> rusqli
     })
 }
 
+/// what one listing takes from the index.
+#[derive(Default)]
+pub(super) struct LaneReadIndex {
+    entries: BTreeMap<String, IndexEntry>,
+    /// the inputs are the ones the index was last completed for, so `entries` holds only the filter's rows.
+    current: bool,
+    /// saves the index had seen, none before it exists.
+    saves: i64,
+}
+
+/// one name for every input a lane has, so an unchanged lane is recognised without comparing each task.
+fn inputs_digest(inputs: &BTreeMap<String, u64>) -> String {
+    let mut bytes = Vec::with_capacity(inputs.len() * 32);
+    for (id, hash) in inputs {
+        bytes.extend_from_slice(id.as_bytes());
+        bytes.push(0);
+        bytes.extend_from_slice(&hash.to_le_bytes());
+    }
+    crate::crypto::sha256_hex(&bytes)
+}
+
+fn read_lane_index_meta(
+    connection: &rusqlite::Connection,
+    key: &str,
+) -> rusqlite::Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    connection
+        .query_row("SELECT value FROM meta WHERE key = ?1", [key], |row| {
+            row.get(0)
+        })
+        .optional()
+}
+
+fn lane_index_saves(connection: &rusqlite::Connection) -> rusqlite::Result<i64> {
+    Ok(read_lane_index_meta(connection, "saves")?
+        .and_then(|saves| saves.parse().ok())
+        .unwrap_or(0))
+}
+
+/// records that the index holds exactly these inputs, unless another reader saved to it meanwhile.
+fn mark_lane_index_current(
+    connection: &mut rusqlite::Connection,
+    stamp: &str,
+    saves: i64,
+    digest: &str,
+) -> rusqlite::Result<()> {
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if read_lane_index_stamp(&transaction)? == stamp && lane_index_saves(&transaction)? == saves {
+        transaction.execute(
+            "INSERT OR REPLACE INTO meta (key, value) VALUES ('inputs', ?1)",
+            [digest],
+        )?;
+    }
+    transaction.commit()
+}
+
+/// `known` is the live inputs with their digest; without it every entry is read.
 pub(super) fn load_lane_read_index(
     path: &Path,
     stamp: &str,
     reader: &str,
     filter: &TaskFilter,
-) -> rusqlite::Result<BTreeMap<String, IndexEntry>> {
+    known: Option<(&BTreeMap<String, u64>, &str)>,
+) -> rusqlite::Result<LaneReadIndex> {
     lane_read_phase(LaneReadPhase::OpeningIndex);
     let mut connection =
         rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -751,18 +901,23 @@ pub(super) fn load_lane_read_index(
     let stored = read_lane_index_stamp(&transaction)?;
     if stored != stamp {
         if stored.strip_prefix("5 ") != Some(reader) {
-            return Ok(BTreeMap::new());
+            return Ok(LaneReadIndex::default());
         }
         drop(transaction);
         upgrade_lane_read_index(path, &stored, stamp)?;
         transaction = connection.transaction()?;
         if read_lane_index_stamp(&transaction)? != stamp {
-            return Ok(BTreeMap::new());
+            return Ok(LaneReadIndex::default());
         }
     }
     lane_read_phase(LaneReadPhase::ScanningIndexMetadata);
+    let saves = lane_index_saves(&transaction)?;
+    let stored_inputs = read_lane_index_meta(&transaction, "inputs")?;
+    let current = known
+        .filter(|(_, digest)| stored_inputs.as_deref() == Some(*digest))
+        .map(|(inputs, _)| inputs);
     let mut entries = BTreeMap::new();
-    {
+    if current.is_none() {
         let mut statement = transaction.prepare("SELECT id, inputs FROM entry")?;
         let mut rows = statement.query([])?;
         while let Some(row) = rows.next()? {
@@ -840,10 +995,22 @@ pub(super) fn load_lane_read_index(
             let id: String = row.get(0)?;
             let bytes: Vec<u8> = row.get(1)?;
             match serde_json::from_slice::<TaskRecord>(&bytes) {
-                Ok(record) => {
-                    if let Some(entry) = entries.get_mut(&id) {
-                        entry.record = Some(record);
+                Ok(record) => match current {
+                    Some(inputs) => {
+                        if let Some(&inputs) = inputs.get(&id) {
+                            let record = Some(record);
+                            entries.insert(id, IndexEntry { inputs, record });
+                        }
                     }
+                    None => {
+                        if let Some(entry) = entries.get_mut(&id) {
+                            entry.record = Some(record);
+                        }
+                    }
+                },
+                // a row that no longer parses has to be found as stale, which needs every entry
+                Err(_) if current.is_some() => {
+                    return load_lane_read_index(path, stamp, reader, filter, None);
                 }
                 Err(_) => {
                     entries.remove(&id);
@@ -852,21 +1019,56 @@ pub(super) fn load_lane_read_index(
         }
     }
     transaction.commit()?;
-    Ok(entries)
+    Ok(LaneReadIndex {
+        entries,
+        current: current.is_some(),
+        saves,
+    })
+}
+
+fn is_corrupt_sqlite(error: &rusqlite::Error) -> bool {
+    matches!(
+        error.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+    )
+}
+
+fn remove_corrupt_lane_index(path: &Path, error: &rusqlite::Error) -> bool {
+    if !is_corrupt_sqlite(error) {
+        return false;
+    }
+    tracing::warn!(
+        path = %path.display(),
+        %error,
+        "removing corrupt derived task read index so the next write rebuilds it"
+    );
+    for suffix in ["", "-wal", "-shm"] {
+        let mut target = path.as_os_str().to_os_string();
+        target.push(suffix);
+        let _ = fs::remove_file(PathBuf::from(target));
+    }
+    true
 }
 
 pub(super) fn open_lane_index_writer(path: &Path) -> rusqlite::Result<rusqlite::Connection> {
-    lane_read_phase(LaneReadPhase::OpeningIndexWriter);
-    let connection = rusqlite::Connection::open(path)?;
-    lane_read_phase(LaneReadPhase::SettingIndexJournalMode);
-    // cache updates are optional; another writer may save its own snapshot meanwhile.
-    connection.busy_timeout(Duration::ZERO)?;
-    let mode: String = connection.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
-    if mode != "wal" {
-        connection.pragma_update(None, "journal_mode", "WAL")?;
+    let open = || -> rusqlite::Result<rusqlite::Connection> {
+        lane_read_phase(LaneReadPhase::OpeningIndexWriter);
+        let connection = rusqlite::Connection::open(path)?;
+        lane_read_phase(LaneReadPhase::SettingIndexJournalMode);
+        // cache updates are optional; another writer may save its own snapshot meanwhile.
+        connection.busy_timeout(Duration::ZERO)?;
+        let mode: String = connection.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+        if mode != "wal" {
+            connection.pragma_update(None, "journal_mode", "WAL")?;
+        }
+        connection.pragma_update(None, "synchronous", "NORMAL")?;
+        Ok(connection)
+    };
+    match open() {
+        Ok(connection) => Ok(connection),
+        Err(error) if remove_corrupt_lane_index(path, &error) => open(),
+        Err(error) => Err(error),
     }
-    connection.pragma_update(None, "synchronous", "NORMAL")?;
-    Ok(connection)
 }
 
 pub(super) fn upgrade_lane_read_index(
@@ -906,9 +1108,9 @@ pub(super) fn save_lane_read_index<'a>(
     entries: &BTreeMap<String, IndexEntry>,
     changed: impl IntoIterator<Item = &'a String>,
     removed: &[String],
-) {
+) -> bool {
     let Some(connection) = connection else {
-        return;
+        return false;
     };
     let write = |connection: &mut rusqlite::Connection| -> rusqlite::Result<()> {
         let transaction =
@@ -928,6 +1130,11 @@ pub(super) fn save_lane_read_index<'a>(
                 [stamp],
             )?;
         }
+        transaction.execute_batch(
+            "DELETE FROM meta WHERE key = 'inputs';
+             INSERT INTO meta (key, value) VALUES ('saves', '1')
+             ON CONFLICT (key) DO UPDATE SET value = CAST(value AS INTEGER) + 1;",
+        )?;
         {
             let mut upsert_entry = transaction.prepare_cached(
                 "INSERT OR REPLACE INTO entry (id, inputs, status, parent_id) VALUES (?1, ?2, ?3, ?4)",
@@ -995,7 +1202,15 @@ pub(super) fn save_lane_read_index<'a>(
         }
         transaction.commit()
     };
-    let _ = write(connection);
+    match write(connection) {
+        Ok(()) => true,
+        Err(error) => {
+            if let Some(path) = connection.path().filter(|path| !path.is_empty()) {
+                remove_corrupt_lane_index(Path::new(path), &error);
+            }
+            false
+        }
+    }
 }
 
 pub(super) fn lane_input_hashes(dir: &Path, lane: &GitTaskLane) -> Result<BTreeMap<String, u64>> {
@@ -1181,7 +1396,13 @@ pub(super) fn indexed_read_subtree(
         .git_dir
         .join(format!("team-machine/task-read-index-{kind}.sqlite"));
     let stamp = format!("{LANE_READ_INDEX_VERSION} {reader}");
-    let mut meta = load_lane_entry_meta(&path, &stamp, reader).unwrap_or_default();
+    let mut meta = match load_lane_entry_meta(&path, &stamp, reader) {
+        Ok(meta) => meta,
+        Err(error) => {
+            remove_corrupt_lane_index(&path, &error);
+            BTreeMap::new()
+        }
+    };
     let stale: BTreeSet<String> = now
         .iter()
         .filter(|(id, hash)| meta.get(*id).map(|entry| entry.inputs) != Some(**hash))
@@ -1289,8 +1510,13 @@ pub(super) fn indexed_read_subtree(
             open_ids.push(id);
         }
     }
-    let mut loaded =
-        load_lane_records_by_ids(&path, &stamp, &open_ids, &closed_ids).unwrap_or_default();
+    let mut loaded = match load_lane_records_by_ids(&path, &stamp, &open_ids, &closed_ids) {
+        Ok(loaded) => loaded,
+        Err(error) => {
+            remove_corrupt_lane_index(&path, &error);
+            HashMap::new()
+        }
+    };
     let mut missing = BTreeSet::new();
     for id in open_ids.into_iter().chain(closed_ids) {
         if let Some(record) = loaded.remove(&id) {
@@ -1304,7 +1530,7 @@ pub(super) fn indexed_read_subtree(
         let (records, _) = read(Some(&missing))?;
         out.extend(records);
     }
-    out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
+    out.sort_by(TaskRecord::cmp_newest_first);
     Ok((out, terminal))
 }
 
@@ -1343,18 +1569,36 @@ pub(super) fn indexed_read(
         .git_dir
         .join(format!("team-machine/task-read-index-{kind}.sqlite"));
     let stamp = format!("{LANE_READ_INDEX_VERSION} {reader}");
-    let mut entries = load_lane_read_index(&path, &stamp, reader, filter).unwrap_or_default();
-    let stale: BTreeSet<String> = now
-        .iter()
-        .filter(|(id, hash)| entries.get(*id).map(|entry| entry.inputs) != Some(**hash))
-        .map(|(id, _)| id.clone())
-        .collect();
-    let removed: Vec<String> = entries
-        .keys()
-        .filter(|id| !now.contains_key(*id))
-        .cloned()
-        .collect();
-    let mut writer = if stale.is_empty() && removed.is_empty() {
+    let digest = inputs_digest(&now);
+    let LaneReadIndex {
+        mut entries,
+        current,
+        saves,
+    } = match load_lane_read_index(&path, &stamp, reader, filter, Some((&now, &digest))) {
+        Ok(index) => index,
+        Err(error) => {
+            remove_corrupt_lane_index(&path, &error);
+            LaneReadIndex::default()
+        }
+    };
+    // `None` once a save of ours failed
+    let mut saves = Some(saves);
+    let (stale, removed) = if current {
+        (BTreeSet::new(), Vec::new())
+    } else {
+        let stale: BTreeSet<String> = now
+            .iter()
+            .filter(|(id, hash)| entries.get(*id).map(|entry| entry.inputs) != Some(**hash))
+            .map(|(id, _)| id.clone())
+            .collect();
+        let removed: Vec<String> = entries
+            .keys()
+            .filter(|id| !now.contains_key(*id))
+            .cloned()
+            .collect();
+        (stale, removed)
+    };
+    let mut writer = if current {
         None
     } else {
         open_lane_index_writer(&path).ok()
@@ -1383,7 +1627,8 @@ pub(super) fn indexed_read(
             );
         }
         lane_read_phase(LaneReadPhase::SavingIndex);
-        save_lane_read_index(writer.as_mut(), &stamp, &entries, &ids, &[]);
+        let saved = save_lane_read_index(writer.as_mut(), &stamp, &entries, &ids, &[]);
+        saves = saves.filter(|_| saved).map(|saves| saves + 1);
         out.extend(
             ids.into_iter()
                 .filter_map(|id| entries.remove(&id)?.record)
@@ -1397,8 +1642,13 @@ pub(super) fn indexed_read(
     }
     if !removed.is_empty() {
         lane_read_phase(LaneReadPhase::SavingIndex);
-        save_lane_read_index(writer.as_mut(), &stamp, &entries, [], &removed);
+        let saved = save_lane_read_index(writer.as_mut(), &stamp, &entries, [], &removed);
+        saves = saves.filter(|_| saved).map(|saves| saves + 1);
         entries.retain(|id, _| now.contains_key(id));
+    }
+    if let (Some(writer), Some(saves)) = (writer.as_mut(), saves) {
+        // the mark only saves the next reader work
+        let _ = mark_lane_index_current(writer, &stamp, saves, &digest);
     }
     lane_read_phase(LaneReadPhase::ReadingMatchingTasks);
     let unchanged = entries
@@ -1418,4 +1668,134 @@ pub(super) fn indexed_read(
         );
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod read_index_tests {
+    use super::*;
+
+    #[test]
+    fn search_finds_closed_tasks_by_escaped_title_and_body() {
+        let dir = tempfile::tempdir().unwrap();
+        for (id, title, body) in [
+            (
+                "t-one",
+                "\"Caf\\u00e9 \\\"menu\\\" Reads\"",
+                "Slim the SIMULATOR first.",
+            ),
+            ("t-two", "Menu", "Nothing here."),
+        ] {
+            fs::write(
+                dir.path().join(format!("{id}.md")),
+                format!("---\nid: {id}\ntitle: {title}\nstatus: done\n---\n{body}\n"),
+            )
+            .unwrap();
+        }
+        let search = |text: &str| -> Vec<String> {
+            let filter = TaskFilter {
+                words: TaskFilter::search_words(text),
+                ..TaskFilter::everything()
+            };
+            scan_complete_matching(dir.path(), None, &filter)
+                .unwrap()
+                .into_iter()
+                .filter(|task| filter.finds(&task.id, &task.title, &task.body))
+                .map(|task| task.id)
+                .collect()
+        };
+        assert_eq!(search("simulator reads"), ["t-one"]);
+        assert_eq!(search("café \"menu\""), ["t-one"]);
+        assert_eq!(search("menu").len(), 2);
+        assert!(search("menu simulators").is_empty());
+    }
+
+    #[test]
+    fn corrupt_lane_read_index_is_replaced_on_next_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let git_dir = dir.path().join(".git");
+        let tm_dir = git_dir.join("team-machine");
+        let tasks_dir = tm_dir.join("tasks");
+        fs::create_dir_all(&tasks_dir).unwrap();
+        fs::write(
+            tasks_dir.join("t-open.md"),
+            "---\nid: t-open\ntitle: Open task\nstatus: open\n---\nbody\n",
+        )
+        .unwrap();
+        fs::write(
+            tasks_dir.join("t-done.md"),
+            "---\nid: t-done\ntitle: Done task\nstatus: done\n---\nbody\n",
+        )
+        .unwrap();
+
+        let index_path = tm_dir.join("task-read-index-cloud.sqlite");
+        fs::write(&index_path, b"not a valid sqlite database").unwrap();
+
+        let lane = GitTaskLane {
+            scope: TaskLaneScope::Project,
+            git_dir,
+            remote: None,
+        };
+        let filter = TaskFilter {
+            include_terminal: false,
+            bodies: false,
+            ..TaskFilter::everything()
+        };
+        let records = indexed_read(
+            &lane,
+            "cloud",
+            &filter,
+            || cache_file_hashes(&tasks_dir),
+            |only| {
+                let ids = only.map(|ids| Arc::new(ids.clone()));
+                let everything = TaskFilter {
+                    ids,
+                    ..TaskFilter::everything()
+                };
+                Ok((
+                    scan_complete_matching(&tasks_dir, None, &everything)?,
+                    false,
+                ))
+            },
+        )
+        .unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].id, "t-open");
+
+        let reloaded = load_lane_read_index(
+            &index_path,
+            &format!("{LANE_READ_INDEX_VERSION} cloud"),
+            "cloud",
+            &filter,
+            None,
+        )
+        .unwrap()
+        .entries;
+        assert_eq!(reloaded.len(), 2);
+        assert!(reloaded["t-open"].record.is_some());
+        assert_eq!(count_matching(&tasks_dir, &filter), 1);
+        assert_eq!(count_matching(&tasks_dir, &TaskFilter::everything()), 2);
+
+        // an unchanged lane reads only the filter's rows, and any save ends that
+        let stamp = format!("{LANE_READ_INDEX_VERSION} cloud");
+        let now = cache_file_hashes(&tasks_dir).unwrap();
+        let digest = inputs_digest(&now);
+        let load = || {
+            load_lane_read_index(&index_path, &stamp, "cloud", &filter, Some((&now, &digest)))
+                .unwrap()
+        };
+        let unchanged = load();
+        assert!(unchanged.current);
+        assert_eq!(unchanged.entries.keys().collect::<Vec<_>>(), ["t-open"]);
+        let mut writer = open_lane_index_writer(&index_path).ok();
+        assert!(save_lane_read_index(
+            writer.as_mut(),
+            &stamp,
+            &BTreeMap::new(),
+            [],
+            &["t-done".to_owned()],
+        ));
+        let changed = load();
+        assert!(!changed.current);
+        assert_eq!(changed.entries.len(), 1);
+    }
 }

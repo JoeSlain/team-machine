@@ -132,10 +132,14 @@ fn session_record(id: &str, events_path: PathBuf) -> SessionRecord {
                     values: vec![crate::config_engine::RunnerOptionChoice {
                         contributor: false,
                         tags: Vec::new(),
+                        prefer: None,
+                        good_for: Vec::new(),
                         compact_at: None,
                         value: crate::config_engine::OptionValue::String("opus".to_string()),
                         label: "Opus".to_string(),
                         description: None,
+                        starts_at: None,
+                        new_chat: false,
                         compatible_with: std::collections::BTreeMap::new(),
                     }],
                 },
@@ -162,6 +166,7 @@ fn session_record(id: &str, events_path: PathBuf) -> SessionRecord {
         provider_limit_wedge: None,
         awaiting_since_ms: None,
         latest_summary: None,
+        last_error: None,
         activity_status: None,
         last_action: None,
         last_action_ts_ms: None,
@@ -264,6 +269,7 @@ async fn sync_writer_replays_ordered_local_mutations_and_refuses_invalid_claims(
             prompt: "which target?".into(),
             options: Some(vec![crate::activity::QuestionOption::new("prod", None)]),
             approval: true,
+            accepts_text: false,
         });
 
         assert!(store.writer.write_session_upsert(&record).await);
@@ -513,6 +519,7 @@ fn exchange_events(index: usize, body_bytes: usize) -> Vec<Event> {
                 args_preview: format!("file-{index}.rs"),
                 status: ToolStatus::Running,
                 result: None,
+                description: None,
             },
         ),
         activity(
@@ -524,6 +531,7 @@ fn exchange_events(index: usize, body_bytes: usize) -> Vec<Event> {
                 args_preview: format!("file-{index}.rs"),
                 status: ToolStatus::Done,
                 result: None,
+                description: None,
             },
         ),
         activity(
@@ -692,6 +700,7 @@ async fn markdown_attachments_share_captured_bytes_between_chat_and_final_reply(
                     args_preview: "pwd".into(),
                     status: crate::activity::ToolStatus::Running,
                     result: None,
+                    description: None,
                 },
             ));
         }
@@ -1554,6 +1563,7 @@ async fn session_dismiss_removes_local_and_emits_cloud_deletion() {
         let logs = TempDir::new().unwrap();
         let mut record = roster_record("s-roster-1", logs.path().join("unused.jsonl"));
         record.chat_controls = crate::session::ChatControls {
+            named: true,
             throttle_ms: Some(1_200_000),
             restart_policy: Some(crate::session::RestartPolicy::SameModel),
             final_updates: Some(true),
@@ -1611,14 +1621,12 @@ async fn session_dismiss_removes_local_and_emits_cloud_deletion() {
         assert_eq!(metadata["parent_id"], json!("parent-1"));
         assert_eq!(metadata["workflow"], Value::Null);
         assert_eq!(metadata["state"], json!("running"));
-        // the fixture's socket path is absent, so the liveness probe reads false —
-        // whatever it reads, the roster mirrors the session row exactly.
-        assert_eq!(metadata["live"], json!(false));
-        assert_eq!(metadata["awaiting_answer"], json!(false));
-        assert_eq!(metadata["awaiting_answer_has_options"], json!(false));
+        assert_eq!(metadata["live"], false);
+        assert_eq!(metadata["awaiting_answer"], false);
+        assert_eq!(metadata["awaiting_answer_has_options"], false);
         assert_eq!(
             metadata["chat_controls"],
-            json!({"throttle_ms": 1_200_000, "next_wake": false, "restart_policy": "same_model", "final_updates": true, "attention_settled_ms": null, "attention_snooze_until_ms": null})
+            json!({"named": true, "throttle_ms": 1_200_000, "next_wake": false, "restart_policy": "same_model", "final_updates": true, "attention_settled_ms": null, "attention_snooze_until_ms": null})
         );
         assert_eq!(metadata["summarize_available"], json!(false));
         assert_eq!(metadata["summarizer_status"], Value::Null);
@@ -1725,6 +1733,8 @@ async fn session_dismiss_removes_local_and_emits_cloud_deletion() {
 
 fn roster_launch_receipt(route_id: &str) -> LaunchReceipt {
     LaunchReceipt {
+        launch_parent: None,
+        holder: None,
         lane_task: None,
         task_id: None,
         compact_at: None,
@@ -1934,4 +1944,84 @@ async fn an_inbox_answer_seeds_the_row_and_a_reprojection_restores_it() {
     let restored = row(Arc::clone(&engine)).await;
     assert_eq!(restored["answer"], json!(null));
     assert_eq!(restored["answered_at_ms"], json!(null));
+}
+
+#[tokio::test]
+async fn plugin_values_reach_every_machine_and_the_newest_publish_wins() {
+    let (publisher, coordinator, viewer) = (Store::open(), Store::open(), Store::open());
+    let values = |count: u64| {
+        Ok(json!({"values": {"counts": [{"label": "Online", "value": count, "unit": "count"}]}}))
+    };
+    let shown = async |store: &Store| {
+        let rows = store.writer.plugin_rows().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        (
+            rows[0].machine_id.clone(),
+            rows[0].values["counts"][0]["value"].as_u64().unwrap(),
+        )
+    };
+    assert!(
+        publisher
+            .writer
+            .publish_plugin("mc-publisher", "global", "fleet", None, values(1))
+            .await
+    );
+
+    // one link up to the coordinator and one down to the viewer, filtered as the daemon does
+    let (up, mut from_publisher) = tokio::sync::mpsc::channel(8);
+    let (down, mut from_coordinator) = tokio::sync::mpsc::channel(8);
+    let feeds = async {
+        tokio::join!(
+            publisher
+                .writer
+                .feed_plugins(up, |row| row.machine_id == "mc-publisher", |row| row),
+            coordinator
+                .writer
+                .feed_plugins(down, |row| row.machine_id != "mc-viewer", |row| row),
+        )
+    };
+    let checks = async {
+        let first = from_publisher.recv().await.unwrap();
+        assert!(coordinator.writer.copy_plugin(first.clone()).await);
+        let copied = from_coordinator.recv().await.unwrap();
+        assert!(viewer.writer.copy_plugin(copied).await);
+        assert_eq!(shown(&viewer).await, ("mc-publisher".to_owned(), 1));
+
+        // the viewer's machine publishes later, so a replayed older row must not replace it
+        assert!(
+            viewer
+                .writer
+                .publish_plugin("mc-viewer", "global", "fleet", None, values(2))
+                .await
+        );
+        assert!(viewer.writer.copy_plugin(first).await);
+        assert_eq!(shown(&viewer).await, ("mc-viewer".to_owned(), 2));
+    };
+    tokio::select! {
+        _ = feeds => panic!("a feed ended while its link was open"),
+        _ = checks => {}
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn a_session_moved_away_shows_from_its_new_machine_only() {
+    let mut env = crate::test_env::EnvGuard::new();
+    let home = TempDir::new().unwrap();
+    env.set_var("TM_HOME", home.path());
+    let moves = home.path().join("moves");
+    std::fs::create_dir(&moves).unwrap();
+    std::fs::write(moves.join("p-moved.retired"), "mc-target").unwrap();
+
+    let store = Store::open();
+    let mut record = roster_record("p-moved", home.path().join("unused.jsonl"));
+    record.machine_id = crate::machine::this_machine_id();
+    store.writer.write_session_upsert(&record).await;
+    assert!(store.ids("SELECT id FROM session").await.is_empty());
+
+    record.machine_id = Some("mc-target".into());
+    store.writer.write_session_upsert(&record).await;
+    for table in ["session", "session_roster"] {
+        let owners = store.ids(&format!("SELECT machine_id FROM {table}")).await;
+        assert_eq!(owners, ["mc-target"], "{table}");
+    }
 }

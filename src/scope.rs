@@ -62,7 +62,7 @@ pub(crate) fn primary_root(toplevel: &Path) -> Result<PathBuf> {
     })
     .with_context(|| format!("resolve common directory from {}", common_pointer.display()))?;
     // git records no primary backlink for a separate store, so verify the explicit ownership record's forward pointer.
-    let snapshot = crate::config_engine::current_runtime_global_snapshot()?;
+    let snapshot = crate::config_engine::recent_valid_global_snapshot()?;
     let roots = snapshot
         .engine
         .as_ref()

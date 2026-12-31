@@ -1,4 +1,4 @@
-import { routerStore, useIsFocused, type useRouter } from 'one'
+import { type Href, routerStore, useIsFocused, type useRouter } from 'one'
 import { useCurrent, useDerive } from 'one/values'
 import { useLayoutEffect, type ComponentType } from 'react'
 import { IS_WEB } from '~/features/tm/platform'
@@ -11,12 +11,21 @@ export type SectionProps = {
   routed?: boolean
 }
 
+// fleet scopes name what the page shows: `overview`, `machine:<id>` or `account:<key>`
+export function fleetHref(scope: string): Href {
+  const id = scope.slice(scope.indexOf(':') + 1)
+  if (scope.startsWith('machine:')) return { pathname: '/machine/[id]', params: { id } }
+  if (scope.startsWith('account:')) return { pathname: '/account/[id]', params: { id } }
+  return '/fleet'
+}
+
 export const workspaceSections = [
   { id: 'chats', label: 'Chats', icon: Icons.Chats },
   { id: 'feed', label: 'Feed', icon: Icons.Feed },
   { id: 'dashboard', label: 'Dashboard', icon: Icons.Dashboard },
   { id: 'tasks', label: 'Tasks', icon: Icons.Tasks },
   { id: 'code', label: 'Code', icon: Icons.Code },
+  { id: 'fleet', label: 'Fleet', icon: Icons.Fleet },
 ] as const
 
 export type ShellTab = (typeof workspaceSections)[number]['id']
@@ -40,6 +49,7 @@ export const workspaceTabRoutes = {
   dashboard: { name: '(dashboard)', href: '/dashboard' },
   tasks: { name: '(tasks)', href: '/tasks' },
   code: { name: '(code)', href: '/code' },
+  fleet: { name: '(fleet)', href: '/fleet' },
 } as const
 
 let sectionNavigation = 0

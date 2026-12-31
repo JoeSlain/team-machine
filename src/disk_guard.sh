@@ -1,0 +1,103 @@
+#!/bin/sh
+# a name filter still reads directory metadata across every runner and workspace.
+if [ "${0##*/}" = find ]; then
+  root= depth=
+  for arg do
+    if [ -n "$depth" ]; then
+      case $arg in 0|1|2) exec /usr/bin/find "$@" ;; esac
+      break
+    fi
+    case $arg in
+      -H|-L|-P|-O*|--) ;;
+      -maxdepth) depth=1 ;;
+      -exec|-execdir|-ok|-okdir) break ;;
+      -*|'('|'!') [ -n "$root" ] || break ;;
+      *[!/]*) ;;
+      /*) root=1 ;;
+    esac
+  done
+  if [ -n "$root" ]; then
+    echo 'Team Machine refused a full filesystem search. Start find in the workspace or cache directory, or limit / to -maxdepth 0, 1 or 2.' >&2
+    exit 1
+  fi
+  exec /usr/bin/find "$@"
+fi
+
+# agent du scans are refused, including unknown paths and all option forms,
+# except the bounded one-level form: nice -n 19 du -x -k -d 1 <paths>.
+# the scan is maintenance: it stops for another command's quiet barrier.
+windows="${TM_HOME:-$HOME/.team-machine}/windows/state.json"
+ancestors=" "
+pid=$$
+while [ "${pid:-1}" -gt 1 ]; do
+  ancestors="$ancestors$pid "
+  pid=$(ps -o ppid= -p "$pid" | tr -d ' ')
+done
+holders() {
+  awk -F'[:,]' -v want="\"$1\"" '
+    function emit() { if (pid && index(kind, want) && !unavailable) print pid }
+    /^ *"kind":/ { emit(); kind = $2; pid = unavailable = 0 }
+    /^ *"holder_pid":/ { pid = $2 + 0 }
+    /^ *"unavailable":/ { unavailable = ($2 ~ /true/) }
+    END { emit() }
+  ' "$windows" 2>/dev/null
+}
+held_by_ancestor() {
+  for holder in $(holders "$1"); do
+    case $ancestors in *" $holder "*) return 0 ;; esac
+  done
+  return 1
+}
+quiet_active() {
+  held_by_ancestor heavy && return 1
+  for holder in $(holders quiet); do
+    case $ancestors in *" $holder "*) ;; *) return 0 ;; esac
+  done
+  return 1
+}
+# a build step sizing its own temporary output scans only what it just wrote
+scratch=
+for path in "$@"; do
+  case $path in
+    -*) ;;
+    */../* | */..) scratch= && break ;;
+    /tmp/* | /private/tmp/* | /var/folders/* | /private/var/folders/*) scratch=1 ;;
+    *) scratch= && break ;;
+  esac
+done
+[ -n "$scratch" ] && exec /usr/bin/du "$@"
+if [ "$1" = -x ] && [ "$2" = -k ] && [ "$3" = -d ] && [ "$4" = 1 ] && [ $# -gt 4 ] &&
+  [ "$(ps -o nice= -p $$)" -ge 19 ]; then
+  shift 4
+  bounded=1
+  for path in "$@"; do
+    case $path in -*) bounded= ;; esac
+  done
+  if [ -n "$bounded" ]; then
+    if quiet_active; then
+      echo 'Team Machine deferred du: a quiet measurement window is waiting or running on this host. Retry after it ends.' >&2
+      exit 75
+    fi
+    # a depth limit bounds output, but a single mount can still take millions of reads.
+    set -- /usr/bin/du -x -k -d 1 "$@"
+    if [ -x /usr/bin/ionice ]; then set -- /usr/bin/ionice -c 3 "$@"; fi
+    "$@" &
+    scan=$!
+    trap 'kill -CONT "$scan" 2>/dev/null; kill "$scan" 2>/dev/null; exit 143' INT TERM HUP
+    stopped=
+    while kill -0 "$scan" 2>/dev/null; do
+      if quiet_active; then
+        [ -n "$stopped" ] || kill -STOP "$scan" 2>/dev/null
+        stopped=1
+      elif [ -n "$stopped" ]; then
+        kill -CONT "$scan" 2>/dev/null
+        stopped=
+      fi
+      sleep 1
+    done
+    wait "$scan"
+    exit $?
+  fi
+fi
+echo 'Team Machine refused du: recursive disk scans are disabled. Use tm machine disk report for cached sizes and freshness, df -h for volume free space, stat -f %z <file> for one file, or the bounded form nice -n 19 du -x -k -d 1 <paths>. Unknown sizes remain unknown.' >&2
+exit 1

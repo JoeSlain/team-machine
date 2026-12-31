@@ -8,17 +8,13 @@ import {
   unreadInboxItems,
 } from '../data/inbox_item/queries'
 import { useHeldFeedSessions } from '../feed/focus'
-import { FEED_INBOX_KINDS } from '../feed/model'
+import { FEED_INBOX_KINDS, FEED_PAGE, FEED_UNREAD } from '../feed/model'
 import { useFeedPins } from '../feed/pins'
 import { useQuery } from '../zeroClient'
 import type { InboxItemRow } from '../zeroSchema'
 import { useFixtureRows } from '../conformanceScenarioContext'
 const EMPTY_INBOX_ROWS: readonly InboxItemRow[] = Object.freeze([])
 const COMPLETE_RESULT = Object.freeze({ type: 'complete' as const })
-
-const FEED_PAGE = 80
-const FEED_UNREAD_WINDOW = 200
-const FEED_UNREAD = { kinds: FEED_INBOX_KINDS, limit: FEED_UNREAD_WINDOW }
 
 export function useInboxItems(enabled = true) {
   const [rows, result] = useQuery(allInboxItems, undefined, { enabled })

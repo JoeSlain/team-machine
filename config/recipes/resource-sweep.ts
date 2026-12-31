@@ -3,12 +3,14 @@ import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, unlinkSy
 import { dirname, join } from 'node:path'
 import { userInfo } from 'node:os'
 import { promisify } from 'node:util'
+import { requireMaintenanceLock } from '../lib/maintenance'
 import type { HookScriptInput, HookReply, ProcessSample, ScriptContext, StandingScriptInput } from 'team-machine'
 
 const uuid = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}'
 const deviceId = new RegExp(`^${uuid}$`, 'i')
 const deviceArgument = new RegExp(uuid, 'gi')
 const launchd = new RegExp(`^launchd_sim +/.+/Devices/(${uuid})/data/var/run/launchd_bootstrap\\.plist$`, 'i')
+const missingArgs = /^\([^)]*\)$/
 const loginEnv = { ...process.env, LC_ALL: 'C' }
 const simctlTimeout = 60_000
 
@@ -19,35 +21,37 @@ export default function resourceSweep({ args, ctx }: Pick<HookScriptInput, 'args
   ctx: Pick<ScriptContext, 'loginHome' | 'platform'>
 }): HookReply {
   const dryRun = args.includes('--dry-run')
+  const reclaim = args.includes('--reclaim-simulator-caches')
+  if (reclaim && !dryRun) requireMaintenanceLock(process.env.TM_HOME || join(ctx.loginHome, '.team-machine'))
   if (!dryRun) run(['tm', 'machine', 'disk', 'refresh'])
   if (ctx.platform !== 'darwin') return {}
 
   const simAge = milliseconds(args, '--sim-age-ms')
   const appIdle = milliseconds(args, '--app-cache-idle-ms')
-  const reclaim = args.includes('--reclaim-simulator-caches')
   if (simAge === undefined && !reclaim) return {}
 
-  const devices = simulatorDevices()
+  const devices = [...simulatorDevices().values()].filter(({ state }) =>
+    state === 'Booted' || (reclaim && state === 'Shutdown'))
+  if (!devices.length) return {}
   const sessions = liveSessions()
   const claims = claimedDevices()
-  const processes = processInventory()
+  let snapshot: Processes | undefined
+  const processes = () => (snapshot ??= processInventory())
   const now = Date.now()
   const deadline = performance.now() + 5 * 60_000
   const lines: string[] = []
 
-  for (const device of devices.values()) {
+  for (const { udid, name, state, dataPath } of devices) {
     if (performance.now() >= deadline) break
-    const { udid, name, state } = device
     const held = claims.has(udid) ? 'claimed'
       : namedForSession(name, sessions) ? 'named for a live session'
-      : processes.attached.has(udid) ? 'has a process attached' : undefined
-    if (dryRun && state === 'Booted' && (held || !oldBoot(processes, udid, simAge))) {
-      const reason = held ?? (processes.boots.has(udid) ? 'inside boot age limit' : 'unknown boot age')
-      lines.push(`retained simulator ${udid} ${name} (${reason})`)
-    }
-    if (held) continue
-    if (state === 'Booted' && oldBoot(processes, udid, simAge)) {
-      if (dryRun) {
+      : processes().attached.has(udid) ? 'has a process attached' : undefined
+    if (state === 'Booted') {
+      if (held || !oldBoot(processes(), udid, simAge)) {
+        if (!dryRun) continue
+        const reason = held ?? (processes().boots.has(udid) ? 'inside boot age limit' : 'unknown boot age')
+        lines.push(`retained simulator ${udid} ${name} (${reason})`)
+      } else if (dryRun) {
         lines.push(`would shut down simulator ${udid} ${name}`)
       } else {
         underClaimsLock(() => {
@@ -61,10 +65,11 @@ export default function resourceSweep({ args, ctx }: Pick<HookScriptInput, 'args
           }
         })
       }
+      continue
     }
-    if (state !== 'Shutdown' || !reclaim || processes.boots.has(udid)) continue
+    if (held || processes().boots.has(udid)) continue
     const data = join(ctx.loginHome, 'Library/Developer/CoreSimulator/Devices', udid, 'data')
-    if (device.dataPath !== data || !isRealDirectory(data)) continue
+    if (dataPath !== data || !isRealDirectory(data)) continue
     const caches = simulatorCaches(data, appIdle === undefined ? undefined : now - appIdle)
     if (caches.length === 0) continue
     if (dryRun) {
@@ -128,9 +133,10 @@ function simulatorClaims(): { udid: string; owner: string; claimedAt: number }[]
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return []
     throw error
   }
-  return data.trimEnd().split('\n').filter(Boolean).map((line) => {
+  return data.split('\n').filter(Boolean).map((line) => {
     const [udid, , owner, , stamp, ...extra] = line.split('\t').map((field) => field.trim())
-    if (extra.length || !udid || !owner || !stamp || !/^\d+$/.test(stamp)) {
+    const labNote = udid && extra.length === 1 && /^[0-9a-f]{8}-[0-9a-f]{16}$/i.test(udid)
+    if ((extra.length && !labNote) || !udid || !owner || !stamp || !/^\d+$/.test(stamp)) {
       throw new Error('malformed simulator claim')
     }
     return { udid: udid.toUpperCase(), owner, claimedAt: Number(stamp) }
@@ -215,13 +221,14 @@ function processInventory(): Processes {
   for (const row of rows) {
     const match = row.match(/^\s*(\d+)\s+(\d+)\s+(\S+)\s+(?:(\d+)-)?(?:(\d+):)?(\d+):(\d+)\s+(.+)$/)
     if (!match) throw new Error('unreadable process inventory')
-    const [, pid, parent, state, days, hours, minutes, seconds, command] = match
-    if (state?.startsWith('Z')) continue
+    const [, pid, parent, state, days, hours, minutes, seconds, args] = match
+    // macos can leave a process exiting (E) for hours with its arguments gone.
+    if (state?.startsWith('Z') || (state?.includes('E') && missingArgs.test(args!))) continue
     const executable = executables.get(Number(pid))
-    if (!command || /^\([^)]*\)$/.test(command)) {
-      if (executable === undefined) continue
-      throw new Error(`unreadable command for live process ${pid}`)
-    }
+    // ps can catch a simulator service mid-exec. read its arguments with the liveness check.
+    const command = args && !missingArgs.test(args) ? args : executable && liveCommand(pid!)
+    if (command === undefined) continue
+    if (!command || missingArgs.test(command)) throw new Error(`unreadable command for live process ${pid}`)
     parentByPid.set(Number(pid), Number(parent))
     const boot = (executable === 'launchd_sim' || executable?.endsWith('/launchd_sim'))
       ? launchd.exec(command)?.[1]?.toUpperCase() : undefined
@@ -318,12 +325,16 @@ const retryMs = 10 * 60_000
 
 function pidClaimLive(owner: string) {
   const match = /^pid:([1-9]\d*)$/.exec(owner)
-  if (!match || Number(match[1]) <= 1) return true
-  const stat = spawnSync('/bin/ps', ['-p', match[1]!, '-o', 'stat='], { encoding: 'utf8', timeout: 2000 })
+  return !match || Number(match[1]) <= 1 || liveCommand(match[1]!) !== undefined
+}
+
+function liveCommand(pid: string) {
+  const stat = spawnSync('/bin/ps', ['-ww', '-p', pid, '-o', 'stat=,args='], { encoding: 'utf8', timeout: 2000 })
   if (stat.error) throw stat.error
-  if (stat.status === 1 && !stat.stdout.trim()) return false
-  if (stat.status !== 0 || !stat.stdout.trim()) throw new Error(`cannot verify ${owner}`)
-  return !stat.stdout.trim().startsWith('Z')
+  const row = stat.stdout.trim()
+  if (stat.status === 1 && !row) return
+  if (stat.status !== 0 || !row) throw new Error(`cannot verify pid:${pid}`)
+  if (!row.startsWith('Z')) return row.replace(/^\S+\s*/, '')
 }
 
 export class ClaimedResources {

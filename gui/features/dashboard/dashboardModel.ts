@@ -28,8 +28,8 @@ export const PROVIDER_MARKS: Record<string, string> = {
   opencode: opencodeMark,
 }
 
-// the dashboard's figures, shared by the native tab (mobile/next/Dashboard.native.tsx)
-// and the web and macOS tab (DashboardTab.tsx).
+// the Fleet page's figures, shared by the native page (mobile/next/Fleet.native.tsx)
+// and the web and macOS page (FleetTab.tsx).
 export const percent = (value: number | null | undefined) => (value == null ? 'Unavailable' : `${Math.round(value)}%`)
 export const bytes = (value: number | null | undefined) => formatByteCount(value) || 'Unavailable'
 
@@ -80,7 +80,7 @@ export type ProviderAccounts = { provider: string; accounts: Account[] }
 
 export const ADDABLE_PROVIDERS = ['claude', 'codex', 'agy', 'muse', 'grok'] as const
 
-const PROVIDER_TITLES: Record<string, string> = { claude: 'Claude', codex: 'Codex', agy: 'Agy', muse: 'Muse', grok: 'Grok' }
+const PROVIDER_TITLES: Record<string, string> = { claude: 'Claude', codex: 'Codex', agy: 'Gemini', muse: 'Muse', grok: 'Grok' }
 export const providerTitle = (provider: string) => PROVIDER_TITLES[provider] ?? provider.charAt(0).toUpperCase() + provider.slice(1)
 
 export function accountKey(provider: string, account: string) {
@@ -146,6 +146,9 @@ export function disabledAgentNames(
   return disabledAgents.map((id) => labelById.get(normalizeAgentId(id)) ?? id).join(', ')
 }
 
+export const accountNeedsSignIn = (account: Account, machines: readonly AccountMachineStatus[]) =>
+  account.status === 'signed_out' || machines.some((machine) => machine.state === 'signed_out')
+
 export type AccountMachineState = 'works' | 'signed_out' | 'missing' | 'unknown'
 export type AccountMachineStatus = {
   machineId: string
@@ -206,7 +209,7 @@ export const STATUS: Record<string, { label: string; color: 'green' | 'yellow' |
   credits: { label: 'On credits', color: 'orange', usable: true },
   rate_limited: { label: 'Rate limited', color: 'orange', usable: false },
   quota_exceeded: { label: 'Out of quota', color: 'red', usable: false },
-  paused: { label: 'Paused', color: 'gray', usable: false },
+  paused: { label: 'Disabled', color: 'gray', usable: false },
   signed_out: { label: 'Signed out here', color: 'red', usable: false },
   unknown: { label: 'Not checked yet', color: 'gray', usable: false },
 }
@@ -251,7 +254,10 @@ export function accountViews(accounts: readonly Account[], requested: ReadonlyMa
   return groups
 }
 
-export type UsageWindow = { left: number; resetAt: number | null | undefined }
+const SHORT_WINDOW_MS = 5 * 3_600_000
+
+// span is the window's whole length, unset when the provider doesn't report it.
+export type UsageWindow = { left: number; resetAt: number | null | undefined; span?: number | null }
 
 // the weekly window leads; the short window rides along quietly. a provider
 // that reports only one window shows that one as the main figure.
@@ -261,10 +267,10 @@ export function usage(account: Account) {
   const legacyReset = primary == null || secondary == null ? account.reset_at_ms : undefined
   const week: UsageWindow | undefined = secondary == null
     ? undefined
-    : { left: secondary, resetAt: account.secondary_reset_at_ms ?? legacyReset }
+    : { left: secondary, resetAt: account.secondary_reset_at_ms ?? legacyReset, span: account.secondary_window_ms }
   const hour: UsageWindow | undefined = primary == null
     ? undefined
-    : { left: primary, resetAt: account.primary_reset_at_ms ?? legacyReset }
+    : { left: primary, resetAt: account.primary_reset_at_ms ?? legacyReset, span: SHORT_WINDOW_MS }
   const main = week ?? hour
   if (!main) return undefined
   return { ...main, label: week ? 'week' : '5h', hour: week ? hour : undefined }
@@ -281,6 +287,23 @@ export function resetClock(resetAt: number, now: number) {
   }
   if (resetAt - now < 6 * 86_400_000) return `${SHORT_WEEKDAYS[at.getDay()]} ${time}`
   return `${MONTHS[at.getMonth()]} ${at.getDate()}, ${time}`
+}
+
+// the percent even use would leave in this window by now.
+export function evenLeft({ resetAt, span }: UsageWindow, now: number) {
+  if (!resetAt || !span || resetAt <= now || resetAt - now > span) return undefined
+  return ((resetAt - now) / span) * 100
+}
+
+export function paceLine(window: UsageWindow, now: number) {
+  const even = evenLeft(window, now)
+  if (even === undefined || !window.span || window.left <= 0) return undefined
+  const gap = Math.round(window.left - even)
+  if (gap > 5) return `On pace, ${gap}% to spare`
+  if (gap >= -5) return 'On pace'
+  const elapsed = ((100 - even) / 100) * window.span
+  const runsOutAt = now + (window.left / (100 - window.left)) * elapsed
+  return `Runs out ${resetClock(runsOutAt, now)} at this rate`
 }
 
 export function usageLine(label: string, { left, resetAt }: UsageWindow, now: number) {

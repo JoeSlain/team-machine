@@ -155,6 +155,8 @@ pub struct PolicySummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FleetConfiguration {
+    #[serde(default)]
+    pub release: Option<String>,
     pub policies: Option<PolicySummary>,
     pub scheduled_commands: Option<Vec<crate::scheduled_commands::ScheduleDefinition>>,
     pub context: Option<ContextIndex>,
@@ -168,6 +170,10 @@ pub struct FleetConfiguration {
     pub(crate) models: std::collections::BTreeMap<String, crate::tree::ModelListing>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) local_status: Option<crate::local_health::AppStatus>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) access: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pending_device_approval: Option<crate::cloud_devices::PendingApproval>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -189,6 +195,7 @@ pub fn configuration(
         .as_ref()
         .and_then(|snapshot| snapshot.engine.as_ref());
     FleetConfiguration {
+        release: option_env!("TM_RELEASE_TAG").map(str::to_owned),
         machine_pool: engine
             .and_then(|engine| engine.value.machine_policy(machine_id, machine_label).pool),
         machine_pools: engine
@@ -197,6 +204,8 @@ pub fn configuration(
         automations: crate::tree::automations().unwrap_or_default(),
         models: crate::tree::models().unwrap_or_default(),
         local_status: crate::local_health::cached_status(),
+        access: None,
+        pending_device_approval: None,
         policies: if participant {
             read_synced_summary().unwrap_or_else(|error| {
                 tracing::warn!(%error, "could not read synced fleet policies");

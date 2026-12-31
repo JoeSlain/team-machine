@@ -122,7 +122,7 @@ fn bounded_output(command: &mut Command, what: &str) -> Result<std::process::Out
 /// failure, leave the answer unknown and are errors.
 fn lsof(args: impl FnOnce(&mut Command) -> &mut Command) -> Result<String, String> {
     // -w drops lsof's advisory warnings (an unstattable mount, a process that vanished mid-scan): they land on stderr with the same exit 1 as a clean no-match, so a loaded host would read them as failure.
-    let mut command = Command::new("lsof");
+    let mut command = tm_machine::program::command("lsof");
     command.arg("-w");
     let out = bounded_output(args(&mut command), "lsof")?;
     let no_match = out.status.code() == Some(1) && out.stdout.is_empty() && out.stderr.is_empty();
@@ -146,7 +146,7 @@ fn repo_process_older_than(git_dir: &Path, lock_age: Duration) -> Option<String>
         return scan_processes(table.as_bytes(), git_dir, lock_age, &me);
     }
     let ps = bounded_output(
-        Command::new("ps").args(["-axo", "pid=,etime=,comm=,args="]),
+        tm_machine::program::command("ps").args(["-axo", "pid=,etime=,comm=,args="]),
         "ps",
     );
     let ps = match ps {
@@ -353,7 +353,7 @@ fn old_git_writers(
         };
         // name the process from argv[0], not `comm`: macOS truncates comm to 16 chars, so the Xcode shim git runs as reads as `/Applications/Xc`.
         let name = Path::new(argv0).file_name().and_then(|n| n.to_str());
-        if pid == me || name != Some("git") || never_locks_refs(fields) {
+        if pid == me || name != Some("git") {
             continue;
         }
         match parse_etime(etime) {
@@ -362,6 +362,17 @@ fn old_git_writers(
             None => {
                 return Err(format!("pid {pid} (git) has unreadable age {etime:?}"));
             }
+        }
+        // ps flattens -c values and paths with spaces into apparent subcommands.
+        if let Ok(id) = pid.parse()
+            && let Ok(argv) = crate::process_env::process_arguments(id)
+            && never_locks_refs(
+                argv.iter()
+                    .skip(1)
+                    .map(|arg| str::from_utf8(arg).unwrap_or_default()),
+            )
+        {
+            continue;
         }
         if line.contains(git_dir_text) || (repo_text.len() > 1 && line.contains(repo_text)) {
             return Err(format!("pid {pid} (git) names the repository"));
@@ -388,6 +399,7 @@ fn never_locks_refs<'a>(mut args: impl Iterator<Item = &'a str>) -> bool {
         subcommand,
         Some(
             "cat-file"
+                | "fsmonitor--daemon"
                 | "repack"
                 | "pack-objects"
                 | "index-pack"
@@ -936,12 +948,11 @@ mod tests {
             let dash_c = format!("2295 00:02:00 git git -C {root} update-ref --stdin\n");
             let veto = old_git_writers(dash_c.as_bytes(), &text, &root, age, "1").unwrap_err();
             assert!(veto.contains("names the repository"), "unexpected: {veto}");
-            // a days-old repack only packs objects; it never holds a ref lock.
-            let repack = format!("2295 3-00:00:00 git git -C {root} repack -d -q\n");
-            assert!(
-                old_git_writers(repack.as_bytes(), &text, &root, age, "1")
-                    .is_ok_and(|c| c.is_empty())
-            );
+            let args =
+                |cmd| ["-c", "key.value=a log b", "-C", "/repo with spaces", cmd].into_iter();
+            assert!(never_locks_refs(args("repack")));
+            assert!(never_locks_refs(args("fsmonitor--daemon")));
+            assert!(!never_locks_refs(args("update-ref")));
             // macOS truncates comm to 16 chars, so the everyday Xcode shim git
             // reads as `/Applications/Xc`: the name must come from argv[0].
             let shim = format!(

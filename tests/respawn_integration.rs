@@ -11,7 +11,21 @@ mod support;
 
 /// respawn rebuilds a session from its runner, so the runner and the original launch must name the
 /// same command.
-const WORKER_SCRIPT: &str = "import os,signal,time; signal.signal(signal.SIGHUP, signal.SIG_IGN); print('TM_TEST_LAUNCH_CONTEXT=' + os.environ.get('TM_TEST_LAUNCH_CONTEXT', 'missing'), flush=True); time.sleep(60)";
+const WORKER_SCRIPT: &str = r#"
+import os, signal, subprocess, sys, time
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+jobs = os.environ.pop('TM_TEST_JOBS', None)
+if jobs:
+    sleep = "import time; time.sleep(60)"
+    launch = "import subprocess, sys; print(subprocess.Popen([sys.executable, '-c', sys.argv[1]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, start_new_session=True).pid)"
+    build = subprocess.check_output([sys.executable, '-c', launch, sleep], text=True).strip()
+    tool = subprocess.Popen([sys.executable, '-c', sleep], start_new_session=True).pid
+    with open(jobs + '.part', 'w') as out:
+        out.write(f'{build} {tool}')
+    os.rename(jobs + '.part', jobs)
+print('TM_TEST_LAUNCH_CONTEXT=' + os.environ.get('TM_TEST_LAUNCH_CONTEXT', 'missing'), flush=True)
+time.sleep(60)
+"#;
 // exec through sh: a bare `python3` is an unknown harness that runner.blocked_models refuses.
 const WORKER_ARGV: [&str; 6] = [
     "/bin/sh",
@@ -617,6 +631,7 @@ fn start_original_in(home: &Path, cwd: &Path, options: Value) -> (Child, Value) 
         ])
         .args(WORKER_ARGV)
         .env("TM_TEST_LAUNCH_CONTEXT", "original")
+        .env("TM_TEST_JOBS", home.join("original-jobs"))
         .env("TM_RUNNER", "respawn-shell")
         .env("TM_RUNNER_MODE", "control")
         .env("TM_RUNNER_OPTIONS", options.to_string())
@@ -940,6 +955,8 @@ fn respawn_uses_daemon_context_and_preserves_recorded_launch() {
 
     let (mut original, original_record) = start_original(&home);
     let original_id = original_record["id"].as_str().expect("original id");
+    let (build, tool) = original_jobs(&home);
+    assert!(pid_runs(&build) && pid_runs(&tool));
 
     let output = isolated_tm_command(&home)
         .args(["session", "respawn", original_id])
@@ -955,6 +972,8 @@ fn respawn_uses_daemon_context_and_preserves_recorded_launch() {
 
     let resumed = wait_for_record(&home, Some(original_id));
     let resumed_id = resumed["id"].as_str().expect("resumed id");
+    assert!(pid_runs(&build), "the handoff ended a detached build");
+    assert!(!pid_runs(&tool), "the old agent's own tool outlived it");
     for field in [
         "command",
         "cwd",
@@ -1034,6 +1053,35 @@ fn respawn_uses_daemon_context_and_preserves_recorded_launch() {
     }
 
     stop_worker(&home, resumed_id);
+    let started = Instant::now();
+    while pid_runs(&build) {
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the build outlived the successor that owned it"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn original_jobs(home: &Path) -> (String, String) {
+    let started = Instant::now();
+    loop {
+        if let Ok(jobs) = fs::read_to_string(home.join("original-jobs")) {
+            let (build, tool) = jobs.split_once(' ').expect("both job pids");
+            return (build.to_string(), tool.to_string());
+        }
+        assert!(started.elapsed() < Duration::from_secs(10), "no jobs");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn pid_runs(pid: &str) -> bool {
+    let output = Command::new("ps")
+        .args(["-o", "stat=", "-p", pid])
+        .output()
+        .expect("ps");
+    let state = String::from_utf8_lossy(&output.stdout);
+    !state.trim().is_empty() && !state.trim().starts_with('Z')
 }
 
 fn start_respawn_child(home: &Path, parent: &str) -> (Child, Value) {
@@ -2466,6 +2514,43 @@ fn relocation_continues_the_same_thread_in_a_prepared_internal_tree() {
 }
 
 #[test]
+fn relocation_moves_a_chat_without_a_project_into_a_main_checkout() {
+    let fixture = relocate_fixture();
+    let home = &fixture.home;
+    let _daemon = Daemon::spawn_with_path(home, Some(&fixture.path));
+    let folder = fixture.repo.with_file_name("no-project");
+    fs::create_dir(&folder).expect("plain folder");
+    let (mut original, record) =
+        start_claude_in(&fixture, &folder, "no-project", "while :; do sleep 1; done");
+    let id = record["id"].as_str().unwrap().to_string();
+    wait_until_idle(home, &id);
+
+    let output = relocate(&fixture, &id, &fixture.repo);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    original.wait().expect("reap source wrapper");
+    let moved = read_record(home, &id);
+    assert_eq!(moved["cwd"].as_str(), fixture.repo.to_str());
+    wait_for_socket(Path::new(moved["socket_path"].as_str().unwrap()));
+    let log = PathBuf::from(moved["pty_log_path"].as_str().unwrap());
+    let started = Instant::now();
+    while !fs::read_to_string(&log)
+        .unwrap_or_default()
+        .contains("RELOCATE_THREAD=thread-turn-one")
+    {
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "the moved chat did not find its conversation"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    stop_worker(home, &id);
+}
+
+#[test]
 fn relocation_refuses_a_session_with_work_in_flight() {
     let fixture = relocate_fixture();
     let home = &fixture.home;
@@ -2601,4 +2686,139 @@ fn missing_cwd_continues_the_native_claude_thread_in_the_project() {
             "thread-turn-one\n"
         );
     }
+}
+
+#[test]
+fn a_model_switch_keeps_a_path_agents_private_tree_and_shell_mode() {
+    let fixture = relocate_fixture();
+    let home = &fixture.home;
+    let runner = home.join("config/runners/respawn-claude.yaml");
+    let yaml = fs::read_to_string(&runner).unwrap();
+    fs::write(
+        runner,
+        format!("{yaml}options:\n  model:\n    type: enum\n    label: Model\n    values:\n      - value: claude-opus-5-6\n        label: Opus\n      - value: claude-fable-5-2\n        label: Fable\ndefaults:\n  model: claude-opus-5-6\n"),
+    )
+    .unwrap();
+    // answers a launch from the tree's own record, the way the real adapter reuses a live tree.
+    let adapter = home.join("adapter.sh");
+    fs::write(
+        &adapter,
+        "#!/bin/sh\n[ \"$1\" = prepare ] || exit 0\nprintf '{\"cwd\":\"%s\",\"state\":%s}' \"$(pwd -P)\" \"$(cat .tm-execution.json)\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(
+        &adapter,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let engine = home.join("config/engine.yaml");
+    let config = fs::read_to_string(&engine).unwrap();
+    fs::write(
+        engine,
+        format!(
+            "{config}execution_targets:\n  builder:\n    label: Builder\n    adapter: {}\n",
+            adapter.display()
+        ),
+    )
+    .unwrap();
+    let grant = "  - action: workspace.write\n    scope: network\n";
+    let launcher = home.join("config/permissions/launcher.yaml");
+    let grants = fs::read_to_string(&launcher).unwrap();
+    fs::write(launcher, format!("{grants}{grant}")).unwrap();
+    fs::write(
+        home.join("config/permissions/respawn.yaml"),
+        format!("schema: 1\ngrants:\n{grant}"),
+    )
+    .unwrap();
+    let profile = fs::read_to_string(home.join("config/profiles/respawn/profile.md")).unwrap();
+    fs::create_dir_all(home.join("config/profiles/owner")).unwrap();
+    fs::write(
+        home.join("config/profiles/owner/profile.md"),
+        profile.replace(
+            "workspace:\n  kind: project",
+            &format!(
+                "workspace:\n  kind: path\n  path: {}",
+                fixture.repo.display()
+            ),
+        ),
+    )
+    .unwrap();
+    let _daemon = Daemon::spawn_with_path(home, Some(&fixture.path));
+    let busy = "while :; do sleep 1; done";
+    let (mut cotenant, cotenant_record) =
+        start_claude_in(&fixture, &fixture.repo, "cotenant", busy);
+
+    for local_shell in [true, false] {
+        let slug = format!("owner-local-{local_shell}");
+        let tree = managed_tree(home, &fixture.repo, &slug);
+        let state = serde_json::json!({
+            "target": "builder", "state": "live", "slug": slug, "mac": tree,
+            "remote": "/work/tree", "localShell": local_shell
+        });
+        fs::write(tree.join(".tm-execution.json"), state.to_string()).unwrap();
+        let account = serde_json::json!({
+            "provider": "claude", "requested": "active", "strategy": "round_robin",
+            "pool": ["oss"], "name": "oss", "home": fixture.claude_home,
+            "status_at_start": "active"
+        });
+        let binding =
+            serde_json::json!({"id": "builder", "adapter": adapter, "config": {}, "state": state});
+        let mut original = isolated_tm_command(home)
+            .current_dir(&tree)
+            .args(["_session", "--config-cwd", fixture.repo.to_str().unwrap()])
+            .args(["--harness", "claude", "--profile", "global:owner"])
+            .args(["--no-summarizer", "--slug", &slug, "--"])
+            .args(["/bin/sh", "-c", busy])
+            .env("TM_RUNNER", "respawn-claude")
+            .env("TM_RUNNER_MODE", "terminal")
+            .env("TM_RUNNER_OPTIONS", r#"{"model":"claude-opus-5-6"}"#)
+            .env("TM_LAUNCH_ACCOUNT_JSON", account.to_string())
+            .env("TM_EXECUTION_TARGET", binding.to_string())
+            .env("CLAUDE_CONFIG_DIR", &fixture.claude_home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("start original");
+        let record = wait_for_slug(home, &slug);
+        wait_for_socket(Path::new(record["socket_path"].as_str().unwrap()));
+        let id = record["id"].as_str().unwrap();
+
+        let (status, body) = http_respawn(
+            home,
+            id,
+            serde_json::json!({"options": {"model": "claude-fable-5-2"}, "confirm_model_change": true, "in_place": true}),
+        );
+        assert!(status.is_success(), "{status}: {body}");
+        original.wait().expect("reap original");
+        let next = wait_for_record_where(home, |next| {
+            next["agent"] == "global:owner"
+                && next["id"] != record["id"]
+                && next["slug"].as_str() == Some(&slug)
+        });
+        assert_eq!(next["cwd"].as_str(), tree.to_str(), "{next}");
+        assert_eq!(next["runner_options"]["model"], "claude-fable-5-2");
+        assert_eq!(next["execution_target"]["id"], "builder");
+        assert_eq!(next["execution_target"]["state"]["localShell"], local_shell);
+        assert_eq!(next["config_context"], record["config_context"]);
+
+        // a new launch still starts in the configured checkout, which other sessions share.
+        let fresh = isolated_tm_command(home)
+            .current_dir(&tree)
+            .args(["run", "--profile", "global:owner", "--in-place"])
+            .args(["--execution-target", "builder", "-p", "hello"])
+            .env("PATH", &fixture.path)
+            .output()
+            .unwrap();
+        refused_with(
+            &fresh,
+            &format!(
+                "would move the shell of every session working in {}",
+                fixture.repo.display()
+            ),
+        );
+        stop_worker(home, next["id"].as_str().unwrap());
+    }
+    stop_worker(home, cotenant_record["id"].as_str().unwrap());
+    cotenant.wait().expect("reap cotenant");
 }

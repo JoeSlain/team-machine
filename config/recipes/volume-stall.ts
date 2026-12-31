@@ -22,7 +22,7 @@ type Probe = { started: number; settled: Promise<number>; elapsed?: number; ok?:
 type ConsentEpisode = { since: number; evidence: string }
 type DiskWaitSample = {
   at: number
-  diskWait?: Record<string, { cleanupSamples: Record<string, number>; gitPids: string[] }>
+  diskWait?: Record<string, { cleanupSamples: Record<string, number>; gitSamples: Record<string, number> }>
 }
 
 const under = (path: string, root: string) => path === root || path.startsWith(root.endsWith(sep) ? root : root + sep)
@@ -112,7 +112,7 @@ function consentExpiries(text: string): Map<number, number> | undefined {
   return complete ? byPid : undefined
 }
 
-export default (async ({ ctx, events, state }) => {
+export default (async ({ ctx, events, state }, recovered?: (paths: StalledVolume[]) => void, lost?: (mount: string) => void, returned?: (mount: string) => void) => {
   const report = join(ctx.stateDir, 'stalled-volumes.json')
   const temp = `${report}.${process.pid}.tmp`
   const reports = Bun.file(report)
@@ -150,7 +150,8 @@ export default (async ({ ctx, events, state }) => {
       if (!Number.isFinite(sample.at) || sample.at > now || now - sample.at >= 3 * minute) return []
       return required.filter((path) => {
         const wait = sample.diskWait?.[path]
-        return wait?.gitPids.length && Object.values(wait.cleanupSamples).some((count) => count >= 2)
+        return wait && Object.keys(wait.gitSamples).length > 0 &&
+          Object.values(wait.cleanupSamples).some((count) => count >= 2)
       })
     } catch (error) {
       console.error('Reading external storage process waits', error)
@@ -232,6 +233,27 @@ export default (async ({ ctx, events, state }) => {
     const needsMounts = [...targets.values()].some(Boolean)
     const mounts = needsMounts ? await mountedPaths(ctx.platform) : []
     if (needsMounts && !mounts.length) throw new Error('empty mount snapshot')
+    if (darwin && lost) {
+      // only a mount-table transition proves a loss. a slow probe or a missing subdirectory does not.
+      const previous = state.get<string[]>('mounted-external') ?? []
+      const present = required.filter(path => path.startsWith('/Volumes/') && mounts.includes(path))
+      for (const path of previous) {
+        if (required.includes(path) && !present.includes(path)) lost(path)
+      }
+      // a drive that comes back as the same APFS volume proves its loss was transient.
+      const ids = state.get<Record<string, string>>('volume-ids') ?? {}
+      const check = present.filter(path => !previous.includes(path) || ids[path] === undefined)
+      for (const path of check) {
+        const id = /Volume UUID:\s+(\S+)/.exec(await command(['/usr/sbin/diskutil', 'info', path]))?.[1]
+        if (id === undefined) continue
+        if (ids[path] === id) returned?.(path)
+        else ids[path] ??= id
+      }
+      if (check.length) state.put('volume-ids', ids)
+      if (previous.length !== present.length || present.some(path => !previous.includes(path))) {
+        state.put('mounted-external', present)
+      }
+    }
     control ??= startProbe(tmpdir(), undefined, [])
     const samples = Array.from(targets, ([path, required]) => {
       const probe = probes.get(path) ?? startProbe(path, required, mounts)
@@ -245,16 +267,28 @@ export default (async ({ ctx, events, state }) => {
       if (probe.elapsed !== undefined) probes.delete(path)
     }
     const blocked = new Set(await blockedMounts(Date.now(), required))
+    const restored: StalledVolume[] = []
     for (const { path, probe } of samples) {
       const late = probe.elapsed === undefined || probe.elapsed > probeLimit
-      if (!late && probe.ok && !blocked.has(path)) stalls.delete(path)
-      else if (blocked.has(path) || !late || !hostSlow) {
+      if (!late && probe.ok && !blocked.has(path)) {
+        const first_seen_ms = stalls.get(path)
+        if (first_seen_ms !== undefined) {
+          stalls.delete(path)
+          restored.push({ path, first_seen_ms })
+        }
+      } else if (blocked.has(path) || !late || !hostSlow) {
         if (!stalls.has(path)) stalls.set(path, probe.started)
       }
     }
     await publish()
 
     const now = Date.now()
+    if (restored.length) {
+      // a pass during an outage omits the missing device from live capacity reads.
+      if (!stalls.size) void command(['tm', 'machine', 'disk', 'refresh']).catch(error =>
+        console.error('Requesting disk inventory after storage recovery', error))
+      recovered?.(restored)
+    }
     const lasting = [...stalls].filter(([, since]) => now - since >= minute)
     if (!stalls.size) state.delete('stall-since')
     if (lasting.length && now >= nextNotice) {

@@ -306,14 +306,6 @@ export function harnessLogoSvg(harness: Harness, color: string, size: number): s
   return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" aria-hidden="true"><text x="12" y="16.5" text-anchor="middle" font-family="system-ui, -apple-system, sans-serif" font-size="${fontSize}" font-weight="800" fill="${color}">${initials}</text></svg>`
 }
 
-export interface OverviewModelCompany {
-  id: string
-  name: string
-  count: number
-}
-
-export type OverviewSessionModel = OverviewModelCompany
-
 export type BackendIdentitySession = {
   harness?: string | null
   model?: string | null
@@ -460,20 +452,6 @@ export function sessionCompany(session?: {
   return 'Other'
 }
 
-// Groups sessions by company and counts active sessions per company
-export function overviewModelCompanies<T extends { session?: any }>(
-  cards: readonly T[]
-): OverviewModelCompany[] {
-  const counts = new Map<string, number>()
-  for (const card of cards) {
-    const company = sessionCompany(card.session)
-    counts.set(company, (counts.get(company) ?? 0) + 1)
-  }
-  return Array.from(counts.entries())
-    .map(([id, count]) => ({ id, name: id, count }))
-    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
-}
-
 // Maps a session's model to a canonical display name
 export function sessionModel(session?: {
   model?: string | null
@@ -485,18 +463,3 @@ export function sessionModel(session?: {
   const label = modelDisplayLabel(raw)
   return label === 'Default' ? 'Other' : label
 }
-
-// Groups sessions by model and counts active sessions per model
-export function overviewSessionModels<T extends { session?: any }>(
-  cards: readonly T[]
-): OverviewSessionModel[] {
-  const counts = new Map<string, number>()
-  for (const card of cards) {
-    const model = sessionModel(card.session)
-    counts.set(model, (counts.get(model) ?? 0) + 1)
-  }
-  return Array.from(counts.entries())
-    .map(([id, count]) => ({ id, name: id, count }))
-    .sort((a, b) => b.count - a.count || a.name.localeCompare(b.name))
-}
-

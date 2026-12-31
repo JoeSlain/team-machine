@@ -1,3 +1,4 @@
+import { sessionDisplaySlug } from '~/interface/tm/workspaceModel'
 import { style, useParams, useSafeAreaInsets } from 'one'
 import { useWindow } from 'one/desktop'
 import { useCallback, useEffect, useRef } from 'react'
@@ -29,9 +30,10 @@ export function DetachedTerminalWindow() {
   const { setTitle } = useWindow()
   const setTitleRef = useRef(setTitle)
   setTitleRef.current = setTitle
+  const title = session && sessionDisplaySlug(session)
   useEffect(() => {
-    if (session?.slug) setTitleRef.current(session.slug)
-  }, [session?.slug])
+    if (title) setTitleRef.current(title)
+  }, [title])
   return <TerminalPane sessionId={id} windowMaterial={IS_MACOS} />
 }
 
@@ -48,7 +50,7 @@ export function DetachedChatWindow() {
   const translucent = IS_MACOS && macTranslucent
   const machine = session?.machine_id ? machineById.get(session.machine_id) : undefined
   const branch = session?.worktree_id ? worktreeById.get(session.worktree_id)?.branch : undefined
-  const title = session ? session.slug || session.id : 'Chat'
+  const title = session ? sessionDisplaySlug(session) : 'Chat'
   const subtitle = session ? [machine?.label || session.machine_id, branch && shortWorktreeBranch(branch)].filter(Boolean).join(', ') : ''
   useEffect(() => {
     winRef.current.setTitle(title)

@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef } from 'react'
+import { useZeroScrollActivity } from '~/features/tm/zero/scrollUpdates'
 import { uiStateMap } from './uiState'
 import { useLatestRef } from './useStableCallback'
 
@@ -28,6 +29,7 @@ export function useRestoredScroll(
   id: string | undefined,
   onOffsetChange?: (offset: number) => void,
 ): RestoredScroll {
+  const trackScroll = useZeroScrollActivity(id !== undefined)
   const onOffsetChangeRef = useLatestRef(onOffsetChange)
   // the id the mounted element saves under, the offset still to reach, and the
   // scrollTops our attempts produced (their scroll events can arrive after a
@@ -56,24 +58,23 @@ export function useRestoredScroll(
       if (!element || target === undefined) return
       pending.current = target
       applied.current = []
-      const observer = new ResizeObserver(() => attempt())
       const finish = () => {
         pending.current = undefined
         stopRestoring.current = undefined
         observer.disconnect()
       }
-      const attempt = () => {
+      // the initial resize delivers the first layout without forcing it during mount.
+      const observer = new ResizeObserver(() => {
         if (pending.current === undefined) return
         element.scrollTop = pending.current
         const reached = element.scrollTop
         applied.current.push(reached)
         if (Math.abs(reached - pending.current) <= 1) finish()
-      }
+      })
       stopRestoring.current = finish
       observer.observe(element)
       const content = element.children[0]
       if (content) observer.observe(content)
-      attempt()
     },
     [id, write],
   )
@@ -85,11 +86,12 @@ export function useRestoredScroll(
         if (applied.current.some((value) => Math.abs(offset - value) <= 1)) return
         stopRestoring.current?.()
       }
+      trackScroll('scroll')
       onOffsetChangeRef.current?.(offset)
       latest.current = offset
       if (writeTimer.current === undefined) writeTimer.current = setTimeout(write, WRITE_THROTTLE_MS)
     },
-    [onOffsetChangeRef, write],
+    [onOffsetChangeRef, trackScroll, write],
   )
 
   useEffect(() => () => {

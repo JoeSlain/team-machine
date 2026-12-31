@@ -67,7 +67,7 @@ fn isolated_command(home: &Path) -> Command {
     command
         .env("TM_HOME", home)
         .env("HOME", home)
-        .env("TMPDIR", home)
+        .env("TMPDIR", "/tmp")
         .env("CODEX_HOME", home.join("empty-codex"))
         .current_dir(home)
         .stdin(Stdio::null());
@@ -224,7 +224,9 @@ fn local_short_command_preserves_success_and_failure_receipts() {
     for (slug, script, code, expected) in [
         (
             "short-success-probe",
-            "printf 'MARKER-OK'; exit 0",
+            // the command also knows when its own limit ends.
+            "left=$((TM_EXEC_OUTER_DEADLINE_MS / 1000 - $(date +%s))); \
+             [ $left -ge 0 ] && [ $left -le 10 ] && printf 'MARKER-OK'",
             0,
             "MARKER-OK",
         ),
@@ -673,7 +675,9 @@ impl Owner {
         machine: &str,
         exec: bool,
     ) -> Command {
-        std::fs::write(tm_machine::paths::daemon_runtime_path_at(&home, "serve.info").unwrap(), serde_json::to_vec(&json!({"pid": std::process::id(), "addr": format!("127.0.0.1:{}", self.port), "token": null})).unwrap()).unwrap();
+        let info = tm_machine::paths::daemon_runtime_path_at(home, "serve.info").unwrap();
+        std::fs::create_dir_all(info.parent().unwrap()).unwrap();
+        std::fs::write(info, serde_json::to_vec(&json!({"pid": std::process::id(), "addr": format!("127.0.0.1:{}", self.port), "token": null})).unwrap()).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_tm"));
         for (key, _) in std::env::vars_os() {
             if key.to_string_lossy().starts_with("TM_") {
@@ -728,23 +732,16 @@ impl Drop for Owner {
     }
 }
 
-/// a drained remote exit closes its one-shot owner exactly once with `POST .../stop?preserve_children=true`; a plain stop would cascade into spawned descendants, so a successful wait must never send one.
+/// visible sessions need one dismissal without a cascade.
 fn assert_remote_close_once(requests: &[String]) {
+    let stops: Vec<_> = requests
+        .iter()
+        .map(String::as_str)
+        .filter(|r| r.contains("/stop"))
+        .collect();
     assert_eq!(
-        requests
-            .iter()
-            .filter(
-                |r| r.as_str() == "POST /api/sessions/p901030/stop?preserve_children=true HTTP/1.1"
-            )
-            .count(),
-        1,
-        "a drained exit closes its one-shot session exactly once: {requests:?}"
-    );
-    assert!(
-        !requests
-            .iter()
-            .any(|r| r.as_str() == "POST /api/sessions/p901030/stop HTTP/1.1"),
-        "a drained exit must not cascade-stop descendants: {requests:?}"
+        stops,
+        ["POST /api/sessions/p901030/stop?preserve_children=true HTTP/1.1"]
     );
 }
 
@@ -918,7 +915,10 @@ fn remote_command_reattaches_after_a_route_drop_without_orphaning_or_relaunching
                 .count(),
             2
         );
-        assert_remote_close_once(&requests);
+        assert!(
+            !requests.iter().any(|r| r.contains("/stop")),
+            "{requests:?}"
+        );
     }
 }
 

@@ -239,7 +239,15 @@ pub(super) enum Admission {
 #[cfg(target_os = "macos")]
 impl Drop for Monitor {
     fn drop(&mut self) {
-        if self.background_jobs
+        self.set_background_jobs(false);
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Monitor {
+    fn set_background_jobs(&mut self, enabled: bool) {
+        if std::mem::replace(&mut self.background_jobs, enabled)
+            && !enabled
             && let Err(error) = crate::governor::quiet_priority::release(&self.window_id)
         {
             eprintln!("[tm window] quiet background priority release failed: {error:#}");
@@ -301,6 +309,10 @@ impl Monitor {
         predecessor: Option<&WindowEntry>,
     ) -> Admission {
         let waiting = || Admission::Sampling("waiting for a quiet outside-tree CPU sample".into());
+        #[cfg(target_os = "macos")]
+        self.set_background_jobs(
+            sampling && crate::governor::quiet_priority::prepare(&self.window_id),
+        );
         if !sampling {
             self.previous.clear();
             return waiting();
@@ -425,22 +437,34 @@ impl Monitor {
         }
         extend_workload(&rows, &responsibility, &mut owned);
         #[cfg(target_os = "macos")]
-        if self.background_jobs
-            && let Err(error) = crate::governor::quiet_priority::apply(
+        let mut newly_backgrounded = false;
+        #[cfg(target_os = "macos")]
+        if self.background_jobs {
+            match crate::governor::quiet_priority::apply(
                 &self.window_id,
                 &rows,
                 &owned,
                 &live_records(),
-            )
-        {
-            eprintln!("[tm window] quiet background priority unavailable: {error:#}");
+            ) {
+                Ok(changed) => newly_backgrounded = changed > 0,
+                Err(error) => {
+                    eprintln!("[tm window] quiet background priority unavailable: {error:#}");
+                }
+            }
         }
         // a host that runs outside work at background priority during quiet
         // grants accepts e-core work beside them, so it is not noise.
         #[cfg(target_os = "macos")]
         if self.background_jobs {
             owned.extend(crate::governor::quiet_priority::background(&rows));
+            // a short-lived child exits before its own priority can be read.
+            extend_workload(&rows, &responsibility, &mut owned);
         }
+        // any process newly lowered on this tick ran at normal priority during the
+        // interval that just elapsed, so admission requires a fresh clean interval.
+        #[cfg(target_os = "macos")]
+        let baseline = self.previous.is_empty() || (!self.granted && newly_backgrounded);
+        #[cfg(not(target_os = "macos"))]
         let baseline = self.previous.is_empty();
         let foreign = self.classify(
             &rows,
@@ -514,7 +538,15 @@ impl Monitor {
             if ancestor.ppid > 0 {
                 pending.push(ancestor.ppid);
             }
-            let claimed = crate::process_env::process_claimed_session(pid);
+            let [claimed, env_scheduled, env_launchd] = crate::process_env::process_env_values(
+                pid,
+                [
+                    b"TM_SESSION",
+                    b"TM_SCHEDULED_COMMAND_ID",
+                    b"XPC_SERVICE_NAME",
+                ],
+            )
+            .unwrap_or([None, None, None]);
             if session.is_none() {
                 session = claimed.clone().or_else(|| {
                     records
@@ -530,11 +562,10 @@ impl Monitor {
                 });
             }
             if scheduled_command.is_none() {
-                scheduled_command =
-                    crate::process_env::process_env_value(pid, b"TM_SCHEDULED_COMMAND_ID");
+                scheduled_command = env_scheduled;
             }
             if launchd_job.is_none() {
-                launchd_job = crate::process_env::process_env_value(pid, b"XPC_SERVICE_NAME")
+                launchd_job = env_launchd
                     .filter(|name| name != "0")
                     .or_else(|| jobs.get(&pid).cloned());
             }
@@ -691,6 +722,43 @@ mod tests {
         );
         assert_eq!(receipt["ancestry"][1]["pid"], std::process::id());
         assert!(!receipt.to_string().contains("must-not-appear"));
+    }
+
+    #[test]
+    fn noisy_unbackgrounded_process_is_classified_as_foreign_while_owned_or_background_is_excluded()
+    {
+        let monitor = Monitor::new(0.10, 0.50, "q-walk");
+        let mut noisy = row(200, 100, "bun");
+        noisy.cpu_cs = 35;
+        let mut bg = row(201, 100, "bun");
+        bg.cpu_cs = 80;
+        let rows = [noisy, bg];
+        let previous = HashMap::from([((200, 1), 0), ((201, 1), 0)]);
+        // backgrounded pid 201 is in owned; unbackgrounded pid 200 is not -> noisy sample rejected.
+        let owned = HashSet::from([201]);
+        let foreign = monitor.classify(
+            &rows,
+            &owned,
+            &previous,
+            false,
+            &HashMap::new(),
+            &|_, _| false,
+            1.0,
+        );
+        assert_eq!(foreign.len(), 1);
+        assert_eq!(foreign[0].0, 200);
+        // once pid 200 is also quiet (0 delta), sample passes.
+        let quiet_prev = HashMap::from([((200, 1), 35), ((201, 1), 0)]);
+        let clean = monitor.classify(
+            &rows,
+            &owned,
+            &quiet_prev,
+            false,
+            &HashMap::new(),
+            &|_, _| false,
+            1.0,
+        );
+        assert!(clean.is_empty());
     }
 
     #[test]

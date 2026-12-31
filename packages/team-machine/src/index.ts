@@ -1,6 +1,8 @@
 // the public API of a Team Machine tree: a file's folder says what it is,
 // its name is its id, and its default export is one of these define* calls.
+import type { PluginSpec } from './plugins.js'
 import type { TeamMachine } from './client.js'
+import type { DecisionAnswers, DecisionQuestions, DecisionRequest } from './decide.js'
 import type {
   HookMessage,
   HookReply,
@@ -13,6 +15,8 @@ import type {
 } from './contracts.js'
 
 export * from './contracts.js'
+export { askDecisionModel } from './decide.js'
+export type { DecisionAnswers, DecisionModelSettings, DecisionQuestion, DecisionQuestions, DecisionRequest } from './decide.js'
 export type { Session, Task, TeamMachine, components } from './client.js'
 export type { ModelReply, ModelRequest, SidecarContext, SidecarDefinition, SidecarSession, TranscriptItem } from './sidecar.js'
 
@@ -31,6 +35,8 @@ const brand = <K extends string, T extends object>(kind: K, value: T): Defined<K
 /** what every run, decide and command receives */
 export interface Ctx extends ScriptContext {
   machine: { id: string; label: string }
+  /** ask the decision model; throws when none is set up */
+  decide<const Q extends DecisionQuestions>(request: Omit<DecisionRequest<Q>, 'use'> & { use?: string }): Promise<DecisionAnswers<Q>>
 }
 
 /** a long-running schedule also gets the daemon client, durable state and the live event stream */
@@ -72,8 +78,8 @@ export interface FleetSpec {
   transports?: Record<string, unknown>
   /** permission sets agents and principals name */
   permissions?: Record<string, { grants: { action: string; scope: string; resource?: string }[]; [field: string]: unknown }>
-  /** the launch ladder: size -> model names, or tiers of them in preference order */
-  sizes?: Record<Size, string[] | { tiers: string[][]; keep?: number }>
+  /** size -> the model names it may run; each launch draws one by the quota its account has to spare */
+  sizes?: Record<Size, string[]>
   /** engine settings; a list merges in order, so data can live in imported YAML files */
   settings?: Settings | Settings[]
 }
@@ -98,6 +104,10 @@ export interface ModelSpec {
   /** compact the context window at this many tokens */
   compactAt?: number
   tags?: string[]
+  /** multiplies the model's share of its group's launches; 1 unless set */
+  prefer?: number
+  /** what the model is good at, in words a launch can ask for (`--need video`) */
+  good_for?: string[]
   /** the only values other options may take with this model, e.g. { effort: ['low', 'medium'] } */
   compatibleWith?: Record<string, string[]>
   /** contributor models only run in repositories `settings.contributor_repos` clears */
@@ -160,6 +170,9 @@ export interface AgentSpec {
 export type Agent = Defined<'agent', AgentSpec>
 export const defineAgent = (agent: AgentSpec): Agent => brand('agent', agent)
 
+export type { WidgetChart, WidgetHistory, WidgetMetric, WidgetPublish, WidgetRow, WidgetSource, WidgetTarget, WidgetValue } from './plugins.js'
+export const definePlugin = (plugin: PluginSpec) => brand('plugin', plugin)
+
 // ---------------------------------------------------------------- schedules/<name>.ts
 
 interface ScheduleBase {
@@ -182,7 +195,7 @@ interface ScheduleBase {
 export type ScheduleSpec = ScheduleBase &
   (
     | ({ every: Duration; cron?: never } | { cron: string; every?: never }) &
-        ({ run(ctx: Ctx, event: import('./contracts.js').HookEnvelope): MaybePromise<string | HookReply | void>; command?: never } | { command: string[]; run?: never })
+        ({ run(ctx: Ctx, event: import('./contracts.js').HookEnvelope): MaybePromise<string | HookReply | void>; command?: never } | { command: string[]; run?: never; messenger?: { account: string; channels: string[] } })
     | { always: true; run(ctx: WatchCtx): Promise<void> }
   )
 
@@ -228,6 +241,8 @@ export interface Guard {
   action?: 'block' | 'warn'
   on?: 'before' | 'after'
   shell_aware?: boolean
+  /** ask the owner (allow once, for the session, or deny) instead of refusing */
+  approval?: boolean
   [field: string]: unknown
 }
 
@@ -246,6 +261,8 @@ export interface Decisions {
   'launch-prompt': { request: Record<string, unknown>; decision: { assignment?: string | null; intro?: string | null } }
   'resume-provider': { request: string; decision: Record<string, unknown> | null }
   'session-parent': { request: SessionParentRequest; decision: SessionParentDecision }
+  /** answers every question put to the decision model, in place of the configured one */
+  'decision-model': { request: DecisionRequest; decision: DecisionAnswers }
   'tool-call': { request: EventEnvelope; decision: HookReply | void }
   'task-create': { request: EventEnvelope; decision: HookReply | void }
   'task-update': { request: EventEnvelope; decision: HookReply | void }
@@ -339,10 +356,33 @@ export const defineScript = (script: ScriptSpec): Script => brand('script', scri
 
 // ---------------------------------------------------------------- channels/<name>.ts
 
+/** one message in a channel, as its `route` function sees it */
+export interface ChannelMessage {
+  channel: string
+  thread: string
+  /** the messenger's user id */
+  author: string
+  text: string
+  /** names of its attachments. whoever hears the message gets the files */
+  files: string[]
+  /** it tags the bot, or was sent to it privately */
+  mentionsBot: boolean
+  /** who has this thread now */
+  holder?: string
+  /** up to six messages before this one, oldest first. the bot's own have the author `bot` */
+  recent: { author: string; text: string; secondsBefore: number }[]
+}
+
 export interface ChannelSpec {
   kind: 'telegram' | 'slack'
   /** the session or standing agent the channel talks to */
   session: string
+  /** other sessions or agents on this channel and what each one handles. the decision model
+   *  picks one per message, and a message that fits none goes to `session` */
+  routes?: Record<string, string>
+  /** your own choice, in place of `routes`: the session, slug or agent that hears a message, or
+   *  null for nobody. `session` hears it when this fails or the one it names is not running */
+  route?(ctx: Ctx, message: ChannelMessage): MaybePromise<string | null>
   /** a secret name from `tm secret`, never the token itself */
   token?: { secret: string }
   [field: string]: unknown

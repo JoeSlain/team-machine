@@ -15,7 +15,8 @@ markSingularQuery(machineResourceHistory)
 export const machineResourceHistories = ({ machine_ids }: { machine_ids: string[] }) =>
   zql.machine_resource_history.where('machine_id', 'IN', machine_ids)
 
-export const machineDashboards = () => zql.machine_dashboard.limit(128)
+export const pluginValues = ({ id }: { id: string }) => zql.plugin_value.where('id', id).one()
+markSingularQuery(pluginValues)
 
 export const machineAccounts = () => zql.machine_account.limit(128)
 

@@ -1,9 +1,11 @@
 import { Loader } from '~/interface/Loader'
-import { One, useCommand, useGlobalSearchParams, useParams, usePathname, useRouter, type Href } from 'one'
+import { One, useLocalSearchParams, useParams, usePathname, useRouter, type Href } from 'one'
 import { inferLanguageFromPath } from 'one/code'
+import { DIFF_THEME } from '~/interface/tm/diffTheme'
 import { useCallback, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useCodeStore, useCodeWorkspace } from '~/interface/tm/workspace/codeStore'
 import { useWorkspaceInsets } from '~/interface/tm/workspace/insets'
+import { WorkspaceTabCommand } from '~/interface/tm/workspace/WorkspaceTabCommand'
 import type { SectionProps } from '~/interface/tm/workspace/sections'
 import { style } from 'one'
 import * as UI from 'one/ui'
@@ -25,13 +27,7 @@ import { useMachines, useProjects, useWorktrees } from '~/features/workspace/use
 import { fetchWorkspaceSource, fetchWorkspaceTree, type WorkspaceEntry } from '~/features/workspace/workspaceFiles'
 import {
   ArrowLeft,
-  ChevronDown,
-  ChevronRight,
-  ChevronUp,
   FileDiff,
-  FileText,
-  Folder,
-  Image as ImageIcon,
   MessageCircle,
   RefreshCw,
 } from '~/interface/icons/lucide'
@@ -42,13 +38,11 @@ import {
   splitPatchForNativeDiff,
 } from '~/interface/tm/diffPatch'
 import { Segmented, Select } from '~/interface/tm/shellParts'
-import { SidebarControlBand, SIDEBAR_ROW_INSET, SIDEBAR_ROW_PADDING, SIDEBAR_ROW_RADIUS, SIDEBAR_TEXT_INSET } from '~/interface/tm/sidebarParts'
-import { SIDEBAR_SELECTED_BACKGROUND } from '~/interface/tm/workspace/appearance'
+import { SidebarControlBand, SIDEBAR_TEXT_INSET } from '~/interface/tm/sidebarParts'
 import { useShadowScheme } from '~/interface/tm/style'
-import { paceSummary, type PaceWindow } from '~/interface/tm/codePace'
-import { OverviewCard, OverviewHeadline, OverviewStat, OverviewStats } from '~/interface/tm/OverviewCard'
-import { formatByteCount } from '~/interface/tm/overviewModel'
-import { clockTime, dayHeading, dayKey, hourLabel } from '~/interface/tm/textUtils'
+import { EmptyState } from '~/interface/tm/EmptyState'
+import { WidgetSurfaceView } from '~/interface/tm/widgets/WidgetSurfaceView'
+import { clockTime, dayHeading, dayKey } from '~/interface/tm/textUtils'
 import {
   codeFolder,
   codeMode,
@@ -70,9 +64,12 @@ import {
   type DiffState,
   type Read,
 } from '~/interface/tm/codeState'
-import { clamp, clearingTabBar, column, fill, quietScroll, row, scrollY, singleLine, textSize } from '~/interface/layout'
+import { clearingTabBar, column, fill, quietScroll, row, scrollY, singleLine, textSize } from '~/interface/layout'
 import { useMountAsScrolled } from '~/interface/useMountAsScrolled'
 import { ink } from '~/interface/ink'
+import { codeDetailSubtitle, FolderRows, PressRow, StatusLine, type Tone } from '~/interface/tm/codeRows'
+import { SessionMention } from '~/interface/tm/MentionText'
+import { SessionMarks } from '~/interface/tm/SessionModelChip'
 
 const codeSidebar = style(column, {
   flexShrink: 0, height: '100%', minHeight: 0, overflow: 'hidden', backgroundColor: 'var(--color1)',
@@ -93,30 +90,6 @@ const codeCompactTitle = style(textSize[2], fill, singleLine, {
   color: ink.label,
 })
 const embeddedCodeFrame = { borderWidth: 0, borderRadius: 0 } as const
-const pressableRow = style(row, {
-  marginLeft: SIDEBAR_ROW_INSET,
-  marginRight: SIDEBAR_ROW_INSET,
-  paddingLeft: SIDEBAR_ROW_PADDING,
-  paddingRight: SIDEBAR_ROW_PADDING,
-  paddingTop: 5,
-  paddingBottom: 5,
-  minHeight: 34,
-  borderRadius: SIDEBAR_ROW_RADIUS,
-  alignItems: 'center',
-  gap: 'var(--c-space-2)',
-  backgroundColor: {
-    default: 'transparent',
-    hover: ink.hover,
-    active: ink.pressed,
-  },
-})
-const selectedRow = style(pressableRow, {
-  backgroundColor: {
-    default: SIDEBAR_SELECTED_BACKGROUND,
-    hover: SIDEBAR_SELECTED_BACKGROUND,
-    active: SIDEBAR_SELECTED_BACKGROUND,
-  },
-})
 const iconButton = style(column, {
   width: 28, height: 28, borderRadius: 7, alignItems: 'center', justifyContent: 'center',
   backgroundColor: {
@@ -200,7 +173,7 @@ const codeDetailColumn = style(column, fill, {
 
 const codeDetailText = style(textSize[5], singleLine, { fontWeight: '600' })
 
-const codeDetailSubtitle = style(textSize[2], singleLine, { color: 'var(--color10)' })
+const codeDetailChat = style(row, textSize[2], { minWidth: 0 })
 
 const emptyDetailColumn = style(column, fill, {
   alignItems: 'center',
@@ -210,9 +183,6 @@ const emptyDetailColumn = style(column, fill, {
   paddingRight: 'var(--c-space-4)',
 })
 
-const emptyDetailText = style(textSize[5], { fontWeight: '600' })
-
-const emptyDetailHint = style(textSize[3], { color: 'var(--color10)', textAlign: 'center' })
 
 const commitBodyColumn = style(column, {})
 
@@ -249,11 +219,6 @@ const pickerRowFrame = style(row, {
 })
 const pickerLabel = style(textSize[2], { color: 'var(--color10)', width: 76, flexShrink: 0 })
 
-const pressRowLabel = style(textSize[3], clamp, { fontWeight: '500' })
-const singleLinePressRowLabel = style(textSize[3], singleLine, { fontWeight: '500' })
-
-const pressRowColumn = style(column, fill, { minWidth: 0 })
-
 const sectionLabelText = style(textSize[2], {
   fontWeight: '700',
   color: 'var(--color10)',
@@ -263,45 +228,12 @@ const sectionLabelText = style(textSize[2], {
   paddingBottom: 'var(--c-space-1)',
 })
 
-const statusLineText = style(textSize[3], {
-  paddingTop: 'var(--c-space-3)',
-  paddingBottom: 'var(--c-space-3)',
-  paddingLeft: SIDEBAR_TEXT_INSET,
-  paddingRight: SIDEBAR_TEXT_INSET,
-})
-
 const deltaRow = style(row, { gap: 'var(--c-space-2)', flexShrink: 0 })
 
 const additionCount = style(textSize[2], { fontWeight: '700', color: 'var(--green10)' })
 
 const deletionCount = style(textSize[2], { fontWeight: '700', color: 'var(--red10)' })
 
-const paceCardBox = style(column, {
-  paddingLeft: 'var(--c-space-3)',
-  paddingRight: 'var(--c-space-3)',
-  paddingTop: 'var(--c-space-3)',
-  paddingBottom: 'var(--c-space-2)',
-})
-const paceHeaderRow = style(row, { alignItems: 'center', justifyContent: 'space-between', gap: 'var(--c-space-2)' })
-const PACE_WINDOWS = [{ value: 'hour', label: '1h' }, { value: 'day', label: '24h' }] as const
-const paceSectionDivider = style(column, {
-  paddingTop: 'var(--c-space-2)', gap: 'var(--c-space-2)',
-})
-const paceQualityHeading = style(textSize[1], singleLine, { fontWeight: '600', color: 'var(--color10)' })
-const paceAgentsToggle = style(row, {
-  alignItems: 'center', justifyContent: 'space-between',
-  paddingTop: 2, paddingBottom: 2, borderRadius: 'var(--c-radius-2)',
-  backgroundColor: { default: 'transparent', hover: 'var(--color3)' },
-})
-const paceAgentRow = style(column, {
-  gap: 4, paddingTop: 3, paddingBottom: 3, borderRadius: 'var(--c-radius-2)',
-  backgroundColor: { default: 'transparent', hover: 'var(--color3)' },
-})
-const paceAgentHeader = style(row, { alignItems: 'center', justifyContent: 'space-between', gap: 'var(--c-space-2)' })
-const paceAgentName = style(textSize[2], fill, singleLine, { color: 'var(--color12)', fontWeight: '500' })
-const paceAgentCount = style(textSize[1], { color: 'var(--color10)', fontVariant: 'tabular-nums', flexShrink: 0 })
-const paceAgentTrack = style(row, { height: 4, borderRadius: 2, backgroundColor: 'var(--color4)', overflow: 'hidden' })
-const paceAgentFill = style(column, { height: '100%', borderRadius: 2, backgroundColor: 'var(--accent9)' })
 
 // the chats tab uses the same width: the list sits beside the detail, and
 // narrower than this the two take turns.
@@ -314,7 +246,7 @@ const NO_WORKTREES: WorktreeRow[] = []
 
 type Selection = CodeSelection
 type CodeMode = 'files' | 'commits'
-type Tone = 'muted' | 'danger'
+
 
 // the last read of a folder, file, or commit stays up on a revisit while the next read replaces it.
 
@@ -345,10 +277,6 @@ function commitGroups(commits: readonly ApiGitCommitSummary[]) {
   return groups
 }
 
-function sortedEntries(entries: readonly WorkspaceEntry[]) {
-  return entries.slice().sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name))
-}
-
 function joinPath(folder: string, name: string) {
   return folder ? `${folder}/${name}` : name
 }
@@ -362,9 +290,6 @@ function baseName(path: string) {
   const index = path.lastIndexOf('/')
   return index === -1 ? path : path.slice(index + 1)
 }
-
-const IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'gif', 'webp', 'svg', 'heic'])
-const isImageName = (name: string) => IMAGE_EXT.has(name.split('.').pop()?.toLowerCase() ?? '')
 
 type CodePaneRoute = {
   folder?: string
@@ -497,7 +422,7 @@ export type CodeWorkspace = ReturnType<typeof useCodePaneState>
 function ActiveCodeWorkspaceState({ wide, routed }: { wide: boolean; routed: boolean }) {
   const store = useCodeStore()
   const pathname = usePathname()
-  const { projectId, path, sha, change } = useGlobalSearchParams<{ projectId?: string; path?: string; sha?: string; change?: string }>()
+  const { projectId, path, sha, change } = useLocalSearchParams<{ projectId?: string; path?: string; sha?: string; change?: string }>()
   const selection: Selection = pathname.startsWith('/commit/') && sha
     ? { kind: 'commit', sha }
     : pathname === '/code/file' && path
@@ -505,6 +430,7 @@ function ActiveCodeWorkspaceState({ wide, routed }: { wide: boolean; routed: boo
       : null
   const folder = pathname === '/code/folder' ? path : selection?.kind === 'file' ? parentPath(selection.path) : undefined
   const state = useCodePaneState(wide, true, true, routed ? { folder, selection, projectId } : undefined)
+  store.seed(state)
   useLayoutEffect(() => { store.set(state) }, [state, store])
   return null
 }
@@ -790,8 +716,8 @@ function CodeList({
     next.click()
     if (focusRow) next.focus?.()
   }, [stepCommitSelection])
-  useCommand('chat.previous', () => stepCodeRow(-1), { enabled: inWorkspaceSidebar && codeActive })
-  useCommand('chat.next', () => stepCodeRow(1), { enabled: inWorkspaceSidebar && codeActive })
+  const prevCodeRow = useCallback(() => stepCodeRow(-1), [stepCodeRow])
+  const nextCodeRow = useCallback(() => stepCodeRow(1), [stepCodeRow])
   const handleCodeListKeyDown = useCallback((event: React.KeyboardEvent<HTMLDivElement>) => {
     const target = event.target instanceof HTMLElement ? event.target : null
     if (target?.matches('input, textarea, select, [contenteditable="true"]')) return
@@ -916,14 +842,17 @@ function CodeList({
             }
       }
     >
-      {inWorkspaceSidebar ? null : listControls}
+      {inWorkspaceSidebar ? (
+        <>
+          <WorkspaceTabCommand tab="code" id="chat.previous" onRun={prevCodeRow} />
+          <WorkspaceTabCommand tab="code" id="chat.next" onRun={nextCodeRow} />
+        </>
+      ) : listControls}
       <div {...codeListContent}>
         <div {...codeSidebarScroll}>
           {inWorkspaceSidebar ? listControls : null}
           <div {...scrolledRows}>
-          {!inWorkspaceSidebar && (overview?.pace?.length || overview?.remote) ? (
-            <PaceCard points={overview.pace ?? []} onOpenSession={onOpenSession} />
-          ) : null}
+          {inWorkspaceSidebar ? null : <WidgetSurfaceView surface="code" frame="card" active openSession={onOpenSession} />}
           {mode === 'files' ? (
             <FileRows
               folder={folder}
@@ -979,51 +908,19 @@ function FileRows({
     projectId ? fetchWorkspaceTree(client, projectId, folder) : Promise.resolve<WorkspaceEntry[]>([]),
   )
   const parent = parentPath(folder)
-  const up = folder ? (
-    <PressRow
-      label={parent ? baseName(parent) : repositoryName || 'Files'}
-      detail="Up"
-      icon={<ArrowLeft size={16} color="color11" />}
-      onPress={onBack ?? (() => onFolder(parent))}
-    />
-  ) : null
   if (!projectId) return <StatusLine text={synced ? 'Repositories appear when a project has a checkout.' : 'Loading…'} />
-  if (tree.status === 'loading') {
-    return (
-      <>
-        {up}
-        <StatusLine text="Loading…" />
-      </>
-    )
-  }
-  if (tree.status === 'error') {
-    return (
-      <>
-        {up}
-        <StatusLine text={tree.message} tone="danger" />
-      </>
-    )
-  }
-  const entries = sortedEntries(tree.value)
   return (
-    <>
-      {up}
-      {entries.length === 0 ? <StatusLine text={folder ? 'Empty folder' : 'No files'} /> : null}
-      {entries.map((entry) => {
+    <FolderRows
+      up={folder ? { label: parent ? baseName(parent) : repositoryName || 'Files', onPress: onBack ?? (() => onFolder(parent)) } : undefined}
+      read={tree}
+      empty={folder ? 'Empty folder' : 'No files'}
+      selectedName={selectedPath && parentPath(selectedPath) === folder ? baseName(selectedPath) : undefined}
+      onEntry={(entry) => {
         const path = joinPath(folder, entry.name)
-        return (
-          <PressRow
-            key={entry.name}
-            label={entry.name}
-            detail={entry.dir ? undefined : formatByteCount(entry.size) || undefined}
-            icon={entry.dir ? <Folder size={16} color="color11" /> : isImageName(entry.name) ? <ImageIcon size={16} color="color11" /> : <FileText size={16} color="color11" />}
-            trailing={entry.dir ? <ChevronRight size={16} color="color10" /> : undefined}
-            selected={!entry.dir && selectedPath === path}
-            onPress={() => (entry.dir ? onFolder(path) : onSelect({ kind: 'file', path }))}
-          />
-        )
-      })}
-    </>
+        if (entry.dir) onFolder(path)
+        else onSelect({ kind: 'file', path })
+      }}
+    />
   )
 }
 
@@ -1114,16 +1011,9 @@ function CommitRows({
           {group.rows.map((row) => {
             const selected = selection?.kind === 'commit' && selection.sha === row.sha
             return (
-              <PressRow
+              <CommitRow
                 key={row.sha}
-                label={row.subject}
-                detail={[row.author, clockTime(commitStamp(row))].filter(Boolean).join(', ')}
-                lines={2}
-                trailing={
-                  <span {...(selected ? selectedCommitRowsText : commitRowsText)}>
-                    {row.short_sha}
-                  </span>
-                }
+                commit={row}
                 selected={selected}
                 onPress={() => onSelect({ kind: 'commit', sha: row.sha })}
               />
@@ -1132,6 +1022,22 @@ function CommitRows({
         </div>
       ))}
     </>
+  )
+}
+
+// who made a commit: its chat's name and model, or the git author when no chat did.
+function CommitRow({ commit, selected, onPress }: { commit: ApiGitCommitSummary; selected: boolean; onPress: () => void }) {
+  const chat = useSession(commit.sessions?.[0]).session
+  return (
+    <PressRow
+      label={commit.subject}
+      detail={[clockTime(commitStamp(commit)), chat?.slug ?? commit.author].filter(Boolean).join(', ')}
+      mark={chat ? <SessionMarks session={chat} /> : null}
+      lines={2}
+      trailing={<span {...(selected ? selectedCommitRowsText : commitRowsText)}>{commit.short_sha}</span>}
+      selected={selected}
+      onPress={onPress}
+    />
   )
 }
 
@@ -1190,6 +1096,7 @@ export function CodeSelectionDetail({
   )
   const diff = useCommitDiff(sha, projectId, IS_WEB)
   const files = diff.status === 'ready' ? diff.diff.files : []
+  const commitChat = useSession(diff.status === 'ready' ? diff.diff.sessions?.[0] : undefined).session
   const title = detailTitle(selection, diff)
   const subtitle = detailSubtitle(selection, diff, change, repoName)
   const header = (
@@ -1201,9 +1108,14 @@ export function CodeSelectionDetail({
       ) : null}
       <div {...codeDetailColumn}>
         <span {...codeDetailText}>{title}</span>
+        {commitChat ? (
+          <div {...codeDetailChat}>
+            <SessionMention id={commitChat.id} label={commitChat.slug ?? commitChat.id} marks={commitChat} />
+          </div>
+        ) : null}
         {subtitle ? <span {...codeDetailSubtitle}>{subtitle}</span> : null}
       </div>
-      {chatId ? (
+      {chatId && !commitChat ? (
         <IconButton label="Open chat" onPress={() => onOpenSession(chatId)}>
           <MessageCircle size={16} color="color11" />
         </IconButton>
@@ -1275,12 +1187,11 @@ function detailSubtitle(
 function EmptyDetail({ mode }: { mode: CodeMode }) {
   return (
     <div {...emptyDetailColumn}>
-      <span {...emptyDetailText}>
-        {mode === 'files' ? 'No file open' : 'No commit open'}
-      </span>
-      <span {...emptyDetailHint}>
-        {mode === 'files' ? 'Pick a file from the list.' : 'Pick a commit to see what changed.'}
-      </span>
+      <EmptyState
+        art="code"
+        title={mode === 'files' ? 'No file open' : 'No commit open'}
+        message={mode === 'files' ? 'Pick a file from the list.' : 'Pick a commit to see what changed.'}
+      />
     </div>
   )
 }
@@ -1437,7 +1348,7 @@ export function DiffLines({
           language={language}
           layout={resolvedLayout}
           showLineNumbers
-          theme={scheme}
+          theme={DIFF_THEME[scheme]}
           style={embeddedCodeFrame}
         />
       ))}
@@ -1453,62 +1364,6 @@ function EmptyDiff({ reason }: { reason?: 'binary' | 'large' } = {}) {
       </span>
       {reason ? null : <span {...emptyDiffHint}>This file has no inline patch content.</span>}
     </div>
-  )
-}
-
-const selectedPressRowLabel = style(pressRowLabel, {
-  color: ink.label,
-})
-const selectedSingleLinePressRowLabel = style(singleLinePressRowLabel, {
-  color: ink.label,
-})
-const selectedCodeDetailSubtitle = style(codeDetailSubtitle, {
-  color: ink.secondary,
-})
-
-function PressRow({
-  label,
-  detail,
-  icon,
-  trailing,
-  selected = false,
-  onPress,
-  lines = 1,
-}: {
-  label: string
-  detail?: string
-  icon?: ReactNode
-  trailing?: ReactNode
-  selected?: boolean
-  onPress: () => void
-  lines?: number
-}) {
-  return (
-    <UI.Button
-      {...(selected ? selectedRow : pressableRow)}
-      data-code-row=""
-      aria-label={detail ? `${label}, ${detail}` : label}
-      aria-pressed={selected}
-      onClick={onPress}
-    >
-      {icon}
-      <div {...pressRowColumn}>
-        <span
-          {...(lines === 1
-            ? (selected ? selectedSingleLinePressRowLabel : singleLinePressRowLabel)
-            : (selected ? selectedPressRowLabel : pressRowLabel))}
-          style={lines === 1 ? undefined : { WebkitLineClamp: lines }}
-        >
-          {label}
-        </span>
-        {detail ? (
-          <span {...(selected ? selectedCodeDetailSubtitle : codeDetailSubtitle)}>
-            {detail}
-          </span>
-        ) : null}
-      </div>
-      {trailing}
-    </UI.Button>
   )
 }
 
@@ -1546,17 +1401,6 @@ function SectionLabel({ children }: { children: string }) {
   )
 }
 
-function StatusLine({ text, tone = 'muted' }: { text: string; tone?: Tone }) {
-  return (
-    <span
-      {...statusLineText}
-      style={{ color: tone === 'danger' ? 'var(--red10)' : 'var(--color10)' }}
-    >
-      {text}
-    </span>
-  )
-}
-
 export function Delta({ additions, deletions }: { additions: number; deletions: number }) {
   if (!additions && !deletions) return null
   return (
@@ -1575,97 +1419,3 @@ export function Delta({ additions, deletions }: { additions: number; deletions: 
   )
 }
 
-// how fast the default branch moves over the chosen window, paired with top agents.
-function PaceCard({
-  points,
-  onOpenSession,
-}: {
-  points: readonly NonNullable<ApiWorktreeGitOverview['pace']>[number][]
-  onOpenSession: (sessionId: string) => void
-}) {
-  const [window, setWindow] = useState<PaceWindow>('day')
-  const [agentsShown, setAgentsShown] = useState(false)
-  const now = nowMs()
-  const pace = paceSummary(points, window, now)
-  return (
-    <div {...paceCardBox} data-testid="code-overview-card">
-      <OverviewCard>
-        <div {...paceHeaderRow}>
-          <span {...paceQualityHeading}>
-            {window === 'day' ? 'Commits in 24 hours' : 'Commits in the last hour'}
-          </span>
-          <Segmented
-            accessibilityLabel="Pace window"
-            options={PACE_WINDOWS}
-            value={window}
-            onChange={(value) => setWindow(value as PaceWindow)}
-          />
-        </div>
-        <OverviewHeadline caption="" count={pace.commits} unit={pace.commits === 1 ? 'commit' : 'commits'} bins={pace.bins} />
-        <OverviewStats>
-          <OverviewStat value={String(pace.sessions)} label={pace.sessions === 1 ? 'Agent' : 'Agents'} />
-          <OverviewStat value={pace.perHour >= 10 ? String(Math.round(pace.perHour)) : pace.perHour.toFixed(1)} label="Per hour" />
-          <OverviewStat
-            value={pace.busiest ? (window === 'day' ? hourLabel(pace.busiest.at) : clockTime(pace.busiest.at)) : '–'}
-            label={window === 'day' ? 'Busiest hour' : 'Busiest'}
-          />
-        </OverviewStats>
-        {pace.agents.length ? (
-          <div {...paceSectionDivider}>
-            <UI.Button
-              {...paceAgentsToggle}
-              aria-expanded={agentsShown}
-              onClick={() => setAgentsShown((open) => !open)}
-            >
-              <span {...paceQualityHeading}>Most active</span>
-              {agentsShown ? <ChevronUp size={14} color="color10" /> : <ChevronDown size={14} color="color10" />}
-            </UI.Button>
-            {agentsShown ? (
-              <div {...column} style={{ gap: 6 }}>
-                {pace.agents.slice(0, 5).map((agent) => (
-                  <PaceAgentRow
-                    key={agent.session}
-                    session={agent.session}
-                    commits={agent.commits}
-                    total={pace.agents[0].commits}
-                    onOpen={() => onOpenSession(agent.session)}
-                  />
-                ))}
-              </div>
-            ) : null}
-          </div>
-        ) : null}
-      </OverviewCard>
-    </div>
-  )
-}
-
-function PaceAgentRow({
-  session,
-  commits,
-  total,
-  onOpen,
-}: {
-  session: string
-  commits: number
-  total: number
-  onOpen: () => void
-}) {
-  const row = useSession(session).session
-  const pct = total > 0 ? Math.max(4, Math.round((commits / total) * 100)) : 0
-  return (
-    <UI.Button
-      {...paceAgentRow}
-      aria-label={`${row?.slug ?? session}, ${commits} ${commits === 1 ? 'commit' : 'commits'}`}
-      onClick={onOpen}
-    >
-      <div {...paceAgentHeader}>
-        <span {...paceAgentName}>{row?.slug ?? session}</span>
-        <span {...paceAgentCount}>{`${commits} ${commits === 1 ? 'commit' : 'commits'}`}</span>
-      </div>
-      <div {...paceAgentTrack}>
-        <div {...paceAgentFill} style={{ width: `${pct}%` }} />
-      </div>
-    </UI.Button>
-  )
-}

@@ -1,5 +1,5 @@
 {
-  "clientFingerprint": "zsf1-8dbbdbec-lb9",
+  "clientFingerprint": "zsf1-13cf4bb9-lqr",
   "publicationTables": [
     "cloud_command",
     "cloud_machine_route",
@@ -12,12 +12,12 @@
     "machine_account",
     "machine_agent",
     "machine_config_catalog",
-    "machine_dashboard",
     "machine_resource_history",
     "machine_storage",
     "machine_task_slots",
     "message",
     "mutation_receipt",
+    "plugin_value",
     "project",
     "project_git_overview",
     "session",
@@ -250,6 +250,7 @@
         "gpu_busy_percent",
         "memory_available_bytes",
         "disk_free_bytes",
+        "external_disk_total_bytes",
         "home_disk_free_bytes",
         "windows",
         "live_sessions",
@@ -325,13 +326,19 @@
       ],
       "local": []
     },
-    "machine_dashboard": {
+    "plugin_value": {
       "encrypted": [
-        "metrics"
+        "values",
+        "sources",
+        "error"
       ],
       "clear": [
+        "id",
+        "plugin",
+        "scope",
         "machine_id",
-        "updated_at_ms"
+        "published_at_ms",
+        "run_at_ms"
       ],
       "local": []
     },
@@ -362,6 +369,7 @@
       "encrypted": [
         "agent_catalog",
         "workflow_catalog",
+        "plugin_catalog",
         "fleet_configuration"
       ],
       "clear": [
@@ -370,7 +378,11 @@
         "project_id"
       ],
       "local": [],
+      "retired": [
+        "widget_catalog"
+      ],
       "defaulted": [
+        "plugin_catalog",
         "fleet_configuration"
       ]
     },
@@ -638,6 +650,23 @@
         "record"
       ],
       "local": []
+    }
+  },
+  "accessLevels": {
+    "read": {
+      "label": "View only",
+      "allows": [
+        "view"
+      ]
+    },
+    "write": {
+      "label": "Can message",
+      "allows": [
+        "view",
+        "message",
+        "interrupt",
+        "answer"
+      ]
     }
   },
   "sqliteIndexes": {
@@ -1614,6 +1643,11 @@
           "optional": true,
           "customType": null
         },
+        "external_disk_total_bytes": {
+          "type": "number",
+          "optional": true,
+          "customType": null
+        },
         "home_disk_free_bytes": {
           "type": "number",
           "optional": true,
@@ -1735,27 +1769,57 @@
         "machine_id"
       ]
     },
-    "machine_dashboard": {
-      "name": "machine_dashboard",
+    "plugin_value": {
+      "name": "plugin_value",
       "columns": {
+        "id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "plugin": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "scope": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
         "machine_id": {
           "type": "string",
           "optional": false,
           "customType": null
         },
-        "updated_at_ms": {
+        "values": {
+          "type": "json",
+          "optional": false,
+          "customType": null
+        },
+        "sources": {
+          "type": "json",
+          "optional": false,
+          "customType": null
+        },
+        "published_at_ms": {
           "type": "number",
           "optional": false,
           "customType": null
         },
-        "metrics": {
-          "type": "json",
+        "run_at_ms": {
+          "type": "number",
           "optional": false,
+          "customType": null
+        },
+        "error": {
+          "type": "string",
+          "optional": true,
           "customType": null
         }
       },
       "primaryKey": [
-        "machine_id"
+        "id"
       ]
     },
     "machine_account": {
@@ -1906,6 +1970,11 @@
         "workflow_catalog": {
           "type": "json",
           "optional": false,
+          "customType": null
+        },
+        "plugin_catalog": {
+          "type": "json",
+          "optional": true,
           "customType": null
         },
         "fleet_configuration": {
@@ -2852,6 +2921,29 @@
       },
       "primaryKey": [
         "id"
+      ]
+    },
+    "machine_dashboard": {
+      "name": "machine_dashboard",
+      "columns": {
+        "machine_id": {
+          "type": "string",
+          "optional": false,
+          "customType": null
+        },
+        "updated_at_ms": {
+          "type": "number",
+          "optional": false,
+          "customType": null
+        },
+        "metrics": {
+          "type": "json",
+          "optional": false,
+          "customType": null
+        }
+      },
+      "primaryKey": [
+        "machine_id"
       ]
     }
   }

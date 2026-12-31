@@ -93,7 +93,8 @@ if (command === 'build' || command === 'export') {
       bun: process.execPath,
       dependencyRoot: framework,
       ...compiler,
-      plugins: [macCoreCompiler(framework, framework), ...(compiler.plugins ?? []), ...config.plugins],
+      // match bundleCoreApp so One's platform aliases resolve before workspace package exports
+      plugins: [...(compiler.plugins ?? []), macCoreCompiler(framework, framework), ...config.plugins],
     })
   }
   let mac: ReturnType<typeof startMac> | undefined
@@ -185,6 +186,19 @@ if (command === 'build' || command === 'export') {
   }
   process.once('SIGINT', stop)
   process.once('SIGTERM', stop)
+  // keep a capture warm between edits without retaining its compiler after the last browser leaves.
+  if (process.env.TM_CAPTURE_SERVER === '1') {
+    const expire = () => setTimeout(stop, 10 * 60_000)
+    let idle = expire()
+    let clients = 0
+    proxy.on('connection', socket => {
+      clearTimeout(idle)
+      clients++
+      socket.once('close', () => {
+        if (--clients === 0) idle = expire()
+      })
+    })
+  }
   console.log(`Team Machine web running at http://${values.host}:${port}`)
 } else {
   throw new Error('expected dev, build or export')

@@ -1,15 +1,15 @@
 import { nowMs } from '~/features/tm/now'
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
-import { style, useIsFocused } from 'one'
+import { memo, useCallback, useEffect, useMemo, useState } from 'react'
+import { EmptyState } from '../../EmptyState'
+import { router, style, useIsFocused } from 'one'
 import * as UI from 'one/ui'
 import { Skinned } from 'one/skin'
-import { Android } from 'one/android'
 import { selectSessionActivity } from '~/features/session/timelineModel'
 import { useSession } from '~/features/session/useSession'
 import { useRetainSessionDetail } from '~/features/session/sessionDetailWindow'
 import { usePendingSessionLaunch } from '~/features/tm/pendingSessionLaunch'
 import { markMacChatPainted } from '~/features/tm/macLaunchState'
-import { IS_ANDROID, IS_MACOS, IS_NON_MAC_DESKTOP } from '~/features/tm/platform'
+import { IS_MACOS, IS_NON_MAC_DESKTOP } from '~/features/tm/platform'
 import { isLive, SESSION_STOPPING, sessionStatus } from '~/features/tm/sessionView'
 import {
   useSessionActivity,
@@ -24,7 +24,8 @@ import {
   useTeamMachineWorktreeBranch,
 } from '~/features/tm/store'
 import type { SessionRow } from '~/features/tm/zeroSchema'
-import { ArrowLeft, ChevronLeft, MessageSquare, PanelRight, Terminal } from '~/interface/icons/lucide'
+import { ArrowLeft, ChevronLeft, PanelRight, Terminal } from '~/interface/icons/lucide'
+import { ink } from '~/interface/ink'
 import { column, compactOnly, fill, row, singleLine, textSize, wideOnly } from '~/interface/layout'
 import { stageBodyBackground } from '~/interface/platform/runtime'
 import { CHROME_FONT_MONO, CHROME_FONT_UI } from '~/interface/skins/skinTokens'
@@ -37,13 +38,13 @@ import { PhoneComposer } from '../../PhoneComposer'
 import { OverviewMoreMenu } from '../../mobile/overview/OverviewMoreMenu'
 import { composerCornerButton, composerCornerButtonOn } from '../../mobile/next/composerCornerButton'
 import {
-  MAIN_SURFACE_OPTIONS,
-  setMainSurfacePref,
   useMainSurfacePref,
   useTerminalToggle,
   type SessionMainSurface,
 } from '~/features/session/mainSurfacePref'
 import { SessionFeed } from '../../mobile/SessionFeed'
+import { useForkChat } from '../../useForkChat'
+import { chatHref } from './chatUrl'
 import { ChatNotices, pendingChatRequest, withoutRequestRow } from '../../ChatRequest'
 import { ChatNoticeCard, ConnectionNoticeRow, useConnectionNotice } from '../../ConnectionNotice'
 import { markSessionViewed } from '../../mobile/sessionViewCursor'
@@ -55,13 +56,11 @@ import { SessionMenu, useSessionMenuActions } from '../../SessionMenu'
 import { SessionTitleMenu } from '../../mobile/SessionTitleMenu'
 import { ChatHeaderMetaChip } from '../../mobile/ChatHeaderMetaChip'
 import { ChatHeaderGlass } from '../../mobile/next/ChatHeaderGlass'
-import { Segmented } from '../../shellParts'
 import { CONVERSATION_GUTTER, CONVERSATION_MAX_WIDTH, MAC_CHAT_ACCESSORY_INSET, COMPOSER_RESTING_HEIGHT, macComposerInset, useShadowScheme } from '../../style'
-import { useStableCallback } from '../../useStableCallback'
 import { BROWSER_BACKGROUND, HEADER_BACKGROUND } from '../appearance'
 import { useSize } from '~/interface/useSize'
 import { useWorkspaceInsets } from '../insets'
-import { toggleBottomTerminal, toggleSideSplit, useBottomTerminalOpen, useSecondaryPane } from '../splitState'
+import { toggleSideSplit, useSecondaryPane } from '../splitState'
 import { useSidebarGlide } from '../sidebarGlide'
 import { useWorkspaceChat } from './state'
 import { TerminalPane } from './TerminalPane'
@@ -77,16 +76,16 @@ const MAC_COMPOSER_CLEARANCE = 20
 const MAC_COMPOSER_DOCK_PADDING = 12 - 9
 const MIN_COMPOSER_HEIGHT = COMPOSER_RESTING_HEIGHT + MAC_COMPOSER_DOCK_PADDING
 
-const sessionHeaderTitle = style(textSize[5], singleLine, { fontSize: 15, lineHeight: '18px', fontWeight: '500' })
+const sessionHeaderTitle = style(textSize[5], singleLine, { fontSize: 14, lineHeight: '20px', fontWeight: '500', flexShrink: 0, maxWidth: '100%' })
 
-const sessionHeaderSubtitle = style(textSize[2], singleLine, { fontSize: 12, lineHeight: '15px', color: 'var(--color10)' })
+const sessionHeaderSubtitle = style(textSize[2], singleLine, { fontSize: 13, lineHeight: '20px', color: ink.tertiary, minWidth: 0 })
+
+const WEB_CHAT_HEADER_HEIGHT = 52
 
 const emptyChat = style(column, fill, { alignItems: 'center', justifyContent: 'center', gap: 'var(--c-space-2)' })
 
-const emptyChatTitle = style(textSize[5], { fontWeight: '600' })
-
 const emptyChatHint = style(textSize[3], { color: 'var(--color10)' })
-const emptyChatControls = style(row, { position: 'absolute', left: 16, top: 0, height: 44, alignItems: 'center' })
+const emptyChatControls = style(row, { position: 'absolute', left: 16, top: 0, height: WEB_CHAT_HEADER_HEIGHT, alignItems: 'center' })
 
 const chatPane = style(column, fill, { position: 'relative', minHeight: 0 })
 const chatFeedFrame = style(column, fill, { alignItems: 'center' })
@@ -99,7 +98,8 @@ const composerDockOverlay = style(composerDock, { position: 'absolute', left: 0,
 
 const composerDockColumn = style(column, { width: '100%', maxWidth: CHAT_MAX_WIDTH, pointerEvents: 'auto' })
 
-const chatHeader = style(row, wideOnly, {
+// leading and trailing columns share the slack so the name starts on the conversation's text edge
+const chatHeader = style(wideOnly, {
   ...(IS_NON_MAC_DESKTOP ? {
     position: 'absolute',
     top: 0,
@@ -108,9 +108,10 @@ const chatHeader = style(row, wideOnly, {
     zIndex: 6,
     backdropFilter: 'blur(16px)',
   } : {}),
-  height: 44,
+  display: 'grid',
+  gridTemplateColumns: `minmax(max-content, 1fr) minmax(0, calc(${CHAT_MAX_WIDTH}px - 2 * var(--c-space-4))) minmax(max-content, 1fr)`,
+  height: WEB_CHAT_HEADER_HEIGHT,
   alignItems: 'center',
-  gap: 'var(--c-space-3)',
   paddingInline: 'var(--c-space-4)',
   // clear the window buttons a linux window floats over the top right
   paddingInlineEnd: 'max(var(--c-space-4), calc(var(--c-space-1) + 100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw)))',
@@ -141,18 +142,6 @@ const phoneChatHeader = style(row, compactOnly, {
   paddingBlock: 6,
   paddingInline: 48,
 })
-const androidChatTopBar = style(row, compactOnly, {
-  height: 64,
-  backgroundColor: 'var(--color1)',
-  alignItems: 'center',
-  gap: 4,
-  paddingInline: 4,
-})
-const androidChatTitles = style(column, fill, { minWidth: 0, paddingInlineStart: 4, gap: 2 })
-const androidChatTitle = style(singleLine, { fontSize: 22, lineHeight: '28px', color: 'var(--color12)' })
-const androidChatSubtitle = style(row, { alignItems: 'center', gap: 8, minWidth: 0 })
-const androidChatBranch = style(textSize[2], singleLine, { color: 'var(--color10)', flexShrink: 1 })
-const ANDROID_ACTION = { width: 48, height: 48 }
 const retroPhoneBar = style(retroBarRow, compactOnly, { position: 'relative' })
 const retroPhoneIdentity = style(column, compactOnly)
 const retroBarCenteredTitle = style(column, {
@@ -162,15 +151,10 @@ const phoneBackButton = style(column, {
   position: 'absolute', left: 'var(--c-space-3)', top: 0, bottom: 0, justifyContent: 'center',
 })
 
-const chatHeaderTitles = style(column, fill, { appRegion: 'drag' })
-
-// the segmented row pins itself to the start of its parent, so the header centers a wrapper.
-const surfaceSwitch = style(column)
-
-const SURFACE_ICONS = { chat: MessageSquare, terminal: Terminal }
-const SURFACE_SEGMENTS = MAIN_SURFACE_OPTIONS.map((option) => ({ value: option.id, label: option.label, icon: SURFACE_ICONS[option.id] }))
-
-const liveStatus = style(textSize[2])
+const chatHeaderSide = style(row, { alignItems: 'center', gap: 'var(--c-space-2)', minWidth: 0 })
+const chatHeaderLeading = style(chatHeaderSide, { paddingRight: 'var(--c-space-3)' })
+const chatHeaderTrailing = style(chatHeaderSide, { justifyContent: 'flex-end', paddingLeft: 'var(--c-space-3)' })
+const chatHeaderTitles = style(row, { minWidth: 0, alignItems: 'baseline', gap: 10, appRegion: 'drag' })
 
 // a live chat opens on the surface the person chose for it, else on the default
 function useChatSurface(session: SessionRow | undefined): SessionMainSurface {
@@ -188,10 +172,10 @@ export function ChatPane({ sessionId, onBack, nativeComposerHeight, routedSurfac
   collapsed?: boolean
   hideHeader?: boolean
 }) {
-  const focused = useIsFocused()
+  const focused = IS_MACOS ? true : useIsFocused()
   const { controls } = useWorkspaceChat()
   const { wide, top } = useWorkspaceInsets()
-  const compactComposer = collapsed ?? (IS_ANDROID || (!IS_MACOS && !IS_NON_MAC_DESKTOP && !wide))
+  const compactComposer = collapsed ?? (!IS_MACOS && !IS_NON_MAC_DESKTOP && !wide)
   // the roster omits the runner, receipt and activity columns this pane shows.
   useRetainSessionDetail(sessionId)
   useChatOnScreen(sessionId)
@@ -233,12 +217,12 @@ export function ChatPane({ sessionId, onBack, nativeComposerHeight, routedSurfac
     ? pendingProjectName
     : branch && (desktop ? shortWorktreeBranch(branch) : branch)
   const subtitle = [machineLabel || session.machine_id, detail].filter(Boolean).join(', ')
-  const webHeaderInset = IS_NON_MAC_DESKTOP && !hideHeader && wide ? 44 : 0
+  const webHeaderInset = IS_NON_MAC_DESKTOP && !hideHeader && wide ? WEB_CHAT_HEADER_HEIGHT : 0
   if (surface === 'terminal') {
     const terminalComposerReserve = desktop ? (nativeComposerHeight ?? composerHeight) + 12 : 0
     return (
       <div {...chatPane} style={{ backgroundColor: stageBg }}>
-        {!IS_MACOS && !hideHeader && <ChatHeader session={session} subtitle={subtitle} branch={branch} surface={surface} onBack={onBack} routedSurface={routedSurface} />}
+        {!IS_MACOS && !hideHeader && <ChatHeader session={session} subtitle={subtitle} branch={branch} onBack={onBack} routedSurface={routedSurface} />}
         <TerminalPane
           key={session.id}
           sessionId={session.id}
@@ -254,7 +238,7 @@ export function ChatPane({ sessionId, onBack, nativeComposerHeight, routedSurfac
   return (
     <div {...chatPane} style={{ backgroundColor: stageBg }}>
       {!IS_MACOS && !hideHeader && (
-        <ChatHeader session={session} subtitle={subtitle} branch={branch} surface="chat" onBack={onBack} starting={starting} routedSurface={routedSurface} />
+        <ChatHeader session={session} subtitle={subtitle} branch={branch} onBack={onBack} starting={starting} routedSurface={routedSurface} />
       )}
       <div {...chatFeedFrame}>
         <div {...chatFeedColumn} ref={glide}>
@@ -278,26 +262,25 @@ export function ChatPane({ sessionId, onBack, nativeComposerHeight, routedSurfac
 function EmptyChat({ sessionId, loading }: { sessionId?: string; loading?: boolean }) {
   const notice = useConnectionNotice()
   if (notice) return <div {...emptyNotice}><ChatNoticeCard><ConnectionNoticeRow notice={notice} /></ChatNoticeCard></div>
-  if (loading) return <span {...emptyChatHint}>Loading chat…</span>
-  if (sessionId) {
-    return (
-      <>
-        <span {...emptyChatTitle}>Chat unavailable</span>
-        <span {...emptyChatHint}>This session is no longer on the machine.</span>
-      </>
-    )
-  }
-  return (
-    <>
-      <span {...emptyChatTitle}>No chat selected</span>
-      <span {...emptyChatHint}>Pick a chat from the list.</span>
-    </>
-  )
+  if (loading) return <SlowLoading />
+  if (sessionId) return <EmptyState art="chats" title="Chat unavailable" message="This session is no longer on the machine." />
+  return <EmptyState art="chats" title="No chat selected" message="Pick a chat from the list." />
 }
+
+// a chat that loads in a moment opens on a still pane; only a slow one says it is loading
+function SlowLoading() {
+  const [slow, setSlow] = useState(false)
+  useEffect(() => {
+    const timer = setTimeout(() => setSlow(true), SLOW_LOAD_MS)
+    return () => clearTimeout(timer)
+  }, [])
+  return slow ? <span {...emptyChatHint}>Loading chat…</span> : null
+}
+const SLOW_LOAD_MS = 800
 
 const emptyNotice = style(column, { width: '100%', maxWidth: 480, paddingInline: 'var(--c-space-4)' })
 
-export function ChatComposerDock({ session, launchId, overlay, collapsed = IS_ANDROID, onHeight }: {
+export function ChatComposerDock({ session, launchId, overlay, collapsed = false, onHeight }: {
   session: SessionRow
   launchId?: string
   overlay?: boolean
@@ -327,7 +310,7 @@ export function ChatComposerDock({ session, launchId, overlay, collapsed = IS_AN
         // appkit leaves nine points below the split accessory.
         paddingBottom: IS_MACOS ? (overlay ? 12 : MAC_COMPOSER_DOCK_PADDING) : undefined,
         // prevent scrolled transcript lines from showing below the rounded web composer
-        backgroundImage: !IS_MACOS && overlay
+        backgroundImage: IS_NON_MAC_DESKTOP && overlay
           ? `linear-gradient(to bottom, transparent 0%, ${BROWSER_BACKGROUND} 38%)`
           : undefined,
         pointerEvents: IS_MACOS || overlay ? 'none' : undefined,
@@ -344,57 +327,35 @@ export function ChatComposerDock({ session, launchId, overlay, collapsed = IS_AN
   )
 }
 
-function ChatHeader({ session, subtitle, branch, surface, onBack, starting = false, routedSurface }: {
+function ChatHeader({ session, subtitle, branch, onBack, starting = false, routedSurface }: {
   session: SessionRow
   subtitle: string
   branch?: string
-  surface: SessionMainSurface
   onBack?: () => void
   starting?: boolean
   routedSurface?: boolean
 }) {
-  const focused = useIsFocused()
+  const focused = IS_MACOS ? true : useIsFocused()
   const { controls } = useWorkspaceChat()
   const skinId = useAppSkinId()
   const isChrome = skinId === 'chrome'
   const retro = skinId === 'retro'
   const skinned = skinId !== 'system'
-  const title = starting ? session.title || 'New chat' : session.slug || session.id
-  // the phone capsule names the chat as the iPhone header does
   const agents = useOverviewAgentPresentations(useMachineConfigCatalogGlobals().rows)
-  const phoneTitle = starting ? title : profileSessionTitle(session, agents)
-  const fit = useHeaderFit(title, subtitle)
+  const title = starting ? session.title || 'New chat' : profileSessionTitle(session, agents)
+  const glide = useSidebarGlide()
   const sessionActions = useSessionMenuActions(session)
   const phoneTitleMenu = (
     <SessionTitleMenu
-      menu={{ title: phoneTitle, sessionActions: starting ? [] : sessionActions }}
+      menu={{ title, sessionActions: starting ? [] : sessionActions }}
       branchLabel={branch ? shortWorktreeBranch(branch) : ''}
       launchId={session.id}
-      chip={<ChatHeaderMetaChip session={session} title={phoneTitle} />}
+      chip={<ChatHeaderMetaChip session={session} title={title} />}
     />
   )
   return (
     <>
-    {/* a phone-width window draws the iPhone's header: the session's capsule, its
-        info chip under the title, centered over the chat. android draws material's
-        top app bar: back, the title over its branch and chip, the chat's menu */}
-    {IS_ANDROID ? (
-      <div {...androidChatTopBar}>
-        {onBack ? (
-          <Android.IconButton accessibilityLabel="Back to chats" style={ANDROID_ACTION} onClick={onBack}>
-            <Android.Icon name="arrow_back" size={24} />
-          </Android.IconButton>
-        ) : null}
-        <div {...androidChatTitles}>
-          <span {...androidChatTitle}>{phoneTitle}</span>
-          <div {...androidChatSubtitle}>
-            {branch ? <span {...androidChatBranch}>{shortWorktreeBranch(branch)}</span> : null}
-            <ChatHeaderMetaChip session={session} title={phoneTitle} />
-          </div>
-        </div>
-        {starting ? null : <SessionMenu session={session} />}
-      </div>
-    ) : retro ? (
+    {retro ? (
       // the iPhone's retro conversation: its bar, then the author strip across the chat
       <>
         <Skinned skin="retro.bar" {...retroPhoneBar}>
@@ -421,112 +382,41 @@ function ChatHeader({ session, subtitle, branch, surface, onBack, starting = fal
     </div>
     )}
     <Skinned skin="retro.conversation.toolbar" {...chatHeader} style={skinned && !retro ? { backgroundColor: 'transparent' } : undefined}>
-      {controls}
-      {onBack ? (
-        <UI.Button
-          {...backButton}
-          aria-label="Back to chats"
-          onClick={onBack}
-        >
-          <ArrowLeft size={20} />
-        </UI.Button>
-      ) : null}
-      <div {...chatHeaderTitles} ref={fit.titles}>
-        <span {...sessionHeaderTitle} ref={fit.title} style={isChrome ? { fontFamily: CHROME_FONT_UI } : undefined}>
+      <div {...(controls || onBack ? chatHeaderLeading : chatHeaderSide)}>
+        {controls}
+        {onBack ? (
+          <UI.Button
+            {...backButton}
+            aria-label="Back to chats"
+            onClick={onBack}
+          >
+            <ArrowLeft size={20} />
+          </UI.Button>
+        ) : null}
+      </div>
+      <div {...chatHeaderTitles} ref={glide}>
+        <span {...sessionHeaderTitle} style={isChrome ? { fontFamily: CHROME_FONT_UI } : undefined}>
           {title}
         </span>
         {subtitle ? (
-          <span
-            {...sessionHeaderSubtitle}
-            ref={fit.subtitle}
-            style={{
-              display: fit.showSubtitle ? undefined : 'none',
-              ...(isChrome ? { fontFamily: CHROME_FONT_MONO } : undefined),
-            }}
-          >
+          <span {...sessionHeaderSubtitle} style={isChrome ? { fontFamily: CHROME_FONT_MONO } : undefined}>
             {subtitle}
           </span>
         ) : null}
       </div>
-      {!routedSurface && !starting && isLive(session) && (
-        <div {...surfaceSwitch} ref={fit.surface}>
-          <Segmented
-            accessibilityLabel="Chat or terminal"
-            iconsOnly={fit.icons}
-            options={SURFACE_SEGMENTS}
-            value={surface}
-            onChange={(next) => setMainSurfacePref(session.id, next as SessionMainSurface)}
-          />
-        </div>
-      )}
-      {!starting && (
-        <>
-          {!IS_ANDROID && routedSurface && (
-            <DesktopPaneButtons sessionId={session.id} />
-          )}
-          <SessionMenu session={session} />
-          {IS_ANDROID && (
-            <span {...liveStatus} style={{ color: isLive(session) ? 'var(--green10)' : 'var(--color10)' }}>
-              {isLive(session) ? 'live' : 'closed'}
-            </span>
-          )}
-        </>
-      )}
+      <div {...chatHeaderTrailing}>
+        {!starting && (
+          <>
+            {routedSurface && (
+              <SplitViewButton sessionId={session.id} />
+            )}
+            <SessionMenu session={session} />
+          </>
+        )}
+      </div>
     </Skinned>
     </>
   )
-}
-
-// a narrow header keeps the whole title: the subtitle hides rather than
-// truncating, and the surface switch shows icons before the title would clip
-function useHeaderFit(title: string, subtitle: string) {
-  const titles = useRef<HTMLDivElement>(null)
-  const titleText = useRef<HTMLSpanElement>(null)
-  const subtitleText = useRef<HTMLSpanElement>(null)
-  const surface = useRef<HTMLDivElement>(null)
-  const fullSwitchWidth = useRef(0)
-  const subtitleWidth = useRef(0)
-  const glide = useSidebarGlide()
-  const attachTitles = useCallback((node: HTMLDivElement | null) => {
-    titles.current = node
-    glide(node)
-  }, [glide])
-  const attachTitle = useCallback((node: HTMLSpanElement | null) => { titleText.current = node }, [])
-  const attachSubtitle = useCallback((node: HTMLSpanElement | null) => { subtitleText.current = node }, [])
-  const attachSurface = useCallback((node: HTMLDivElement | null) => { surface.current = node }, [])
-  const [fit, setFit] = useState({ icons: false, showSubtitle: true })
-  const fitRef = useRef(fit)
-  useLayoutEffect(() => {
-    fitRef.current = fit
-  }, [fit])
-  const measure = useStableCallback(() => {
-    const box = titles.current
-    const name = titleText.current
-    if (!box || !name) return
-    const current = fitRef.current
-    const switchWidth = surface.current?.getBoundingClientRect().width ?? 0
-    if (!current.icons) fullSwitchWidth.current = switchWidth
-    const icons = switchWidth > 0 && box.clientWidth + switchWidth - fullSwitchWidth.current < name.scrollWidth
-    if (current.showSubtitle) subtitleWidth.current = subtitleText.current?.scrollWidth ?? 0
-    const showSubtitle = subtitleWidth.current <= box.clientWidth
-    if (icons !== current.icons || showSubtitle !== current.showSubtitle) {
-      const next = { icons, showSubtitle }
-      fitRef.current = next
-      setFit(next)
-    }
-  })
-  useEffect(() => {
-    const box = titles.current
-    if (!box) return
-    const observer = new ResizeObserver(measure)
-    observer.observe(box)
-    return () => observer.disconnect()
-  }, [measure])
-  useLayoutEffect(() => {
-    subtitleWidth.current = 0
-  }, [subtitle])
-  useEffect(measure, [title, subtitle, measure])
-  return { titles: attachTitles, title: attachTitle, subtitle: attachSubtitle, surface: attachSurface, ...fit }
 }
 
 const ChatFeed = memo(function ChatFeed({ active, session, loaded, topInset, composerHeight }: {
@@ -555,6 +445,7 @@ const ChatFeed = memo(function ChatFeed({ active, session, loaded, topInset, com
     (option: { label: string; index: number }) => { void commands.answerSession(sessionId, option) },
     [commands, sessionId],
   )
+  const onFork = useForkChat(session, (id) => void router.push(chatHref(id)))
   return (
     <SessionFeed
       active={active}
@@ -564,6 +455,7 @@ const ChatFeed = memo(function ChatFeed({ active, session, loaded, topInset, com
       sessionLive={isLive(session) && session.state !== SESSION_STOPPING}
       sessionWorking={sessionStatus(session) === 'working'}
       onAnswer={onAnswer}
+      onFork={onFork}
       topInset={topInset}
       contentMaxWidth={IS_MACOS ? MAC_CHAT_WIDTH : IS_NON_MAC_DESKTOP ? CHAT_MAX_WIDTH : undefined}
       groundColor={IS_MACOS || IS_NON_MAC_DESKTOP ? 'transparent' : undefined}
@@ -623,35 +515,23 @@ function CompactChatComposer({ session, onRefresh, ...props }: ComposerProps & {
   )
 }
 
-// desktop split-view and bottom-terminal toggles in the wide chat header
-function DesktopPaneButtons({ sessionId }: { sessionId: string }) {
+// the wide chat header's split-view toggle
+function SplitViewButton({ sessionId }: { sessionId: string }) {
   const secondary = useSecondaryPane()
-  const bottomOpen = useBottomTerminalOpen()
   const readSessions = useTeamMachineSessionsReader()
   return (
-    <>
-      <UI.Button
-        {...(secondary ? headerActionBtnActive : headerActionBtn)}
-        aria-label={secondary ? 'Close split view' : 'Open split view'}
-        aria-pressed={!!secondary}
-        data-testid="chat-split-toggle"
-        onClick={() => {
-          const alternateId = readSessions().find((row) => row.id !== sessionId)?.id
-          toggleSideSplit(sessionId, alternateId)
-        }}
-      >
-        <PanelRight size={16} />
-      </UI.Button>
-      <UI.Button
-        {...(bottomOpen ? headerActionBtnActive : headerActionBtn)}
-        aria-label={bottomOpen ? 'Close bottom terminal' : 'Open bottom terminal'}
-        aria-pressed={bottomOpen}
-        data-testid="chat-bottom-terminal-toggle"
-        onClick={toggleBottomTerminal}
-      >
-        <Terminal size={16} />
-      </UI.Button>
-    </>
+    <UI.Button
+      {...(secondary ? headerActionBtnActive : headerActionBtn)}
+      aria-label={secondary ? 'Close split view' : 'Open split view'}
+      aria-pressed={!!secondary}
+      data-testid="chat-split-toggle"
+      onClick={() => {
+        const alternateId = readSessions().find((row) => row.id !== sessionId)?.id
+        toggleSideSplit(sessionId, alternateId)
+      }}
+    >
+      <PanelRight size={16} />
+    </UI.Button>
   )
 }
 

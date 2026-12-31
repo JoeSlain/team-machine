@@ -21,6 +21,7 @@ test('requests simulator shutdown for an ended boot owner after its claim is gon
       { mode: 0o700 })
     writeFileSync(join(dir, 'tm'), "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$TM_TEST_STOP_CALLS\"\n",
       { mode: 0o700 })
+    writeFileSync(env.SIM_CLAIM_FILE, '00000000-0000000000000000\tlab\ts-busy\t0\t20\trecording\n')
     const { ClaimedResources } = await import('./resource-sweep')
     const boot = 20_000
     const grace = 1_000

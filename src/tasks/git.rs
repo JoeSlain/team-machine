@@ -44,7 +44,9 @@ thread_local! {
 
 #[derive(Clone, Copy)]
 pub(crate) enum LaneReadPhase {
-    Starting,
+    Queued,
+    OpeningLane,
+    ListingFiles,
     HashingInputs,
     OpeningIndex,
     CheckingIndexStamp,
@@ -62,7 +64,9 @@ pub(crate) enum LaneReadPhase {
 impl LaneReadPhase {
     pub(crate) fn name(self) -> &'static str {
         match self {
-            Self::Starting => "starting lane read",
+            Self::Queued => "waiting for reader thread",
+            Self::OpeningLane => "opening task lane",
+            Self::ListingFiles => "listing task files",
             Self::HashingInputs => "hashing lane inputs",
             Self::OpeningIndex => "opening read index",
             Self::CheckingIndexStamp => "checking read index stamp",

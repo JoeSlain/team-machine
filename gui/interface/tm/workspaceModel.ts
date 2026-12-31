@@ -7,7 +7,7 @@ import type {
 import {
   cleanSessionLabel,
   isMeaningfulSessionTitle,
-  sessionSlugFromTitle,
+  chatName,
 } from '~/features/tm/sessionTitle'
 import { isLive, sessionStatus, sessionSummaryHeadline } from '~/features/tm/sessionView'
 import { nowMs } from '~/features/tm/now'
@@ -68,6 +68,8 @@ function stripWorkerPrompt(title: string): string {
 }
 
 export function sessionDisplayTitle(session: SessionRow): string {
+  const name = chatName(session)
+  if (name) return name
   const title = stripWorkerPrompt(cleanSessionLabel(session.title))
   if (isMeaningfulSessionTitle(title)) return title
   const tail = session.id.split('-').filter(Boolean).pop() || session.id
@@ -77,17 +79,13 @@ export function sessionDisplayTitle(session: SessionRow): string {
 const displaySlugCache = new WeakMap<SessionRow, string>()
 const daemonSlugCache = new WeakMap<SessionRow, string | null>()
 
-// `session.slug` is the daemon's stable one-time slug projection; prefer it,
-// then the prompt-derived title, then the rolling summary slug as a last
-// resort. a casual-chatter first prompt leaves no stable identity, but the
-// summary slug is still a better label than "session <id>".
 export function sessionDisplaySlug(session: SessionRow): string {
   const cached = displaySlugCache.get(session)
   if (cached !== undefined) return cached
   const resolved =
+    chatName(session) ||
     daemonSessionSlug(session) ||
-    sessionSlugFromTitle(session.title) ||
-    sessionSlugFromTitle(session.latest_summary_slug) ||
+    (isMeaningfulSessionTitle(session.title) ? sessionDisplayTitle(session) : cleanSessionLabel(session.latest_summary_slug)) ||
     sessionDisplayTitle(session)
   displaySlugCache.set(session, resolved)
   return resolved
@@ -99,7 +97,7 @@ export function daemonSessionSlug(session: SessionRow): string | undefined {
   const cached = daemonSlugCache.get(session)
   if (cached !== undefined) return cached ?? undefined
   const slug = cleanSessionLabel(session.slug)
-  const resolved = isMeaningfulSessionTitle(slug) ? sessionSlugFromTitle(slug) || slug : undefined
+  const resolved = isMeaningfulSessionTitle(slug) ? slug : undefined
   daemonSlugCache.set(session, resolved ?? null)
   return resolved
 }

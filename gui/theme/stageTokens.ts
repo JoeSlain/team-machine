@@ -82,7 +82,7 @@ export const stageLight: typeof stageDark = {
   codeRule: '#cacaca',
   activityBg: 'rgba(0,0,0,0.03)',
   activityRule: 'rgba(0,0,0,0.10)',
-  stageTileBg: 'rgba(0,0,0,0.06)',
+  stageTileBg: 'rgba(0,0,0,0.04)',
   stageGlyphBg: 'rgba(0,0,0,0.08)',
   fileChipBg: 'rgba(127,34,254,0.10)',
   fileChipText: '#7008e7',

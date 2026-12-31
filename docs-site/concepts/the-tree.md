@@ -19,6 +19,7 @@ Team Machine is configured by one folder, `~/.team-machine/config/`. Each file's
   rules/<decision>.ts       defineRule: a decision the engine enforces
   scripts/<name>.ts         defineScript: run with `tm run <name>` or from the app
   channels/<name>.ts        defineChannel: Telegram, Slack
+  plugins/<name>/plugin.ts  definePlugin: a widget and the script that fills it
 ```
 
 Other folders (`lib/`, data files) are yours. The engine reads only the folders above. Files import the API from `team-machine`:
@@ -61,6 +62,7 @@ A rule is a decision the engine asks for and then enforces. The engine passes wh
 | `governor` | which processes the load governor pauses or resumes |
 | `mail-delivery`, `respawn`, `owner-status`, `fleet-idle`, `process-hygiene`, `launch-prompt`, `resume-provider` | message timing, handoff limits, owner notes, idle alerts, reaping, launch briefs, resume summaries |
 | `task-create`, `task-update`, `task-slots`, `session-resume` | gates that allow, warn or block those actions |
+| `decision-model` | answers multiple-choice questions in place of the [decision model](/guides/decision-model) |
 | `tool-call` | guards matched on every agent tool call |
 
 Guards in `rules/tool-call.ts` are data the engine matches itself, so a tool call never waits for a script:
@@ -119,7 +121,11 @@ export default defineScript({
 
 ## Repositories
 
-A repository can carry its own tree in `.team-machine/`: agents, scripts, events and `rules/tool-call.ts` guards. It cannot define the fleet, models, schedules or other rules. A broken file in a repository switches off only that repository's additions.
+A repository can carry its own tree in `.team-machine/`: agents, schedules, scripts, events and `rules/tool-call.ts` guards. Its agents name models the same way yours do. It cannot define the fleet, models or other rules.
+
+Agents, scripts, events and guards apply to work inside that repository. Two things run once for the whole fleet, from the checkout under `projects.roots`: every file in `schedules/`, and an agent with `scope: 'network'`. Both start in the repository unless they name another folder. If your own tree already defines the same name, yours is used, so to move one into a repository, land it there first and then delete your file.
+
+A broken file in a repository switches off only that repository's additions. Its schedules and fleet-wide agents keep the last version that loaded.
 
 Loading a repository's tree runs that repository's code, so only repositories you list load one. List each by its first commit (`git rev-list --max-parents=0 HEAD`), which every clone and worktree shares:
 

@@ -1,4 +1,4 @@
-//! `tm task …` (`plans/tasks-feature.md`). tasks live behind `refs/team-machine/tasks/<id>` (or `task-archive` when compacted) with a cache under the git common dir, so they never dirty the worktree. writes go through `crate::tasks`, shared with the daemon REST routes; list and show read through the local daemon.
+//! `tm task …`. tasks live behind `refs/team-machine/tasks/<id>` (or `task-archive` when compacted) with a cache under the git common dir, so they never dirty the worktree. writes go through `crate::tasks`, shared with the daemon REST routes; list and show read through the local daemon.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
@@ -109,6 +109,7 @@ pub fn run(request: TaskRequest) -> Result<i32> {
             parent,
             assignee,
             labels,
+            search,
             all_projects,
             all,
             global,
@@ -122,6 +123,7 @@ pub fn run(request: TaskRequest) -> Result<i32> {
             parent,
             assignee,
             labels,
+            search,
             all_projects,
             all,
             global,
@@ -353,18 +355,18 @@ impl ListRead {
     }
 
     fn records(&self, filter: &tasks::TaskFilter) -> Result<(PathBuf, Vec<TaskRecord>)> {
-        match self {
+        let (dir, mut records) = match self {
             ListRead::Current(cwd, project_id) => {
-                tasks::project_records_for_read(cwd, Some(project_id), filter)
+                tasks::project_records_for_read(cwd, Some(project_id), filter)?
             }
-            ListRead::Other(dir, project) => {
-                Ok((dir.clone(), project_lane_records(project, filter)?))
-            }
-            ListRead::Global(dir) => Ok((
+            ListRead::Other(dir, project) => (dir.clone(), project_lane_records(project, filter)?),
+            ListRead::Global(dir) => (
                 dir.clone(),
                 tasks::scan_complete_matching(dir, None, filter)?,
-            )),
-        }
+            ),
+        };
+        records.retain(|task| filter.finds(&task.id, &task.title, &task.body));
+        Ok((dir, records))
     }
 }
 
@@ -376,6 +378,7 @@ fn list(
     parent: Option<String>,
     assignee: Option<String>,
     labels: Vec<String>,
+    search: Option<String>,
     all_projects: bool,
     all: bool,
     global: bool,
@@ -383,13 +386,16 @@ fn list(
     output: crate::cli::TaskListOutput,
     field_marks: bool,
 ) -> Result<i32> {
+    let words = tasks::TaskFilter::search_words(search.as_deref().unwrap_or_default());
+    let wants_bodies = output == crate::cli::TaskListOutput::JsonWithBodies;
     let filter = tasks::TaskFilter {
         status: status.as_deref().map(TaskStatus::parse).transpose()?,
         include_terminal: all,
         assignees: assignee.into_iter().collect(),
         labels,
         parent_ids: parent.into_iter().collect(),
-        bodies: output == crate::cli::TaskListOutput::JsonWithBodies,
+        bodies: wants_bodies || !words.is_empty(),
+        words,
         ..tasks::TaskFilter::everything()
     };
     let cwd = if global {
@@ -426,6 +432,9 @@ fn list(
             &(output == crate::cli::TaskListOutput::Text && (global || !all_projects)).to_string(),
         );
         query.append_pair("labels", &serde_json::to_string(&filter.labels)?);
+        if !filter.words.is_empty() {
+            query.append_pair("search", &filter.words.join(" "));
+        }
         if let Some(status) = filter.status {
             query.append_pair("status", status.as_str());
         }
@@ -434,6 +443,10 @@ fn list(
         }
         if let Some(parent) = filter.parent_ids.first() {
             query.append_pair("parent_id", parent);
+        }
+        // the service may only cut the list when nothing is left to drop here.
+        if let Some(limit) = limit.filter(|limit| *limit > 0 && !ready && blocker.is_none()) {
+            query.append_pair("limit", &limit.to_string());
         }
     }
     let path = format!("{}?{}", url.path(), url.query().expect("task query"));
@@ -444,13 +457,22 @@ fn list(
             return Ok(1);
         }
         listing.tasks.retain(|task| {
+            let text = |key: &str| task[key].as_str().unwrap_or_default();
             (!ready || task["status"] == "open")
                 && blocker.as_ref().is_none_or(|id| {
                     task["blocked_by"]
                         .as_array()
                         .is_some_and(|edges| edges.iter().any(|edge| edge.as_str() == Some(id)))
                 })
+                && filter.finds(text("id"), text("title"), text("body"))
         });
+        if !wants_bodies {
+            for task in &mut listing.tasks {
+                if let Some(task) = task.as_object_mut() {
+                    task.remove("body");
+                }
+            }
+        }
         if let Some(limit) = limit.filter(|limit| *limit > 0) {
             listing.tasks.truncate(limit);
         }
@@ -465,6 +487,11 @@ fn list(
             && blocker
                 .as_ref()
                 .is_none_or(|id| task.blocked_by.contains(id))
+            && filter.finds(
+                &task.id,
+                &task.title,
+                task.body.as_deref().unwrap_or_default(),
+            )
     });
     let tasks = &listing.tasks;
     let partial = listing.partial;
@@ -552,6 +579,8 @@ struct ListTask {
     assignees: Vec<String>,
     #[serde(default)]
     blocked_by: Vec<String>,
+    #[serde(default)]
+    body: Option<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -643,9 +672,15 @@ pub(crate) fn read_task_list(
     cwd: &Path,
     all_projects: bool,
     global: bool,
-    filter: tasks::TaskFilter,
+    mut filter: tasks::TaskFilter,
+    limit: Option<usize>,
 ) -> Result<TaskListing> {
     let reads = list_reads(cwd, all_projects, global)?;
+    // a limited list picks its rows without bodies, then reads only theirs.
+    let bodies_last = limit.is_some() && filter.bodies && filter.words.is_empty();
+    if bodies_last {
+        filter.bodies = false;
+    }
     // blocked or open status derives from blockers below, so the lanes drop only what that derivation cannot change.
     let candidates = tasks::TaskFilter {
         status: filter
@@ -655,7 +690,10 @@ pub(crate) fn read_task_list(
     };
     let (mut tasks, dirs, mut errors) = read_listing_lanes(&reads, candidates.clone());
     // a stale copy in one lane can survive while a newer closed copy in another was filtered out: re-read those candidate ids unfiltered so `merge_copies` folds every copy before `filter.keep`.
-    if reads.len() >= 2 && !tasks.is_empty() && !candidates.keeps_everything() {
+    if reads.len() >= 2
+        && !tasks.is_empty()
+        && !(candidates.keeps_everything() && candidates.words.is_empty())
+    {
         let ids: std::collections::BTreeSet<String> =
             tasks.iter().map(|task| task.id.clone()).collect();
         let lookup = tasks::TaskFilter {
@@ -699,12 +737,37 @@ pub(crate) fn read_task_list(
         }
     }
     tasks::dependency_statuses_with(&mut tasks, &terminal);
-    tasks.retain(|task| filter.keep(task));
+    tasks.retain(|task| filter.keep(task) && filter.finds(&task.id, &task.title, &task.body));
     tasks.sort_by(|a, b| {
         a.queue_cmp(b)
             .then(b.updated_at.cmp(&a.updated_at))
             .then(a.id.cmp(&b.id))
     });
+    if let Some(limit) = limit {
+        tasks.truncate(limit);
+    }
+    if bodies_last && !tasks.is_empty() {
+        let lookup = tasks::TaskFilter {
+            ids: Some(std::sync::Arc::new(
+                tasks.iter().map(|task| task.id.clone()).collect(),
+            )),
+            ..tasks::TaskFilter::everything()
+        };
+        let (records, _, lookup_errors) = read_listing_lanes(&reads, lookup);
+        let mut bodies: std::collections::HashMap<String, String> = records
+            .into_iter()
+            .map(|task| (task.id, task.body))
+            .collect();
+        tasks.retain_mut(|task| {
+            let body = bodies.remove(&task.id);
+            body.map(|body| task.body = body).is_some()
+        });
+        for error in lookup_errors {
+            if !errors.iter().any(|(lane, _)| *lane == error.0) {
+                errors.push(error);
+            }
+        }
+    }
 
     Ok(TaskListing {
         tasks,
@@ -768,29 +831,8 @@ fn list_reads(cwd: &Path, all_projects: bool, global: bool) -> Result<Vec<ListRe
 }
 
 struct DependencyLane {
-    records: Vec<std::sync::Arc<TaskRecord>>,
+    records: Vec<tasks::MirrorEntry>,
     project: Option<String>,
-    by_id: std::collections::HashMap<String, Vec<usize>>,
-    reverse: std::collections::HashMap<String, Vec<usize>>,
-}
-
-impl DependencyLane {
-    fn new(records: Vec<std::sync::Arc<TaskRecord>>, project: Option<String>) -> Self {
-        let mut by_id = std::collections::HashMap::<String, Vec<usize>>::new();
-        let mut reverse = std::collections::HashMap::<String, Vec<usize>>::new();
-        for (index, record) in records.iter().enumerate() {
-            by_id.entry(record.id.clone()).or_default().push(index);
-            for blocker in record.blockers() {
-                reverse.entry(blocker).or_default().push(index);
-            }
-        }
-        Self {
-            records,
-            project,
-            by_id,
-            reverse,
-        }
-    }
 }
 
 impl ListRead {
@@ -798,29 +840,36 @@ impl ListRead {
         &self,
         filter: &tasks::TaskFilter,
     ) -> Result<(PathBuf, std::sync::Arc<DependencyLane>)> {
-        type Snapshot = Option<(tasks::DependencyLaneStamp, std::sync::Arc<DependencyLane>)>;
+        let (dir, project, git_root) = match self {
+            ListRead::Current(cwd, project) => {
+                let (dir, git) = tasks::project_read_dir(cwd);
+                (dir, Some(project.clone()), git.then_some(cwd.as_path()))
+            }
+            ListRead::Other(dir, project) => (
+                dir.clone(),
+                Some(project.project_id.clone()),
+                project.git_root.as_deref().map(Path::new),
+            ),
+            ListRead::Global(dir) => (dir.clone(), None, None),
+        };
+        let version = match tasks::lane_source(&dir, git_root) {
+            tasks::LaneSource::Folder => {
+                let records = tasks::scan_complete_entries(&dir, project.as_deref())?;
+                return Ok((
+                    dir,
+                    std::sync::Arc::new(DependencyLane { records, project }),
+                ));
+            }
+            tasks::LaneSource::Refs(version) => version,
+        };
+        type Snapshot = Option<(tasks::RefLaneVersion, std::sync::Arc<DependencyLane>)>;
         type Cache = std::collections::HashMap<
-            (u8, PathBuf, String),
+            (PathBuf, Option<String>),
             std::sync::Arc<std::sync::Mutex<Snapshot>>,
         >;
         static CACHE: std::sync::OnceLock<std::sync::Mutex<Cache>> = std::sync::OnceLock::new();
-        // keyed by the lane, not the caller's directory: every worktree of a project shares one snapshot.
-        let (key, dir, git_root) = match self {
-            ListRead::Current(cwd, project) => {
-                let (dir, git) = tasks::project_read_dir(cwd);
-                (
-                    (0, dir.clone(), project.clone()),
-                    dir,
-                    git.then_some(cwd.as_path()),
-                )
-            }
-            ListRead::Other(dir, project) => (
-                (1, dir.clone(), project.project_id.clone()),
-                dir.clone(),
-                project.git_root.as_deref().map(Path::new),
-            ),
-            ListRead::Global(dir) => ((2, dir.clone(), String::new()), dir.clone(), None),
-        };
+        // keyed by `(dir, project)` so `Current` and `Other` share one snapshot per repo lane.
+        let key = (dir.clone(), project.clone());
         let slot = {
             let mut cache = CACHE
                 .get_or_init(Default::default)
@@ -832,30 +881,21 @@ impl ListRead {
             cache.entry(key).or_default().clone()
         };
         let mut cached = slot.lock().unwrap_or_else(|e| e.into_inner());
-        let stamp = tasks::dependency_lane_stamp(&dir, git_root);
         if let Some((seen, snapshot)) = cached.as_ref()
-            && stamp.as_ref() == Some(seen)
+            && version.as_ref() == Some(seen)
         {
             return Ok((dir, snapshot.clone()));
         }
-        let project = match self {
-            ListRead::Current(_, project) => Some(project.clone()),
-            ListRead::Other(_, project) => Some(project.project_id.clone()),
-            ListRead::Global(_) => None,
-        };
-        let (actual_dir, records) = if stamp
-            .as_ref()
-            .is_some_and(tasks::DependencyLaneStamp::reads_cloud_cache)
-            || git_root.is_none()
-        {
-            let records = tasks::scan_complete_shared(&dir, filter)?;
-            (dir, records)
-        } else {
-            let (dir, records) = self.records(filter)?;
-            (dir, records.into_iter().map(std::sync::Arc::new).collect())
-        };
-        let snapshot = std::sync::Arc::new(DependencyLane::new(records, project));
-        *cached = stamp.map(|stamp| (stamp, snapshot.clone()));
+        let project_arc: Option<std::sync::Arc<str>> = project.as_deref().map(std::sync::Arc::from);
+        let (actual_dir, records) = self.records(filter)?;
+        let records = records
+            .into_iter()
+            .map(|record| {
+                tasks::MirrorEntry::from_record(std::sync::Arc::new(record), project_arc.clone())
+            })
+            .collect();
+        let snapshot = std::sync::Arc::new(DependencyLane { records, project });
+        *cached = version.map(|version| (version, snapshot.clone()));
         Ok((actual_dir, snapshot))
     }
 }
@@ -897,44 +937,39 @@ fn select_task_dependencies(
     lanes: &[std::sync::Arc<DependencyLane>],
     record: &TaskRecord,
 ) -> Vec<TaskRecord> {
+    let entries = || lanes.iter().flat_map(|lane| &lane.records);
     let mut wanted: std::collections::BTreeSet<String> = record.blockers().into_iter().collect();
     wanted.insert(record.id.clone());
-    for lane in lanes {
-        if let Some(indices) = lane.reverse.get(&record.id) {
-            wanted.extend(indices.iter().map(|&i| lane.records[i].id.clone()));
-        }
-    }
+    wanted.extend(
+        entries()
+            .filter(|entry| entry.blocked_by(&record.id))
+            .map(|entry| entry.id().to_string()),
+    );
     let mut status_inputs = wanted.clone();
-    for lane in lanes {
-        for id in &wanted {
-            if let Some(indices) = lane.by_id.get(id) {
-                for &index in indices {
-                    status_inputs.extend(lane.records[index].blockers());
-                }
-            }
-        }
-    }
+    status_inputs.extend(
+        entries()
+            .filter(|entry| wanted.contains(entry.id()))
+            .flat_map(|entry| entry.blockers()),
+    );
     let mut records = Vec::new();
     for lane in lanes {
-        let mut indices: Vec<usize> = status_inputs
+        let needed = lane
+            .records
             .iter()
-            .filter_map(|id| lane.by_id.get(id))
-            .flatten()
-            .copied()
-            .collect();
-        indices.sort_unstable();
-        records.extend(indices.into_iter().map(|i| {
-            let mut record = TaskRecord::clone(&lane.records[i]);
+            .filter(|entry| status_inputs.contains(entry.id()));
+        records.extend(needed.filter_map(|entry| {
+            let mut record = std::sync::Arc::unwrap_or_clone(entry.materialize().ok()?);
+            record.body.clear();
             if lane.project.is_some() {
                 record.project.clone_from(&lane.project);
             }
-            record
+            Some(record)
         }));
     }
     let mut records = tasks::merge_copies(records);
     tasks::dependency_statuses(&mut records);
     records.retain(|task| wanted.contains(&task.id));
-    records.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
+    records.sort_by(TaskRecord::cmp_newest_first);
     records
 }
 
@@ -1149,6 +1184,7 @@ fn held_tasks_filter(session: &str, include_terminal: bool) -> tasks::TaskFilter
     tasks::TaskFilter {
         include_terminal,
         assignees: vec![session.to_string()],
+        bodies: false,
         ..tasks::TaskFilter::everything()
     }
 }
@@ -1285,7 +1321,7 @@ where
     let progress: Vec<_> = (0..items.len())
         .map(|_| {
             std::sync::Arc::new(std::sync::Mutex::new(tasks::LaneReadProgress {
-                phase: tasks::LaneReadPhase::Starting,
+                phase: tasks::LaneReadPhase::Queued,
                 advanced_at: started,
             }))
         })
@@ -1295,6 +1331,7 @@ where
         let (tx, read, filter) = (tx.clone(), read.clone(), filter.clone());
         let progress = progress[index].clone();
         std::thread::spawn(move || {
+            progress.lock().unwrap().phase = tasks::LaneReadPhase::OpeningLane;
             tasks::LANE_READ_PROGRESS.with(|slot| *slot.borrow_mut() = Some(progress));
             let _ = tx.send((index, read(&item, &filter)));
         });
@@ -1718,6 +1755,51 @@ fn commit_on_origin_main(cwd: &std::path::Path, commit: &str) -> Option<bool> {
     }
 }
 
+/// resolve all linked commits in one `cat-file --batch-check` so a foreign-repo or abbreviated sha never aborts the `rev-list` batch into N sequential `merge-base` spawns.
+fn resolve_present_commits(
+    cwd: &std::path::Path,
+    commits: &[String],
+) -> Option<Vec<Option<String>>> {
+    use std::io::Write as _;
+    let mut child = std::process::Command::new("git")
+        .args(["cat-file", "--batch-check=%(objectname) %(objecttype)"])
+        .current_dir(cwd)
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    if let Some(mut stdin) = child.stdin.take() {
+        for commit in commits {
+            if stdin.write_all(commit.as_bytes()).is_err() || stdin.write_all(b"\n").is_err() {
+                return None;
+            }
+        }
+    }
+    let result = child.wait_with_output().ok()?;
+    if !result.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    let lines: Vec<&str> = stdout.lines().map(str::trim).collect();
+    if lines.len() != commits.len() {
+        return None;
+    }
+    Some(
+        lines
+            .into_iter()
+            .map(|line| {
+                let mut parts = line.split_whitespace();
+                let sha = parts.next()?;
+                let kind = parts.next()?;
+                (kind == "commit" && parts.next().is_none() && tasks::is_full_commit_sha(sha))
+                    .then(|| sha.to_ascii_lowercase())
+            })
+            .collect(),
+    )
+}
+
 /// `rev-list --not <tip>` prints exactly the inputs not reachable from the tip, so one git pass replaces a `merge-base` per commit. a failed batch falls back to `merge-base` per commit.
 fn commits_on_origin_main(
     cwd: &std::path::Path,
@@ -1744,53 +1826,57 @@ fn commits_on_origin_main(
         }
         return out;
     };
-    let child = std::process::Command::new("git")
-        .args(["rev-list", "--stdin", "--not", &tip])
-        .current_dir(cwd)
-        .env("GIT_NO_LAZY_FETCH", "1")
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .ok();
-    let mut batch_ok = false;
-    let mut off_main = std::collections::HashSet::new();
-    if let Some(mut child) = child {
-        let mut wrote = true;
-        if let Some(stdin) = child.stdin.take() {
-            let mut stdin = stdin;
+    if let Some(resolved) = resolve_present_commits(cwd, commits) {
+        let mut present = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for sha in resolved.iter().flatten() {
+            if seen.insert(sha.as_str()) {
+                present.push(sha.as_str());
+            }
+        }
+        if present.is_empty() {
             for commit in commits {
-                if stdin.write_all(commit.as_bytes()).is_err() || stdin.write_all(b"\n").is_err() {
-                    wrote = false;
-                    break;
+                out.insert(commit.clone(), None);
+            }
+            return out;
+        }
+        let child = std::process::Command::new("git")
+            .args(["rev-list", "--stdin", "--not", &tip])
+            .current_dir(cwd)
+            .env("GIT_NO_LAZY_FETCH", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .ok();
+        if let Some(mut child) = child {
+            let mut wrote = true;
+            if let Some(mut stdin) = child.stdin.take() {
+                for sha in &present {
+                    if stdin.write_all(sha.as_bytes()).is_err() || stdin.write_all(b"\n").is_err() {
+                        wrote = false;
+                        break;
+                    }
                 }
             }
-            drop(stdin);
+            if wrote
+                && let Ok(result) = child.wait_with_output()
+                && result.status.success()
+            {
+                let off_main: std::collections::HashSet<String> =
+                    String::from_utf8_lossy(&result.stdout)
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                        .map(str::to_string)
+                        .collect();
+                for (commit, sha) in commits.iter().zip(resolved) {
+                    let on_main = sha.map(|sha| !off_main.contains(&sha));
+                    out.insert(commit.clone(), on_main);
+                }
+                return out;
+            }
         }
-        if wrote
-            && let Ok(result) = child.wait_with_output()
-            && result.status.success()
-        {
-            batch_ok = true;
-            off_main = String::from_utf8_lossy(&result.stdout)
-                .lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty())
-                .map(str::to_string)
-                .collect();
-        }
-    }
-    if batch_ok {
-        for commit in commits {
-            // rev-list prints full shas, so only full shas decide by set membership; abbreviated links resolve through merge-base.
-            let on_main = if tasks::is_full_commit_sha(commit) {
-                Some(!off_main.contains(&commit.to_ascii_lowercase()))
-            } else {
-                commit_on_origin_main(cwd, commit)
-            };
-            out.insert(commit.clone(), on_main);
-        }
-        return out;
     }
     for commit in commits {
         out.insert(commit.clone(), commit_on_origin_main(cwd, commit));
@@ -1806,14 +1892,17 @@ enum LandingStatus {
     MappedOnMain { landed: String, kind: String },
 }
 
-fn landing_status(cwd: &std::path::Path, commit: &str, on_main: Option<bool>) -> LandingStatus {
+fn landing_status(
+    on_main: Option<bool>,
+    identity: Option<&crate::source_identity::OriginalIdentity>,
+) -> LandingStatus {
     // identity upgrades a definite non-ancestor only; an unknown ref stays unknown (a checkout without origin/main prints no claim).
     match on_main {
         Some(true) => LandingStatus::OnMain,
-        Some(false) => match crate::source_identity::resolve_original(cwd, commit) {
+        Some(false) => match identity {
             Some(identity) => LandingStatus::MappedOnMain {
-                landed: identity.landed,
-                kind: identity.kind,
+                landed: identity.landed.clone(),
+                kind: identity.kind.clone(),
             },
             None => LandingStatus::NotOnMain,
         },
@@ -2028,17 +2117,50 @@ fn show(id: String, json: bool, all: bool, full: bool, no_notes: bool) -> Result
         }
     }
     if !record.commits.is_empty() {
-        println!("commits:   {}", record.commits.join(", "));
         let membership = commits_on_origin_main(&cwd, &record.commits);
-        for commit in &record.commits {
-            match landing_status(&cwd, commit, membership.get(commit).copied().flatten()) {
-                LandingStatus::OnMain => println!("  {commit}: on origin/main"),
-                LandingStatus::MappedOnMain { landed, kind } => println!(
+        let off_main: Vec<&str> = record
+            .commits
+            .iter()
+            .filter(|commit| membership.get(*commit).copied().flatten() == Some(false))
+            .map(String::as_str)
+            .collect();
+        let identities = crate::source_identity::resolve_originals(&cwd, &off_main);
+        let statuses: Vec<_> = record
+            .commits
+            .iter()
+            .map(|commit| {
+                let status = landing_status(
+                    membership.get(commit).copied().flatten(),
+                    identities.get(commit),
+                );
+                (commit, status)
+            })
+            .collect();
+        // a long-lived task carries hundreds of landed hashes; every reader pays for each line
+        let landed = statuses
+            .iter()
+            .filter(|(_, status)| {
+                !matches!(status, LandingStatus::NotOnMain | LandingStatus::Unknown)
+            })
+            .count();
+        if full || landed == 0 {
+            println!("commits:   {}", record.commits.len());
+        } else {
+            println!(
+                "commits:   {}, {landed} on origin/main (--full lists them)",
+                record.commits.len()
+            );
+        }
+        for (commit, status) in &statuses {
+            match status {
+                LandingStatus::OnMain if full => println!("  {commit}: on origin/main"),
+                LandingStatus::MappedOnMain { landed, kind } if full => println!(
                     "  {commit}: on origin/main (landed as {} via {kind})",
                     landed.chars().take(12).collect::<String>()
                 ),
+                LandingStatus::OnMain | LandingStatus::MappedOnMain { .. } => {}
                 LandingStatus::NotOnMain => println!("  {commit}: not on origin/main"),
-                LandingStatus::Unknown => {}
+                LandingStatus::Unknown => println!("  {commit}"),
             }
         }
     }
@@ -2558,6 +2680,8 @@ mod tests {
         write("t-new", "open", &["worker"], None);
         assert_eq!(held_ids(), ["t-assigned", "t-claimed", "t-new"]);
         writer.execute_batch("ROLLBACK").unwrap();
+        // restore the indexed inputs so reader cleanup only waits for the exclusive lock.
+        std::fs::remove_file(dir.join("t-new.md")).unwrap();
 
         assert_eq!(journal_mode("PRAGMA journal_mode=DELETE"), "delete");
         writer.execute_batch("BEGIN EXCLUSIVE").unwrap();
@@ -2615,7 +2739,7 @@ mod tests {
                 ..crate::tasks::TaskFilter::everything()
             };
             let mut got: Vec<_> =
-                super::read_task_list(std::path::Path::new("/"), false, true, filter)
+                super::read_task_list(std::path::Path::new("/"), false, true, filter, None)
                     .unwrap()
                     .tasks
                     .into_iter()
@@ -2677,7 +2801,7 @@ mod tests {
             bodies: false,
             ..crate::tasks::TaskFilter::everything()
         };
-        let ids: Vec<String> = super::read_task_list(&project_root, false, false, filter)
+        let ids: Vec<String> = super::read_task_list(&project_root, false, false, filter, None)
             .unwrap()
             .tasks
             .into_iter()
@@ -3162,5 +3286,79 @@ mod tests {
             first_sha
         );
         assert!(resolve_commit_link(temp.path(), "deadbeef").is_err());
+
+        // commits_on_origin_main batches full, abbreviated, off-main and missing foreign SHAs together.
+        git(
+            &primary,
+            &["update-ref", "refs/remotes/origin/main", &primary_sha],
+        );
+        let abbrev = primary_sha[..10].to_string();
+        let missing = "0123456789abcdef0123456789abcdef01234567".to_string();
+        let membership = super::commits_on_origin_main(
+            &worktree,
+            &[
+                primary_sha.clone(),
+                abbrev.clone(),
+                first_sha.clone(),
+                missing.clone(),
+            ],
+        );
+        assert_eq!(membership.get(&primary_sha), Some(&Some(true)));
+        assert_eq!(membership.get(&abbrev), Some(&Some(true)));
+        assert_eq!(membership.get(&first_sha), Some(&Some(false)));
+        assert_eq!(membership.get(&missing), Some(&None));
+    }
+
+    #[test]
+    fn dependency_lane_keeps_terminal_summaries_compact_and_resolves_graph() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let write = |id: &str, yaml: &str| {
+            std::fs::write(
+                root.join(format!("{id}.md")),
+                format!("---\n{yaml}\n---\nbody\n"),
+            )
+            .unwrap();
+        };
+        write(
+            "t-done-blocker",
+            "id: t-done-blocker\ntitle: Done blocker\nstatus: done",
+        );
+        write(
+            "t-target",
+            "id: t-target\ntitle: Target\nstatus: open\nfield_marks:\n  'blocker_added:t-done-blocker': 1",
+        );
+        write(
+            "t-done-blocked",
+            "id: t-done-blocked\ntitle: Done blocked\nstatus: done\nfield_marks:\n  'blocker_added:t-target': 1",
+        );
+        write(
+            "t-unrelated-done",
+            "id: t-unrelated-done\ntitle: Unrelated\nstatus: done",
+        );
+
+        let entries = crate::tasks::scan_complete_entries(root, Some("p-test")).unwrap();
+        assert_eq!(entries.len(), 4);
+        // terminal tasks stay compact (as_full() == None), never pinning full TaskRecords
+        assert!(
+            entries
+                .iter()
+                .filter(|e| e.status().is_terminal())
+                .all(|e| e.as_full().is_none())
+        );
+
+        let lane = std::sync::Arc::new(super::DependencyLane {
+            records: entries,
+            project: Some("p-test".into()),
+        });
+        let target = crate::tasks::load_record(root, "t-target").unwrap();
+        let deps = super::select_task_dependencies(&[lane], &target);
+        let ids: std::collections::BTreeSet<&str> = deps.iter().map(|r| r.id.as_str()).collect();
+        assert!(ids.contains("t-done-blocker"));
+        assert!(ids.contains("t-target"));
+        assert!(ids.contains("t-done-blocked"));
+        assert!(!ids.contains("t-unrelated-done"));
+        assert!(deps.iter().all(|r| r.body.is_empty()));
+        assert!(deps.iter().all(|r| r.project.as_deref() == Some("p-test")));
     }
 }

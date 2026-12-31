@@ -5,8 +5,9 @@ export async function slackApi(token: string, method: string, body: object = {},
   for (let attempt = 0; ; attempt++) {
     const response = await fetch(new URL(method, base), {
       method: 'POST', redirect: 'error', signal: AbortSignal.timeout(30_000),
-      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
-      body: JSON.stringify(body),
+      // slack's read methods take only form fields
+      headers: { authorization: `Bearer ${token}`, ...(body instanceof URLSearchParams ? {} : { 'content-type': 'application/json' }) },
+      body: body instanceof URLSearchParams ? body : JSON.stringify(body),
     })
     if (response.status === 429 && attempt < 10) {
       const seconds = Number(response.headers.get('retry-after'))

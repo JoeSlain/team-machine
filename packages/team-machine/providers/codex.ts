@@ -1,13 +1,12 @@
-import { createHash } from 'node:crypto'
 import {
-  chmodSync, constants, copyFileSync, createReadStream, existsSync, linkSync, lstatSync, mkdirSync,
-  readdirSync, readFileSync, readlinkSync, renameSync, rmSync,
+  existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync,
 } from 'node:fs'
-import { createRequire } from 'node:module'
-import { dirname, join, relative } from 'node:path'
+import { basename, dirname, join, relative } from 'node:path'
 import {
   defineHarness,
   type HarnessAccountIdentity,
+  type HarnessConversationInput,
+  type HarnessConversationResult,
   type HarnessCredentialsInput,
   type HarnessCredentialsResult,
   type HarnessLoginInput,
@@ -18,76 +17,32 @@ import {
   type HarnessSignedInResult,
   type HarnessUsageInput,
   type HarnessUsageResult,
+  type HarnessAskInput,
+  type HarnessUseResetInput,
+  type HarnessUseResetOutcome,
   type ScriptContext,
 } from 'team-machine'
 import {
+  checkApiKey,
   checkFileRestoreConflict,
+  filesFromKey,
   isObject,
   normalizeHome,
   readRegularCredential,
   toBlob,
+  trustKey,
+  validateConversationId,
   validateJsonObject,
+  walkFiles,
+  withConfigLock,
+  writeAtomicPrivate,
 } from './lib/credentials'
 import {
-  checked, findBinary, inUse, pathBinary, pointLink, pruneRetainedExecutables, reportedVersion, retainExecutable, run,
+  askCli, checked, findBinary, inUse, pathBinary, pointLink, pruneRetainedExecutables, reportedVersion, run,
 } from './lib/native'
 
 const release = /^\d+\.\d+\.\d+$/
 const packageName = '@openai/codex'
-
-type PatchPolicy = { builds: Record<string, string>; links: string[] }
-
-function patchPolicy(ctx: ScriptContext): PatchPolicy | null {
-  const { YAML } = createRequire(import.meta.url)('bun') as { YAML: { parse(s: string): unknown } }
-  const infra = join(ctx.stateDir, 'config/ops/infra.yaml')
-  const path = `${infra} (codex_patch)`
-  if (!existsSync(infra)) return null
-  const policy = ((YAML.parse(readFileSync(infra, 'utf8')) as { codex_patch?: unknown }).codex_patch ?? null) as Partial<PatchPolicy> | null
-  if (policy === null) return null
-  if (!policy?.builds || Object.keys(policy.builds).length === 0 ||
-    !Object.entries(policy.builds).every(([version, sha]) =>
-      release.test(version) && /^[a-f0-9]{64}$/.test(sha)) ||
-    !Array.isArray(policy.links) ||
-    !policy.links.every((link) => typeof link === 'string' && /^(~\/|\/)/.test(link))
-  ) {
-    throw new Error(`invalid patch policy ${path}`)
-  }
-  return { builds: policy.builds, links: policy.links }
-}
-
-async function digest(path: string): Promise<string> {
-  const hash = createHash('sha256')
-  for await (const chunk of createReadStream(path)) hash.update(chunk)
-  return hash.digest('hex')
-}
-
-async function applyPatch(ctx: ScriptContext, bin: string, version: string, sha: string | undefined) {
-  if (sha && await digest(bin) === sha) {
-    retainExecutable(bin)
-    return
-  }
-  const staged = join(ctx.loginHome, '.local/share/codex-patched', version, 'codex')
-  if (!sha || !existsSync(staged)) {
-    throw new Error(`patched build ${staged} is missing or does not match the codex patch policy`)
-  }
-  const candidate = `${bin}.${process.pid}.patched`
-  try {
-    copyFileSync(staged, candidate, constants.COPYFILE_FICLONE)
-    if (await digest(candidate) !== sha) {
-      throw new Error(`patched build ${staged} does not match the codex patch policy`)
-    }
-    chmodSync(candidate, 0o755)
-    if (!reportedVersion(ctx, candidate)?.endsWith(` ${version}`)) {
-      throw new Error(`patched Codex did not report version ${version}`)
-    }
-    if (!existsSync(`${bin}.vendor`)) linkSync(bin, `${bin}.vendor`)
-    else retainExecutable(bin)
-    retainExecutable(candidate)
-    renameSync(candidate, bin)
-  } finally {
-    rmSync(candidate, { force: true })
-  }
-}
 
 function vendorBinary(ctx: ScriptContext, prefix: string): string {
   const directories = [
@@ -106,14 +61,13 @@ function vendorBinary(ctx: ScriptContext, prefix: string): string {
   throw new Error(`Codex package under ${prefix} has no ${vendorPackage} binary`)
 }
 
-async function activate(ctx: ScriptContext, requested?: string) {
+function activate(ctx: ScriptContext, requested?: string) {
   const link = join(ctx.loginHome, '.local/bin/codex')
   const root = join(ctx.loginHome, '.local/share/codex-cli')
   const linkStat = lstatSync(link, { throwIfNoEntry: false })
   const bin = linkStat?.isSymbolicLink() ? readlinkSync(link) : null
   const existing = bin?.startsWith(`${root}/`) ? relative(root, bin).split('/')[0] : undefined
   const current = existing && release.test(existing) ? existing : undefined
-  const policy = patchPolicy(ctx)
   const latest = checked(
     run(ctx, 'npm', ['view', '--no-update-notifier', `${packageName}@latest`, 'version'], 120_000),
     'npm view failed',
@@ -122,16 +76,9 @@ async function activate(ctx: ScriptContext, requested?: string) {
     throw new Error('invalid Codex release version')
   }
 
-  let next = requested ?? latest
-  if (policy && !policy.builds[next]) {
-    next = current ?? Object.keys(policy.builds)
-      .sort((a, b) => b.localeCompare(a, 'en', { numeric: true }))[0]!
-  }
+  const next = requested ?? latest
   const prefix = join(root, next)
   const partial = `${prefix}.${process.pid}.partial`
-  const patchMissing = policy && !existsSync(
-    join(ctx.loginHome, '.local/share/codex-patched', next, 'codex'),
-  )
   try {
     const staged = !existsSync(prefix)
     if (staged) {
@@ -142,7 +89,6 @@ async function activate(ctx: ScriptContext, requested?: string) {
       ], 600_000), `install of Codex ${next} failed`)
     }
     const candidate = vendorBinary(ctx, staged ? partial : prefix)
-    if (policy && !patchMissing) await applyPatch(ctx, candidate, next, policy.builds[next])
     if (!reportedVersion(ctx, candidate)?.endsWith(` ${next}`)) {
       throw new Error(`installed Codex did not report version ${next}`)
     }
@@ -151,12 +97,6 @@ async function activate(ctx: ScriptContext, requested?: string) {
     mkdirSync(dirname(link), { recursive: true })
     pruneRetainedExecutables(ctx, dirname(link))
     if (bin !== target) pointLink(link, target)
-    for (const configured of policy?.links ?? []) {
-      const other = configured.startsWith('~/') ? join(ctx.loginHome, configured.slice(2)) : configured
-      if (!lstatSync(other, { throwIfNoEntry: false })?.isSymbolicLink()) continue
-      const old = readlinkSync(other)
-      if (old !== target && old.startsWith(`${root}/`)) pointLink(other, target)
-    }
     if (ctx.platform !== 'darwin') {
       const running = run(ctx, 'pgrep', ['-fl', root], 15_000)
       if (running.status === 0 || running.status === 1) {
@@ -176,9 +116,6 @@ async function activate(ctx: ScriptContext, requested?: string) {
     updated: current !== next,
     before: current,
     after: next,
-    message: patchMissing
-      ? `using vendor Codex ${next}; patched build is absent on this Mac`
-      : next !== latest ? `holding ${next} pending a patch for ${latest}` : undefined,
   }
 }
 
@@ -225,8 +162,99 @@ function decodeCodexIdentity(authPath: string): HarnessAccountIdentity | null {
   }
 }
 
+const checkCodexKey = (key: string) => checkApiKey('https://api.openai.com/v1/models', { authorization: `Bearer ${key}` })
+
+function codexHomeDir(home: string | null, ctx: ScriptContext): string {
+  return home ?? (process.env.CODEX_HOME?.trim() || join(ctx.home, '.codex'))
+}
+
 function codexAuthPath(home: string | null, ctx: ScriptContext): string {
-  return home ? join(home, 'auth.json') : join(ctx.home, '.codex', 'auth.json')
+  return join(codexHomeDir(home, ctx), 'auth.json')
+}
+
+/** A TOML file's tables as the lines they were written in, so an edit keeps comments, dates and number forms. */
+function tomlTables(raw: string): { path: string; lines: string[] }[] {
+  const tables = [{ path: '[]', lines: [] as string[] }]
+  for (const line of raw ? raw.split('\n') : []) {
+    if (/^\s*\[/.test(line)) {
+      try {
+        const path: string[] = []
+        let at: unknown = Bun.TOML.parse(line.trimEnd())
+        while (isObject(at) && Object.keys(at).length === 1) {
+          const key = Object.keys(at)[0]!
+          path.push(key)
+          at = at[key]
+        }
+        tables.push({ path: JSON.stringify(path), lines: [] })
+      } catch {
+        // part of a multi-line array or string
+      }
+    }
+    tables.at(-1)!.lines.push(line)
+  }
+  return tables
+}
+
+function isConfirmedMissingPath(target: string): boolean {
+  try {
+    lstatSync(target)
+    return false
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code
+    return code === 'ENOENT' || code === 'ENOTDIR'
+  }
+}
+
+export async function ensureCodexTrustedWithHome(cwd: string, codexHome: string): Promise<void> {
+  const key = trustKey(cwd)
+  const configPath = join(codexHome, 'config.toml')
+  mkdirSync(codexHome, { recursive: true })
+  await withConfigLock(configPath, () => {
+    const raw = existsSync(configPath) ? readFileSync(configPath, 'utf8') : ''
+    const doc = Bun.TOML.parse(raw) as Record<string, unknown>
+    const tables = tomlTables(raw)
+    const set = (path: string[], name: string, value: string) => {
+      const line = `${name} = ${value}`
+      const table = tables.find((entry) => entry.path === JSON.stringify(path))
+      if (table) {
+        const rest = table.lines.slice(1).filter((old) => old.split('=')[0]!.trim() !== name)
+        table.lines = [table.lines[0]!, line, ...rest]
+      } else {
+        const header = path.map((part) => (/^[\w-]+$/.test(part) ? part : JSON.stringify(part))).join('.')
+        tables.push({ path: JSON.stringify(path), lines: [`[${header}]`, line, ''] })
+      }
+    }
+    let changed = false
+    doc.projects ??= {}
+    if (isObject(doc.projects)) {
+      const projects = doc.projects
+      const entry = (projects[key] ??= {})
+      if (isObject(entry) && entry.trust_level !== 'trusted') {
+        entry.trust_level = 'trusted'
+        set(['projects', key], 'trust_level', '"trusted"')
+        changed = true
+      }
+      for (const [projectPath, value] of Object.entries(projects)) {
+        if (projectPath === key || !isConfirmedMissingPath(projectPath)) continue
+        if (!isObject(value) || Object.keys(value).length !== 1 || value.trust_level !== 'trusted') continue
+        const index = tables.findIndex((entry) => entry.path === JSON.stringify(['projects', projectPath]))
+        if (index < 0) continue
+        tables.splice(index, 1)
+        delete projects[projectPath]
+        changed = true
+      }
+    }
+    doc.notice ??= {}
+    if (isObject(doc.notice) && !Object.hasOwn(doc.notice, 'hide_rate_limit_model_nudge')) {
+      doc.notice.hide_rate_limit_model_nudge = true
+      set(['notice'], 'hide_rate_limit_model_nudge', 'true')
+      changed = true
+    }
+    if (!changed) return
+    const next = tables.flatMap((table) => table.lines).join('\n')
+    if (!Bun.deepEquals(Bun.TOML.parse(next), doc)) throw new Error(`could not add ${key} to ${configPath}; its layout is not one this can edit`)
+    writeAtomicPrivate(configPath, Buffer.from(next, 'utf8'))
+  }, true)
 }
 
 const WEEK_MS = 7 * 24 * 3_600_000
@@ -279,6 +307,9 @@ export function codexUsageFromProbe(probe: CodexProbe): HarnessUsageResult {
   const creditsBalance = typeof credits === 'string' ? Number.parseFloat(credits)
     : typeof credits === 'number' ? credits : undefined
   const resets = result.rateLimitResetCredits?.availableCount
+  const expiries = (result.rateLimitResetCredits?.credits ?? [])
+    .filter((credit: Json) => credit.status === 'available' && typeof credit.expiresAt === 'number')
+    .map((credit: Json) => credit.expiresAt * 1000)
   const allowed = result.ordinaryUsageAllowed
   // subscription windows describe included usage, not whether a request can
   // run on credits; only a refused request establishes a quota hold.
@@ -288,6 +319,7 @@ export function codexUsageFromProbe(probe: CodexProbe): HarnessUsageResult {
     availableSecondaryPercent: secondary,
     creditsBalance: Number.isNaN(creditsBalance) ? undefined : creditsBalance,
     availableUsageResets: typeof resets === 'number' ? resets : undefined,
+    usageResetExpiresAtMs: expiries.length ? Math.min(...expiries) : undefined,
     subscriptionUsageAllowed: typeof allowed === 'boolean'
       ? allowed && (primary ?? 0) > 0 && (secondary === undefined || secondary > 0)
         && limits.spendControlReached === false && limits.individualLimit === null
@@ -301,7 +333,10 @@ export function codexUsageFromProbe(probe: CodexProbe): HarnessUsageResult {
   }
 }
 
-async function codexProbe(ctx: ScriptContext, env: Record<string, string>): Promise<CodexProbe> {
+type AppServerCall = [method: string, params: Json]
+
+// one short app-server connection: every call goes out together and answers in order.
+async function codexCalls(ctx: ScriptContext, env: Record<string, string>, calls: AppServerCall[]): Promise<Json[]> {
   const bin = pathBinary(ctx, 'codex', join(ctx.loginHome, '.local/bin/codex')) ?? 'codex'
   const child = Bun.spawn([bin, 'app-server', '--stdio'], {
     env: { ...process.env, HOME: ctx.loginHome, TM_NO_WRAP: '1', ...env },
@@ -339,48 +374,59 @@ async function codexProbe(ctx: ScriptContext, env: Record<string, string>): Prom
     child.stdin.flush()
     await waitFor([1], 5_000)
     if (!replies.has(1)) throw new Error('codex app-server did not initialize')
-    send(2, 'account/read', {})
-    send(3, 'account/rateLimits/read', {})
+    calls.forEach(([method, params], index) => send(index + 2, method, params))
     child.stdin.flush()
-    // both reads go to the provider; a loaded machine can take several seconds.
-    await waitFor([2, 3], 20_000)
+    // these go to the provider; a loaded machine can take several seconds.
+    await waitFor(calls.map((_, index) => index + 2), 20_000)
   } finally {
     child.kill()
     await child.exited
     await reading.catch(() => {})
   }
-  const account = replies.get(2)
-  const rateLimits = replies.get(3)
-  if (!account) throw new Error('codex app-server did not return account/read')
-  if (!rateLimits) throw new Error('codex app-server did not return account/rateLimits/read')
-  return { account, rate_limits: rateLimits }
+  return calls.map(([method], index) => {
+    const reply = replies.get(index + 2)
+    if (!reply) throw new Error(`codex app-server did not return ${method}`)
+    return reply
+  })
+}
+
+async function codexProbe(ctx: ScriptContext, env: Record<string, string>): Promise<CodexProbe> {
+  const [account, rate_limits] = await codexCalls(ctx, env, [['account/read', {}], ['account/rateLimits/read', {}]])
+  return { account, rate_limits } as CodexProbe
+}
+
+const RESET_OUTCOMES: Record<string, HarnessUseResetOutcome> = {
+  reset: 'reset',
+  alreadyRedeemed: 'reset',
+  nothingToReset: 'nothing_to_reset',
+  noCredit: 'none_left',
 }
 
 export default defineHarness({
   name: 'codex',
   loginHint: 'codex login',
   version,
-  async install({ ctx, version: requested }) {
+  install({ ctx, version: requested }) {
     const installed = version({ ctx })
     if (installed.installed) return installed
-    const result = await activate(ctx, requested)
-    return { ...version({ ctx }), changed: result.updated, message: result.message }
+    const result = activate(ctx, requested)
+    return { ...version({ ctx }), changed: result.updated }
   },
   update({ ctx }) {
     return activate(ctx)
   },
   login({ home }: HarnessLoginInput): HarnessLoginResult {
     mkdirSync(home, { recursive: true })
-    return { command: 'codex', args: ['login'] }
+    return { browserOrigin: 'https://auth.openai.com', command: 'codex', args: ['login'] }
   },
-  credentials({
+  async credentials({
     action,
     account,
     home: rawHome,
     contentBase64,
     primaryFile,
     force,
-  }: HarnessCredentialsInput): HarnessCredentialsResult {
+  }: HarnessCredentialsInput): Promise<HarnessCredentialsResult> {
     const home = normalizeHome(rawHome)
     switch (action) {
       case 'describe':
@@ -396,6 +442,10 @@ export default defineHarness({
         if (!bytes) return {}
         return { primary: toBlob('auth.json', bytes), companions: [] }
       }
+      case 'fromKey':
+        return filesFromKey(contentBase64, checkCodexKey, (key) => [
+          ['auth.json', JSON.stringify({ auth_mode: 'apikey', OPENAI_API_KEY: key })],
+        ])
       case 'validate':
         return validateJsonObject(contentBase64)
       case 'checkRestore':
@@ -433,14 +483,75 @@ export default defineHarness({
     }
     return { signedIn: null, identity, source: 'codex_login_status', cacheFiles }
   },
-  prepareHome({ home: rawHome }: HarnessPrepareHomeInput): HarnessPrepareHomeResult {
+  async prepareHome({
+    ctx,
+    home: rawHome,
+    cwd,
+    purpose,
+    readonly,
+  }: HarnessPrepareHomeInput): Promise<HarnessPrepareHomeResult> {
     const home = normalizeHome(rawHome)
+    if (!readonly && purpose === 'launch' && cwd && cwd.trim()) {
+      await ensureCodexTrustedWithHome(cwd, codexHomeDir(home, ctx))
+    }
     return {
       env: home ? { CODEX_HOME: home } : {},
       cacheFiles: home ? [join(home, 'auth.json')] : [],
     }
   },
+  conversation({
+    ctx,
+    id: rawId,
+    home: rawHome,
+    source,
+    rewritePaths,
+  }: HarnessConversationInput): HarnessConversationResult {
+    const home = normalizeHome(rawHome) ?? (process.env.CODEX_HOME?.trim() || join(ctx.loginHome, '.codex'))
+    if (rewritePaths) {
+      return { home, canSwitchAccount: true, files: [], rewrittenPaths: rewritePaths }
+    }
+    const id = validateConversationId(rawId)
+    const suffix = `-${id}.jsonl`
+    const dirs = source ? ['sessions'] : ['sessions', 'archived_sessions']
+    const rollouts: string[] = []
+    for (const dir of dirs) {
+      for (const filePath of walkFiles(join(home, dir))) {
+        const name = basename(filePath)
+        if (name.startsWith('rollout-') && name.endsWith(suffix)) {
+          rollouts.push(filePath)
+        }
+      }
+    }
+    if (source && rollouts.length !== 1) {
+      throw new Error(`expected one codex rollout for thread ${id} in ${home}, found ${rollouts.length}`)
+    }
+    return {
+      home,
+      canSwitchAccount: true,
+      files: rollouts.map((filePath) => ({
+        path: filePath,
+        relativePath: relative(home, filePath).replace(/\\/g, '/'),
+      })),
+    }
+  },
   async usage({ ctx, env }: HarnessUsageInput): Promise<HarnessUsageResult> {
+    const saved = readRegularCredential(codexHomeDir(env.CODEX_HOME ?? null, ctx), 'auth.json')
+    const auth = saved && JSON.parse(saved.toString('utf8'))
+    if (auth?.auth_mode === 'apikey') return checkCodexKey(auth.OPENAI_API_KEY)
     return codexUsageFromProbe(await codexProbe(ctx, env))
+  },
+  ask({ ctx, env, model, system, text }: HarnessAskInput): Promise<string> {
+    const bin = pathBinary(ctx, 'codex', join(ctx.loginHome, '.local/bin/codex')) ?? 'codex'
+    return askCli(ctx, [
+      bin, 'exec', '--ephemeral', '--skip-git-repo-check', '--ignore-user-config', '--ignore-rules', '-s', 'read-only',
+      '-m', model, '-c', 'model_reasoning_effort="low"', '-',
+    ], env, `${system}\n\n${text}`)
+  },
+  async useReset({ ctx, env, attempt }: HarnessUseResetInput): Promise<HarnessUseResetOutcome> {
+    const [reply] = await codexCalls(ctx, env, [['account/rateLimitResetCredit/consume', { idempotencyKey: attempt }]])
+    if (reply?.error) throw new Error(rpcErrorMessage(reply.error))
+    const outcome = RESET_OUTCOMES[reply?.result?.outcome]
+    if (!outcome) throw new Error(`codex answered the reset with ${reply?.result?.outcome}`)
+    return outcome
   },
 })

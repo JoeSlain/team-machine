@@ -32,11 +32,7 @@ const card = style(column, {
   flexShrink: 0,
   borderRadius: 10,
   overflow: 'hidden',
-  backgroundColor: 'var(--pageBg)',
-  borderWidth: 1,
-  borderStyle: 'solid',
-  borderColor: 'var(--color4)',
-  boxShadow: '0 1px 5px rgba(0, 0, 0, 0.05)',
+  backgroundColor: 'var(--stageTileBg)',
   textAlign: 'left',
   userSelect: 'none',
   opacity: { default: 1, active: 0.78 },
@@ -64,10 +60,6 @@ const overflowNames = style(textSize[1], { fontSize: 8.5, lineHeight: '11px', wh
 const footer = style(column, {
   padding: '4px 7px 5px',
   gap: 1,
-  borderWidth: 0,
-  borderTopWidth: 1,
-  borderStyle: 'solid',
-  borderTopColor: 'var(--color4)',
 })
 const titleText = style(textSize[2], singleLine, { fontSize: 10.5, lineHeight: '13px', fontWeight: '600', color: 'var(--color12)' })
 const metaRow = style(row, { alignItems: 'center', justifyContent: 'space-between', gap: 4, minWidth: 0 })

@@ -1,6 +1,9 @@
 'use client'
 
 import { One, style, systemColor } from 'one'
+import { WidgetRows } from './widgetBlocks'
+import { useWidgetValue } from '../widgets/widgetData'
+import type { WidgetRowData } from '~/features/widgets/widgetModel'
 import {
   Children,
   Fragment,
@@ -51,18 +54,6 @@ const pickerHint = style(textSize[1], {
 
 const listStack = style(column, {
   width: '100%',
-  borderWidth: 0,
-  borderTopWidth: 'var(--hairline)',
-  borderStyle: 'solid',
-  borderTopColor: 'var(--color4)',
-})
-
-const listRowDivider = style(column, {
-  width: '100%',
-  borderWidth: 0,
-  borderBottomWidth: 'var(--hairline)',
-  borderStyle: 'solid',
-  borderBottomColor: 'var(--color4)',
 })
 
 const gridContainer = style(column, {
@@ -79,12 +70,6 @@ const yesNoRow = style(row, {
   paddingBottom: 10,
   marginTop: 6,
   marginBottom: 8,
-  borderWidth: 0,
-  borderTopWidth: 'var(--hairline)',
-  borderStyle: 'solid',
-  borderTopColor: 'var(--color4)',
-  borderBottomWidth: 'var(--hairline)',
-  borderBottomColor: 'var(--color4)',
   width: '100%',
 })
 
@@ -230,7 +215,7 @@ function NativeListRows({ children }: { children?: ReactNode }) {
   return (
     <div {...listStack}>
       {items.map((child, index) => (
-        <div key={index} {...listRowDivider}>
+        <div key={index} {...listStack}>
           {child}
         </div>
       ))}
@@ -583,7 +568,6 @@ export function Option({
   const size = picker?.size ?? layout?.size ?? 'list'
   const inGrid = picker?.inGrid ?? layout?.inGrid ?? false
   const readOnly = picker?.readOnly ?? true
-  const isSingle = picker?.kind === 'single'
 
   if (inGrid) {
     return (
@@ -627,7 +611,7 @@ export function Option({
         opacity: readOnly && picker && !selected ? 0.45 : 1,
       }}
     >
-      {picker && !isSingle ? (
+      {picker ? (
         <div
           {...checkCircle}
           style={{
@@ -647,20 +631,30 @@ export function Option({
         </div>
         {detail ? <span {...optionDetail}>{detail}</span> : null}
       </div>
-      {picker && isSingle && selected ? (
-        <Check size={16} color={systemColor.systemBlue} strokeWidth={2.5} />
-      ) : null}
     </div>
   )
 }
 
 export function List({
   size = 'list',
+  data,
+  title,
+  collapsed,
+  limit,
+  empty,
   children,
 }: {
   size?: ShareItemSize
+  // a widget's data key holding rows; `title` folds them under a disclosure
+  data?: string
+  title?: string
+  collapsed?: boolean
+  // a widget list's row cap, and what large says in place of an empty list
+  limit?: string
+  empty?: string
   children?: ReactNode
 }) {
+  if (data) return <DataRows data={data} title={title} collapsed={collapsed} limit={limit} empty={empty} />
   return (
     <ContainerLayoutProvider size={size}>
       <div {...pickerBlock} data-testid="share-list">
@@ -687,4 +681,10 @@ export function Grid({
       </div>
     </ContainerLayoutProvider>
   )
+}
+
+function DataRows({ data, title, collapsed, limit, empty }: { data: string; title?: string; collapsed?: boolean; limit?: string; empty?: string }) {
+  const rows = useWidgetValue<readonly WidgetRowData[]>(data)
+  if (!rows) return null
+  return <WidgetRows rows={limit ? rows.slice(0, Number(limit)) : rows} title={title} collapsed={collapsed} empty={empty} />
 }

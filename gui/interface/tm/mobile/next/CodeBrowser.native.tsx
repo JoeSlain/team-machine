@@ -1,5 +1,6 @@
 import { PlaceholderLines } from '~/interface/Loader'
-import { One, Stack, style, systemColor, useHeaderHeight, useRouter, useSafeAreaInsets } from 'one'
+import { PageGround, usePageBarInset } from '~/interface/platform/pageBar'
+import { One, Stack, style, systemColor, useRouter, useSafeAreaInsets } from 'one'
 import * as UI from 'one/ui'
 import { iOS } from 'one/ios'
 import { memo, useCallback, useMemo } from 'react'
@@ -10,6 +11,7 @@ import { useWorkspaceRead, type Read } from '../../codeState'
 import { formatByteCount } from '../../overviewModel'
 import { RowLabel } from './RowButton.native'
 import { InsetListRow } from './InsetListRow.native'
+import { useSheetEdges, useSheetPageTop, useSheetPush, useSheetSelection } from './SheetStack.native'
 
 const Swift = iOS
 const LINE_HEIGHT = 18
@@ -18,7 +20,7 @@ const CODE_FILE_PLACEHOLDER_LINES = ['46%', '88%', '72%', '94%', '60%'] as const
 
 const codeFile = style(column, fill)
 
-const codeLine = style(row, { paddingRight: 12, overflowX: 'auto' })
+const codeLine = style(row, { paddingRight: 12 })
 
 export function useWorkspaceTree(projectId: string | undefined, path: string) {
   return useWorkspaceRead(`tree:${projectId}:${path}`, (client) =>
@@ -26,24 +28,26 @@ export function useWorkspaceTree(projectId: string | undefined, path: string) {
   )
 }
 
-export function useOpenWorkspaceEntry(projectId: string | undefined, folder: string, sessionId?: string) {
+export function useOpenWorkspaceEntry(projectId: string | undefined, folder: string) {
   const router = useRouter()
+  const push = useSheetPush()
   return useCallback((entry: WorkspaceEntry) => {
     if (!projectId) return
     void One.Haptics.selection()
     const path = folder ? `${folder}/${entry.name}` : entry.name
-    if (sessionId && One.platform === 'ios') {
-      void router.push({
-        pathname: entry.dir ? '/session/[id]/code/folder/[projectId]/[path]' : '/session/[id]/code/file/[projectId]/[path]',
-        params: { id: sessionId, projectId, path },
-      } as never)
+    if (push) {
+      push({
+        reading: !entry.dir,
+        title: entry.name,
+        content: entry.dir ? <CodeFolder projectId={projectId} path={path} /> : <CodeFile projectId={projectId} path={path} />,
+      })
       return
     }
     void router.push({
       pathname: entry.dir ? '/code/folder/[projectId]/[path]' : '/code/file/[projectId]/[path]',
       params: { projectId, path },
     })
-  }, [folder, projectId, router, sessionId])
+  }, [folder, projectId, push, router])
 }
 
 export const WorkspaceEntryLabel = memo(function WorkspaceEntryLabel({ entry }: { entry: WorkspaceEntry }) {
@@ -71,33 +75,48 @@ export function readStatusRow(read: Read<unknown>, empty: string) {
 
 // one folder of a checkout, pushed from the Code tab or a parent folder, under
 // a native bar titled with its name.
-export function CodeFolderScreen({ projectId, path, sessionId }: { projectId: string; path: string; sessionId?: string }) {
-  const tree = useWorkspaceTree(projectId, path)
-  const open = useOpenWorkspaceEntry(projectId, path, sessionId)
-  const top = useHeaderHeight()
-  const insets = useSafeAreaInsets()
-  const entries = tree.status === 'ready' ? tree.value : []
+export function CodeFolderScreen({ projectId, path }: { projectId: string; path: string }) {
   return (
     <>
       <Stack.Screen options={{ title: path.split('/').pop() || 'Files' }} />
+      <PageGround><CodeFolder projectId={projectId} path={path} top={usePageBarInset()} /></PageGround>
+    </>
+  )
+}
+
+// without `top` the folder is a page in a sheet, whose rows sit straight on its glass.
+function CodeFolder({ projectId, path, top }: { projectId: string; path: string; top?: number }) {
+  const tree = useWorkspaceTree(projectId, path)
+  const open = useOpenWorkspaceEntry(projectId, path)
+  const insets = useSafeAreaInsets()
+  const edges = useSheetEdges()
+  const { selectedKey, select } = useSheetSelection()
+  const flat = top === undefined
+  const sheetTop = useSheetPageTop()
+  const entries = tree.status === 'ready' ? tree.value : []
+  return (
       <UI.VirtualList
         data-testid="code-folder"
         items={entries}
         itemKey={entryKey}
-        onSelectItem={open}
+        onSelectItem={(entry) => {
+          select(entryKey(entry))
+          open(entry)
+        }}
+        selectedKey={selectedKey}
         renderItem={(entry, index) => (
-          <InsetListRow first={index === 0} last={index === entries.length - 1} gap={0}>
+          <InsetListRow first={index === 0} last={index === entries.length - 1} gap={0} flat={flat}>
             <WorkspaceEntryLabel entry={entry} />
           </InsetListRow>
         )}
         estimatedRowHeight={46}
-        contentInset={{ top: top + 16, bottom: insets.bottom }}
-        contentStyle={{ paddingLeft: insets.left + 20, paddingRight: insets.right + 20 }}
+        contentInset={{ top: flat ? sheetTop + 8 : top + 16, bottom: insets.bottom }}
+        contentStyle={edges}
         // the table's empty slot is its full-viewport background, which ignores
         // the bar's inset; the status row leads the content instead.
         header={entries.length ? undefined : (
           <div {...column}>
-            <InsetListRow first last gap={0}>{readStatusRow(tree, 'Empty folder')}</InsetListRow>
+            <InsetListRow first last gap={0} flat={flat}>{readStatusRow(tree, 'Empty folder')}</InsetListRow>
           </div>
         )}
         footer={(
@@ -105,29 +124,38 @@ export function CodeFolderScreen({ projectId, path, sessionId }: { projectId: st
           // 16pt aligns the path with InsetListRow's inner content edge.
           <Swift.Text
             text={path}
-            swiftStyle={{ foregroundColor: 'secondary', font: 'footnote', paddingTop: 8, paddingLeading: 16, paddingTrailing: 16 }}
+            swiftStyle={{ foregroundColor: 'secondary', font: 'footnote', paddingTop: 8, paddingLeading: flat ? 0 : 16, paddingTrailing: flat ? 0 : 16 }}
           />
         )}
       />
-    </>
   )
 }
 
 // one file's text, highlighted via one/code across the full file so multi-line
 // comments and template strings keep state, while VirtualList only mounts visible lines.
 export function CodeFileScreen({ projectId, path }: { projectId: string; path: string }) {
+  return (
+    <>
+      <Stack.Screen options={{ title: path.split('/').pop() ?? path }} />
+      <PageGround><CodeFile projectId={projectId} path={path} top={usePageBarInset()} /></PageGround>
+    </>
+  )
+}
+
+function CodeFile({ projectId, path, top: headerHeight }: { projectId: string; path: string; top?: number }) {
+  const sheetTop = useSheetPageTop()
+  const top = headerHeight ?? sheetTop
+  const edges = useSheetEdges()
   const source = useWorkspaceRead(`file:${projectId}:${path}`, (client) => fetchWorkspaceSource(client, projectId, path))
   const insets = useSafeAreaInsets()
-  const top = useHeaderHeight()
   const lines = useMemo(
     () => (source.status === 'ready' ? tokenizeCode(source.value, inferLanguageFromPath(path)) : []),
     [path, source],
   )
   return (
     <div {...codeFile} data-testid="code-file">
-      <Stack.Screen options={{ title: path.split('/').pop() ?? path }} />
       {source.status === 'loading' ? (
-        <div {...codeStatus} style={{ marginTop: top + 20, paddingLeft: 20, paddingRight: 20, width: '100%' }}>
+        <div {...codeStatus} style={{ marginTop: top + 20, ...edges, width: '100%' }}>
           <PlaceholderLines widths={CODE_FILE_PLACEHOLDER_LINES} height={11} gap={10} surfaceHeight={96} />
         </div>
       ) : source.status === 'error' ? (
@@ -141,7 +169,7 @@ export function CodeFileScreen({ projectId, path }: { projectId: string; path: s
           initialRowCount={60}
           overscan={5}
           estimatedRowHeight={LINE_HEIGHT}
-          contentStyle={{ paddingTop: top + 8, paddingBottom: 24 + insets.bottom }}
+          contentStyle={{ paddingTop: top + 8, paddingBottom: 24 + insets.bottom, paddingLeft: insets.left, paddingRight: insets.right }}
           renderItem={(tokens, index) => <CodeLine number={index + 1} tokens={tokens} />}
         />
       )}
@@ -209,8 +237,10 @@ const codeNumber = style({
   color: systemColor.tertiaryLabel,
 })
 const codeText = style({
-  flexShrink: 0,
-  whiteSpace: 'pre',
+  flex: 1,
+  minWidth: 0,
+  whiteSpace: 'pre-wrap',
+  overflowWrap: 'anywhere',
   fontFamily: 'Menlo',
   fontSize: 12,
   lineHeight: `${LINE_HEIGHT}px`,

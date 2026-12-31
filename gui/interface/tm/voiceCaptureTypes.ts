@@ -11,19 +11,19 @@ export type VoiceCapture = {
   cancel(): void
 }
 
-export type VoicePhase =
-  | 'idle'
-  | 'checking'
-  | 'downloading'
-  | 'starting'
-  | 'recording'
-  | 'stopping'
+export type VoicePhase = 'idle' | 'starting' | 'loading' | 'recording' | 'stopping'
+
+export function micIsLive(phase: VoicePhase) {
+  return phase === 'loading' || phase === 'recording'
+}
 
 export type UseVoiceTranscriptionOptions = {
   sessionId?: string
   ownerKey?: string
   sttEngine?: SttEngineId
   customDictionary?: readonly string[]
+  // names likely to be said here, for a recognizer that takes hints, ahead of the dictionary
+  expectedWords?: readonly string[]
   conformanceTranscript?: string
   // a recorder without its own recognizer hands the audio here
   transcribe?: (audio: VoiceAudio) => Promise<string>
@@ -37,7 +37,6 @@ export type VoiceTranscription = {
   phase: VoicePhase
   // false where this device has no microphone to record from
   available: boolean
-  progress: number
   isRecording: boolean
   isBusy: boolean
   error: string

@@ -1,4 +1,4 @@
-import type { ApiAgentCatalog } from './api'
+import type { ApiAgentCatalog, ApiRunner } from './api'
 import { launchGroups, launchModels, launchProviders, recipeFor } from './catalogProfiles'
 import { effortDisplayLabel } from './effort'
 import { modelDisplayLabel } from './spawnModel'
@@ -58,18 +58,6 @@ export function orderedEffortLevels(levels: readonly string[] | undefined): { va
     .map((level) => ({ value: level, label: compactEffortLabel(level) }))
 }
 
-// ultra-short effort suffix for the quiet 34pt slot row in Chats ("md, Std").
-export function slotEffortTag(effort: string | undefined): string | undefined {
-  const normalized = effort?.trim().toLowerCase()
-  if (!normalized) return undefined
-  if (normalized === 'standard' || normalized === 'medium') return 'Std'
-  if (normalized === 'light' || normalized === 'low') return 'Light'
-  if (normalized === 'hard' || normalized === 'high') return 'Hard'
-  if (normalized === 'xhigh') return 'XHigh'
-  if (normalized === 'max') return 'Max'
-  return effortDisplayLabel(normalized)
-}
-
 export type ProviderDotTone = 'primary' | 'orange' | 'blue' | 'secondary' | 'purple' | 'green'
 
 export function providerDotTone(providerId: string): ProviderDotTone {
@@ -110,6 +98,19 @@ export function providerDotCssColor(providerId: string): string {
 }
 
 // quiet rotation preview shown under a group ("Sol, Neon, Opus").
+// the most tokens a runner can hold before it compacts, where that can be set at all
+export const maxCompactAt = (runner: ApiRunner | undefined) =>
+  runner?.compaction ? runner.compaction.context_window - 1 : runner?.adapter === 'claude' ? 1_000_000 : undefined
+
+const memberId = (raw: string) => raw.replace(/^(?:model|group|agent):/, '')
+
+// a group may start any member, so it takes no more than the smallest one can
+export function groupMaxCompactAt(catalog: ApiAgentCatalog, groupId: string | undefined): number | undefined {
+  const members = catalog.groups?.find((item) => item.id === groupId)?.runners?.map(memberId) ?? []
+  const limits = catalog.runners.runners.flatMap((runner) => members.includes(runner.id) ? maxCompactAt(runner) ?? [] : [])
+  return limits.length ? Math.min(...limits) : undefined
+}
+
 export function groupMembersPreview(catalog: ApiAgentCatalog, groupId: string, maxItems = 4): string | undefined {
   const group = catalog.groups?.find((item) => item.id === groupId)
   if (!group) return undefined
@@ -125,11 +126,11 @@ export function groupMembersPreview(catalog: ApiAgentCatalog, groupId: string, m
     pushLabel(model.label || modelDisplayLabel(model.id))
     if (labels.length >= maxItems) return labels.join(', ')
   }
-  const rawMembers = (group.tiers ?? []).flat()
+  const rawMembers = group.runners ?? []
   if (rawMembers.length) {
     const runnerById = new Map(catalog.runners.runners.map((runner) => [runner.id, runner]))
     for (const raw of rawMembers) {
-      const bare = raw.replace(/^(?:model|group|agent):/, '')
+      const bare = memberId(raw)
       const runner = runnerById.get(bare)
       const model = typeof runner?.defaults.model === 'string' ? runner.defaults.model : undefined
       pushLabel(model ? modelDisplayLabel(model) : runner?.presentation.label || modelDisplayLabel(bare))
@@ -161,6 +162,29 @@ export function encodeWhoFallbacks(entries: readonly WhoFallbackEntry[], catalog
   return entries
     .map((entry) => encodeWhoFallback(entry, catalog))
     .filter((value): value is string => !!value)
+}
+
+// read a configured `who` list back into the entries that encode to it.
+export function decodeWhoFallbacks(who: readonly string[], effortLevel: string | undefined, catalog: ApiAgentCatalog): WhoFallbackEntry[] {
+  return who.map((selector): WhoFallbackEntry => {
+    if (selector.startsWith('group:')) {
+      return { id: newFallbackId(), kind: 'group', groupId: selector.slice(6), effort: effortLevel || 'standard' }
+    }
+    const name = selector.replace(/^model:/, '')
+    const runner = catalog.runners.runners.find((item) => item.id === name)
+    if (runner) {
+      const { model, effort } = runner.defaults
+      return {
+        id: newFallbackId(), kind: 'model', providerId: runner.presentation.provider,
+        modelId: typeof model === 'string' ? model : undefined,
+        effort: typeof effort === 'string' ? effort : undefined,
+      }
+    }
+    const split = name.lastIndexOf(':')
+    const modelId = split < 0 ? name : name.slice(0, split)
+    const provider = launchProviders(catalog).find((item) => launchModels(catalog, item.id).some((model) => model.id === modelId))
+    return { id: newFallbackId(), kind: 'model', providerId: provider?.id ?? modelId, modelId, effort: split < 0 ? undefined : name.slice(split + 1) }
+  })
 }
 
 export type FallbackRowDisplay = {

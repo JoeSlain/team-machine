@@ -147,14 +147,21 @@ fn fetch_remote_turns(
         id,
         std::time::Duration::from_secs(17),
     )?;
-    let view = if request.json && !request.final_output && request.machine.is_none() {
-        None
-    } else {
-        Some(crate::commands::federated::get_session_view_with_client(
+    let read_view = || {
+        crate::commands::federated::get_session_view_with_client(
             &client,
             id,
             request.machine.as_deref(),
-        )?)
+        )
+    };
+    // an alias, a named machine and a final answer need the session itself before its turns.
+    let mut view = if request.final_output
+        || request.machine.is_some()
+        || (!request.json && !crate::session_id::is_canonical(id))
+    {
+        Some(read_view()?)
+    } else {
+        None
     };
     let mut path = crate::commands::federated::session_path(id, "turns");
     let limit = turn_limit(request);
@@ -172,6 +179,13 @@ fn fetch_remote_turns(
     let turns: Vec<Turn> = client.get_json(&path)?;
     // an older owner ignores `last` and answers the whole list, so the total is known.
     let trimmed = limit.is_some_and(|limit| turns.len() == limit);
+    if view.is_none() && !request.json {
+        view = read_view()
+            .inspect_err(|error| {
+                eprintln!("[team-machine] could not read how {id} ended: {error:#}");
+            })
+            .ok();
+    }
     let record_id = view
         .as_ref()
         .and_then(|view| view.get("id"))
@@ -267,6 +281,7 @@ fn external_turns(session: &ExternalCodexSession) -> Vec<Turn> {
                         args_preview: args.to_string(),
                         status: crate::activity::ToolStatus::Done,
                         result: None,
+                        description: None,
                     }
                 } else {
                     Activity::AssistantMessage {
@@ -450,6 +465,7 @@ fn summarize_activity(activity: &Activity) -> String {
             args_preview,
             status,
             result,
+            description,
         } => {
             let status = format!("{status:?}").to_ascii_lowercase();
             let outcome = match result {
@@ -457,8 +473,13 @@ fn summarize_activity(activity: &Activity) -> String {
                 Some(crate::activity::ToolResult::Error { .. }) => " (error)",
                 None => "",
             };
-            format!("• tool_call {status} {tool}: {args_preview}{outcome}")
+            let says = description
+                .as_ref()
+                .map(|description| format!(" ({description})"))
+                .unwrap_or_default();
+            format!("• tool_call {status} {tool}{says}: {args_preview}{outcome}")
         }
+        Activity::Note { text } => format!("• note: {}", truncate(text, 120)),
         Activity::AssistantMessage { text, .. } => {
             format!("• assistant: {}", truncate(text, 120))
         }
@@ -499,6 +520,13 @@ fn summarize_activity(activity: &Activity) -> String {
             let adds = additions.map(|a| format!("+{a}")).unwrap_or_default();
             let dels = deletions.map(|d| format!("-{d}")).unwrap_or_default();
             format!("• file_change {op} {path} {adds} {dels}")
+        }
+        Activity::Plan { steps } => {
+            let done = steps
+                .iter()
+                .filter(|step| step.status == crate::activity::PlanStepStatus::Done)
+                .count();
+            format!("• plan ({done} of {} done)", steps.len())
         }
         Activity::SessionDiff { files, .. } => {
             format!("• session_diff ({} file(s))", files.len())

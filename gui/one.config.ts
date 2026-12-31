@@ -34,14 +34,16 @@ export const oneOptions = {
     version,
     icon,
   },
-  ...(framework && {
-    alias: {
+  alias: {
+    // the phone's shared screens draw SwiftUI's controls; Android draws the same names itself
+    android: { 'one/ios': resolve(import.meta.dir, 'ui/phoneControls/index.tsx') },
+    ...(framework && {
       ios: {
         'one/code': resolve(framework, 'packages/one-v3/src/code/index.native.ts'),
         'one/skin': resolve(framework, 'packages/one-v3/src/skin/index.tsx'),
       },
-    },
-  }),
+    }),
+  },
   bun: {
     plugins: [
       limesync({ dir: 'features/tm/data', tsconfig: 'tsconfig.data.json' }),
@@ -59,8 +61,8 @@ export const oneOptions = {
       {
         name: 'team-machine-strip-fixtures',
         setup(build) {
-          // demo/mock fixtures ship only in dev, demo, fixture, or conformance builds.
-          if (!stripFixtures) return
+          // android includes an offline demo for people who have not paired a machine.
+          if (!stripFixtures || process.env.ONE_PLATFORM === 'android') return
           const stubs = new Map<string, string>([
             [
               resolve(fixtureDataRoot, 'demoFixture.ts'),
@@ -127,6 +129,8 @@ export const oneOptions = {
   native: {
     app: nativeOnlyApp,
     css: true,
+    // the pinned one needs its kotlin files listed; newer ones find them from imports and drop the option
+    ...{ androidModules: { sources: ['native/SignInReturn/SignInReturn.kt'] } },
     ...((process.env.TM_ONE_STANDALONE_IOS === '1' ||
       process.env.TM_ONE_STANDALONE_ANDROID === '1') && { reactNative: false }),
   },

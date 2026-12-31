@@ -1,7 +1,7 @@
 //! `tm session pause` / `tm session pause --off`: hold everything automated for a session, or let it flow again.
 //! Both go through the daemon route the app uses, so the session row updates at once.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 use crate::pause::{PauseOp, PauseResult};
 use crate::session;
@@ -15,17 +15,20 @@ pub struct PauseRequest {
 }
 
 pub fn run(request: PauseRequest) -> Result<i32> {
-    let Ok(id) = session::resolve_id(&request.session) else {
-        return set_agent_without_session(&request);
+    let result = match pause_session(&request) {
+        Err(error) if crate::commands::federated::names_no_session(&error) => {
+            pause_agent_here(&request)?.ok_or(error)?
+        }
+        result => result?,
     };
-    let id = crate::succession::current(&id)?;
-    let client = crate::commands::federated::DaemonClient::load_for_session(&id)?;
-    let result: PauseResult = client.post_json(
-        &crate::commands::federated::session_path(&id, "pause"),
-        &serde_json::json!({ "op": request.op }),
-    )?;
     if request.json {
         println!("{}", serde_json::to_string_pretty(&result)?);
+    } else if result.session.contains(':') {
+        println!(
+            "{} {}: no session holds it, so only its desired state changed",
+            if result.paused { "paused" } else { "resumed" },
+            result.session
+        );
     } else if result.paused {
         println!(
             "paused {}: nothing automated reaches it; {} message(s) held. resume with: tm session pause {} --off",
@@ -45,21 +48,23 @@ pub fn run(request: PauseRequest) -> Result<i32> {
     Ok(0)
 }
 
-/// An agent paused while no session holds it keeps only its desired state, so
-/// `tm profile start` refuses until that state itself flips.
-fn set_agent_without_session(request: &PauseRequest) -> Result<i32> {
-    use crate::agent_desired_state::{self as desired, DesiredRuntimeState};
-    let qualified =
-        crate::agents::resolve_control_target(&std::env::current_dir()?, &request.session)
-            .with_context(|| format!("no session or agent named `{}`", request.session))?;
-    let state = match request.op {
-        PauseOp::Pause => DesiredRuntimeState::Paused,
-        PauseOp::Resume => DesiredRuntimeState::Running,
-        PauseOp::Take => anyhow::bail!("`{}` has no session holding mail", request.session),
+fn pause_session(request: &PauseRequest) -> Result<PauseResult> {
+    let id = crate::succession::current(&session::resolve_id(&request.session)?)?;
+    crate::commands::federated::DaemonClient::load_for_session(&id)?.post_json(
+        &crate::commands::federated::session_path(&id, "pause"),
+        &serde_json::json!({ "op": request.op }),
+    )
+}
+
+/// a machine or project agent keeps its state here. a network agent's host answers through
+/// the daemon, so reaching this point means it did not.
+fn pause_agent_here(request: &PauseRequest) -> Result<Option<PauseResult>> {
+    let cwd = std::env::current_dir()?;
+    let Ok(agent) = crate::agents::resolve_control_target(&cwd, &request.session) else {
+        return Ok(None);
     };
-    desired::set(&qualified, &desired::this_machine_id()?, state)?;
-    println!(
-        "{qualified}: no live session; desired state is now {state:?}, start it with: tm profile start {qualified}"
-    );
-    Ok(0)
+    if crate::agents::remote_owner(&agent, &cwd)?.is_some() {
+        return Ok(None);
+    }
+    crate::pause::apply_unheld(&agent, request.op).map(Some)
 }

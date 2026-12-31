@@ -47,7 +47,7 @@ pub(super) fn sync_notes_with_archive(
         .transpose()?;
     let archive = archive.as_ref().map(|(id, entries)| (*id, entries));
     if let Some((id, entries)) = archive {
-        notes::append_git(lane, id, entries)?;
+        notes::append_git(lane, id, entries, None)?;
     }
     push_notes_converging(lane, remote, &shard, &tracking, archive)
 }
@@ -364,7 +364,9 @@ fn push_notes_converging(
         }
         let stderr = String::from_utf8_lossy(&output.stderr);
         let push_error = format!("notes push rejected: {}", stderr.trim());
-        if stderr.contains("The key you are authenticating with has been marked as read only.") {
+        if stderr.contains("The key you are authenticating with has been marked as read only.")
+            || stderr.contains("terminal prompts disabled")
+        {
             return Err(NotesPushReadOnly(push_error).into());
         }
         let definite_ref_rejection = stderr.contains("(stale info)")

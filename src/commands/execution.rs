@@ -177,6 +177,13 @@ fn peer_window_admission_timeout(
     max_ms: Option<u64>,
     raw_timeout: Option<&str>,
 ) -> Option<String> {
+    // without its own limit a bounded heavy job queues for the default, so its deadline can add the whole `--max`.
+    if window == crate::windows::WindowKind::Heavy && raw_timeout.is_none() && max_ms.is_some() {
+        return Some(format!(
+            "{}s",
+            crate::commands::spawn::DEFAULT_EXEC_TIMEOUT.as_secs()
+        ));
+    }
     let raw = raw_timeout?;
     if window == crate::windows::WindowKind::Quiet
         && let (Some(total), Some(max_ms)) = (timeout, max_ms)
@@ -221,12 +228,6 @@ fn window_contention(
                     "{} heavy request(s) waiting",
                     summary.heavy_waiting
                 ));
-            }
-            if summary
-                .heavy_slots
-                .is_some_and(|slots| summary.heavy_held >= slots)
-            {
-                parts.push(format!("all {} heavy slots held", summary.heavy_held));
             }
         }
         crate::windows::WindowKind::Heavy => {}
@@ -297,7 +298,7 @@ fn run_peer(request: &ExecRequest, machine: String, pool: Option<&str>) -> Resul
 
     let engine = crate::config_engine::runtime_global_engine()?;
     let command = &request.command;
-    let script = match command.as_slice() {
+    let mut script = match command.as_slice() {
         [script] => script.clone(),
         words => crate::commands::spawn::shell_words(words),
     };
@@ -309,7 +310,8 @@ fn run_peer(request: &ExecRequest, machine: String, pool: Option<&str>) -> Resul
             .get(name)
             .is_some_and(|profile| crate::windows::claims_screen_recording(&profile.scopes))
     };
-    let needs_agent_screen_recording = tm_policy::needs_agent_screen_recording(&script);
+    let needs_agent_screen_recording = tm_policy::command_requirements(&script)
+        .contains(&tm_policy::HostRequirement::ScreenRecording);
     let target = if needs_agent_screen_recording
         || explicit_profile.is_some_and(profile_records_screen)
         || engine
@@ -349,7 +351,7 @@ fn run_peer(request: &ExecRequest, machine: String, pool: Option<&str>) -> Resul
         .as_ref()
         .map(|target| engine.machine_policy(&target.machine_id, &target.label));
     let reported_load = target.as_ref().and_then(|target| target.load.as_ref());
-    let reported_windows = reported_load.and_then(|load| load.windows);
+    let reported_windows = reported_load.and_then(|load| load.windows.as_ref());
     let exec_lent = policy
         .as_ref()
         .is_some_and(|policy| policy.quiet_lending.is_some())
@@ -410,22 +412,37 @@ fn run_peer(request: &ExecRequest, machine: String, pool: Option<&str>) -> Resul
             .or(profile.narrow.then_some(WindowKind::Heavy))?;
         Some((kind, kind == WindowKind::Heavy && profile.narrow))
     });
-    let (exec_window, exec_narrow) = if let Some((kind, narrow)) = declared {
-        (Some(kind), narrow)
+    let (exec_window, exec_narrow, exec_cores) = if let Some((kind, narrow)) = declared {
+        (Some(kind), narrow, request.cores)
     } else if let Some(window) = default_window.filter(|_| !explicit_window) {
-        match tm_policy::window_command_placement(&script)? {
+        let narrow_cores = policy
+            .as_ref()
+            .and_then(|policy| policy.exec_narrow_cores)
+            .filter(|_| {
+                window == WindowKind::Heavy
+                    && request.cores.is_none()
+                    && explicit_profile.is_none()
+                    && prepare.is_none()
+                    && !request.params.contains_key("memory_mib")
+            });
+        match tm_policy::window_command_placement(&script)?.target {
             tm_policy::WindowCommandPlacement::Exempt
                 if explicit_profile.is_none() && prepare.is_none() =>
             {
-                (None, false)
+                (None, false, None)
             }
-            tm_policy::WindowCommandPlacement::Narrow => (Some(WindowKind::Heavy), true),
-            _ => (Some(window), false),
+            tm_policy::WindowCommandPlacement::Narrow => {
+                (Some(WindowKind::Heavy), true, request.cores)
+            }
+            _ if let Some(cores) = narrow_cores => {
+                (Some(WindowKind::Heavy), true, Some(cores.get()))
+            }
+            _ => (Some(window), false, request.cores),
         }
     } else if exec_profile.is_some() || prepare.is_some() {
-        (Some(WindowKind::Heavy), false)
+        (Some(WindowKind::Heavy), false, request.cores)
     } else {
-        (None, false)
+        (None, false, request.cores)
     };
     if max_ms.is_some() && exec_window.is_none() {
         bail!(
@@ -460,7 +477,10 @@ fn run_peer(request: &ExecRequest, machine: String, pool: Option<&str>) -> Resul
     if request.cores.is_some() && exec_window.is_none() {
         bail!("--cores needs an admitted window; declare window=heavy or window=narrow");
     }
-    let mut exec_command = vec!["/bin/sh".to_string(), "-c".to_string(), script];
+    let memory_mib = request.params.get("memory_mib");
+    if memory_mib.is_some() && exec_window != Some(WindowKind::Heavy) {
+        bail!("peer execution parameter memory_mib requires a heavy or narrow window");
+    }
     // piped caller input is captured now and rides the spawn as `stdin_b64`; a terminal caller keeps the interactive pty.
     let terminal_caller = std::io::stdin().is_terminal();
     let exec_stdin = if terminal_caller {
@@ -474,26 +494,17 @@ fn run_peer(request: &ExecRequest, machine: String, pool: Option<&str>) -> Resul
         )?
     };
     // the exec session owns a pty, so a prompt read would block until the deadline when stdin is closed: with no terminal and no captured input, start the shell with stdin at eof.
-    if !terminal_caller
-        && exec_stdin.is_none()
-        && let Some(script) = exec_command.get_mut(2)
-    {
+    if !terminal_caller && exec_stdin.is_none() {
         script.insert_str(0, "exec </dev/null; ");
     }
-
-    if let Some(script) = exec_command.get_mut(2) {
-        let mut exports = format!(
+    script.insert_str(
+        0,
+        &format!(
             "export {NAMED_MACHINE_ENV}='{}'; ",
             machine.replace('\'', "'\\''")
-        );
-        if let Some(pool) = pool {
-            exports.push_str(&format!(
-                "export {POOL_ENV}='{}'; ",
-                pool.replace('\'', "'\\''")
-            ));
-        }
-        script.insert_str(0, &exports);
-    }
+        ),
+    );
+    let mut exec_command = vec!["/bin/sh".to_string(), "-c".to_string(), script];
 
     if let Some(window) = exec_window {
         let kind = if exec_narrow {
@@ -509,7 +520,7 @@ fn run_peer(request: &ExecRequest, machine: String, pool: Option<&str>) -> Resul
             "--window".into(),
             kind.into(),
         ];
-        if let Some(cores) = request.cores {
+        if let Some(cores) = exec_cores {
             admitted.extend(["--cores".into(), cores.to_string()]);
         }
         if let Some(prepare) = prepare {
@@ -518,35 +529,35 @@ fn run_peer(request: &ExecRequest, machine: String, pool: Option<&str>) -> Resul
         if window == WindowKind::Heavy && wait {
             admitted.push("--wait".into());
         }
-        let implicit_wait = window == WindowKind::Quiet
-            || (window == WindowKind::Heavy && wait && !request.params.contains_key("wait"));
-        if implicit_wait
-            && let Some(summary) = reported_windows
+        if let Some(summary) = reported_windows
+            && reported_load
+                .and_then(|load| load.sampled_at_ms)
+                .is_some_and(|at| {
+                    crate::events::now_ms().saturating_sub(at) <= crate::placement::MAX_LOAD_AGE_MS
+                })
             && let Some(contention) = window_contention(
                 window,
                 exec_narrow,
                 policy
                     .as_ref()
                     .is_some_and(|policy| policy.quiet_admits_narrow),
-                &summary,
+                summary,
             )
         {
-            eprintln!(
-                "[tm exec] {machine} reports {contention}; this {} window request waits behind it and stays pinned to {machine}{}",
-                if exec_narrow {
-                    "narrow"
-                } else {
-                    window.as_str()
-                },
-                if window == WindowKind::Heavy {
-                    "; stop and rerun with --param wait=false to refuse immediately, or route to another host"
-                } else {
-                    "; stop to route to another host"
-                },
-            );
+            let action = match (window, wait) {
+                (WindowKind::Heavy, false) => "checking admission once",
+                (WindowKind::Heavy, true) => {
+                    "waiting for admission. Use --param wait=false on a future request to check once"
+                }
+                (WindowKind::Quiet, _) => "waiting for quiet admission",
+            };
+            eprintln!("[tm exec] {machine} reports {contention}. Pinned to {machine}, {action}.");
         }
         if let Some(profile) = exec_profile {
             admitted.extend(["--param".into(), format!("profile={profile}")]);
+        }
+        if let Some(memory_mib) = memory_mib {
+            admitted.extend(["--param".into(), format!("memory_mib={memory_mib}")]);
         }
         if (window == WindowKind::Quiet || wait)
             && let Some(admission_timeout) =
@@ -564,6 +575,14 @@ fn run_peer(request: &ExecRequest, machine: String, pool: Option<&str>) -> Resul
             "-c".into(),
             crate::commands::spawn::shell_words(&admitted),
         ];
+    }
+
+    // admission, including its capacity advice, must see the same pool as the job.
+    if let Some(pool) = pool {
+        exec_command[2].insert_str(
+            0,
+            &format!("export {POOL_ENV}='{}'; ", pool.replace('\'', "'\\''")),
+        );
     }
 
     // a command in a builder workspace holds the shared lease so the idle prune cannot delete the checkout under it.
@@ -586,10 +605,22 @@ fn run_peer(request: &ExecRequest, machine: String, pool: Option<&str>) -> Resul
         ]);
     }
 
+    // a bounded heavy command gets its own runtime after admission.
+    let peer_timeout = match (exec_window, timeout, max_ms) {
+        (Some(WindowKind::Heavy), admission, Some(max_ms))
+            if request.local_command_timeout.is_none() =>
+        {
+            Some(
+                admission.unwrap_or(crate::commands::spawn::DEFAULT_EXEC_TIMEOUT)
+                    + std::time::Duration::from_millis(max_ms),
+            )
+        }
+        _ => timeout,
+    };
     // the peer enforces the deadline too, since a caller killed first left a hung command for days: the alarm survives exec and ends the shell's process group; the grace keeps a late acknowledgement's output readable.
     if let Some(script) = exec_command.get_mut(2) {
-        let deadline =
-            timeout.unwrap_or(crate::commands::spawn::DEFAULT_EXEC_TIMEOUT) + PEER_DEADLINE_GRACE;
+        let deadline = peer_timeout.unwrap_or(crate::commands::spawn::DEFAULT_EXEC_TIMEOUT)
+            + PEER_DEADLINE_GRACE;
         *script = crate::commands::spawn::shell_words(&[
             "exec".to_string(),
             "perl".to_string(),
@@ -657,7 +688,7 @@ fn run_peer(request: &ExecRequest, machine: String, pool: Option<&str>) -> Resul
         idle: false,
         tier_via_named_agent: false,
         wait: true,
-        wait_timeout: timeout.map(|limit| limit.saturating_sub(started.elapsed())),
+        wait_timeout: peer_timeout.map(|limit| limit.saturating_sub(started.elapsed())),
         launch_account: None,
         privilege_origin: None,
         launch_token: None,
@@ -819,22 +850,23 @@ fn run_pooled(request: &ExecRequest, pool: &str) -> Result<i32> {
             "peer execution parameter min_os must be a numeric version such as 27.0, not {min_os}"
         );
     }
+    let profile = profile.as_ref();
     let need = crate::commands::window::PlaceNeed {
-        cores: f64::from(request.cores.unwrap_or(0)),
+        cores: f64::from(request.cores.or_else(|| profile?.cores).unwrap_or(0)),
+        priority: profile.and_then(|p| p.priority),
+        memory_mib: profile.and_then(|p| p.memory_mib).unwrap_or(0),
         max_ms,
-        quiet_profile_max_ms: profile
-            .as_ref()
-            .and_then(|profile| profile.max_ms)
-            .map(|ms| ms.get()),
+        quiet_profile_max_ms: profile.and_then(|p| p.max_ms).map(|ms| ms.get()),
         min_os,
         pooled: true,
         needs_agent_screen_recording: profile
-            .as_ref()
             .is_some_and(|profile| crate::windows::claims_screen_recording(&profile.scopes))
-            || tm_policy::needs_agent_screen_recording(&crate::commands::spawn::shell_words(
+            || tm_policy::command_requirements(&crate::commands::spawn::shell_words(
                 &request.command,
-            )),
-        narrow: request.params.get("window").map(String::as_str) == Some("narrow"),
+            ))
+            .contains(&tm_policy::HostRequirement::ScreenRecording),
+        narrow: request.params.get("window").map(String::as_str) == Some("narrow")
+            || profile.is_some_and(|p| p.narrow),
         ..Default::default()
     };
     let selected = crate::commands::window::select_pool_machine(pool, window, need, deadline)?;
@@ -877,13 +909,19 @@ pub fn run(request: ExecRequest) -> Result<i32> {
     // a job kind is a dispatched job even when it pins a machine: the dispatcher decides what the pin means.
     let automatic = request.kind.is_some() || request.machine.is_none() || request.local;
     if !automatic {
-        if request
-            .params
-            .keys()
-            .any(|key| !["wait", "window", "max_ms", "profile", "prepare"].contains(&key.as_str()))
-        {
+        if request.params.keys().any(|key| {
+            ![
+                "wait",
+                "window",
+                "max_ms",
+                "profile",
+                "prepare",
+                "memory_mib",
+            ]
+            .contains(&key.as_str())
+        }) {
             bail!(
-                "only wait, window, max_ms, profile and prepare are accepted for a direct peer job; use --kind for project parameters"
+                "only wait, window, max_ms, profile, prepare and memory_mib are accepted for a direct peer job; use --kind for project parameters"
             );
         }
         let machine = request.machine.clone().expect("peer route has a machine");

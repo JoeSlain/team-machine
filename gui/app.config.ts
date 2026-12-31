@@ -17,7 +17,7 @@ export const iosProdProductName = iosProductName
 export const iosDevProductName = `${iosProductName} Dev`
 export const iosDevBundleId = `${bundleId}.dev`
 export const iosDevDisplayName = `${appName} Dev`
-const version = '1.0.3'
+const version = '1.0.19'
 
 export const conformanceBuild = Boolean(process.env.ONE_PUBLIC_TM_CONFORMANCE_BUILD ?? process.env.TM_CONFORMANCE_BUILD ?? process.env.EXPO_PUBLIC_TM_CONFORMANCE_BUILD)
 const devSimulator = process.env.TM_IOS_DEV_SIMULATOR === '1'
@@ -64,7 +64,8 @@ export default {
   },
   notifications: {},
   speech: {
-    microphone: 'Team Machine uses the microphone for dictation to your sessions.',
+    microphone:
+      'Dictate messages to your sessions. Recording continues if you switch apps or lock your screen. Return to Team Machine to stop.',
     recognition: 'Team Machine uses Apple Speech to transcribe voice input into your sessions.',
   },
   imagePicker: { camera: 'Allow Team Machine to scan a connection QR code from your machine.' },
@@ -72,7 +73,8 @@ export default {
     ? { ...nativeUpdates, runtimeVersion: `${nativeUpdates.runtimeVersion}-v3-direct` }
     : nativeUpdates,
   patches: nativeProjectPatches,
-  android: { applicationId: `${bundleId}.v3` },
+  // targeting api 37 requires a runtime local network grant for direct daemon connections.
+  android: { applicationId: `${bundleId}.v3`, targetSdk: 36 },
   ios: {
     bundleId: directInstall ? iosDirectBundleId : devSimulator ? iosBuildIdentity.devBundleId : iosBuildIdentity.prodBundleId,
     ...(directInstall && {
@@ -80,7 +82,7 @@ export default {
       entitlements: { 'keychain-access-groups': [directKeychainGroup, fleetImportGroup] },
     }),
     buildNumber: '62',
-    tablet: false,
+    tablet: true,
     deploymentTarget: '17.0',
     screensGamma: true,
     engine: nativeEngine,
@@ -112,17 +114,14 @@ export default {
         // a machine's screen opens only after face id unlocks its saved mac login.
         NSFaceIDUsageDescription:
           'Team Machine uses Face ID before showing a machine screen and unlocking its saved login.',
-        // system speech and on-device dictation record from the mic.
-        NSMicrophoneUsageDescription:
-          'Team Machine uses the microphone for dictation to your sessions.',
-        NSSpeechRecognitionUsageDescription:
-          'Team Machine uses Apple Speech to transcribe voice input into your sessions.',
+        // scope this to ios. audio.background also enables an android playback service.
+        UIBackgroundModes: ['audio'],
         NSPhotoLibraryUsageDescription:
           'Team Machine uses photo library access to attach images to your messages.',
         NSPhotoLibraryAddUsageDescription:
           'Team Machine saves images and videos you choose to your photo library.',
         NSLocalNetworkUsageDescription:
-          'Team Machine connects to the daemon running on your Mac over your local network.',
+          'Team Machine uses your local network to connect to your computer.',
       },
   },
 } satisfies NativeAppManifest

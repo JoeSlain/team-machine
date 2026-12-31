@@ -1,6 +1,4 @@
 import { expect, test } from 'bun:test'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import { Zero } from 'limesync/zero'
@@ -17,6 +15,7 @@ import type { FleetLoopRow } from '../../../features/tm/zeroSchema'
 import { createFleetLoopRunner, refreshFleetLoopMutations } from './fleet-loop-runner'
 import { teamMachineZeroSchema } from '../../../features/tm/zeroSchema'
 import { startIsolatedEdge } from './isolated-edge'
+import { sqliteTestDir } from './sqlite-test-dir'
 import { CLOUD_WRITER_ROLE, createCloudMutators, type CloudWriterContext } from './mutators'
 import { createTeamMachineCloudManifest } from './schema'
 import { createSQLiteKVStoreProvider } from './sqlite-kv'
@@ -36,7 +35,9 @@ test('fleet loop lease elects one machine, fails over, and fences the old runner
       get: async (epoch) => (epoch === 1 ? contentKey : undefined),
     },
   })
+  using scratch = sqliteTestDir()
   const edge = await startIsolatedEdge({
+    stateDirectory: scratch.path,
     networkID,
     devices: [
       {
@@ -57,11 +58,6 @@ test('fleet loop lease elects one machine, fails over, and fences the old runner
       },
     ],
   })
-  const stores = await Promise.all(
-    [machineA, machineB].map((machine) =>
-      mkdtemp(join(tmpdir(), `team-machine-fleet-loop-${machine}-`)),
-    ),
-  )
   const transport = installHttpPullTransport({
     origin: edge.origin,
     payloadCodec: codec,
@@ -71,7 +67,7 @@ test('fleet loop lease elects one machine, fails over, and fences the old runner
     networkID,
     codecID: codec.compatibilityID,
   })
-  const writer = (machineID: string, token: string, store: string) =>
+  const writer = (machineID: string, token: string) =>
     new Zero({
       server: edge.origin,
       userID: machineID,
@@ -83,11 +79,11 @@ test('fleet loop lease elects one machine, fails over, and fences the old runner
         sourceID: machineID,
         networkID,
       } satisfies CloudWriterContext,
-      kvStore: createSQLiteKVStoreProvider(store),
+      kvStore: createSQLiteKVStoreProvider(join(scratch.path, machineID)),
       storageKey: `fleet-loop-${networkID}-${machineID}`,
     })
-  const writerA = writer(machineA, tokenA, stores[0])
-  const writerB = writer(machineB, tokenB, stores[1])
+  const writerA = writer(machineA, tokenA)
+  const writerB = writer(machineB, tokenB)
   const leaseA = encodeBase64URL(crypto.getRandomValues(new Uint8Array(32)))
   const leaseB = encodeBase64URL(crypto.getRandomValues(new Uint8Array(32)))
 
@@ -248,8 +244,6 @@ test('fleet loop lease elects one machine, fails over, and fences the old runner
       started: (input) => nextWriter.mutate(mutators.fleet_loop.started(input)).server,
       finish: (input) => nextWriter.mutate(mutators.fleet_loop.finish(input)).server,
     }, transport)
-    let claimed = Promise.withResolvers<void>()
-    let finished = Promise.withResolvers<void>()
     let schedulerNow = Date.now()
     const runner = createFleetLoopRunner({
       now: () => schedulerNow,
@@ -261,24 +255,15 @@ test('fleet loop lease elects one machine, fails over, and fences the old runner
       },
       currentKey: { epoch: 1, key: contentKey },
       daemon: { origin: 'http://127.0.0.1:1', headers: {} },
-      mutate: {
-        ...refreshed,
-        claim: async (input) => {
-          const result = await refreshed.claim(input)
-          claimed.resolve()
-          return result
-        },
-        finish: async (input) => {
-          const result = await refreshed.finish(input)
-          finished.resolve()
-          return result
-        },
-      },
+      mutate: refreshed,
     })
-    const bounded = (promise: Promise<void>) => Promise.race([
-      promise,
-      Bun.sleep(5_000).then(() => { throw new Error('scheduled fleet pass did not advance') }),
-    ])
+    const tick = () => {
+      runner.tick(view.data)
+      return Promise.race([
+        runner.settled(),
+        Bun.sleep(5_000).then(() => { throw new Error('scheduled fleet pass did not advance') }),
+      ])
+    }
     try {
       await edge.adminSQL('UPDATE fleet_loop SET next_run_at_ms = 1 WHERE loop_id = ?', ['production'])
       requireCloudMutationSuccess(await refreshed.claim({
@@ -290,25 +275,23 @@ test('fleet loop lease elects one machine, fails over, and fences the old runner
         lease_owner_machine_id: nextMachine, lease_expires_at_ms: 1, run_number: 3,
       })
       for (const runNumber of [4, 5]) {
-        runner.tick(view.data)
-        await bounded(claimed.promise)
+        expect(view.data[0]?.next_run_at_ms).toBeLessThanOrEqual(schedulerNow)
+        await tick()
         expect(view.data[0]).toMatchObject({ run_number: runNumber, state: 'leased' })
         expect(view.data[0]?.lease_token).not.toBe(nextToken)
-        runner.tick(view.data)
-        await bounded(finished.promise)
+        await tick()
         expect(view.data[0]).toMatchObject({
           run_number: runNumber, state: 'succeeded', lease_token: null,
         })
         expect(view.data[0]?.next_run_at_ms).toBeGreaterThan(Date.now())
+        if (runNumber === 5) break
         // advance the edge's due time instead of waiting a minute in the test.
         await edge.adminSQL('UPDATE fleet_loop SET next_run_at_ms = 1 WHERE loop_id = ?', ['production'])
         await transport.flush()
         schedulerNow += 10_001
-        claimed = Promise.withResolvers<void>()
-        finished = Promise.withResolvers<void>()
       }
     } finally {
-      runner.stop()
+      await runner.stop()
       view.destroy()
     }
 
@@ -316,7 +299,6 @@ test('fleet loop lease elects one machine, fails over, and fences the old runner
     await Promise.all([writerA.close(), writerB.close()])
     transport.uninstall()
     await edge.stop()
-    await Promise.all(stores.map((store) => rm(store, { recursive: true, force: true })))
   }
 }, 15_000)
 

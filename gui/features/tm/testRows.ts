@@ -100,6 +100,7 @@ export function fakeMachine(machine_id: string, overrides: Partial<MachineRow> =
     gpu_busy_percent: null,
     memory_available_bytes: null,
     disk_free_bytes: null,
+    external_disk_total_bytes: null,
     home_disk_free_bytes: null,
     windows: null,
     live_sessions: null,
@@ -135,6 +136,7 @@ export function fakeMachineConfigCatalog(
       agents: [],
     },
     workflow_catalog: { revision: 'test-workflow-catalog-v1', workflows: [] },
+    plugin_catalog: null,
     fleet_configuration: null,
     ...overrides,
   }

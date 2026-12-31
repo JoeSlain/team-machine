@@ -10,6 +10,7 @@ Vendored components retain their own licenses and attributions.
 | Ghostty's AFL harness and Zig translate-c | [AFL harness license](vendor/libghostty-vt/licenses/afl++-LICENSE), [Zig translate-c license](vendor/libghostty-vt/licenses/translate-c-LICENSE) |
 | fx-core | [Apache License 2.0](vendor/fx-core/licenses/LICENSE), [upstream notices](vendor/fx-core/licenses/THIRD_PARTY_NOTICES.md) |
 | multer | [MIT](vendor/multer/LICENSE) |
+| Inter, cut to the letters picture labels use | [SIL Open Font License](vendor/inter/LICENSE) |
 
 The [Ghostty patch notes](vendor/libghostty-vt/patches/README.md) and
 [fx-core patch notes](vendor/fx-core/patches/README.md) describe local changes.

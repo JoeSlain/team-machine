@@ -25,6 +25,7 @@ repository = "https://github.com/onejs/team-machine"
 workspace = true
 
 [dependencies]
+ab_glyph = "0.2"
 anyhow = "1.0.102"
 argon2 = "0.5.3"
 aws-lc-rs = { version = "1.18.2", default-features = false, features = ["non-fips"] }
@@ -43,16 +44,17 @@ futures = "0.3"
 flate2 = { version = "1.1.9", default-features = false, features = ["zlib-rs"] }
 httparse = "1"
 iana-time-zone = "0.1.64"
-image = { version = "0.25.10", default-features = false, features = ["gif", "ico", "png", "webp"] }
+image = { version = "0.25.10", default-features = false, features = ["gif", "ico", "jpeg", "png", "webp"] }
 libc = "0.2.186"
 notify = "8.2.0"
 portable-pty = "0.9.0"
 pulldown-cmark = { version = "0.13.4", default-features = false }
-qrcode = { version = "0.14.1", default-features = false }
+qrcode = { version = "0.14.1", features = ["image"], default-features = false }
 rand = "0.9"
 regex = "1"
 html-escape = "0.2"
 regex-automata = "0.4"
+regex-syntax = "0.8.10"
 rpassword = "7.4.0"
 # keep the search index on the exact bundled SQLite already selected by
 # sync-native, so the daemon carries one SQLite implementation.
@@ -69,8 +71,8 @@ signal-hook = { version = "0.3.18", features = ["extended-siginfo"] }
 # orez's native sync engine (src/sync). pinned to a full commit SHA, never a
 # branch: an unpinned engine is how a green build starts failing with no commit
 # on our side. sync-native and the local search index share rusqlite 0.32 (bundled).
-sync-core = { git = "https://github.com/natew/orez.git", rev = "cb51f973b3cf4548e1b1cfc5e560e25704875202" }
-sync-native = { git = "https://github.com/natew/orez.git", rev = "cb51f973b3cf4548e1b1cfc5e560e25704875202" }
+sync-core = { git = "https://github.com/natew/orez.git", rev = "b1c93d9cbca53937b8f6c6031eb455d0960a0f53" }
+sync-native = { git = "https://github.com/natew/orez.git", rev = "b1c93d9cbca53937b8f6c6031eb455d0960a0f53" }
 tempfile = "3.27.0"
 tokio = { version = "1.54.1", features = ["full"] }
 tower = "0.5"
@@ -110,6 +112,8 @@ debug = 1
 # Keep runtime testing prod-like (`opt-level=3`, Cargo's default release
 # optimizations), but make repeated daemon rebuilds reuse prior codegen work.
 incremental = true
+# skip intra-crate thin-local LTO so clean release builds cut ~45% CPU and ~3.3 GB peak RSS on 7 GB macOS runners.
+lto = "off"
 # Keep dependencies at two units so their existing artifacts remain compact.
 codegen-units = 2
 

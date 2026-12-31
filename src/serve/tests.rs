@@ -1176,6 +1176,7 @@ fn session_record() -> SessionRecord {
         provider_limit_wedge: None,
         awaiting_since_ms: None,
         latest_summary: None,
+        last_error: None,
         activity_status: None,
         last_action: None,
         last_action_ts_ms: None,
@@ -1704,159 +1705,6 @@ async fn daemon_notifications_respect_mutes_and_input_holds() {
         }
 
         let (_env, _home) = crate::test_env::EnvGuard::temp_state_home();
-        let config = crate::paths::config_dir().unwrap();
-        std::fs::create_dir_all(&config).unwrap();
-        std::fs::write(
-            config.join("engine.yaml"),
-            format!(
-                "schema: 1\nsession: {{cold_delivery_idle_ms: {TEST_COLD_DELIVERY_IDLE_MS}}}\n"
-            ),
-        )
-        .unwrap();
-        let machine = Arc::new(crate::machine::Machine::load_or_init().expect("machine"));
-        let state = test_app_state(machine, false);
-
-        let session_id = "ab-cold-target";
-        let now = crate::session::now_ms();
-        let mut record = session_record();
-        record.id = session_id.to_string();
-        record.scope = "cold-target-test".to_string();
-        record.harness = Harness::Other;
-        record.command = vec!["test-chat-harness".into()];
-        record.state = crate::state::State::Idle;
-        record.started_at_ms = now - 3 * TEST_COLD_DELIVERY_IDLE_MS;
-        record.last_state_change_ms = now - 2 * TEST_COLD_DELIVERY_IDLE_MS;
-        record.socket_path = crate::paths::socket_path(session_id).expect("socket path");
-        record.pty_log_path =
-            crate::paths::pty_log_path(&record.scope, session_id).expect("pty log path");
-        record.events_path =
-            crate::paths::events_path(&record.scope, session_id).expect("events path");
-        record.summary_path =
-            crate::paths::summary_path(&record.scope, session_id).expect("summary path");
-        let events_log =
-            crate::events::EventLog::create(record.events_path.clone()).expect("event log");
-        crate::session::write_record(&record).expect("write record");
-        let captured = Arc::new(Mutex::new(Vec::new()));
-        let writer = Arc::new(Mutex::new(
-            Box::new(CapturedWriter(Arc::clone(&captured))) as Box<dyn std::io::Write + Send>
-        ));
-        let state_machine = Arc::new(crate::state::StateMachine::new(
-            Harness::Other,
-            events_log.clone(),
-        ));
-        crate::control::start_without_term(record.clone(), writer, events_log, state_machine)
-            .expect("start control listener");
-
-        let mut agent = test_actor();
-        agent.kind = crate::authorization::ActorKind::AgentSession;
-        agent.id = "ab-cold-sender".to_string();
-        let send = |text: &'static str, wake_cold: bool, actor: crate::authorization::Actor| {
-            SafeSendRequest {
-                id: session_id,
-                text,
-                enter: true,
-                source_session: None,
-                client_message_id: None,
-                bypass_attached_human: false,
-                priority: SendPriority::Regular,
-                wake_cold,
-                hold: None,
-                actor,
-            }
-        };
-
-        let refused = safe_send(&state, send("agent ping", false, agent.clone()))
-            .await
-            .expect("cold refusal is a delivery result");
-        let crate::delivery::SendDelivery::ColdTarget { idle_ms } = refused else {
-            panic!("an agent send to a session idle two hours must be refused, got {refused:?}");
-        };
-        assert!(idle_ms >= 2 * TEST_COLD_DELIVERY_IDLE_MS);
-        assert_eq!(refused.exit_code(), 1);
-        assert!(refused.human_line(session_id).contains("--wake-cold"));
-        assert!(
-            crate::mailbox::read_unread(&record.scope, session_id)
-                .expect("read mail")
-                .is_empty(),
-            "a refused cold send must not queue mail the idle nudge would submit"
-        );
-
-        let mut relay = test_actor();
-        relay.machine_id = Some("mc-relay".to_string());
-        let relayed = safe_send(&state, {
-            let mut req = send("relayed agent ping", false, relay);
-            req.source_session = Some("ab-cold-remote-agent".to_string());
-            req
-        })
-        .await
-        .expect("relayed cold refusal");
-        assert!(
-            matches!(relayed, crate::delivery::SendDelivery::ColdTarget { .. }),
-            "a relayed agent send to a cold session must be refused, got {relayed:?}"
-        );
-
-        let forced = safe_send(&state, send("agent ping", true, agent))
-            .await
-            .expect("forced send");
-        assert_eq!(forced, crate::delivery::SendDelivery::Delivered);
-
-        let mut human = test_actor();
-        human.kind = crate::authorization::ActorKind::HumanDevice;
-        human.id = "phone-gui".to_string();
-        let direct = safe_send(&state, send("person asks", false, human))
-            .await
-            .expect("human send");
-        assert_eq!(direct, crate::delivery::SendDelivery::Delivered);
-
-        let written = String::from_utf8(captured.lock().expect("captured").clone()).expect("utf8");
-        assert!(written.contains("agent ping"), "{written:?}");
-        assert!(!written.contains("relayed agent ping"), "{written:?}");
-        assert!(written.contains("person asks"), "{written:?}");
-        let rows = crate::events::read_all(&record.events_path).expect("cold-wake receipts");
-        let metrics: Vec<_> = rows
-            .iter()
-            .filter_map(|row| match row {
-                crate::events::Event::Action {
-                    detail: Some(detail),
-                    ..
-                } if detail.get("metric").and_then(serde_json::Value::as_str)
-                    == Some("cold_cache_wake") =>
-                {
-                    Some(detail)
-                }
-                _ => None,
-            })
-            .collect();
-        assert_eq!(
-            metrics.len(),
-            1,
-            "refused sends and warm sends cannot add a cold-wake count"
-        );
-        assert!(metrics[0]["idle_ms"].as_u64().unwrap() >= 2 * TEST_COLD_DELIVERY_IDLE_MS);
-        assert_eq!(
-            metrics[0]["day_utc"],
-            chrono::Utc::now().format("%Y-%m-%d").to_string()
-        );
-    }
-
-    {
-        struct CapturedWriter(Arc<Mutex<Vec<u8>>>);
-
-        impl std::io::Write for CapturedWriter {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0
-                    .lock()
-                    .expect("captured writer")
-                    .extend_from_slice(buf);
-                Ok(buf.len())
-            }
-
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        let (_env, _home) = crate::test_env::EnvGuard::temp_state_home();
 
         let machine = Arc::new(crate::machine::Machine::load_or_init().expect("machine"));
         let state = test_app_state(machine, false);
@@ -1870,7 +1718,6 @@ async fn daemon_notifications_respect_mutes_and_input_holds() {
                 client_message_id: Some("local:missing:1".to_string()),
                 bypass_attached_human: false,
                 priority: SendPriority::Regular,
-                wake_cold: false,
                 hold: None,
                 actor: test_actor(),
             },
@@ -1921,6 +1768,7 @@ async fn daemon_notifications_respect_mutes_and_input_holds() {
                 tx: state.global_tx.clone(),
                 refresh_draft: Arc::new(tokio::sync::Notify::new()),
                 event_cursor: Arc::new(std::sync::Mutex::new(EventFileCursor::default())),
+                fold_now: Default::default(),
                 term: Arc::clone(&term),
                 _tasks: Vec::new(),
             }),
@@ -1939,7 +1787,6 @@ async fn daemon_notifications_respect_mutes_and_input_holds() {
                 client_message_id: Some("local:startup-held".to_string()),
                 bypass_attached_human: false,
                 priority: SendPriority::Regular,
-                wake_cold: false,
                 hold: None,
                 actor: test_actor(),
             },
@@ -1977,7 +1824,6 @@ async fn daemon_notifications_respect_mutes_and_input_holds() {
                 client_message_id: Some("local:startup-failed".to_string()),
                 bypass_attached_human: false,
                 priority: SendPriority::Regular,
-                wake_cold: false,
                 hold: None,
                 actor: test_actor(),
             },
@@ -2020,7 +1866,6 @@ async fn daemon_notifications_respect_mutes_and_input_holds() {
                 client_message_id: Some("local:agent-empty".to_string()),
                 bypass_attached_human: false,
                 priority: SendPriority::Regular,
-                wake_cold: false,
                 hold: None,
                 actor: test_actor(),
             },
@@ -2055,7 +1900,6 @@ async fn daemon_notifications_respect_mutes_and_input_holds() {
                 client_message_id: Some("local:agent-after-probe".to_string()),
                 bypass_attached_human: false,
                 priority: SendPriority::Regular,
-                wake_cold: false,
                 hold: None,
                 actor: test_actor(),
             },
@@ -2081,7 +1925,6 @@ async fn daemon_notifications_respect_mutes_and_input_holds() {
                 client_message_id: Some("local:agent-held".to_string()),
                 bypass_attached_human: false,
                 priority: SendPriority::Regular,
-                wake_cold: false,
                 hold: None,
                 actor: test_actor(),
             },
@@ -2132,7 +1975,6 @@ async fn daemon_notifications_respect_mutes_and_input_holds() {
                 client_message_id: Some("local:agent-forged-bypass".to_string()),
                 bypass_attached_human: true,
                 priority: SendPriority::Regular,
-                wake_cold: false,
                 hold: None,
                 actor: agent_without_human_bypass,
             },
@@ -2157,7 +1999,6 @@ async fn daemon_notifications_respect_mutes_and_input_holds() {
                 client_message_id: Some("local:gui-delivered".to_string()),
                 bypass_attached_human: true,
                 priority: SendPriority::Regular,
-                wake_cold: false,
                 hold: None,
                 actor: human_gui_actor.clone(),
             },
@@ -2194,7 +2035,6 @@ async fn daemon_notifications_respect_mutes_and_input_holds() {
                 client_message_id: Some("local:gui-delivered".to_string()),
                 bypass_attached_human: true,
                 priority: SendPriority::Regular,
-                wake_cold: false,
                 hold: None,
                 actor: human_gui_actor,
             },
@@ -2226,7 +2066,6 @@ async fn daemon_notifications_respect_mutes_and_input_holds() {
                 client_message_id: Some("local:provider-limit-held".to_string()),
                 bypass_attached_human: false,
                 priority: SendPriority::Regular,
-                wake_cold: false,
                 hold: None,
                 actor: worker_actor(crate::session::now_ms()),
             },
@@ -2278,7 +2117,6 @@ async fn daemon_notifications_respect_mutes_and_input_holds() {
                 client_message_id: Some("local:provider-limit-direct".to_string()),
                 bypass_attached_human: true,
                 priority: SendPriority::Regular,
-                wake_cold: false,
                 hold: None,
                 actor: test_actor(),
             },
@@ -2811,7 +2649,7 @@ fn test_app_state(machine: Arc<crate::machine::Machine>, coordinator: bool) -> A
         peers: Arc::new(RwLock::new(HashMap::new())),
         retained_peer_shares: Arc::new(RwLock::new(HashMap::new())),
         share_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        share_snapshot_pending: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+        share_snapshot_pending: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         share_uplink_machine: Arc::new(std::sync::Mutex::new(None)),
         peer_update_sources: Arc::new(std::sync::Mutex::new(HashMap::new())),
         peer_record_locks: Arc::new(std::sync::Mutex::new(HashMap::new())),
@@ -2850,6 +2688,7 @@ fn test_app_state(machine: Arc<crate::machine::Machine>, coordinator: bool) -> A
         reference_projection_next_reconcile: Arc::new(tokio::sync::Mutex::new(Instant::now())),
         session_reconcile_fingerprint: Arc::new(tokio::sync::Mutex::new(None)),
         local_record_identity_cache: Arc::new(std::sync::Mutex::new(HashMap::new())),
+        local_project_ids: Arc::new(std::sync::Mutex::new(Vec::new())),
         live_sessions_seeded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         exited_history_reconciled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         peer_inventories: Arc::new(RwLock::new(HashMap::new())),
@@ -2865,7 +2704,6 @@ fn test_app_state(machine: Arc<crate::machine::Machine>, coordinator: bool) -> A
         local_window_samples: Arc::default(),
         fleet_samples: Arc::default(),
         load_governor: Arc::new(crate::governor::LoadGovernor::new()),
-        #[cfg(debug_assertions)]
         isolated: true,
     }
 }
@@ -3146,6 +2984,8 @@ async fn fleet_policy_updates_preserve_history_and_authorization() {
 #[tokio::test(flavor = "current_thread")]
 async fn messenger_service_credential_cannot_post_or_choose_human_authority() {
     use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
     use tower::ServiceExt as _;
     let home = IsolatedHome::new();
     let machine = Arc::new(crate::machine::Machine::load_or_init().expect("machine"));
@@ -3175,6 +3015,14 @@ async fn messenger_service_credential_cannot_post_or_choose_human_authority() {
         ),
     );
     let service_token = crate::commands::messenger_ingress::register_service_token();
+    let schedule_grant = crate::scheduled_commands::messenger_execution_grant(
+        "beta-metrics",
+        &state.machine_id,
+        tm_policy::hooks::ScheduleMessenger {
+            account: "partner".into(),
+            channels: vec!["CDECLARED".into()],
+        },
+    );
     let app = axum::Router::new()
         .route(
             "/api/messenger/accounts/{id}/post",
@@ -3239,6 +3087,42 @@ async fn messenger_service_credential_cannot_post_or_choose_human_authority() {
             .unwrap()
             .contains("messenger source attribution is reserved for ingress")
     );
+    let post = |channel: &str, token: &str| {
+        axum::http::Request::builder()
+            .method(Method::POST)
+            .uri("/api/messenger/accounts/partner/post")
+            .extension(ConnectInfo(
+                "127.0.0.1:12345".parse::<SocketAddr>().unwrap(),
+            ))
+            .header(header::HOST, "127.0.0.1")
+            .header(header::AUTHORIZATION, "Bearer owner-transport-test")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(crate::scheduled_commands::MESSENGER_GRANT_HEADER, token)
+            .body(Body::from(
+                serde_json::json!({ "channel": channel, "text": "test" }).to_string(),
+            ))
+            .unwrap()
+    };
+    let refused = app
+        .clone()
+        .oneshot(post("CUNDECLARED", schedule_grant.token()))
+        .await
+        .unwrap();
+    assert_eq!(refused.status(), StatusCode::FORBIDDEN);
+    let refused = axum::body::to_bytes(refused.into_body(), 4096)
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&refused).contains("does not cover this post"));
+
+    let expired = post("CDECLARED", schedule_grant.token());
+    drop(schedule_grant);
+    let expired = app.clone().oneshot(expired).await.unwrap();
+    assert_eq!(expired.status(), StatusCode::FORBIDDEN);
+    let expired = axum::body::to_bytes(expired.into_body(), 4096)
+        .await
+        .unwrap();
+    assert!(String::from_utf8_lossy(&expired).contains("no active schedule messenger grant"));
+
     let response = app
         .oneshot(
             axum::http::Request::builder()
@@ -3260,6 +3144,54 @@ async fn messenger_service_credential_cannot_post_or_choose_human_authority() {
             .unwrap()
             .contains("service principal cannot post")
     );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn phone_pairing_requires_the_local_app_on_a_fresh_install() {
+    use axum::body::Body;
+    use axum::extract::ConnectInfo;
+    use std::net::SocketAddr;
+    use tower::ServiceExt as _;
+
+    let _home = IsolatedHome::new();
+    crate::commands::setup::install_principals().unwrap();
+    let machine = Arc::new(crate::machine::Machine::load_or_init().unwrap());
+    let mut state = test_app_state(machine, true);
+    state.token = Some(Arc::from("test-only"));
+    let app = super::routed_app(&state)
+        .router
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            auth_middleware,
+        ))
+        .with_state(state);
+    super::write_serve_info(
+        &crate::paths::serve_info_path().unwrap(),
+        "127.0.0.1:7777".parse().unwrap(),
+        Some("test-only"),
+        false,
+    )
+    .unwrap();
+    for (peer, tunnel, expected) in [
+        ("192.0.2.1:1234", false, StatusCode::FORBIDDEN),
+        ("127.0.0.1:1234", true, StatusCode::FORBIDDEN),
+        ("127.0.0.1:1234", false, StatusCode::ACCEPTED),
+    ] {
+        let mut req = axum::http::Request::post("/api/connect-profile")
+            .header("authorization", "Bearer test-only")
+            .header("host", "localhost:7777")
+            .header("content-type", "application/json")
+            .extension(ConnectInfo(peer.parse::<SocketAddr>().unwrap()));
+        if tunnel {
+            req = req.header("x-team-machine-tunnel", "true");
+        }
+        let res = app
+            .clone()
+            .oneshot(req.body(Body::from(r#"{"start":false}"#)).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), expected, "{peer} tunneled={tunnel}");
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -3602,13 +3534,13 @@ async fn peer_rows_survive_disconnects_and_require_current_peer_keys() {
         ));
 
         assert!(
-            register_peer_connection(&state, Arc::clone(&first))
+            register_peer_connection(&state, Arc::clone(&first), HashMap::new())
                 .await
                 .is_none()
         );
         assert!(peer_connection_is_current(&state, &first).await);
         assert!(
-            register_peer_connection(&state, Arc::clone(&second))
+            register_peer_connection(&state, Arc::clone(&second), HashMap::new())
                 .await
                 .is_some()
         );
@@ -3685,7 +3617,7 @@ async fn peer_rows_survive_disconnects_and_require_current_peer_keys() {
             .await
             .insert(parent.id.clone(), parent);
         peer.sessions.write().await.insert(child.id.clone(), child);
-        register_peer_connection(&state, std::sync::Arc::clone(&peer)).await;
+        register_peer_connection(&state, std::sync::Arc::clone(&peer), HashMap::new()).await;
 
         let live_ids = |mirrored: &[SessionRecord]| {
             mirrored
@@ -3853,13 +3785,12 @@ fn coordinator_state() -> AppState {
 
 #[tokio::test(flavor = "current_thread")]
 async fn lineage_response_keeps_fleet_rows_and_requires_observe() {
-    let home = IsolatedHome::new();
+    let _home = IsolatedHome::new();
     let state = coordinator_state();
     let mut local = mirror_record("p101", None);
-    local.pid = std::process::id();
-    local.started_at_ms = crate::session::now_ms();
-    local.socket_path = home.path().join("local.sock");
-    let _socket = std::os::unix::net::UnixListener::bind(&local.socket_path).unwrap();
+    local.pid = 0;
+    local.socket_path = crate::paths::socket_path(&local.id).unwrap();
+    let server = crate::test_env::live_socket(&local.socket_path);
     crate::session::write_record(&local).unwrap();
     let peer = spawn_test_peer();
     let mut child = mirror_record("r102", None);
@@ -3896,6 +3827,8 @@ async fn lineage_response_keeps_fleet_rows_and_requires_observe() {
     .await
     .unwrap()
     .0;
+    crate::test_env::close_socket(&local.socket_path);
+    server.join().unwrap();
     let full: serde_json::Value = serde_json::from_slice(&full).unwrap();
     let narrow: serde_json::Value = serde_json::from_slice(&narrow).unwrap();
     let fields = |rows: &serde_json::Value| {
@@ -3922,7 +3855,7 @@ async fn lineage_response_keeps_fleet_rows_and_requires_observe() {
             .as_array()
             .unwrap()
             .iter()
-            .all(|row| row.as_object().unwrap().len() == 4)
+            .all(|row| row.as_object().unwrap().len() == 4 && row["live"] == true)
     );
     let mut unauthorized = test_actor();
     unauthorized.grants.clear();
@@ -4510,6 +4443,80 @@ fn cloud_proof_test_machines() -> (crate::machine::Machine, crate::machine::Mach
     (target, source)
 }
 
+#[test]
+fn messenger_fleet_post_binds_live_origin_to_account_channel_and_body() {
+    use crate::cloud_launch_authority::{CloudLaunchAuthority, LaunchOperation};
+    use crate::commands::messenger_ingress::{MessengerPostRequest, prepare_post};
+    let (_guard, home) = crate::test_env::EnvGuard::temp_state_home();
+    let (target, source) = cloud_proof_test_machines();
+    let mut caller = test_actor();
+    caller.kind = crate::authorization::ActorKind::AgentSession;
+    caller.id = "s101".into();
+    caller.machine_id = Some(source.id().into());
+    let account = "fixture";
+    crate::paths::atomic_write_json_private(&home.path().join("messenger.json"), &serde_json::json!({
+        "version":1, "accounts":[{"platform":"slack","id":account,"teamId":"TTEST",
+        "botToken":"xoxb-test","appToken":"xapp-test","session":"global:inbox","allowChannelPosts":false,
+        "channelAgents":{"CTEST":[{"session":"s101","postFrom":source.id(),"allowChannelPosts":true}]}}]
+    })).unwrap();
+    let mut body: MessengerPostRequest = serde_json::from_value(serde_json::json!({
+        "channel":"CTEST","thread":"100.101","text":"fixture"
+    }))
+    .unwrap();
+    let now = crate::session::now_ms();
+    let op = LaunchOperation::MessengerPost;
+    let digest = super::post_digest(&body).unwrap();
+    let proof = CloudLaunchAuthority::mint_body(
+        &source,
+        target.id(),
+        account,
+        op,
+        &caller,
+        digest.clone(),
+        now,
+    )
+    .unwrap();
+    let proof = CloudLaunchAuthority::decode(&proof).unwrap();
+    let actor = proof
+        .verify_body(&target, source.id(), account, op, &digest, now)
+        .unwrap();
+    assert_eq!(
+        prepare_post(account, target.id(), &actor, &body)
+            .unwrap()
+            .session_id(),
+        Some(caller.id.as_str())
+    );
+    assert!(
+        proof
+            .verify_body(&target, source.id(), "other", op, &digest, now)
+            .is_err()
+    );
+    assert!(
+        proof
+            .verify_body(&target, source.id(), account, op, &digest, now + 30_001)
+            .is_err()
+    );
+    caller.machine_id = Some(target.id().into());
+    assert!(prepare_post(account, target.id(), &caller, &body).is_err());
+    caller.machine_id = actor.machine_id.clone();
+    caller.id = "s102".into();
+    assert!(prepare_post(account, target.id(), &caller, &body).is_err());
+    body.channel = Some("COTHER".into());
+    assert!(
+        proof
+            .verify_body(
+                &target,
+                source.id(),
+                account,
+                op,
+                &super::post_digest(&body).unwrap(),
+                now
+            )
+            .is_err()
+    );
+    assert!(prepare_post(account, target.id(), &actor, &body).is_err());
+}
+
 #[tokio::test]
 async fn cloud_request_proofs_preserve_the_real_actor_and_route() {
     {
@@ -4619,7 +4626,9 @@ async fn cloud_request_proofs_preserve_the_real_actor_and_route() {
                        fingerprint: &str,
                        writer: &str| {
             let (method, path, body) = match operation {
-                LaunchOperation::Spawn | LaunchOperation::Respawn => {
+                LaunchOperation::Spawn
+                | LaunchOperation::Respawn
+                | LaunchOperation::MessengerPost => {
                     unreachable!("launch carries a signed body")
                 }
                 LaunchOperation::Lookup => (
@@ -5708,7 +5717,7 @@ async fn terminal_and_remote_command_reads_bind_the_owner_and_preserve_output() 
             outbound,
             control,
         ));
-        register_peer_connection(&state, Arc::clone(&peer)).await;
+        register_peer_connection(&state, Arc::clone(&peer), HashMap::new()).await;
 
         let actor = test_actor();
         let app = axum::Router::new()
@@ -5988,7 +5997,6 @@ async fn standing_send_waits_for_live_successor_and_keeps_explicit_history_offli
         client_message_id: Some(format!("standing-send:{id}")),
         bypass_attached_human: false,
         priority: SendPriority::Regular,
-        wake_cold: false,
         hold: None,
         actor: test_actor(),
     };
@@ -6123,6 +6131,68 @@ async fn serve_fleet_fixture(
         .await;
     let sidecar = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     (writer, sidecar)
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn pausing_an_agent_without_a_session_is_recorded_only_by_its_host() {
+    use crate::agent_desired_state::{self as desired, DesiredRuntimeState};
+    use crate::pause::PauseOp;
+
+    let (_env, home) = crate::test_env::EnvGuard::temp_state_home();
+    let state = coordinator_state();
+    let here = state.machine_id.to_string();
+    let agent = "global:disposable";
+    let instance = "pause-sidecar";
+    let sidecar = axum::Router::new().route(
+        "/v1/command.enqueue",
+        axum::routing::post(
+            move |axum::Json(request): axum::Json<serde_json::Value>| async move {
+                assert_eq!(request["kind"], "pause");
+                assert_eq!(request["machine_id"], "mc-host");
+                assert_eq!(request["session_id"], agent);
+                assert_eq!(request["payload"], json!({"op": "pause"}));
+                axum::Json(json!({
+                    "version": 1, "instance_id": instance,
+                    "command_id": request["command_id"], "state": "acked-applied",
+                    "result": {"session": agent, "paused": true, "delivered": 0, "backlog": 0},
+                }))
+            },
+        ),
+    );
+    let (_writer, task) = serve_fleet_fixture(&state, &home, instance, sidecar).await;
+    let pause = |host: &str, op| {
+        let (state, host) = (state.clone(), host.to_string());
+        async move {
+            super::pause_unheld_agent(&state, &test_actor(), agent.into(), host, op)
+                .await
+                .map_err(|error| error.client_message())
+        }
+    };
+
+    assert!(pause("mc-host", PauseOp::Pause).await.unwrap().paused);
+    assert_eq!(
+        desired::get(agent, &here).unwrap(),
+        DesiredRuntimeState::Running,
+        "another machine's agent leaves no state here"
+    );
+
+    assert!(pause(&here, PauseOp::Pause).await.unwrap().paused);
+    assert_eq!(
+        desired::get(agent, &here).unwrap(),
+        DesiredRuntimeState::Paused
+    );
+    assert!(!pause(&here, PauseOp::Resume).await.unwrap().paused);
+
+    desired::set(agent, &here, DesiredRuntimeState::Stopped).unwrap();
+    for op in [PauseOp::Pause, PauseOp::Resume] {
+        let refused = pause(&here, op).await.unwrap_err();
+        assert!(refused.contains("is stopped"), "{refused}");
+    }
+    assert_eq!(
+        desired::get(agent, &here).unwrap(),
+        DesiredRuntimeState::Stopped
+    );
+    task.abort();
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -6306,7 +6376,7 @@ async fn reconcile_lost_spawn_token_uses_cloud_owner_without_a_peer() {
     let result = super::reconcile_lost_spawn_token_until(
         &state,
         &caller,
-        "mc-cloud-source",
+        target.id(),
         "lt-cloud-recovery",
         false,
         launch_lookup_deadline(),
@@ -6320,7 +6390,7 @@ async fn reconcile_lost_spawn_token_uses_cloud_owner_without_a_peer() {
         let requests = requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
         for request in requests.iter() {
-            assert_eq!(request["target"]["machine_id"], "mc-cloud-source");
+            assert_eq!(request["target"]["machine_id"], target.id());
             assert_eq!(request["kind"], "launch_settle");
             assert_eq!(request["args"]["launch_token"], "lt-cloud-recovery");
             use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -6379,7 +6449,7 @@ async fn reconcile_lost_spawn_token_uses_cloud_owner_without_a_peer() {
         let result = super::reconcile_lost_spawn_token_until(
             &state,
             &caller,
-            "mc-cloud-source",
+            target.id(),
             "lt-cloud-recovery",
             terminal,
             launch_lookup_deadline(),
@@ -6400,6 +6470,23 @@ async fn reconcile_lost_spawn_token_uses_cloud_owner_without_a_peer() {
             }
         }
     }
+    // its own launch is answered from local records; the fixture has no cloud reply left to give.
+    requests.lock().unwrap().clear();
+    let own = super::reconcile_lost_spawn_token_until(
+        &state,
+        &caller,
+        source.id(),
+        "lt-5b2c95c27e83de2f06d00428c0925fd6",
+        false,
+        launch_lookup_deadline(),
+    )
+    .await
+    .expect_err("no local launch carries this token");
+    assert!(
+        matches!(own, super::PeerRequestError::Rejected(_)),
+        "{own:?}"
+    );
+    assert!(requests.lock().unwrap().is_empty());
     sidecar.abort();
 }
 
@@ -6507,6 +6594,7 @@ async fn stop_unknown_target_never_reports_a_confirmed_stop() {
         &bulk_tx,
         &cmd_tx,
         &limits,
+        crate::federation::FEDERATION_PROTOCOL_CURRENT,
         FedServerMsg::AuthorizedLifecycle {
             actor: agent,
             session_id: known.id,
@@ -6551,7 +6639,7 @@ async fn move_rejects_a_cycle_that_crosses_machine_mirrors() {
         .write()
         .await
         .insert(parent.id.clone(), parent.clone());
-    register_peer_connection(&state, first).await;
+    register_peer_connection(&state, first, HashMap::new()).await;
 
     let (second_tx, _second_rx) = tokio::sync::mpsc::channel(1);
     let second = Arc::new(crate::federation::PeerFanout::new(
@@ -6572,12 +6660,211 @@ async fn move_rejects_a_cycle_that_crosses_machine_mirrors() {
         .write()
         .await
         .insert(intermediate.id.clone(), intermediate);
-    register_peer_connection(&state, second).await;
+    register_peer_connection(&state, second, HashMap::new()).await;
 
     let error = super::validate_reparent(&state, &test_actor(), "p100", &parent)
         .await
         .expect_err("the peer-spanning ancestry reaches the child");
     assert!(error.message.contains("would create a cycle"));
+}
+
+/// callers give up on a session list while a slow link holds the queue: each one that left must not
+/// cost another full read, and nobody may be answered from a read that began before they asked.
+#[tokio::test]
+async fn a_slow_link_reads_a_session_list_once_for_everyone_waiting() {
+    use axum::extract::{Extension, Path, Query, State};
+    use futures::{StreamExt as _, poll};
+    let _home = IsolatedHome::new();
+    let state = coordinator_state();
+    let (bulk, mut requests) = tokio::sync::mpsc::channel(8);
+    let mut peer = spawn_test_peer();
+    Arc::get_mut(&mut peer).unwrap().outbound = bulk;
+    peer.set_protocol_version(crate::federation::FEDERATION_PROTOCOL_CURRENT);
+    let id = &peer.machine_id;
+    state.peers.write().await.insert(id.clone(), peer.clone());
+
+    let now = crate::session::now_ms();
+    let cutoff = now / 60_000 * 60_000 - 1_800_000;
+    let ask = |age: u64, scoped, internal| {
+        let mut actor = test_actor();
+        actor.issued_at_ms = now - age;
+        actor.expires_at_ms = actor.issued_at_ms + 300_000;
+        if scoped {
+            actor
+                .grants
+                .retain(|g| g.action == crate::authorization::Action::FleetObserve.as_str());
+        }
+        let path = crate::commands::list::census_path(id, Some(cutoff - age), internal).unwrap();
+        let uri = path.parse().unwrap();
+        Box::pin(super::machine_complete_sessions_handler(
+            State(state.clone()),
+            Extension(actor),
+            Path(id.clone()),
+            Query::try_from_uri(&uri).unwrap(),
+            Query::try_from_uri(&uri).unwrap(),
+        ))
+    };
+    let mut readers = [4, 3, 2, 1].map(|age| ask(age, false, false));
+    for read in &mut readers {
+        assert!(poll!(read).is_pending());
+    }
+    let [first, left, mut second, third] = readers;
+    drop(left);
+    assert_eq!(requests.len(), 1);
+    for mut separate in [ask(1, true, false), ask(1, false, true)] {
+        assert!(poll!(&mut separate).is_pending());
+    }
+    assert_eq!(requests.len(), 3);
+    drop(first);
+    assert!(poll!(&mut second).is_pending());
+
+    requests.close();
+    let (_, control) = tokio::sync::mpsc::channel(1);
+    let (ws_tx, ws_rx) = futures::channel::mpsc::unbounded();
+    super::federation_peer_writer_loop(
+        control,
+        requests,
+        ws_tx,
+        crate::federation::FEDERATION_PROTOCOL_LEGACY,
+        peer.clone(),
+    )
+    .await;
+    let sent: Vec<_> = ws_rx.collect().await;
+    assert_eq!(sent.len(), 1);
+    let frame: serde_json::Value = serde_json::from_str(sent[0].to_text().unwrap()).unwrap();
+    assert_eq!(frame["actor"]["issued_at_ms"], now - 3);
+    assert_eq!(frame["params"]["roster_only"], true);
+    let request_id = frame["request_id"].as_str().unwrap().to_owned();
+    let reply = peer.pending.lock().await.remove(&request_id).unwrap();
+    reply
+        .send(FedServerMsg::DataAck {
+            request_id,
+            ok: true,
+            error: None,
+            error_code: None,
+            payload: Some(json!({"sessions": []})),
+        })
+        .unwrap();
+    second.await.unwrap();
+    third.await.unwrap();
+}
+
+#[tokio::test]
+async fn a_replacement_link_routes_only_after_its_handshake() {
+    use futures::StreamExt as _;
+    const PAIRED_AT_MS: u64 = 7;
+    let _home = IsolatedHome::new();
+    let machine = Arc::new(crate::machine::Machine::load_or_init().expect("machine"));
+    crate::federation::PeerRecord {
+        machine_id: "mc-peer".to_string(),
+        label: "peer".to_string(),
+        session_prefix: "p".to_string(),
+        pubkey: machine.keypair.public.clone(),
+        token_hash: String::new(),
+        token_issued_at_ms: 0,
+        previous_token_hash: None,
+        paired_at_ms: PAIRED_AT_MS,
+        encryption_enrollment: None,
+    }
+    .persist()
+    .expect("persist peer");
+    let state = test_app_state(machine, true);
+    let link = || {
+        let (bulk_tx, bulk_rx) = tokio::sync::mpsc::channel(4);
+        let (control_tx, control_rx) = tokio::sync::mpsc::channel(4);
+        let peer = Arc::new(crate::federation::PeerFanout::with_lanes(
+            "mc-peer".to_string(),
+            "p".to_string(),
+            "peer".to_string(),
+            None,
+            crate::federation::PeerHealth::default(),
+            crate::federation::FedEventSeqMode::RawEventLine,
+            bulk_tx,
+            control_tx,
+        ));
+        (peer, (control_rx, bulk_rx))
+    };
+    let open = |peer, lanes, paired_at_ms| {
+        // a full channel stands in for a socket whose peer stopped reading
+        let (ws_tx, ws_rx) = futures::channel::mpsc::channel(0);
+        let state = state.clone();
+        let opening = tokio::spawn(async move {
+            super::open_peer_link(
+                &state,
+                &peer,
+                paired_at_ms,
+                ws_tx,
+                lanes,
+                crate::federation::FEDERATION_PROTOCOL_LEGACY,
+                FedServerMsg::Kick {
+                    reason: "hello".into(),
+                },
+                HashMap::new(),
+            )
+            .await
+            .map(drop)
+        });
+        (opening, ws_rx)
+    };
+
+    let (old, _old_lanes) = link();
+    register_peer_connection(&state, Arc::clone(&old), HashMap::new()).await;
+    let lookup = |peer: Arc<crate::federation::PeerFanout>| {
+        tokio::spawn(async move {
+            super::peer_request(&peer, Duration::from_secs(5), |request_id| {
+                FedServerMsg::SpawnLookup {
+                    request_id,
+                    launch_token: "lt-test".into(),
+                    read_only: true,
+                }
+            })
+            .await
+        })
+    };
+    let stuck = lookup(Arc::clone(&old));
+    let (late, late_lanes) = link();
+    let (new, new_lanes) = link();
+
+    let (opening, mut socket) = open(Arc::clone(&new), new_lanes, PAIRED_AT_MS);
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!opening.is_finished());
+    let routed = super::online_peer(&state, "mc-peer").await.expect("a link");
+    assert!(Arc::ptr_eq(&routed, &old), "a half-open link is not routed");
+    assert!(!stuck.is_finished());
+
+    socket.next().await.expect("the hello ack");
+    opening.await.unwrap().expect("the link opens");
+    let routed = super::online_peer(&state, "mc-peer").await.expect("a link");
+    assert!(Arc::ptr_eq(&routed, &new));
+    assert!(
+        matches!(
+            stuck.await.unwrap(),
+            Err(super::PeerRequestError::Unreachable(_))
+        ),
+        "a lookup on the replaced link ends unknown, never absent"
+    );
+    let _answering = lookup(routed);
+    let Some(super::Message::Text(frame)) = socket.next().await else {
+        panic!("the lookup reaches the socket");
+    };
+    assert!(frame.contains("lt-test"));
+
+    let (repaired, repaired_lanes) = link();
+    for (peer, lanes, paired_at_ms) in [
+        (late, late_lanes, PAIRED_AT_MS),
+        (repaired, repaired_lanes, PAIRED_AT_MS - 1),
+    ] {
+        let (opening, mut socket) = open(peer, lanes, paired_at_ms);
+        socket.next().await.expect("the hello ack");
+        opening
+            .await
+            .unwrap()
+            .expect_err("an outdated link stays out");
+        let routed = super::online_peer(&state, "mc-peer").await.expect("a link");
+        assert!(Arc::ptr_eq(&routed, &new));
+    }
 }
 
 #[tokio::test]
@@ -6653,14 +6940,15 @@ async fn federation_writer_prioritizes_control_and_keeps_current_peer_state() {
         let _home = IsolatedHome::new();
         let machine = Arc::new(crate::machine::Machine::load_or_init().expect("machine"));
         let state = test_app_state(Arc::clone(&machine), true);
-        let (outbound, _outbound_rx) = tokio::sync::mpsc::channel(16);
-        let peer = Arc::new(crate::federation::PeerFanout::new(
+        let (outbound, mut outbound_rx) = tokio::sync::mpsc::channel(16);
+        let peer = Arc::new(crate::federation::PeerFanout::with_lanes(
             "mc-peer".to_string(),
             "p".to_string(),
             "peer".to_string(),
             Some("0.1.0".to_string()),
             crate::federation::PeerHealth::default(),
             crate::federation::FedEventSeqMode::RawEventLine,
+            outbound.clone(),
             outbound,
         ));
         state
@@ -6668,6 +6956,109 @@ async fn federation_writer_prioritizes_control_and_keeps_current_peer_state() {
             .write()
             .await
             .insert("mc-peer".to_string(), Arc::clone(&peer));
+
+        let actor = test_actor();
+        let lookup = super::reconcile_lost_spawn_token_until(
+            &state,
+            &actor,
+            "mc-peer",
+            "lt-lost",
+            false,
+            launch_lookup_deadline(),
+        );
+        tokio::pin!(lookup);
+        assert!(futures::poll!(&mut lookup).is_pending());
+        let FedServerMsg::SpawnLookup { request_id, .. } = outbound_rx.try_recv().unwrap() else {
+            panic!("expected launch lookup");
+        };
+        // another peer must be able to reconnect while this owner is still answering.
+        drop(state.peers.try_write().expect("reconnect during lookup"));
+        peer.pending
+            .lock()
+            .await
+            .remove(&request_id)
+            .unwrap()
+            .send(FedServerMsg::CommandAck {
+                request_id,
+                ok: false,
+                error: Some("refused".into()),
+                error_status: Some(403),
+                session_id: None,
+                payload: None,
+            })
+            .unwrap();
+        assert!(matches!(
+            lookup.await,
+            Err(super::PeerRequestError::Unreachable(_))
+        ));
+
+        peer.set_protocol_version(crate::federation::FEDERATION_PROTOCOL_SHARE_SNAPSHOT);
+        let mut projection = vec![
+            (retained_test_item("share-file-p1-a-b-1"), None),
+            (
+                retained_test_item("share-file-p2-a-b-2"),
+                Some("mc-other".into()),
+            ),
+            (retained_test_item("share-file-p3-a-b-3"), None),
+        ];
+        use crate::federation::{FEDERATION_PROTOCOL_CURRENT, FEDERATION_PROTOCOL_INSTALL_RELEASE};
+        for msg in [
+            FedServerMsg::ShareSnapshot {
+                machine_id: machine.id().into(),
+                shares: projection.iter().map(|(item, _)| item.clone()).collect(),
+            },
+            FedServerMsg::HelloAck {
+                network_id: "net-test".into(),
+                protocol_version: FEDERATION_PROTOCOL_CURRENT,
+                protocol_min_supported: crate::federation::FEDERATION_PROTOCOL_MIN_SUPPORTED,
+                resume_from: HashMap::from([("p101".into(), 123)]),
+                coordinator_lan: vec![],
+            },
+        ] {
+            let super::Message::Text(legacy) =
+                super::server_frame(FEDERATION_PROTOCOL_INSTALL_RELEASE, &msg).unwrap()
+            else {
+                panic!("older peers require text");
+            };
+            let super::Message::Binary(gzip) =
+                super::server_frame(FEDERATION_PROTOCOL_CURRENT, &msg).unwrap()
+            else {
+                panic!("snapshot was not compressed");
+            };
+            let decoded = TungMessage::Binary(gzip);
+            assert_eq!(super::server_frame_text(&decoded).unwrap(), legacy.as_str());
+        }
+        let mut last = HashMap::new();
+        let mut reconnect = HashMap::new();
+        for expected in [vec![1, 2], vec![2], vec![], vec![1, 2], vec![1], vec![]] {
+            let snapshot = super::share_snapshot_view(&projection, machine.id());
+            super::push_share_snapshot(&state, snapshot, &mut last, &reconnect).await;
+            let mut sizes = Vec::new();
+            while let Ok(FedServerMsg::ShareSnapshot { machine_id, shares }) =
+                outbound_rx.try_recv()
+            {
+                assert_eq!(machine_id, machine.id());
+                assert!(
+                    shares
+                        .iter()
+                        .all(|row| row.machine_id == shares[0].machine_id)
+                );
+                sizes.push(shares.len());
+            }
+            sizes.sort_unstable();
+            assert_eq!(sizes, expected);
+            projection[0].0.title = "updated".into();
+            if expected.is_empty() {
+                reconnect.insert(peer.machine_id.clone(), HashMap::new());
+            } else if let Some(known) = reconnect.get_mut(&peer.machine_id) {
+                for (owner, rows) in &last {
+                    known.insert(owner.clone(), super::share_digest(rows.iter().rev()));
+                }
+                if expected.len() == 2 {
+                    projection[1].0.title = "changed offline".into();
+                }
+            }
+        }
 
         let mut initial_session = session_record();
         initial_session.id = "p-101".to_string();
@@ -6872,6 +7263,7 @@ async fn daemon_send_requires_current_delivery_and_human_input_safety() {
                 &bulk_tx,
                 &cmd_tx,
                 &limits,
+                crate::federation::FEDERATION_PROTOCOL_CURRENT,
                 FedServerMsg::InboxAnswer {
                     item_id: item_id.clone(),
                     answer: "synthetic answer".into(),
@@ -7001,7 +7393,6 @@ async fn daemon_send_requires_current_delivery_and_human_input_safety() {
             client_message_id: Some(message_id.into()),
             bypass_attached_human: false,
             priority: SendPriority::Regular,
-            wake_cold: false,
             hold: None,
             actor,
         };
@@ -7317,7 +7708,6 @@ async fn expired_owner_send_queues_on_the_fleet_command_and_delivers_on_reconnec
                     client_message_id,
                     bypass_attached_human: false,
                     priority: SendPriority::Regular,
-                    wake_cold: false,
                     hold: None,
                     actor,
                 },
@@ -7397,7 +7787,6 @@ async fn expired_owner_send_queues_on_the_fleet_command_and_delivers_on_reconnec
             client_message_id: Some("local:offline-queue:3".to_string()),
             bypass_attached_human: false,
             priority: SendPriority::Regular,
-            wake_cold: false,
             hold: None,
             actor: test_actor(),
         },
@@ -7459,49 +7848,28 @@ impl IsolatedHome {
 /// `@rocicorp/zero`'s WS upgrade ships its auth as `Sec-WebSocket-Protocol: urlencoded(base64(JSON({initConnectionMessage, authToken})))`; auth_middleware must decode it because Zero forbids `?token=` and the JS WebSocket API forbids custom headers.
 #[test]
 fn token_from_sync_subprotocol_decodes_zero_and_orez_bearers() {
-    use axum::http::{HeaderMap, HeaderValue};
-    use base64::Engine as _;
-    let payload = serde_json::json!({
+    use base64::{
+        Engine as _,
+        engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+    };
+    let payload = json!({
         "initConnectionMessage": ["initConnection", {"desiredQueriesPatch": []}],
         "authToken": "zeRo-test-bearer-Aa1"
     });
-    let b64 = base64::engine::general_purpose::STANDARD.encode(payload.to_string());
-    let encoded: String = b64
-        .chars()
-        .flat_map(|c| match c {
-            '+' | '/' | '=' => format!("%{:02X}", c as u8).chars().collect::<Vec<_>>(),
-            _ => vec![c],
-        })
-        .collect();
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        "sec-websocket-protocol",
-        HeaderValue::from_str(&encoded).unwrap(),
-    );
+    let encoded = crate::url_encoding::encode(&STANDARD.encode(payload.to_string()), true);
     assert_eq!(
-        token_from_sync_subprotocol(&headers),
-        Some("zeRo-test-bearer-Aa1".to_string())
+        token_from_sync_subprotocol(&encoded).as_deref(),
+        Some("zeRo-test-bearer-Aa1")
     );
 
-    let wake_bearer = "orez-wake-bearer-Aa1";
-    let wake_encoded = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(wake_bearer);
-    headers.insert(
-        "sec-websocket-protocol",
-        HeaderValue::from_str(&format!("orez-auth.{wake_encoded}")).unwrap(),
-    );
+    let wake = URL_SAFE_NO_PAD.encode("orez-wake-bearer-Aa1");
     assert_eq!(
-        token_from_sync_subprotocol(&headers),
-        Some(wake_bearer.to_string())
+        token_from_sync_subprotocol(&format!("other, orez-auth.{wake}")).as_deref(),
+        Some("orez-wake-bearer-Aa1")
     );
-
-    let empty = HeaderMap::new();
-    assert_eq!(token_from_sync_subprotocol(&empty), None);
-    let mut malformed = HeaderMap::new();
-    malformed.insert(
-        "sec-websocket-protocol",
-        HeaderValue::from_static("not-base64-at-all!!!"),
-    );
-    assert_eq!(token_from_sync_subprotocol(&malformed), None);
+    for invalid in ["", "not-base64-at-all!!!", "orez-auth.", "orez-auth.!!"] {
+        assert_eq!(token_from_sync_subprotocol(invalid), None);
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -8416,8 +8784,6 @@ async fn local_sessions_bypass_cloud_and_cannot_be_shadowed() {
     assert!(is_remote_session(&state, "p111").await);
 }
 
-const TEST_COLD_DELIVERY_IDLE_MS: u64 = 3_600_000;
-
 fn term_with_log(bytes: &[u8]) -> (TermState, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("pty.log");
@@ -8716,6 +9082,7 @@ fn direct_machine(machine_id: &str, label: &str, role: &'static str) -> MachineI
     MachineInfo {
         machine_id: machine_id.to_string(),
         label: label.to_string(),
+        shown_name: None,
         team_machine_version: Some("0.1.0".to_string()),
         restarting: false,
         online: true,
@@ -8785,4 +9152,62 @@ fn parse_range_header_contract() {
             "{header}"
         );
     }
+}
+
+#[test]
+fn rewritten_history_moves_cached_session_identity_to_the_new_project() {
+    if crate::test_env::run_in_isolated_process() {
+        return;
+    }
+    let (_env, home) = crate::test_env::EnvGuard::isolated_home();
+    let repo = home.path().join("rewritten");
+    std::fs::create_dir_all(&repo).unwrap();
+    let git = |args: &[&str]| {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args([
+                "-c",
+                "user.name=fixture",
+                "-c",
+                "user.email=fixture@example.invalid",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["commit", "--allow-empty", "-qm", "rewritten root"]);
+    let state = coordinator_state();
+    let cwd = repo.to_string_lossy().into_owned();
+    // a long-lived daemon cached this checkout's identity before its history was rewritten
+    state.local_record_identity_cache.lock().unwrap().insert(
+        cwd.clone(),
+        super::CachedLocalRecordIdentity {
+            cached_at: Instant::now(),
+            stable: true,
+            project_id: "proj-before-rewrite".into(),
+            worktree_id: "primary:proj-before-rewrite".into(),
+        },
+    );
+    *state.local_project_ids.lock().unwrap() = vec!["proj-before-rewrite".into()];
+    let project = crate::projects::ProjectRecord::derive(&repo, Some(state.machine_id.as_ref()));
+
+    super::session_list::forget_identities_on_project_change(
+        &state,
+        std::slice::from_ref(&project),
+    );
+    let mut record = session_record();
+    record.cwd = cwd;
+    super::session_list::normalize_local_record_identity(&mut record, &state);
+
+    assert_eq!(
+        record.project_id.as_deref(),
+        Some(project.project_id.as_str())
+    );
 }

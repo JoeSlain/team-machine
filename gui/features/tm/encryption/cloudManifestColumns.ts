@@ -186,6 +186,7 @@ export const TEAM_MACHINE_CLOUD_COLUMNS = {
       'gpu_busy_percent',
       'memory_available_bytes',
       'disk_free_bytes',
+      'external_disk_total_bytes',
       'home_disk_free_bytes',
       'windows',
       'live_sessions',
@@ -230,9 +231,9 @@ export const TEAM_MACHINE_CLOUD_COLUMNS = {
     clear: ['id', 'machine_id', 'session_id', 'started_at_ms'],
     local: [],
   },
-  machine_dashboard: {
-    encrypted: ['metrics'],
-    clear: ['machine_id', 'updated_at_ms'],
+  plugin_value: {
+    encrypted: ['values', 'sources', 'error'],
+    clear: ['id', 'plugin', 'scope', 'machine_id', 'published_at_ms', 'run_at_ms'],
     local: [],
   },
   machine_agent: {
@@ -259,10 +260,11 @@ export const TEAM_MACHINE_CLOUD_COLUMNS = {
     ],
   },
   machine_config_catalog: {
-    encrypted: ['agent_catalog', 'workflow_catalog', 'fleet_configuration'],
+    encrypted: ['agent_catalog', 'workflow_catalog', 'plugin_catalog', 'fleet_configuration'],
     clear: ['machine_config_catalog_id', 'machine_id', 'project_id'],
     local: [],
-    defaulted: ['fleet_configuration'],
+    retired: ['widget_catalog'],
+    defaulted: ['plugin_catalog', 'fleet_configuration'],
   },
   site: {
     encrypted: ['name', 'url', 'origin'],

@@ -45,12 +45,15 @@
         "whisper_model_size": ""
       }
     },
+    "voice": {
+      "$ref": "#/$defs/VoiceConfig",
+      "default": {}
+    },
     "session": {
       "$ref": "#/$defs/SessionConfig",
       "default": {
         "idle_reap_minutes": 0,
         "idle_compact_minutes": 0,
-        "idle_nudge_minutes": 0,
         "terminal_close_grace": "indefinite",
         "agent_nice": 0
       }
@@ -253,6 +256,9 @@
         "launch": {
           "$ref": "#/$defs/LaunchSettings"
         },
+        "decision_model": {
+          "$ref": "#/$defs/DecisionModelSettings"
+        },
         "machine_pools": {
           "type": "object",
           "additionalProperties": {
@@ -330,66 +336,24 @@
           }
         },
         {
-          "type": "array",
-          "items": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          }
-        },
-        {
-          "$ref": "#/$defs/RunnerGroupConfig"
+          "$ref": "#/$defs/OrderedRunnerGroup"
         }
       ]
     },
-    "RunnerGroupConfig": {
+    "OrderedRunnerGroup": {
       "type": "object",
       "properties": {
         "who": {
-          "type": [
-            "array",
-            "null"
-          ],
+          "type": "array",
           "items": {
             "$ref": "#/$defs/LaunchSelector"
           }
-        },
-        "keep": {
-          "type": [
-            "number",
-            "null"
-          ],
-          "format": "double"
-        },
-        "tiers": {
-          "type": [
-            "array",
-            "null"
-          ],
-          "items": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          }
-        },
-        "strategy": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "runners": {
-          "type": [
-            "array",
-            "null"
-          ],
-          "items": {
-            "type": "string"
-          }
         }
-      }
+      },
+      "additionalProperties": false,
+      "required": [
+        "who"
+      ]
     },
     "LaunchSelector": {
       "type": "string"
@@ -636,6 +600,17 @@
               "type": "null"
             }
           ]
+        },
+        "unsupported_models": {
+          "description": "models the account's plan cannot run; automatic routing skips the account for them.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "api_key": {
+          "description": "the account signs in with an API key, which bills per use: it stays paused until someone unpauses it.",
+          "type": "boolean"
         }
       },
       "required": [
@@ -651,6 +626,13 @@
             "type": "string"
           },
           "default": {}
+        },
+        "shown_names": {
+          "description": "what the app shows for a machine, by id; labels stay the handles config, schedules and commands match",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
         },
         "heartbeat_ms": {
           "description": "time between participant heartbeats, capped by the peer liveness protocol.",
@@ -748,23 +730,22 @@
           ],
           "format": "uint64",
           "minimum": 0
-        },
-        "cold_delivery_idle_ms": {
-          "description": "Idle age at which an agent send requires explicit permission to wake a cold session.",
+        }
+      }
+    },
+    "SearchSettings": {
+      "description": "How long the derived search index keeps a session after its last\nactivity. Past its window a session leaves the index entirely: header,\nconversation, summaries and bookkeeping. Agent sessions keep\n`retention_days`, which also ages conversation events out of sessions\nstill kept; job sessions (shell and other commands) keep\n`job_retention_days`. Unset keeps the compiled defaults so the index is\nalways bounded.",
+      "type": "object",
+      "properties": {
+        "retention_days": {
           "type": [
             "integer",
             "null"
           ],
           "format": "uint64",
           "minimum": 0
-        }
-      }
-    },
-    "SearchSettings": {
-      "description": "How long the derived search index keeps conversation events. Session\nheaders, titles and summaries outlive the window, so an older session stays\nfindable by what it was about; only its per-event text ages out. Unset\nkeeps the compiled maximum so the index is always bounded.",
-      "type": "object",
-      "properties": {
-        "retention_days": {
+        },
+        "job_retention_days": {
           "type": [
             "integer",
             "null"
@@ -890,12 +871,12 @@
           "type": "boolean",
           "default": false
         },
-        "heavy_classes": {
+        "heavy_jobs": {
+          "description": "kinds of process the governor may pause, each named by the first class\nwhose rule matches; empty governs no class.",
           "type": "array",
           "items": {
-            "type": "string"
-          },
-          "default": []
+            "$ref": "#/$defs/HeavyJobClass"
+          }
         },
         "shared_lock_dirs": {
           "description": "directories of generation-numbered shared locks (`NNN.owner`,\n`NNN.child.*`, `NNN.released`). a job holding one is never paused.",
@@ -920,6 +901,32 @@
           }
         }
       }
+    },
+    "HeavyJobClass": {
+      "type": "object",
+      "properties": {
+        "class": {
+          "type": "string"
+        },
+        "deadline_bound": {
+          "description": "paused last: work whose own timers fail while frozen, such as tests.",
+          "type": "boolean"
+        },
+        "simulator": {
+          "description": "processes running under a simulator runtime belong to this class and to no other.",
+          "type": "boolean"
+        },
+        "processes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ProcessRule"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "class"
+      ]
     },
     "ProcessRule": {
       "description": "one process match: every regex given must hold. `command` matches the\nlowercased executable basename, `args` the whole command line, and\n`unless_command` excludes basenames.",
@@ -1032,6 +1039,41 @@
           "items": {
             "type": "string"
           }
+        },
+        "simulator_repos": {
+          "description": "repositories (checkout directory names) whose sessions run iOS simulators: placement skips a\nmachine whose policy allows none.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "DecisionModelSettings": {
+      "description": "a model that picks from given choices. setting one turns on the New Chat microphone, channel\nroutes and `ctx.decide` in scripts; `rules/decision-model.ts` answers in its place.",
+      "type": "object",
+      "properties": {
+        "model": {
+          "description": "`cloudflare/clef`, `cloudflare/jev` or `openrouter/jev`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "account": {
+          "description": "Cloudflare account id, for a `cloudflare/` model.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "key_file": {
+          "description": "file holding the service's API key, read on the machine that asks.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "additionalProperties": false
@@ -1086,6 +1128,22 @@
         },
         "minimum_home_free_disk_gib": {
           "description": "independent HOME volume floor for state that stays on the internal disk.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "maximum_external_disk_used_percent": {
+          "description": "at or above this used percent of an external job or worktree volume\n(a filesystem other than HOME's), measured against its total when\nchecked, the machine takes no placed work, heavy window or new\nworktree there. 0 turns it off.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "existing_agent_disk_reserve_percent": {
+          "description": "share of the job disk reserve retained for local windows of live agents.",
           "type": [
             "number",
             "null"
@@ -1181,6 +1239,22 @@
             "null"
           ]
         },
+        "exec_narrow_cores": {
+          "description": "cores of the narrow window taken in place of a heavy `exec_window` by a\ncommand that names no window, cores, memory, profile or prepare step.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1
+        },
+        "exec_refusals": {
+          "description": "regular expressions on inline command arguments joined by spaces, mapped to refusal messages.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
         "simulators": {
           "description": "concurrent simulators; 0 means this machine runs none.",
           "type": [
@@ -1189,6 +1263,13 @@
           ],
           "format": "uint32",
           "minimum": 0
+        },
+        "lab_devices": {
+          "description": "real devices attached to this machine, by udid, that `scripts/sim-claim.sh` lends out.",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/LabDevice"
+          }
         },
         "emulator_idle_minutes": {
           "description": "a claimed android emulator whose console and adb ports carried no\ntraffic this long is stopped, even while its owner is live; absent\nnever stops one (`crate::emulators`).",
@@ -1217,16 +1298,14 @@
           "format": "uint64",
           "minimum": 0
         },
-        "browser_admission": {
-          "description": "a heavy request whose command matches waits while this many browser\ntickets are live, so it is not granted a slot it cannot use.",
-          "anyOf": [
-            {
-              "$ref": "#/$defs/BrowserAdmission"
-            },
-            {
-              "type": "null"
-            }
-          ]
+        "heavy_unsized_memory_mib_per_core": {
+          "description": "memory (MiB) per requested core an unsized heavy grant reserves against\n`heavy_memory_mib`; absent reserves the whole budget, so unsized heavy jobs run alone.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
         },
         "priority_aging_secs": {
           "description": "seconds a waiting heavy request waits per priority step; zero or\nabsent keeps arrival order within a priority.",
@@ -1245,6 +1324,43 @@
           ],
           "format": "uint64",
           "minimum": 0
+        },
+        "whole_host_idle_percent": {
+          "description": "CPU idle percent a heavy request for every schedulable core needs to\nstart once no other grant holds cores; absent allows 10% busy.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "inventory_quiet_rest_secs": {
+          "description": "seconds the disk inventory rests between passes while this Linux host's I/O is\nquiet (PSI io full avg60 under 5%); otherwise the fleet `disk.refresh_rest_secs` applies.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 0
+        },
+        "cache_budget_gib": {
+          "description": "GiB each named cache may hold in total on this host, for the tools that prune it\n(e.g. `swift` for Peach's Swift cache roots). the core only reports it.",
+          "type": [
+            "object",
+            "null"
+          ],
+          "additionalProperties": {
+            "type": "number",
+            "format": "double"
+          }
+        },
+        "inventory_external_steps_per_second": {
+          "description": "directory entries per second an automatic disk inventory reads from a root on a volume\nother than home's; on the heavy data volume it drops to a quarter while a heavy window is\nheld. absent leaves them unpaced.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 1
         },
         "quiet_patience_secs": {
           "description": "Seconds a quiet drain may hold a later heavy request before declining.\nAbsent or zero keeps the ordinary quiet admission deadline.",
@@ -1276,6 +1392,17 @@
           "type": [
             "boolean",
             "null"
+          ]
+        },
+        "quiet_background_heavy": {
+          "description": "let one short bounded quiet walk (<= 120s) yield eligible managed heavy\ngrants to efficiency cores when `quiet_background_jobs` is enabled.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/QuietBackgroundHeavy"
+            },
+            {
+              "type": "null"
+            }
           ]
         },
         "quiet_blocks_simulators": {
@@ -1497,34 +1624,72 @@
         "quiet"
       ]
     },
-    "BrowserAdmission": {
-      "description": "a host-wide queue of browser launch tickets named `<pid>-<start>-<random>`,\none file per live launcher; the first `limit` live tickets hold lanes.",
+    "LabDevice": {
       "type": "object",
       "properties": {
-        "dir": {
+        "name": {
           "type": "string"
         },
-        "limit": {
-          "description": "absent is the launcher's own `max(2, cpus / 3)`, so one policy fits\nhosts of every size.",
+        "model": {
+          "type": "string"
+        },
+        "can": {
+          "description": "what it is set up for, such as profiling or web inspector.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "note": {
           "type": [
-            "integer",
+            "string",
             "null"
-          ],
-          "format": "uint32",
-          "minimum": 0
+          ]
         },
-        "command_regex": {
-          "description": "commands that launch a browser and so need a lane.",
-          "type": "string"
+        "off_limits": {
+          "description": "why no agent may use it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "machine": {
+          "description": "the machine it is attached to, filled in when the policy is resolved.",
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
+      "additionalProperties": false,
       "required": [
-        "dir",
-        "command_regex"
+        "name",
+        "model"
+      ]
+    },
+    "QuietBackgroundHeavy": {
+      "type": "object",
+      "properties": {
+        "max_ms": {
+          "description": "maximum quiet lease (ms) allowed to yield eligible managed heavy grants\nto efficiency cores instead of draining them; runtime caps this at 120_000 ms.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 1
+        },
+        "min_priority": {
+          "description": "minimum asked priority on the quiet request; defaults to 1 so routine\npriority-0 quiet probes keep full drain.",
+          "type": "integer",
+          "format": "int32",
+          "default": 1
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "max_ms"
       ]
     },
     "WindowsSettings": {
-      "description": "Resource window policy (plans/fleet-policy.md §3): the quiet bound, the\nidle-heavy lending preference, and the generic dispatcher path mac work\nroutes through. Portable work goes to automatic execution (`execution`).\nEmpty is neutral: no dispatcher means no forced routing, and the bounds\nbelow are the minute-scale admission limits, not owner checkout paths. The\ndispatcher path resolves against HOME when relative.",
+      "description": "Resource window policy (docs/placement.md): the quiet bound, the\nidle-heavy lending preference, and the generic dispatcher path mac work\nroutes through. Portable work goes to automatic execution (`execution`).\nEmpty is neutral: no dispatcher means no forced routing, and the bounds\nbelow are the minute-scale admission limits, not owner checkout paths. The\ndispatcher path resolves against HOME when relative.",
       "type": "object",
       "properties": {
         "quiet_max_ms": {
@@ -1687,6 +1852,15 @@
           ],
           "format": "uint64",
           "minimum": 0
+        },
+        "narrow_memory_max_mib": {
+          "description": "hard memory limit, without swap, on a narrow grant that names no\n`memory_mib`, on a host that runs grants in their own systemd scope.\nit reserves nothing in the queue.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "minimum": 1
         },
         "memory_exempt": {
           "description": "reserve no memory and skip the memory-pressure gate, for work that\ncompiles nothing, such as promoting a verified artifact.",
@@ -2107,6 +2281,13 @@
             "null"
           ]
         },
+        "peer_environment": {
+          "description": "environment defaults for direct peer commands, resolved on the destination at launch.",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          }
+        },
         "shell_hook": {
           "description": "executable registered as an extra shell `PreToolUse` hook in every\nClaude and Codex launch (relative resolves against HOME). it may\nanswer with a rewritten command. absent means no hook.",
           "type": [
@@ -2179,7 +2360,6 @@
           "type": "string"
         },
         "repository_project_id": {
-          "description": "receiver-owned Git identity, independent of the grant's project resource.",
           "type": "string"
         },
         "source_repository": {
@@ -2751,6 +2931,15 @@
     "RunnerOptionChoice": {
       "type": "object",
       "properties": {
+        "starts_at": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "new_chat": {
+          "type": "boolean"
+        },
         "value": {
           "$ref": "#/$defs/OptionValue"
         },
@@ -2788,6 +2977,21 @@
         },
         "tags": {
           "description": "free labels a launch can filter on (`--avoid slow`).",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "prefer": {
+          "description": "multiplies the model's share of its group's launches; 1 unless set.",
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "good_for": {
+          "description": "what the model is good at, in words a launch asks for (`--need video`).",
           "type": "array",
           "items": {
             "type": "string"
@@ -3516,7 +3720,6 @@
       }
     },
     "HookFile": {
-      "description": "The TOML document shape: `[[rule]]` tables.",
       "type": "object",
       "properties": {
         "hooks": {
@@ -3667,6 +3870,27 @@
                 "type": "string"
               }
             },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "model_runs": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
             "machines": {
               "type": "array",
               "items": {
@@ -3724,6 +3948,16 @@
             "notify_success": {
               "type": "boolean",
               "default": false
+            },
+            "messenger": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ScheduleMessenger"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "required": {
               "type": "boolean",
@@ -3745,6 +3979,27 @@
             "module": {
               "type": "string"
             },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "model_runs": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
             "machines": {
               "type": "array",
               "items": {
@@ -3802,6 +4057,16 @@
             "notify_success": {
               "type": "boolean",
               "default": false
+            },
+            "messenger": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ScheduleMessenger"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "required": {
               "type": "boolean",
@@ -3822,6 +4087,27 @@
             "workflow": {
               "type": "string"
             },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "description": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "model_runs": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
             "machines": {
               "type": "array",
               "items": {
@@ -3879,6 +4165,16 @@
             "notify_success": {
               "type": "boolean",
               "default": false
+            },
+            "messenger": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ScheduleMessenger"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             },
             "required": {
               "type": "boolean",
@@ -3997,6 +4293,11 @@
           "type": "boolean",
           "default": false
         },
+        "approval": {
+          "description": "a firing block asks the owner instead of refusing outright: the guard\nposts the exact command as an inbox question (allow once, allow for this\nsession, deny), and the rule stays quiet for a command the owner allowed.\na block without this flag wins over one with it.",
+          "type": "boolean",
+          "default": false
+        },
         "per_command": {
           "description": "Apply a shell-aware match and its exception to each command in a\ncompound shell line separately.",
           "type": "boolean",
@@ -4062,6 +4363,25 @@
     },
     "HookDuration": {
       "type": "string"
+    },
+    "ScheduleMessenger": {
+      "type": "object",
+      "properties": {
+        "account": {
+          "type": "string"
+        },
+        "channels": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "account",
+        "channels"
+      ]
     },
     "BudgetPolicy": {
       "type": "object",
@@ -4322,19 +4642,15 @@
           "default": []
         },
         "require_window": {
-          "description": "block a heavy command (other than a simulator claim or boot, which\n`scripts/sim-claim.sh` admits) unless it runs through\n`tm window run heavy`, so every agent's heavy work takes a window\n(plans/fleet-policy.md §3).",
+          "description": "block a heavy command (other than a simulator claim or boot, which\n`scripts/sim-claim.sh` admits) unless it runs through\n`tm window run heavy`, so every agent's heavy work takes a window\n(docs/placement.md).",
           "type": "boolean"
         }
       }
     },
     "PrivilegePolicy": {
-      "description": "privileged-command restrictions are opt-in, with no compiled model ladder.",
+      "description": "the configured definition of a large model, with no compiled model ladder.",
       "type": "object",
       "properties": {
-        "enabled": {
-          "type": "boolean",
-          "default": false
-        },
         "allowed_models": {
           "type": "array",
           "items": {
@@ -4342,13 +4658,8 @@
           },
           "default": []
         },
-        "confirm_window_ms": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0,
-          "default": 0
-        },
-        "shim_confirm_runners": {
+        "hookless_runners": {
+          "description": "runners whose harness has no pre-tool hook, so the PATH guard (sudo,\ndoas, su, osascript) applies `approval` rules itself. other runners'\nhooks already judged the command the agent typed.",
           "type": "array",
           "items": {
             "type": "string"
@@ -4470,12 +4781,6 @@
           "items": {
             "$ref": "#/$defs/CommandPlacementRule"
           }
-        },
-        "route_mac_builds": {
-          "type": [
-            "boolean",
-            "null"
-          ]
         }
       }
     },
@@ -4494,6 +4799,22 @@
         },
         "placement": {
           "$ref": "#/$defs/WindowCommandPlacement"
+        },
+        "reason": {
+          "description": "why a `local` command stays on this machine, printed when it takes a heavy window.",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "requires": {
+          "description": "what the machine running the command must have; admission and placement refuse one without it.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/HostRequirement"
+          },
+          "default": []
         }
       },
       "required": [
@@ -4512,24 +4833,43 @@
           ]
         },
         {
-          "description": "a configured probe goes to automatic execution for heavy admission\nand stays local for quiet timing measurement.",
+          "description": "goes to automatic execution for heavy admission; stays local for quiet timing.",
           "type": "string",
           "const": "probe"
         },
         {
-          "description": "needs macOS developer tools and builds from the checkout alone, so any\neligible Mac can run it from a copy of the checkout.",
+          "description": "needs macOS developer tools; any eligible Mac can run it unless it names a path outside the checkout.",
           "type": "string",
           "const": "mac"
         },
         {
-          "description": "a narrow probe (one tiny bounded command): runs here under\nresource-sized admission, beside full heavy slots, instead of\nqueueing like a full build.",
+          "description": "narrow bounded probe: runs locally under resource admission beside heavy slots.",
           "type": "string",
           "const": "narrow"
         },
         {
-          "description": "a bounded utility (copy, mkdir, a status read): runs in place with no\nwindow, so it never queues behind held quiet or heavy work.",
+          "description": "bounded utility: runs in place without a quiet or heavy window.",
           "type": "string",
           "const": "exempt"
+        },
+        {
+          "description": "runs until stopped, so it takes no window: a grant for it would never drain.",
+          "type": "string",
+          "const": "server"
+        }
+      ]
+    },
+    "HostRequirement": {
+      "oneOf": [
+        {
+          "description": "a logged-in macOS console session.",
+          "type": "string",
+          "const": "console"
+        },
+        {
+          "description": "the macOS Screen Recording grant for the installed agent.",
+          "type": "string",
+          "const": "screen_recording"
         }
       ]
     },
@@ -4879,12 +5219,29 @@
       "type": "object",
       "properties": {
         "confirm_after_secs": {
+          "description": "Optional age limit (in seconds since exit) after which resuming a closed\nsession asks for confirmation. Unset (the default) never requires\nconfirmation based on age.",
           "type": [
             "integer",
             "null"
           ],
           "format": "uint64",
           "minimum": 0
+        },
+        "confirm_after_secs_by_provider": {
+          "description": "Optional per-provider override for `confirm_after_secs` (keyed by\nprovider or harness name, e.g. `codex` or `claude`). A `null` entry\ndisables age confirmation for that provider even when\n`confirm_after_secs` is set.",
+          "type": "object",
+          "additionalProperties": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "uint64",
+            "minimum": 0
+          }
+        },
+        "refuse_finished_relaunch": {
+          "description": "When true, non-human actors are refused when relaunching or respawning a\nfinished session. Defaults to false (opt-in).",
+          "type": "boolean"
         },
         "model": {
           "description": "Model URI for the matcher:\n  \"sidecar:<cli>[/<model>]\" | \"api://<provider>/<model>\".\n`sidecar:pi/deepseek/deepseek-v4` runs `pi -p` headless against\ndeepseek-v4. Unset turns the matcher off.",
@@ -4948,6 +5305,25 @@
           "items": {
             "type": "string"
           }
+        },
+        "cleanup_model": {
+          "description": "`<provider>/<model>` that fixes punctuation and filler after dictation; unset leaves it as heard.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    "VoiceConfig": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "description": "Program and arguments run for each voice conversation, speaking framed text\nand audio on stdin and stdout.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
         }
       }
     },
@@ -4962,12 +5338,6 @@
           "default": 0
         },
         "idle_compact_minutes": {
-          "type": "integer",
-          "format": "uint64",
-          "minimum": 0,
-          "default": 0
-        },
-        "idle_nudge_minutes": {
           "type": "integer",
           "format": "uint64",
           "minimum": 0,
@@ -5073,6 +5443,13 @@
           "description": "When true, `tm run` creates a worktree unless `--in-place` is set.",
           "type": "boolean",
           "default": false
+        },
+        "base_branch": {
+          "description": "Branch a new tree starts from, freshly fetched, when no base is given;\nabsent uses main. A repository whose work lands on a queue branch ahead\nof main names that branch.",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "evidence_globs": {
           "description": "Path patterns of ignored files (e.g. proof files) that force retention\nunder `.archive` rather than being treated as purgeable caches in `.trash`.",

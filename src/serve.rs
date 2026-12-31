@@ -1,5 +1,7 @@
 //! `tm serve` is the local HTTP and WebSocket daemon: optional, and it does not replace the per-session control socket; it fans out events.jsonl, pty.log and summaries.jsonl over WS and exposes REST for status and list.
 
+mod access;
+mod account_login;
 mod auth;
 mod client_api;
 mod context_sync;
@@ -8,6 +10,7 @@ mod federation_actions;
 mod federation_client;
 mod federation_server;
 mod fleet_reads;
+mod held_respawn;
 mod http;
 mod ingest;
 mod launch;
@@ -19,6 +22,7 @@ mod metadata;
 mod network;
 mod peer_requests;
 mod projects;
+mod screen;
 mod session_control;
 mod session_detail;
 mod session_list;
@@ -33,6 +37,7 @@ mod task_routes;
 mod terminal_ws;
 mod tunnel;
 mod usage;
+mod voice;
 
 use auth::*;
 use context_sync::*;
@@ -49,6 +54,7 @@ use metadata::*;
 use network::*;
 use peer_requests::*;
 use projects::*;
+use screen::*;
 use session_control::*;
 use session_detail::*;
 use session_list::*;
@@ -61,14 +67,19 @@ use sync_mutations::*;
 use task_routes::*;
 use terminal_ws::*;
 use tunnel::*;
+use voice::*;
 
-pub(crate) use auth::{ApiError, FLEET_ERROR_BODY_PREFIX, log_stop_request, matches_daemon_bearer};
+pub(crate) use auth::{
+    ApiError, FLEET_ERROR_BODY_PREFIX, log_stop_request, matches_daemon_bearer,
+    token_from_sync_subprotocol,
+};
 pub(crate) use federation_client::read_new_event_rows;
 pub(crate) use federation_server::{
     MACHINE_LOOKUP_TIMEOUT, REMOTE_SPAWN_ANSWER_WORST_CASE, SPAWN_NEVER_REACHED,
 };
 pub(crate) use fleet_reads::{
-    MachineInfo, build_machines, current_machine_load, safe_send_governor_notice,
+    MachineInfo, build_machines, current_fleet_state, current_machine_load,
+    safe_send_governor_notice,
 };
 pub(crate) use machine_control::{
     PEER_UPDATE_TRANSFER_INTERRUPTED, resume_moved_session, run_session_move_step,
@@ -152,8 +163,37 @@ const LOCAL_RECORD_IDENTITY_CACHE_CAP: usize = 4_096;
 const REFERENCE_PROJECTION_INTERVAL: Duration = Duration::from_secs(30);
 const RECENT_EXITED_RECONCILE_LIMIT: usize = 4_096;
 
+enum ProjectedTaskKey {
+    /// Unchanged open task verified via `Arc`/`Weak` pointer identity.
+    Full(std::sync::Weak<crate::tasks::TaskRecord>),
+    /// Unchanged terminal task verified via file path + live fingerprint, so
+    /// the projection map pins zero full `TaskRecord` bytes in memory.
+    Terminal(Option<(PathBuf, (u64, u128))>),
+}
+
+impl ProjectedTaskKey {
+    fn from_entry(entry: &crate::tasks::MirrorEntry) -> Self {
+        match entry.as_full() {
+            Some(record) => Self::Full(Arc::downgrade(record)),
+            None => Self::Terminal(entry.version().map(|(path, at)| (path.to_path_buf(), at))),
+        }
+    }
+
+    fn matches_entry(&self, entry: &crate::tasks::MirrorEntry) -> bool {
+        match (self, entry.as_full()) {
+            (Self::Full(weak), Some(record)) => {
+                weak.strong_count() > 0 && std::ptr::eq(weak.as_ptr(), Arc::as_ptr(record))
+            }
+            (Self::Terminal(Some((path, at))), None) => entry
+                .version()
+                .is_some_and(|(now, seen)| *at == seen && path.as_os_str() == now.as_os_str()),
+            _ => false,
+        }
+    }
+}
+
 struct TaskProjection {
-    record: Arc<crate::tasks::TaskRecord>,
+    key: ProjectedTaskKey,
     authoritative: bool,
     flags: crate::sync::writer::TaskListFlags,
     fingerprint: u64,
@@ -213,6 +253,9 @@ fn bound_glibc_heap() {
 
 pub(crate) fn run(request: ServeRequest, inherited: Option<InheritedListeners>) -> Result<i32> {
     if request.isolated {
+        let root = crate::paths::home_dir()?.join("isolated-home");
+        std::fs::create_dir_all(&root)?;
+        let _ = crate::accounts::ISOLATED_HOME.set(root);
         unsafe {
             std::env::remove_var("TM_MANAGED_WORKTREE_PATH");
             std::env::remove_var("TM_MANAGED_WORKTREE_ID");
@@ -223,13 +266,18 @@ pub(crate) fn run(request: ServeRequest, inherited: Option<InheritedListeners>) 
     if let Some(path) = crate::headless_cli::path_with_login_tools() {
         unsafe { std::env::set_var("PATH", path) };
     }
-    for (name, value) in path_with_direct_git().into_iter().flatten() {
-        unsafe { std::env::set_var(name, value) };
+    if let Some(path) = path_with_direct_git(true) {
+        unsafe { std::env::set_var("PATH", path) };
     }
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     bound_glibc_heap();
     let pidfile = pidfile_path()?;
     let _pid_guard = PidfileGuard::acquire(&pidfile, inherited.is_some())?;
+    if !request.isolated
+        && let Err(error) = crate::commands::setup::install_principals()
+    {
+        eprintln!("[tm serve] could not write the local app principals: {error:#}");
+    }
     let info_guard = ServeInfoGuard {
         path: paths::serve_info_path()?,
     };
@@ -252,7 +300,13 @@ pub(crate) fn run(request: ServeRequest, inherited: Option<InheritedListeners>) 
         },
     );
     loop {
+        // async tasks are i/o-bound while blocking work uses spawn_blocking; capping poll
+        // workers avoids spawning 96-128 threads and glibc malloc arenas on large linux builders.
+        let worker_threads = std::thread::available_parallelism()
+            .map_or(4, usize::from)
+            .clamp(2, 16);
         let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(worker_threads)
             .enable_all()
             .build()
             .context("build tokio runtime")?;
@@ -280,13 +334,23 @@ pub(crate) fn run(request: ServeRequest, inherited: Option<InheritedListeners>) 
     }
 }
 
-/// `/usr/bin/git` is the macOS xcrun shim (~6ms per call), so a command whose git resolves there runs the real binary through the link made at start. xcrun follows `DEVELOPER_DIR`, which the link does not, so that keeps the shim.
-pub(crate) fn path_with_existing_direct_git() -> Option<Vec<(&'static str, std::ffi::OsString)>> {
-    if !cfg!(target_os = "macos") || std::env::var_os("DEVELOPER_DIR").is_some() {
+/// skip the xcrun hop for system git. the launcher pairs helpers at invocation
+/// because sessions can inherit PATH alone and xcode-select can change after boot.
+pub(crate) fn path_with_direct_git(prepare: bool) -> Option<std::ffi::OsString> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let dir = crate::paths::state_dir().ok()?.join("direct-git");
+    let git = dir.join("git");
+    if prepare {
+        // replace the old symlink even when the daemon inherited it on restart.
+        crate::paths::atomic_write_with_mode(&git, include_bytes!("direct_git.sh"), 0o755).ok()?;
+    }
+    if std::env::var_os("DEVELOPER_DIR").is_some() || !git.is_file() || git.is_symlink() {
         return None;
     }
     let path = std::env::var_os("PATH")?;
-    let entries: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    let mut entries: Vec<PathBuf> = std::env::split_paths(&path).collect();
     let resolving = entries.iter().position(|entry| {
         entry.file_name().and_then(|name| name.to_str()) != Some("git-guard")
             && entry.join("git").is_file()
@@ -294,63 +358,8 @@ pub(crate) fn path_with_existing_direct_git() -> Option<Vec<(&'static str, std::
     if entries[resolving] != FsPath::new("/usr/bin") {
         return None;
     }
-    let dir = crate::paths::state_dir().ok()?.join("direct-git");
-    if !dir.join("git").is_file() {
-        return None;
-    }
-    direct_git_env(entries, resolving, dir)
-}
-
-/// an Xcode git has its helpers and templates compiled in as `/Applications/Xcode.app`, so under any other bundle name https remotes and `git init` templates are missing unless named.
-fn direct_git_env(
-    mut entries: Vec<PathBuf>,
-    resolving: usize,
-    dir: PathBuf,
-) -> Option<Vec<(&'static str, std::ffi::OsString)>> {
-    let usr = std::fs::canonicalize(dir.join("git"))
-        .ok()?
-        .parent()?
-        .parent()?
-        .to_path_buf();
-    let exec_path = usr.join("libexec/git-core");
-    if !exec_path.is_dir() {
-        return None;
-    }
     entries.insert(resolving, dir);
-    Some(vec![
-        ("PATH", std::env::join_paths(entries).ok()?),
-        ("GIT_EXEC_PATH", exec_path.into()),
-        (
-            "GIT_TEMPLATE_DIR",
-            usr.join("share/git-core/templates").into(),
-        ),
-    ])
-}
-
-/// the shim nearly doubles the cost of each git read. a directory holding only a link to git's `--exec-path` binary goes just before the entry that resolved git, so other tools resolve as before. `None` when git already resolves to its real binary.
-fn path_with_direct_git() -> Option<Vec<(&'static str, std::ffi::OsString)>> {
-    let path = std::env::var_os("PATH")?;
-    let entries: Vec<PathBuf> = std::env::split_paths(&path).collect();
-    let resolving = entries.iter().position(|entry| {
-        entry.file_name().and_then(|name| name.to_str()) != Some("git-guard")
-            && entry.join("git").is_file()
-    })?;
-    let output = std::process::Command::new("git")
-        .arg("--exec-path")
-        .output()
-        .ok()?;
-    let exec_path = String::from_utf8(output.stdout).ok()?;
-    let real = std::fs::canonicalize(FsPath::new(exec_path.trim()).join("git")).ok()?;
-    if std::fs::canonicalize(entries[resolving].join("git")).ok()? == real {
-        return None;
-    }
-    let dir = crate::paths::state_dir().ok()?.join("direct-git");
-    std::fs::create_dir_all(&dir).ok()?;
-    let staged = dir.join(format!(".git.{}", std::process::id()));
-    let _ = std::fs::remove_file(&staged);
-    std::os::unix::fs::symlink(&real, &staged).ok()?;
-    std::fs::rename(&staged, dir.join("git")).ok()?;
-    direct_git_env(entries, resolving, dir)
+    std::env::join_paths(entries).ok()
 }
 
 pub fn require_serve_build(request: &ServeRequest) -> Result<()> {
@@ -487,7 +496,7 @@ pub(crate) struct AppState {
     /// survives disconnects and restarts (`peers/*.shares.json`) so the share list does not flap with the link; a participant files the coordinator's pushed rows here too.
     retained_peer_shares: Arc<RwLock<HashMap<String, RetainedPeerShares>>>,
     share_generation: Arc<std::sync::atomic::AtomicU64>,
-    share_snapshot_pending: Arc<tokio::sync::Mutex<HashSet<String>>>,
+    share_snapshot_pending: Arc<tokio::sync::Mutex<HashMap<String, ShareDigests>>>,
     share_uplink_machine: Arc<StdMutex<Option<String>>>,
     peer_update_sources: Arc<StdMutex<HashMap<String, PeerUpdateSource>>>,
     /// serializes durable record changes per peer without holding the live-peer registry across filesystem I/O.
@@ -535,6 +544,8 @@ pub(crate) struct AppState {
     reference_projection_next_reconcile: Arc<tokio::sync::Mutex<Instant>>,
     session_reconcile_fingerprint: Arc<tokio::sync::Mutex<Option<u64>>>,
     local_record_identity_cache: Arc<StdMutex<HashMap<String, CachedLocalRecordIdentity>>>,
+    /// this machine's project ids when the identity cache was last checked against them.
+    local_project_ids: Arc<StdMutex<Vec<String>>>,
     live_sessions_seeded: Arc<std::sync::atomic::AtomicBool>,
     /// sessions can finish while serve is down, so this also catches up inbox delivery on machines without a cloud outbox.
     exited_history_reconciled: Arc<std::sync::atomic::AtomicBool>,
@@ -553,7 +564,6 @@ pub(crate) struct AppState {
     local_window_samples: Arc<machine_sample::LocalWindowSamples>,
     fleet_samples: Arc<machine_sample::FleetSamples>,
     pub(crate) load_governor: Arc<crate::governor::LoadGovernor>,
-    #[cfg(debug_assertions)]
     pub(crate) isolated: bool,
 }
 
@@ -701,6 +711,7 @@ struct MachineConfigCatalogProjection {
     project_id: Option<String>,
     agent_catalog: crate::agents::AgentCatalog,
     workflow_catalog: crate::config_engine::WorkflowCatalog,
+    plugin_catalog: Vec<serde_json::Value>,
     fleet_configuration: Option<crate::fleet_policies::FleetConfiguration>,
 }
 
@@ -965,12 +976,25 @@ fn routed_app(state: &AppState) -> RoutedApp {
             "/api/machines/{id}/landing-check",
             post(machine_landing_check_handler),
         )
+        .route("/api/access", post(access::edit))
+        .route(
+            "/api/access/member",
+            post(access::member).get(access::stream),
+        )
+        .route(
+            "/api/access/request",
+            post(access::request).get(access::subscribe),
+        )
         .route("/health", get(health))
         .route("/doc", get(doc_handler))
         .route("/api/version", get(version))
         .route("/api/endpoints", get(endpoints_handler))
         .route("/api/fleet/endpoints", get(fleet_endpoints_handler))
-        .route("/api/connect-profile", get(connect_profile_handler))
+        .route(
+            "/api/connect-profile",
+            get(connect_profile_handler).post(phone_pairing_handler),
+        )
+        .route("/api/tunnel", post(tunnel_start_handler))
         .route(
             "/api/cloud/connect-profile",
             post(connect_profile_refresh_handler).layer(DefaultBodyLimit::max(8 * 1024)),
@@ -1021,6 +1045,10 @@ fn routed_app(state: &AppState) -> RoutedApp {
             get(messenger_account_binding_handler),
         )
         .route(
+            "/api/messenger/accounts/{id}/routes",
+            get(messenger_account_routes_handler).post(messenger_account_choose_route_handler),
+        )
+        .route(
             "/api/messenger/accounts/{id}/inbound",
             post(messenger_account_inbound_handler),
         )
@@ -1040,6 +1068,7 @@ fn routed_app(state: &AppState) -> RoutedApp {
             "/api/messenger/accounts/{id}/react",
             post(messenger_account_react_handler),
         )
+        .route("/api/schedules/run", post(messenger_schedule_run_handler))
         .route("/api/runners", get(runners_handler))
         .route("/api/fleet-loops", get(fleet_loops_handler))
         .route("/api/fleet-loops/{op}", post(fleet_loop_transition_handler))
@@ -1077,7 +1106,7 @@ fn routed_app(state: &AppState) -> RoutedApp {
         )
         .route(
             "/api/cloud/trusted-devices/requests/{request_id}",
-            get(cloud_trusted_device_status_handler),
+            get(cloud_trusted_device_status_handler).post(cloud_approve_trusted_device_handler),
         )
         .route(
             "/api/cloud/fleet-membership",
@@ -1086,6 +1115,17 @@ fn routed_app(state: &AppState) -> RoutedApp {
                 .layer(DefaultBodyLimit::max(512 * 1024)),
         )
         .route("/api/accounts", get(accounts_handler))
+        .route(
+            "/api/accounts/login",
+            post(account_login::handle)
+                .layer::<_, std::convert::Infallible>(Extension(account_login::Attempts::default()))
+                .layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/plugins",
+            get(plugin_rows_handler).post(plugin_publish_handler),
+        )
+        .route("/api/plugins/actions", post(plugin_action_handler))
         .route("/api/alerts", post(alert_handler))
         .route("/api/permissions", get(permissions_status_handler))
         .route("/api/permissions/grant", post(permissions_grant_handler))
@@ -1145,6 +1185,10 @@ fn routed_app(state: &AppState) -> RoutedApp {
         .route("/api/sessions/{id}/output", get(output_handler))
         .route("/api/sessions/{id}/timeline", get(timeline_handler))
         .route("/api/sessions/{id}/changes", get(changes_handler))
+        .route(
+            "/api/sessions/{id}/secrets/{secret_id}",
+            get(shown_secret_handler),
+        )
         .route("/api/sessions/{id}/diff", get(diff_handler))
         .route("/api/sessions/{id}/git", get(session_git_handler))
         .route("/api/sessions/{id}/commits", get(session_commits_handler))
@@ -1363,6 +1407,8 @@ fn routed_app(state: &AppState) -> RoutedApp {
         .route("/api/fleet/waits-open", get(fleet_waits_open_handler))
         .route("/server-tunnel", get(server_tunnel_handler))
         .route("/ws/attach", get(ws_handler))
+        .route("/ws/screen", get(screen_ws_handler))
+        .route("/ws/voice", get(voice_ws_handler))
         .route("/ws", get(ws_handler));
 
     #[cfg(debug_assertions)]
@@ -1383,6 +1429,12 @@ fn routed_app(state: &AppState) -> RoutedApp {
         .route("/federation/terminal", get(federation_terminal_ws_handler))
         .route("/pair/{token}", post(pair_handler))
         .route("/api/network/invite", post(network_invite_handler))
+        .route(
+            "/api/network/invite/status",
+            post(invitation_status_handler),
+        )
+        .route("/api/network/join", post(network_join_handler))
+        .route("/api/network/update", post(network_update_handler))
         .route("/api/network/kick", post(network_kick_handler))
         .route("/api/network/rename", post(network_rename_handler))
         .route(
@@ -1628,7 +1680,7 @@ async fn run_async(
         crate::search_index::SearchIndex::open_default().context("open persistent search index")?;
     // replace the prior build's supervisor before bootstrap or reconciliation can queue rows only this build understands; a failed replacement refuses startup.
     if !request.isolated && crate::commands::cloud_writer::RELEASE_RUNTIME.is_some() {
-        let executable = std::env::current_exe()?;
+        let executable = paths::running_binary()?;
         crate::commands::cloud_writer::prepare_installed_runtime(&executable, &executable)?;
     }
     crate::startup_progress::publish(Phase::Starting, Some("preparing cloud writer".into()));
@@ -1683,7 +1735,7 @@ async fn run_async(
             crate::session::now_ms(),
         ))),
         share_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-        share_snapshot_pending: Arc::new(tokio::sync::Mutex::new(HashSet::new())),
+        share_snapshot_pending: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         share_uplink_machine: Arc::new(StdMutex::new(None)),
         peer_update_sources: Arc::new(StdMutex::new(HashMap::new())),
         peer_record_locks: Arc::new(StdMutex::new(HashMap::new())),
@@ -1723,6 +1775,7 @@ async fn run_async(
         reference_projection_next_reconcile: Arc::new(tokio::sync::Mutex::new(Instant::now())),
         session_reconcile_fingerprint: Arc::new(tokio::sync::Mutex::new(None)),
         local_record_identity_cache: Arc::new(StdMutex::new(HashMap::new())),
+        local_project_ids: Arc::new(StdMutex::new(Vec::new())),
         live_sessions_seeded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         exited_history_reconciled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         peer_inventories: Arc::new(RwLock::new(HashMap::new())),
@@ -1738,7 +1791,6 @@ async fn run_async(
         local_window_samples: Arc::default(),
         fleet_samples: Arc::default(),
         load_governor: Arc::new(crate::governor::LoadGovernor::new()),
-        #[cfg(debug_assertions)]
         isolated: request.isolated,
     };
     tokio::spawn(sync_account_mutation_loop(state.clone(), account_wake_rx));
@@ -2001,6 +2053,13 @@ async fn run_async(
     };
 
     tokio::spawn(local_server_scan_loop(state.clone(), bound.port()));
+    tokio::spawn(crate::access::host::keep_reachable(
+        if bound.ip().is_unspecified() {
+            (std::net::Ipv4Addr::LOCALHOST, bound.port()).into()
+        } else {
+            bound
+        },
+    ));
 
     let (sites_mirror_tx, sites_mirror_rx) = watch::channel(Vec::new());
     tokio::spawn(sites_reconcile_loop(state.clone(), sites_mirror_tx));
@@ -2051,12 +2110,17 @@ async fn run_async(
     if exec.is_some() {
         http_phase.send_replace(http::Phase::Draining);
     }
+    let drain_started = Instant::now();
+    let mut phases: Vec<(&str, u128)> = Vec::new();
+    let mark = |phases: &mut Vec<(&str, u128)>, name: &'static str| {
+        phases.push((name, drain_started.elapsed().as_millis()));
+    };
     // the OS may have TERMed every wrapper already; stop the repair passes rewriting the ledger before the drain runs.
     {
         let ledger = state.live_ledger.clone();
         let _ = tokio::task::spawn_blocking(move || ledger.freeze()).await;
     }
-    let drain_started = Instant::now();
+    mark(&mut phases, "ledger");
     let mut launch_drained = false;
     loop {
         match state.launch_gate.try_drain() {
@@ -2075,6 +2139,7 @@ async fn run_async(
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
+    mark(&mut phases, "launches");
     session_manager.abort();
     let _ = session_manager.await;
     // leave the ids still listed live so the next boot can tell a session that died while the daemon was down; liveness is probed in parallel so an unrepaired dead record stays out of this snapshot.
@@ -2085,14 +2150,17 @@ async fn run_async(
             .unwrap_or_default();
         crate::session::write_shutdown_snapshot_with_ledger(state.boot_started_at_ms, live);
     }
+    mark(&mut phases, "sessions");
     http_phase.send_replace(http::Phase::Stopping {
         carry: exec.is_some(),
     });
     if !exec.as_ref().is_some_and(ExecRequest::carries_accepted) {
         acceptors.shutdown().await;
     }
+    mark(&mut phases, "acceptors");
     let _ = shutdown_tx.send(true);
     let _ = governor_loop.await;
+    mark(&mut phases, "governor");
     if let Some(shutdown) = messenger_shutdown.take() {
         let _ = shutdown.send(());
     }
@@ -2106,6 +2174,7 @@ async fn run_async(
             let _ = serve_task.await;
         }
     }
+    mark(&mut phases, "http");
     parked_rx.close();
     while let Ok(stream) = parked_rx.try_recv() {
         accepted.push(stream);
@@ -2128,7 +2197,12 @@ async fn run_async(
             }
         }
     }
-    eprintln!("[tm serve] shutdown complete");
+    mark(&mut phases, "messenger");
+    let phases: Vec<_> = phases
+        .iter()
+        .map(|(name, ms)| format!("{name}@{ms}ms"))
+        .collect();
+    eprintln!("[tm serve] shutdown complete: {}", phases.join(" "));
 
     Ok(match exec {
         Some(exec) if launch_drained => ServeExit::Exec(exec),
@@ -2274,7 +2348,7 @@ async fn bind_listener(addr: SocketAddr) -> Result<TcpListener> {
 }
 
 fn describe_port_holder(port: u16) -> Option<String> {
-    let mut cmd = std::process::Command::new("lsof");
+    let mut cmd = tm_machine::program::command("lsof");
     cmd.args(["-nP", &format!("-iTCP:{port}"), "-sTCP:LISTEN", "-Fpcn"]);
     cmd.current_dir("/");
     cmd.stdout(std::process::Stdio::piped());
@@ -2476,12 +2550,22 @@ pub(crate) fn ensure_serve_pidfile_available() -> Result<()> {
     ensure_pidfile_available(&pidfile_path()?)
 }
 
+/// the live daemon that wrote this pidfile. a pid that began after the file was written belongs to
+/// another process: a crash or reboot leaves the file behind and the pid gets reused.
+pub(crate) fn pidfile_owner(path: &FsPath) -> Option<i32> {
+    let pid = fs::read_to_string(path).ok()?.trim().parse::<i32>().ok()?;
+    if pid <= 0 || !pid_is_live(pid) {
+        return None;
+    }
+    let written = fs::metadata(path).and_then(|file| file.modified()).ok();
+    let reused = written
+        .zip(crate::windows::process_began(pid as u32))
+        .is_some_and(|(written, began)| began > written + std::time::Duration::from_secs(60));
+    (!reused).then_some(pid)
+}
+
 fn ensure_pidfile_available(path: &FsPath) -> Result<()> {
-    if let Ok(existing) = fs::read_to_string(path)
-        && let Ok(pid) = existing.trim().parse::<i32>()
-        && pid > 0
-        && pid_is_live(pid)
-    {
+    if let Some(pid) = pidfile_owner(path) {
         bail!(
             "another `tm daemon serve` appears to be running (pid {pid}). Stop it or remove {} to retry.",
             path.display()

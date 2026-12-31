@@ -1,28 +1,30 @@
 import type { StandingScript } from 'team-machine'
-import { lstatSync, readdirSync, readFileSync, statfsSync } from 'node:fs'
+import { lstatSync, readdirSync, readFileSync, statfsSync, statSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 
-// schedules/worktree-sweep.ts runs `tm git worktree prune` and widens the
-// retired-entry drain under disk pressure. backlog mail is an opt-in.
+// pressure gives one serial pass more time.
 // args: seconds between discovery passes (default 1800), retired backlog alert
-// age in hours (0 disables), hours between reminders (0 sends once).
+// age in hours (0 disables), hours between reminders (0 sends once). a drive with
+// room to spare never alerts.
 
 const second = 1_000
 const hour = 3_600_000
 const cadence = 30 * second
-const pressureWidth = 2
 const checkTreePrefix = '.tm-retired-check-tree-'
 const bins = ['.trash', '.archive']
 // dry-run custody checks per bin and pass; later overdue entries count as backlog.
 const custodyChecks = 10
+// a drive with more room than this lets deletes wait for measurements and builds, so an old entry is no fault.
+// external drives start draining at speed below this (external_used_percent.start in ops/disk.yaml).
+const roomyFraction = 0.15
 
-type Policy = { maintenance_free_disk_gib: number | null; worktree_root: string | null; storage_fallback_root: string | null }
+type Policy = { maintenance_free_disk_gib: number | null; worktree_root: string | null; storage_fallback_root: string | null; heavy_data_dir: string | null }
 type Entry = { name: string; path: string; retired_at: number; v2: boolean }
 type Breach = { key: string; over: number; total: number; oldest: string; oldestAgeMs: number }
 type Episode = { active: boolean; last_sent_ms: number }
 
-async function tm(args: string[], timeout: number): Promise<{ code: number; stdout: string; stderr: string }> {
-  const child = Bun.spawn(['tm', ...args], { stdout: 'pipe', stderr: 'pipe', timeout, killSignal: 'SIGKILL' })
+async function tm(args: string[], timeout: number, env = process.env): Promise<{ code: number; stdout: string; stderr: string }> {
+  const child = Bun.spawn(['tm', ...args], { stdout: 'pipe', stderr: 'pipe', timeout, killSignal: 'SIGKILL', env })
   const [code, stdout, stderr] = await Promise.all([child.exited, child.stdout.text(), child.stderr.text()])
   return { code, stdout, stderr }
 }
@@ -74,6 +76,25 @@ function checkTrees(root: string): Entry[] {
   })
 }
 
+export function roomy(root: string) {
+  try {
+    const fs = statfsSync(root)
+    return fs.bavail > fs.blocks * roomyFraction
+  } catch {
+    return false
+  }
+}
+
+// when cleanup's drain last deleted anything on the root's drive.
+export function drainedAt(stateDir: string, root: string): number {
+  try {
+    const report = JSON.parse(readFileSync(join(stateDir, `disk-cleanup-drain-${statSync(root).dev}.json`), 'utf8'))
+    return report.removed_entries ? report.at_ms : 0
+  } catch {
+    return 0
+  }
+}
+
 const salvageFailed = (entry: Entry) => {
   try {
     return lstatSync(join(entry.path, '.tm-salvage-failed')).isFile()
@@ -85,19 +106,18 @@ const salvageFailed = (entry: Entry) => {
 // an overdue entry the drain would keep (attached, unconfirmed or held) is
 // custody, not a lagging drain.
 async function drainable(entry: Entry): Promise<boolean> {
-  if (salvageFailed(entry)) return false
-  if (!entry.v2) return true
   const plan = await tm(['git', 'worktree', 'prune', '--entry', entry.path, '--json'], 60 * second)
   if (plan.code !== 0) return false
   const report = JSON.parse(plan.stdout) as { rows: { action: string }[] }
   return report.rows.some((row) => row.action === 'removed')
 }
 
-async function breach(key: string, entries: Entry[], thresholdMs: number, now: number, custody: boolean): Promise<Breach | undefined> {
+export async function breach(key: string, entries: Entry[], thresholdMs: number, now: number, custody: boolean): Promise<Breach | undefined> {
   let checks = 0
   const counted: Entry[] = []
   for (const entry of entries.sort((a, b) => a.retired_at - b.retired_at)) {
-    if (custody && now - entry.retired_at >= thresholdMs && checks++ < custodyChecks && !(await drainable(entry))) continue
+    if (custody && salvageFailed(entry)) continue
+    if (custody && entry.v2 && now - entry.retired_at >= thresholdMs && checks++ < custodyChecks && !(await drainable(entry))) continue
     counted.push(entry)
   }
   const over = counted.filter((entry) => now - entry.retired_at >= thresholdMs).length
@@ -114,18 +134,16 @@ export default (async ({ ctx, args, state, events }) => {
   const expand = (path: string) => path.replace(/^~(?=\/|$)/, ctx.loginHome)
   const defaultState = join(ctx.loginHome, '.team-machine')
 
-  async function roots(): Promise<{ roots: string[]; floorGib: number | null }> {
+  async function roots() {
     const run = await tm(['machine', 'policy', '--json'], 30 * second)
     if (run.code !== 0) throw new Error(`machine policy failed (${run.code}): ${run.stderr.trim().split('\n').at(-1)}`)
     const policy = JSON.parse(run.stdout) as Policy
     const found = [ctx.stateDir === defaultState ? join(ctx.loginHome, '.worktrees') : join(ctx.stateDir, 'worktrees')]
     if (policy.worktree_root) found.push(expand(policy.worktree_root))
     if (policy.storage_fallback_root) found.push(join(expand(policy.storage_fallback_root), 'worktrees'))
-    return { roots: [...new Set(found.filter(isAbsolute))], floorGib: policy.maintenance_free_disk_gib }
+    return { roots: [...new Set(found.filter(isAbsolute))], floorGib: policy.maintenance_free_disk_gib, heavy: policy.heavy_data_dir }
   }
 
-  // a root below its free-space floor, or a retired entry past half the alert
-  // age, widens the drain so the alert fires only when widening fell behind.
   function underPressure(found: string[], floorGib: number | null, now: number) {
     for (const root of found) {
       if (floorGib !== null) {
@@ -144,7 +162,16 @@ export default (async ({ ctx, args, state, events }) => {
 
   async function alertBacklog(found: string[], now: number) {
     const breaches: Breach[] = []
+    const crowded = state.get<Record<string, number>>('crowded_since') ?? {}
+    const drained = state.get<Record<string, number>>('drained_at') ?? {}
     for (const root of found) {
+      if (roomy(root)) {
+        delete crowded[root]
+        continue
+      }
+      // entries may wait while the drive has room, or for days behind a drain that is still deleting
+      // on a paced drive, so the alert window starts when both stop.
+      if (now - Math.max((crowded[root] ??= now), drained[root] ?? 0) < alertMs) continue
       for (const bin of bins) {
         const found = await breach(join(root, bin), retiredEntries(join(root, bin)), alertMs, now, true)
         if (found) breaches.push(found)
@@ -152,6 +179,7 @@ export default (async ({ ctx, args, state, events }) => {
       const trees = await breach(`${root}/${checkTreePrefix}*`, checkTrees(root), alertMs, now, false)
       if (trees) breaches.push(trees)
     }
+    state.put('crowded_since', crowded)
     const episodes = state.get<Record<string, Episode>>('episodes') ?? {}
     for (const found of breaches) {
       const episode = episodes[found.key]
@@ -175,10 +203,23 @@ export default (async ({ ctx, args, state, events }) => {
     const now = Date.now()
     const discover = now - (state.get<number>('discovered_at') ?? 0) >= discoverMs
     if (discover || !locations) locations = await roots()
-    const { roots: found, floorGib } = locations
-    const width = underPressure(found, floorGib, now) ? pressureWidth : 1
+    const paused: string[] = []
+    let found = locations.roots
+    if (lstatSync(join(ctx.stateDir, 'maintenance-volume.hold'), { throwIfNoEntry: false })) {
+      const { holdStopsAll, onHeldVolume, readHold } = await import(join(ctx.stateDir, 'config/scripts/lib/held-volume.ts'))
+      if (holdStopsAll(locations.heavy)) return
+      // the checkpoint can still name a drive that has since left the machine policy.
+      paused.push(...(readHold()?.mounts ?? []), ...found.filter(onHeldVolume))
+      found = found.filter(root => !paused.includes(root))
+    }
+    // a cleanup pass that a quiet or heavy window turns away reports nothing removed, so every tick keeps
+    // the last one that did.
+    const drained = state.get<Record<string, number>>('drained_at') ?? {}
+    for (const root of found) drained[root] = Math.max(drained[root] ?? 0, drainedAt(ctx.stateDir, root))
+    state.put('drained_at', drained)
+    const budget = underPressure(found, locations.floorGib, now) ? '480' : '240'
     const run = await tm(['git', 'worktree', 'prune', '--apply', '--scheduled', discover ? 'discover' : 'resume',
-      '--drain-width', String(width), '--json'], 10 * 60 * second)
+      '--budget-secs', budget, '--json'], 10 * 60 * second, { ...process.env, TM_PRUNE_PAUSED_ROOTS: JSON.stringify(paused) })
     if (run.code !== 0) throw new Error(`worktree prune failed (${run.code}): ${run.stderr.trim().split('\n').at(-1)}`)
     if (run.stderr.trim()) console.error('worktree sweep:', run.stderr.trim())
     if (!discover) return

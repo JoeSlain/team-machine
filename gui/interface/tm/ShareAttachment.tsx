@@ -26,12 +26,7 @@ const attachmentCard = style(row, {
   maxWidth: '100%',
   minWidth: 220,
   borderRadius: IS_MACOS ? 'var(--c-radius-4)' : 'var(--c-radius-6)',
-  backgroundColor: IS_MACOS
-    ? { default: 'var(--color2)', hover: 'var(--color3)', active: 'var(--color4)' }
-    : { default: 'transparent', hover: 'var(--color2)', active: 'var(--color3)' },
-  borderWidth: IS_MACOS ? 1 : 'var(--hairline)',
-  borderColor: IS_MACOS ? { default: 'var(--color4)', hover: 'var(--color5)' } : 'var(--color5)',
-  borderStyle: 'solid',
+  backgroundColor: { default: 'var(--stageTileBg)', hover: 'var(--color3)', active: 'var(--color4)' },
   userSelect: 'none',
 })
 
@@ -41,7 +36,7 @@ const attachmentIcon = style(column, {
   borderRadius: 'var(--c-radius-3)',
   alignItems: 'center',
   justifyContent: 'center',
-  backgroundColor: IS_MACOS ? 'var(--color4)' : 'var(--color2)',
+  backgroundColor: 'var(--color4)',
 })
 
 const fileViewerGround = style(column, fill, { backgroundColor: 'var(--pageBg)' })

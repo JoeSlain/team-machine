@@ -14,35 +14,37 @@ import {
   useTeamMachineRosterSession,
   useTeamMachineSessionsSelector,
 } from '~/features/tm/store'
-import { useAgentCatalog } from '~/features/tm/useAgentCatalog'
 import type { ShareItem } from '~/features/tm/types'
 import type { SessionRow, TaskAssignmentRow } from '~/features/tm/zeroSchema'
 import { useQuery } from '~/features/tm/zeroClient'
 import { ComposerActionMenu } from '~/one-ui/ComposerActionMenu'
 import { type AgentPauseControl, PlayGlyph, useAgentPauseControl } from '../agentPause'
 import { Alert } from '~/interface/platform/alert'
+import { showToast } from '~/interface/platform/toast'
 import { IS_MOBILE } from '~/features/tm/platform'
 import { CHAT_LEADING_CENTER, CHAT_PROSE_INSET, CHAT_STATUS_GLYPH_SIZE } from './chatLeadingColumn'
 import { useFloatingPip } from '../FloatingPip'
 import { usePipOverlayModal } from '../SharedMobileComposer'
 import { shellJobLabel } from '../overviewGridNativeModel'
 import { attachmentShares } from '../sessionAttachments'
+import { useOpenSharedAttachment } from '../useSharedAttachment'
 import { sessionDisplayTitle } from '../workspaceModel'
 import { isFinishedTask, openTasksForSession } from '~/features/tasks/taskView'
 import { openMobileChat } from './openMobileChat'
 import { openFeedEventDetail } from './feedEventDetail'
 import { isRunningStatus, type ActiveToolItem } from './sessionFeedModel'
 import { ChipGroup, ListChip, SectionedListChip, TasksChip } from './chipLists'
-import { tasksChipButton, type ChipListItem, type ChipSection, type SFSymbolName } from './chipListParts'
+import { chipButton, tasksChipButton, type ChipListItem, type ChipSection, type SFSymbolName } from './chipListParts'
 import { useStableValue } from './useStableMenuActions'
 import { useNowTick } from '../useNowTick'
 import { formatSessionDuration } from '../overviewModel'
 import { openSessionTerminal } from './next/openSessionTerminal'
 import { ExecutionTargetMark } from '../ExecutionTargetMark'
-import { ChatControlChips } from '../ChatControlChips'
+import { SettingMenu } from '../RecipeMenu'
+import { SessionSpeedMark } from '../SessionSpeedMark'
+import { useSessionSettings } from '../useSessionSettings'
+import { sessionFasterSpeed } from '~/features/tm/sessionSpeed'
 import { CHIP_GLYPH, CHIP_OPACITY, CHIP_PAD_X, ChipBody } from '../footerChip'
-import { confirmSessionSpeed, SessionSpeedMark } from '../SessionSpeedMark'
-import { useSessionLaunchSelection } from './session/sessionLaunchSelection'
 import { useSessionShares } from '~/features/share/useShare'
 import { useMacStartupSettled } from '~/features/tm/macLaunchState'
 import { column, row } from '~/interface/layout'
@@ -174,7 +176,6 @@ const RecentSharesFooterBody = memo(function RecentSharesFooterBody({
 }) {
   const glyph = CHIP_GLYPH
   const executionTarget = session?.execution_target
-  const hasSpeedControl = !!session && session.harness === 'codex' && isLive(session)
   const shareItems = useMemo(
     () => recent.slice(0, 30).map((item) => ({ id: item.id, label: item.title, subtitle: shareKindLabel(item), symbol: shareSymbol(item) })),
     [recent]
@@ -204,6 +205,7 @@ const RecentSharesFooterBody = memo(function RecentSharesFooterBody({
             status: tool.status,
             statusDetail: tool.statusDetail,
             sessionId,
+            callId: tool.callId,
             filePath: tool.filePath,
           })
         },
@@ -236,6 +238,8 @@ const RecentSharesFooterBody = memo(function RecentSharesFooterBody({
         }]
       : []
   ), [executionTarget])
+  // the composer beside inline chips already names the speed with its model
+  const speed = session && !inline ? sessionFasterSpeed(session) : undefined
   // each kind is one icon and its count, no names; a tap
   // shows the list.
   return (
@@ -244,25 +248,15 @@ const RecentSharesFooterBody = memo(function RecentSharesFooterBody({
         {...(inline ? composerInlineFooter : IS_MOBILE ? recentSharesFooter : desktopFeedFooter)}
         data-testid={inline ? 'composer-widgets-bar' : 'recent-shares-footer'}
       >
-        {/* single-icon controls lead at the front: status, fast mode, remote. */}
+        {/* single-icon controls lead at the front: status, speed, remote. */}
         {session && isLive(session) ? <ChatStatusControl session={session} sessionId={sessionId} working={working} pause={agentPause} inline={inline} /> : null}
-        {hasSpeedControl ? <ChatSpeedControl session={session} /> : null}
+        {session && speed ? <SpeedChip session={session} speed={speed} /> : null}
         {executionTarget ? (
           <SectionedListChip
             testID="in-chat-execution-target-button"
             label={`Remote shell, ${executionTarget}`}
             icon={<ExecutionTargetMark size={glyph.size} color={`var(--${glyph.color})`} />}
             sections={executionTargetSections}
-          />
-        ) : null}
-        {session?.chat_controls ? (
-          <ChatControlChips
-            key={`${session.id}-throttle`}
-            session={session}
-            showThrottle
-            showRestart={false}
-            showFinalUpdates={false}
-            footer
           />
         ) : null}
         {onOpenBoard ? (
@@ -381,6 +375,7 @@ export const RecentSharesRow = memo(function RecentSharesRow({
   onOpenBoard?: (target: ChatBoardTarget) => void
 }) {
   const pip = useFloatingPip()
+  const openAttachment = useOpenSharedAttachment()
   const recent = useChatAttachments(sessionId, items)
   const storedActivity = useSessionActivity(inline && !activeToolsProp && working ? (sessionId ?? '') : '')
   const activeTools = useMemo<readonly ActiveToolItem[]>(() => {
@@ -441,10 +436,10 @@ export const RecentSharesRow = memo(function RecentSharesRow({
     [sessionId],
   )
   const children = useTeamMachineSessionsSelector(selectLiveChildren, sameLiveChildren)
-  const openContextRef = useRef({ pip, recent })
+  const openContextRef = useRef({ openAttachment, pip, recent })
   useLayoutEffect(() => {
-    openContextRef.current = { pip, recent }
-  }, [pip, recent])
+    openContextRef.current = { openAttachment, pip, recent }
+  }, [openAttachment, pip, recent])
 
   const openShare = useCallback((itemId: string) => {
     const current = openContextRef.current
@@ -456,11 +451,11 @@ export const RecentSharesRow = memo(function RecentSharesRow({
       createdAtMs: item.createdAtMs,
       presentation: 'expanded',
     })
-    current.pip.openShare(item, { presentation: 'expanded' })
+    if (IS_MOBILE) current.pip.openShare(item, { presentation: 'expanded' })
+    else current.openAttachment(item)
   }, [])
 
   const executionTarget = session?.execution_target
-  const hasSpeedControl = !!session && session.harness === 'codex' && isLive(session)
   // the tasks tile is always there, so any chat can be handed a task.
   if (!sessionId || !session) return null
 
@@ -614,8 +609,8 @@ const ChatStatusControl = memo(function ChatStatusControl({
         ...(pause
           ? [
               paused
-                ? { id: 'resume', title: 'Resume Incoming', icon: 'play.circle' as const, onSelect: pause.toggle }
-                : { id: 'pause', title: 'Pause Incoming', icon: 'pause.circle' as const, onSelect: pause.toggle },
+                ? { id: 'resume', title: 'Resume', icon: 'play.circle' as const, onSelect: pause.toggle }
+                : { id: 'pause', title: 'Pause', icon: 'pause.circle' as const, onSelect: pause.toggle },
             ]
           : []),
         {
@@ -671,44 +666,6 @@ function StatusGrid({ color }: { color: string }) {
   )
 }
 
-const ChatSpeedControl = memo(function ChatSpeedControl({ session }: { session: SessionRow }) {
-  const { catalog, error, loading } = useAgentCatalog(session.machine_id ?? undefined, session.project_id ?? undefined)
-  const selection = useSessionLaunchSelection({ session, catalog, catalogError: error, catalogLoading: loading })
-  const glyph = CHIP_GLYPH
-  if (selection.speedOptions.length < 2) return null
-  const current = selection.speedOptions.find((option) => option.id === selection.serviceTier)
-  const isFast = selection.serviceTier === 'fast' || selection.serviceTier === 'ultrafast'
-  return (
-    <ComposerActionMenu
-      label={`Speed, ${current?.label ?? 'Standard'}`}
-      testID="chat-speed-button"
-      actions={[
-        {
-          kind: 'section',
-          id: 'speed',
-          title: 'Speed',
-          items: selection.speedOptions.map((option) => ({
-            id: option.id,
-            title: option.label,
-            checked: option.id === selection.serviceTier,
-            disabled: selection.disabled,
-            onSelect: () => {
-              if (option.id !== selection.serviceTier) {
-                confirmSessionSpeed(option.id, () => selection.changeServiceTier(option.id))
-              }
-            },
-          })),
-        },
-      ]}
-    >
-      <ChipBody
-        opacity={isFast ? CHIP_OPACITY : CHIP_OPACITY * 0.5}
-        icon={<SessionSpeedMark speed={selection.serviceTier} size={glyph.size} color={isFast ? undefined : `var(--${glyph.color})`} />}
-      />
-    </ComposerActionMenu>
-  )
-})
-
 function sameChipListItems(a: readonly ChipListItem[], b: readonly ChipListItem[]) {
   return a.length === b.length && a.every((item, index) => {
     const other = b[index]!
@@ -724,13 +681,30 @@ export function sameLiveChildren(
   return sameChipListItems(a.agents, b.agents) && sameChipListItems(a.jobs, b.jobs)
 }
 
+// the bolt opens the speeds the model menu offers
+function SpeedChip({ session, speed }: { session: SessionRow; speed: NonNullable<ReturnType<typeof sessionFasterSpeed>> }) {
+  const { speedOptions, changeSpeed, updating } = useSessionSettings(session, showSpeedError)
+  return (
+    <SettingMenu
+      testID="in-chat-speed-button"
+      triggerLabel={`${speed.label} speed`}
+      setting={{ key: 'speed', label: 'Speed', options: speedOptions.length ? speedOptions : [speed], value: speed.id, onChange: changeSpeed }}
+      trigger={<ChipBody icon={<SessionSpeedMark speed={speed.id} size={CHIP_GLYPH.size} />} opacity={updating ? 0.4 : undefined} />}
+    />
+  )
+}
+
+function showSpeedError(message: string) {
+  showToast('Could not change the speed', { type: 'error', description: message })
+}
+
 // a chip that opens one view of the chat's drawer instead of a menu.
 function BoardChip({ testID, label, description, onPress, children }: { testID: string; label: string; description: string; onPress: () => void; children: ReactNode }) {
   return (
-    <div
-      {...column}
+    <button
+      {...chipButton}
+      type="button"
       data-testid={testID}
-      role="button"
       aria-label={label}
       aria-description={description}
       onClick={() => {
@@ -739,7 +713,7 @@ function BoardChip({ testID, label, description, onPress, children }: { testID: 
       }}
     >
       {children}
-    </div>
+    </button>
   )
 }
 
