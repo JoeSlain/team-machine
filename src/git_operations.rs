@@ -57,6 +57,14 @@ struct SetupInput {
     lock: String,
 }
 
+impl SetupInput {
+    fn matches_checkout(&self, path: &Path) -> Result<bool> {
+        // perf: reject a changed head before walking every lockfile. on a match,
+        // setup_input still verifies head after the walk.
+        Ok(git_path(path, &["rev-parse", "HEAD"])? == self.head && setup_input(path)? == *self)
+    }
+}
+
 fn setup_input(path: &Path) -> Result<SetupInput> {
     use std::os::unix::ffi::OsStrExt;
     let patterns: Vec<_> = crate::worktree_hydrate::LOCKFILE_NAMES
@@ -1365,26 +1373,18 @@ impl GitOperations {
         self.inspect_operation(&receipt.operation_id)
     }
 
+    fn setup_worktree(&self, tree: &Path) -> Result<ManagedWorktree> {
+        // a live tree reusing a retired path has no registration of its own.
+        self.managed_source_plan(tree)?
+            .filter(|plan| !plan.receipt_retired)
+            .ok_or_else(|| anyhow::anyhow!("not a managed worktree: {}", tree.display()))?
+            .active_source()
+    }
+
     /// observe only an exact, currently registered managed root: no setup, repair, ledger creation or
     /// lock-file writes.
     pub fn worktree_setup_status(&self, tree: &Path) -> Result<WorktreeSetupStatus> {
-        let plan = self
-            .managed_source_plan(tree)?
-            .ok_or_else(|| anyhow::anyhow!("not a managed worktree: {}", tree.display()))?;
-        // a retired receipt never governs a live tree: the live root is a new incarnation at a reused path,
-        // so it is not managed either. otherwise the fresh incarnation synthesizes an id no record carries and
-        // the lookup below reports a missing record.
-        if plan.receipt_retired {
-            anyhow::bail!("not a managed worktree: {}", tree.display());
-        }
-        let managed = plan.active_source()?;
-        if managed.lifecycle != ManagedLifecycle::Active {
-            bail!(
-                "managed worktree {} is {:?}, not active",
-                managed.managed_worktree_id,
-                managed.lifecycle
-            );
-        }
+        let managed = self.setup_worktree(tree)?;
         let id = &managed.managed_worktree_id;
         let lock_path = self.setup_lock_path(id);
         let before = fs::read(&lock_path).ok();
@@ -1409,6 +1409,7 @@ impl GitOperations {
                 && progress.git_dir == managed.git_dir
         });
         let full_setup_ready = managed.pending_setup.is_none();
+        let matches = |input: &SetupInput| input.matches_checkout(tree).unwrap_or(false);
         let root_commands_ready = progress.as_ref().is_some_and(|progress| match lock {
             SetupLockState::Held { pid: Some(pid) } => {
                 pid == progress.owner_pid
@@ -1422,16 +1423,12 @@ impl GitOperations {
                         progress.phase,
                         SetupPhase::Remaining | SetupPhase::InstallCache | SetupPhase::Complete
                     )
-                    && progress.input.as_ref().is_some_and(|input| {
-                        setup_input(tree).is_ok_and(|current| current == *input)
-                    })
+                    && progress.input.as_ref().is_some_and(matches)
             }
             SetupLockState::Free => {
                 full_setup_ready
                     && progress.phase == SetupPhase::Complete
-                    && progress.input.as_ref().is_none_or(|input| {
-                        setup_input(tree).is_ok_and(|current| current == *input)
-                    })
+                    && progress.input.as_ref().is_none_or(matches)
             }
             _ => false,
         });
@@ -1538,7 +1535,7 @@ impl GitOperations {
                 let Some(input) = progress.input else {
                     return Ok(managed);
                 };
-                if setup_input(path)? == input {
+                if input.matches_checkout(path)? {
                     return Ok(managed);
                 }
                 progress
@@ -1607,23 +1604,26 @@ impl GitOperations {
             for _attempt in 0..2 {
                 publish_phase(SetupPhase::Roots, None)?;
                 let input = setup_input(&path)?;
-                // finish declared roots, then install, before independent trees: even a root directory clone can take
-                // minutes on a busy volume.
-                if setup.hydrate_remaining {
-                    eprintln!(
-                        "worktree: hydrating dependency roots for {}",
-                        path.display()
-                    );
-                    let hydrated = hydrate_ignored(
-                        &self.primary_checkout(),
-                        &path,
-                        crate::worktree_hydrate::HydrationPhase::Roots,
-                    )?;
+                // perf: each setup_input walks the checkout. recheck only after real work
+                // and again under the repository lock before publishing completion.
+                let mut hydrate = |phase, label: &str| -> Result<bool> {
+                    if !setup.hydrate_remaining {
+                        return Ok(true);
+                    }
+                    eprintln!("worktree: hydrating {label} for {}", path.display());
+                    let hydrated = hydrate_ignored(&self.primary_checkout(), &path, phase)?;
                     warnings.extend(hydrated.warnings);
                     cache_misses.extend(hydrated.cache_misses);
-                }
-                if setup_input(&path)? != input {
-                    eprintln!("worktree: checkout changed during hydration; preparing it again");
+                    if setup_input(&path)? != input {
+                        eprintln!(
+                            "worktree: checkout changed during hydration; preparing it again"
+                        );
+                        return Ok(false);
+                    }
+                    Ok(true)
+                };
+                use crate::worktree_hydrate::HydrationPhase;
+                if !hydrate(HydrationPhase::Roots, "dependency roots")? {
                     continue;
                 }
                 {
@@ -1640,19 +1640,11 @@ impl GitOperations {
                     outcome?;
                 }
                 publish_phase(SetupPhase::Remaining, Some(&input))?;
-                if setup.hydrate_remaining {
-                    eprintln!("worktree: hydrating remaining paths for {}", path.display());
-                    let hydrated = hydrate_ignored(
-                        &self.primary_checkout(),
-                        &path,
-                        crate::worktree_hydrate::HydrationPhase::Remaining,
-                    )?;
-                    warnings.extend(hydrated.warnings);
-                    cache_misses.extend(hydrated.cache_misses);
-                }
-                if setup_input(&path)? != input {
-                    eprintln!("worktree: checkout changed during hydration; preparing it again");
+                if !hydrate(HydrationPhase::Remaining, "remaining paths")? {
                     continue;
+                }
+                if cache_misses.is_empty() {
+                    return Ok((warnings, input));
                 }
                 cache_misses.sort();
                 cache_misses.dedup();

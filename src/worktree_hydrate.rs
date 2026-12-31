@@ -2793,9 +2793,6 @@ pub fn populate_install_cache(
     validate_input: impl Fn() -> Result<()>,
 ) -> Vec<String> {
     let mut warnings = Vec::new();
-    if relatives.is_empty() {
-        return warnings;
-    }
     let (root, repo_key) = match install_cache_scope(worktree) {
         Ok(Some(scope)) => scope,
         Ok(None) => return warnings,

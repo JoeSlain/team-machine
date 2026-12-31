@@ -55,8 +55,9 @@ impl GitOperations {
         generation: Option<&str>,
     ) -> Result<DependencyWriteAdmission> {
         validate_id(worktree_id, "worktree")?;
-        let observed = self.worktree_setup_status(tree)?;
-        if observed.worktree_id != worktree_id {
+        // perf: binding the lock needs only the live identity. the writer verifies
+        // the generation under the lock even when dependencies need rebuilding.
+        if self.setup_worktree(tree)?.managed_worktree_id != worktree_id {
             bail!("dependency writes not admitted: worktree identity changed");
         }
         let path = self.setup_lock_path(worktree_id);

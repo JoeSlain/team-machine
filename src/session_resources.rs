@@ -2341,57 +2341,48 @@ pub(crate) fn run_command_with_timeout(
     timeout: Duration,
 ) -> anyhow::Result<std::process::Output> {
     use std::os::unix::process::CommandExt;
+    use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+
+    fn drain(mut pipe: impl Read + Send + 'static) -> Receiver<std::io::Result<Vec<u8>>> {
+        let (send, receive) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = send.send(pipe.read_to_end(&mut bytes).map(|_| bytes));
+        });
+        receive
+    }
+
     cmd.process_group(0);
     let mut child = cmd.spawn()?;
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-
-    let stdout_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stdout_pipe {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
-    });
-
-    let stderr_handle = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(mut pipe) = stderr_pipe {
-            let _ = pipe.read_to_end(&mut buf);
-        }
-        buf
-    });
-
-    let start = std::time::Instant::now();
-    let result = loop {
-        match child.try_wait() {
-            Ok(Some(status)) if stdout_handle.is_finished() && stderr_handle.is_finished() => {
-                break Ok(status);
-            }
-            Err(error) => break Err(anyhow::Error::from(error)),
-            _ if start.elapsed() >= timeout => {
-                break Err(anyhow::anyhow!("command timed out after {:?}", timeout));
-            }
-            _ => std::thread::sleep(Duration::from_millis(20)),
+    let stdout = child.stdout.take().map(drain);
+    let stderr = child.stderr.take().map(drain);
+    // perf: wake short git commands on exit. inherited pipes share the same deadline.
+    let deadline = Instant::now() + timeout;
+    let timed_out = || anyhow::anyhow!("command timed out after {timeout:?}");
+    let read = |pipe: Option<Receiver<std::io::Result<Vec<u8>>>>| -> anyhow::Result<Vec<u8>> {
+        let Some(pipe) = pipe else {
+            return Ok(Vec::new());
+        };
+        match pipe.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(result) => Ok(result?),
+            Err(RecvTimeoutError::Timeout) => Err(timed_out()),
+            Err(error) => Err(error.into()),
         }
     };
+    let result = crate::process_exit::wait_child_until(&mut child, deadline).and_then(|status| {
+        Ok(std::process::Output {
+            status: status.ok_or_else(timed_out)?,
+            stdout: read(stdout)?,
+            stderr: read(stderr)?,
+        })
+    });
     if result.is_err() {
         end_owned_group(&mut child);
+        if matches!(child.try_wait(), Ok(None)) {
+            anyhow::bail!("command timed out after {timeout:?} and could not be stopped");
+        }
     }
-    if matches!(child.try_wait(), Ok(None)) {
-        return Err(anyhow::anyhow!(
-            "command timed out after {:?} and could not be stopped",
-            timeout
-        ));
-    }
-    let status = result?;
-    let stdout = stdout_handle.join().unwrap_or_default();
-    let stderr = stderr_handle.join().unwrap_or_default();
-    Ok(std::process::Output {
-        status,
-        stdout,
-        stderr,
-    })
+    result
 }
 
 #[derive(Debug, Clone)]
