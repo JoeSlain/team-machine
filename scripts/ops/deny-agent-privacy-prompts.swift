@@ -636,10 +636,11 @@ let noPrompts = !needsCua && accessibilityPrompts.isEmpty && launchServicesPromp
 if needsCua { _ = cua("start_session", ["session": session]) }
 else if noPrompts { print("no pending system prompts") }
 
-// securityagent reveals queued requests one at a time.
+// securityagent reveals queued requests one at a time, and one package resolve queues one per
+// dependency. the bound has to cover that queue or the run fails on whatever it left open.
 var batch = authorizationPrompts
 var inspected = Set<Int>()
-for pass in 0..<4 {
+for pass in 0..<24 {
   guard !batch.isEmpty, let processes = try processList() else { break }
   let proofBuilds = [
     (name: "Team Machine Dev", id: "dev.teammachine.one-v3.dev"),
